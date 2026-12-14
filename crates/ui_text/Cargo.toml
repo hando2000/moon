@@ -1,0 +1,15 @@
+[package]
+name = "ui_text"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/ui_text.rs"
+
+[dependencies]
+gpui_shared_string.workspace = true
