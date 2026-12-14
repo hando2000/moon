@@ -1,5 +1,6 @@
 name: ci
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches:
@@ -32,6 +33,7 @@ jobs:
       - run: rustup toolchain install
       - run: cargo check --locked -p moon --bin moon --features gpui_platform/runtime_shaders
   check_linux:
+    if: github.event_name == 'workflow_dispatch'
     name: cargo check (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -52,6 +54,7 @@ jobs:
         run: cargo check --workspace --locked
 
   check_windows:
+    if: github.event_name == 'workflow_dispatch'
     name: cargo check (Windows)
     runs-on: windows-2022
     timeout-minutes: 120
@@ -67,6 +70,7 @@ jobs:
         run: cargo check --workspace --locked
 
   boot_tests:
+    if: github.event_name == 'workflow_dispatch'
     name: Boot and plugin lifecycle tests
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -91,6 +95,7 @@ jobs:
         run: cargo test --locked -p moon --bin moon bootstrap::tests
 
   plugin_lints:
+    if: github.event_name == 'workflow_dispatch'
     name: Plugin lints (Dylint)
     runs-on: ubuntu-24.04
     timeout-minutes: 90

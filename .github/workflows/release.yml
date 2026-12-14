@@ -12,19 +12,19 @@ on:
       macos_x86_64:
         description: macOS (Intel)
         type: boolean
-        default: true
+        default: false
       linux_x86_64:
         description: Linux (x86_64)
         type: boolean
-        default: true
+        default: false
       linux_aarch64:
         description: Linux (ARM)
         type: boolean
-        default: true
+        default: false
       windows_x86_64:
         description: Windows (x86_64)
         type: boolean
-        default: true
+        default: false
 permissions:
   contents: read
 env:
@@ -64,12 +64,12 @@ jobs:
           join() { local IFS=,; echo "[$*]"; }
           mac=()
           if selected "$MACOS_AARCH64"; then mac+=('"aarch64"'); fi
-          if selected "$MACOS_X86_64"; then mac+=('"x86_64"'); fi
+          if [ "$MACOS_X86_64" = true ]; then mac+=('"x86_64"'); fi
           linux=()
-          if selected "$LINUX_X86_64"; then linux+=('{"arch":"x86_64","runner":"ubuntu-22.04"}'); fi
-          if selected "$LINUX_AARCH64"; then linux+=('{"arch":"aarch64","runner":"ubuntu-22.04-arm"}'); fi
+          if [ "$LINUX_X86_64" = true ]; then linux+=('{"arch":"x86_64","runner":"ubuntu-22.04"}'); fi
+          if [ "$LINUX_AARCH64" = true ]; then linux+=('{"arch":"aarch64","runner":"ubuntu-22.04-arm"}'); fi
           windows=false
-          if selected "$WINDOWS_X86_64"; then windows=true; fi
+          if [ "$WINDOWS_X86_64" = true ]; then windows=true; fi
           {
             echo "mac=$(join "${mac[@]}")"
             echo "linux=$(join "${linux[@]}")"
@@ -184,7 +184,7 @@ jobs:
   release:
     permissions:
       contents: write
-    needs: [bundle_mac, bundle_linux, bundle_windows]
+    needs: bundle_mac
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     steps:
