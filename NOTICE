@@ -1,0 +1,15 @@
+Moon editor
+
+Moon incorporates source and assets from the following projects.
+
+Zed   https://github.com/zed-industries/zed
+Wu    https://github.com/dstrml/wu
+
+Moon modifies product identifiers, workspace organization, and themes
+from these upstream sources starting on 2026-12-13.
+
+Copyright 2022 - 2025 Zed Industries, Inc.
+Copyright 2026 Daystrom Labs.
+Original authors retain their respective copyrights. See LICENSE-GPL,
+LICENSE-APACHE, the individual package manifests, third-party license
+files and asset licenses for the applicable terms.
