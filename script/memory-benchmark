@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+
+# Measures the base physical memory footprint
+#
+# Each run launches the app with a fresh, throwaway --user-data-dir so nothing
+# is restored and no user state is touched, waits for it to settle on its empty
+# welcome window, sums the footprint of the app process and all of its
+# descendants, then quits it. Runs alternate between the two apps and the
+# median per app is reported.
+#
+# Usage: script/memory-benchmark
+#   RUNS=5 SETTLE_SECONDS=30 script/memory-benchmark   # override defaults
+#   MOON_BIN=... ZED_BIN=... script/memory-benchmark     # override app paths
+#   script/memory-benchmark --profiles                 # Moon's runtime profiles against standard
+#   PROFILES="standard minimal creator" script/memory-benchmark --profiles
+#   Linux: script/memory-benchmark --help (PSS/RSS; requires an X11 display)
+
+set -euo pipefail
+
+if [[ "$(uname)" == "Linux" ]]; then
+  exec python3 "$(dirname "$0")/memory-benchmark-linux.py" "$@"
+fi
+
+if [[ "$(uname)" != "Darwin" ]]; then
+  echo "This benchmark uses macOS's footprint(1) and only runs on macOS." >&2
+  exit 1
+fi
+
+RUNS=${RUNS:-3}
+SETTLE_SECONDS=${SETTLE_SECONDS:-20}
+MOON_BIN=${MOON_BIN:-/Applications/Moon.app/Contents/MacOS/moon}
+ZED_BIN=${ZED_BIN:-/Applications/Zed.app/Contents/MacOS/zed}
+PROFILES=${PROFILES:-"standard minimal"}
+
+compare_profiles=false
+if [[ "${1:-}" == "--profiles" ]]; then
+  compare_profiles=true
+fi
+
+binaries=("$MOON_BIN")
+if [[ "$compare_profiles" == false ]]; then
+  binaries+=("$ZED_BIN")
+fi
+
+for binary in "${binaries[@]}"; do
+  if [[ ! -x "$binary" ]]; then
+    echo "Not found or not executable: $binary" >&2
+    exit 1
+  fi
+done
+
+descendant_pids() {
+  local pid=$1
+  echo "$pid"
+  local child
+  for child in $(pgrep -P "$pid" 2>/dev/null); do
+    descendant_pids "$child"
+  done
+}
+
+footprint_kb() {
+  local pid=$1
+  local line value unit
+  line=$(footprint -p "$pid" 2>/dev/null | grep -m1 'Footprint:') || return 1
+  value=$(echo "$line" | sed -E 's/.*Footprint: ([0-9.]+) ([KMG]B).*/\1/')
+  unit=$(echo "$line" | sed -E 's/.*Footprint: ([0-9.]+) ([KMG]B).*/\2/')
+  case "$unit" in
+    KB) awk -v v="$value" 'BEGIN { printf "%d", v }' ;;
+    MB) awk -v v="$value" 'BEGIN { printf "%d", v * 1024 }' ;;
+    GB) awk -v v="$value" 'BEGIN { printf "%d", v * 1024 * 1024 }' ;;
+    *) return 1 ;;
+  esac
+}
+
+measure_once() {
+  local binary=$1
+  shift
+  local data_dir total pid p kb
+  data_dir=$(mktemp -d)
+
+  # ZED_STATELESS skips the single-instance handshake so the benchmark can run
+  # while a normal instance of either app is open.
+  ZED_STATELESS=1 "$binary" "$@" --user-data-dir "$data_dir" ${OPEN_PATH:+"$OPEN_PATH"} >/dev/null 2>&1 &
+  pid=$!
+  sleep "$SETTLE_SECONDS"
+
+  total=0
+  for p in $(descendant_pids "$pid"); do
+    if kb=$(footprint_kb "$p"); then
+      total=$((total + kb))
+    fi
+  done
+
+  for p in $(descendant_pids "$pid" | sort -r); do
+    kill "$p" 2>/dev/null || true
+  done
+  wait "$pid" 2>/dev/null || true
+  rm -rf "$data_dir"
+
+  if [[ "$total" == 0 ]]; then
+    echo "No footprint samples collected. Check that the editor launched and footprint can inspect it." >&2
+    return 1
+  fi
+  echo "$total"
+}
+
+median() {
+  printf '%s\n' "$@" | sort -n | awk '{ values[NR] = $1 } END {
+    if (NR % 2) { print values[(NR + 1) / 2] }
+    else { print int((values[NR / 2] + values[NR / 2 + 1]) / 2) }
+  }'
+}
+
+to_mb() {
+  awk -v kb="$1" 'BEGIN { printf "%.0f", kb / 1024 }'
+}
+
+if [[ "$compare_profiles" == true ]]; then
+  read -r -a profiles <<<"$PROFILES"
+  # macOS ships bash 3.2, which has no associative arrays, so samples go to one file per profile.
+  samples_dir=$(mktemp -d)
+  trap 'rm -rf "$samples_dir"' EXIT
+  for ((run = 1; run <= RUNS; run++)); do
+    for profile in "${profiles[@]}"; do
+      echo "Run $run/$RUNS: Moon --profile $profile..." >&2
+      measure_once "$MOON_BIN" --profile "$profile" >>"$samples_dir/$profile"
+    done
+  done
+
+  echo
+  echo "Samples (KB):"
+  for profile in "${profiles[@]}"; do
+    echo "  $profile: $(tr '\n' ' ' <"$samples_dir/$profile")"
+  done
+  echo
+  echo "Median base memory footprint:"
+  # shellcheck disable=SC2046
+  baseline=$(median $(cat "$samples_dir/${profiles[0]}"))
+  for profile in "${profiles[@]}"; do
+    # shellcheck disable=SC2046
+    profile_median=$(median $(cat "$samples_dir/$profile"))
+    awk -v name="$profile" -v kb="$profile_median" -v base="$baseline" -v first="${profiles[0]}" 'BEGIN {
+      printf "  %-16s %5.0f MB", name, kb / 1024
+      if (name != first && base > 0) { printf "  (%.1f%% less than %s)", (1 - kb / base) * 100, first }
+      printf "\n"
+    }'
+  done
+  exit 0
+fi
+
+moon_samples=()
+zed_samples=()
+for ((run = 1; run <= RUNS; run++)); do
+  echo "Run $run/$RUNS: Moon..." >&2
+  moon_samples+=("$(measure_once "$MOON_BIN")")
+  echo "Run $run/$RUNS: Zed..." >&2
+  zed_samples+=("$(measure_once "$ZED_BIN")")
+done
+
+moon_median=$(median "${moon_samples[@]}")
+zed_median=$(median "${zed_samples[@]}")
+
+echo
+echo "Samples (KB):"
+echo "  Moon:  ${moon_samples[*]}"
+echo "  Zed: ${zed_samples[*]}"
+echo
+echo "Median base memory footprint:"
+echo "  Moon:  $(to_mb "$moon_median") MB"
+echo "  Zed: $(to_mb "$zed_median") MB"
+
+if [[ "$zed_median" -gt 0 ]]; then
+  awk -v moon="$moon_median" -v zed="$zed_median" 'BEGIN {
+    printf "  Moon uses %.0f%% less memory than Zed\n", (1 - moon / zed) * 100
+  }'
+fi

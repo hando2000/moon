@@ -1,0 +1,23 @@
+[package]
+name = "auto_update_ui"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/auto_update_ui.rs"
+
+[dependencies]
+anyhow.workspace = true
+auto_update.workspace = true
+gpui.workspace = true
+ui_text.workspace = true
+release_channel.workspace = true
+semver.workspace = true
+ui.workspace = true
+workspace.workspace = true
+moon_actions.workspace = true

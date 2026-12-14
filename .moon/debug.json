@@ -1,0 +1,11 @@
+[
+  {
+    "label": "Debug Moon (CodeLLDB)",
+    "adapter": "CodeLLDB",
+    "build": {
+      "label": "Build Moon",
+      "command": "cargo",
+      "args": ["build", "-p", "moon", "--bin", "moon"],
+    },
+  },
+]
