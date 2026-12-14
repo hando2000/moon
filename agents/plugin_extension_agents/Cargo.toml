@@ -1,0 +1,37 @@
+[package]
+name = "plugin_extension_agents"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/plugin_extension_agents.rs"
+doctest = false
+
+[dependencies]
+agent_harness.workspace = true
+agent_spi.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+cap-std = "4.0.3"
+collections.workspace = true
+extension.workspace = true
+gpui.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+smol.workspace = true
+util.workspace = true
+moon_kernel.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+
+[package.metadata.moon]
+ring = "plugin"

@@ -1,0 +1,453 @@
+use agent_harness::SlashCommand;
+use agent_spi::ContributionId;
+use std::ops::Range;
+use ui_text::SharedString;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CommandToken {
+    pub range: Range<usize>,
+    pub query: String,
+}
+
+fn is_name_char(character: char) -> bool {
+    character.is_alphanumeric() || matches!(character, '-' | '_' | ':' | '.')
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TokenKind {
+    Command,
+    Mention,
+    Skill,
+}
+
+impl TokenKind {
+    fn prefix(self) -> char {
+        match self {
+            TokenKind::Command => '/',
+            TokenKind::Mention => '@',
+            TokenKind::Skill => '$',
+        }
+    }
+
+    fn accepts(self, character: char) -> bool {
+        match self {
+            TokenKind::Mention => !character.is_whitespace() && !matches!(character, '@' | '`'),
+            TokenKind::Command | TokenKind::Skill => is_name_char(character),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn command_token(text: &str, cursor: usize) -> Option<CommandToken> {
+    token_of_kind(text, cursor, TokenKind::Command)
+}
+
+pub(crate) fn completion_token(text: &str, cursor: usize) -> Option<(TokenKind, CommandToken)> {
+    [TokenKind::Command, TokenKind::Mention, TokenKind::Skill]
+        .into_iter()
+        .find_map(|kind| token_of_kind(text, cursor, kind).map(|token| (kind, token)))
+}
+
+fn token_of_kind(text: &str, cursor: usize, kind: TokenKind) -> Option<CommandToken> {
+    if cursor > text.len() || !text.is_char_boundary(cursor) {
+        return None;
+    }
+    let start = text[..cursor]
+        .char_indices()
+        .rev()
+        .find(|(_, character)| {
+            character.is_whitespace() || matches!(character, '(' | '[' | '{' | '>')
+        })
+        .map_or(0, |(index, character)| index + character.len_utf8());
+    let query = text[start..cursor].strip_prefix(kind.prefix())?;
+    if !query.chars().all(|character| kind.accepts(character))
+        || (kind == TokenKind::Skill && query.starts_with(|character: char| character.is_numeric()))
+    {
+        return None;
+    }
+    let end = text[start + 1..]
+        .char_indices()
+        .find(|(_, character)| !kind.accepts(*character))
+        .map_or(text.len(), |(offset, _)| start + 1 + offset);
+    // A slash right after the name means a path like /usr/bin.
+    if kind == TokenKind::Command && text[end..].starts_with('/') {
+        return None;
+    }
+    Some(CommandToken {
+        range: start..end,
+        query: query.to_string(),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppCommand {
+    Model,
+    New,
+    Resume,
+    Settings,
+    Diff,
+    Files,
+    Terminal,
+    Stop,
+}
+
+impl AppCommand {
+    const ALL: [AppCommand; 8] = [
+        AppCommand::Model,
+        AppCommand::New,
+        AppCommand::Resume,
+        AppCommand::Settings,
+        AppCommand::Diff,
+        AppCommand::Files,
+        AppCommand::Terminal,
+        AppCommand::Stop,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            AppCommand::Model => "model",
+            AppCommand::New => "new",
+            AppCommand::Resume => "resume",
+            AppCommand::Settings => "settings",
+            AppCommand::Diff => "diff",
+            AppCommand::Files => "files",
+            AppCommand::Terminal => "terminal",
+            AppCommand::Stop => "stop",
+        }
+    }
+
+    fn description(self) -> SharedString {
+        match self {
+            AppCommand::Model => ui_text::text!("Moon: choose model and reasoning"),
+            AppCommand::New => ui_text::text!("Moon: start a new chat"),
+            AppCommand::Resume => ui_text::text!("Moon: open chat history"),
+            AppCommand::Settings => ui_text::text!("Moon: open settings"),
+            AppCommand::Diff => ui_text::text!("Moon: open changes"),
+            AppCommand::Files => ui_text::text!("Moon: open project files"),
+            AppCommand::Terminal => ui_text::text!("Moon: open a terminal"),
+            AppCommand::Stop => ui_text::text!("Moon: stop the agent"),
+        }
+    }
+
+    /// Dispatched by name so this crate needn't depend on every panel crate.
+    pub fn action_name(self) -> Option<&'static str> {
+        match self {
+            AppCommand::Settings => Some("moon::OpenSettings"),
+            AppCommand::Diff => Some("git_panel::ToggleFocus"),
+            AppCommand::Files => Some("project_panel::ToggleFocus"),
+            AppCommand::Terminal => Some("terminal_panel::ToggleFocus"),
+            AppCommand::Model | AppCommand::New | AppCommand::Resume | AppCommand::Stop => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CommandTarget {
+    Agent,
+    App(AppCommand),
+    Contributed(ContributionId),
+}
+
+/// A command from the slash command registry, with the extension or plugin that added it.
+pub(crate) struct ContributedCommand {
+    pub id: ContributionId,
+    pub command: SlashCommand,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CommandItem {
+    pub name: String,
+    pub detail: String,
+    pub target: CommandTarget,
+    pub is_skill: bool,
+}
+
+fn command_detail(command: &SlashCommand) -> String {
+    match (command.description.is_empty(), &command.input_hint) {
+        (_, None) => command.description.clone(),
+        (true, Some(hint)) => format!("<{hint}>"),
+        (false, Some(hint)) => format!("{} · <{hint}>", command.description),
+    }
+}
+
+pub(crate) fn command_items(
+    agent_commands: &[SlashCommand],
+    contributed: &[ContributedCommand],
+) -> Vec<CommandItem> {
+    let mut items: Vec<CommandItem> = agent_commands
+        .iter()
+        .map(|command| CommandItem {
+            name: command.name.clone(),
+            detail: command_detail(command),
+            target: CommandTarget::Agent,
+            is_skill: command.is_skill,
+        })
+        .collect();
+    for contribution in contributed {
+        let plain_name = &contribution.command.name;
+        let ambiguous = agent_commands
+            .iter()
+            .any(|command| command.name == *plain_name)
+            || contributed
+                .iter()
+                .any(|other| other.id != contribution.id && other.command.name == *plain_name);
+        let mut name = if ambiguous {
+            format!("{}:{plain_name}", contribution.id.owner)
+        } else {
+            plain_name.clone()
+        };
+        while items.iter().any(|item| item.name == name) {
+            name = format!("{}:{name}", contribution.id.owner);
+        }
+        items.push(CommandItem {
+            name,
+            detail: command_detail(&contribution.command),
+            target: CommandTarget::Contributed(contribution.id.clone()),
+            is_skill: false,
+        });
+    }
+    for command in AppCommand::ALL {
+        let mut name = command.name().to_string();
+        while items.iter().any(|item| item.name == name) {
+            name = format!("moon:{name}");
+        }
+        items.push(CommandItem {
+            name,
+            detail: command.description().to_string(),
+            target: CommandTarget::App(command),
+            is_skill: false,
+        });
+    }
+    items
+}
+
+pub(crate) fn filter_commands(query: &str, items: Vec<CommandItem>) -> Vec<CommandItem> {
+    let query = query.to_lowercase();
+    let mut ranked: Vec<(usize, usize, CommandItem)> = items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let name = item.name.to_lowercase();
+            let rank = if name.starts_with(&query) {
+                0
+            } else if name.contains(&query) {
+                1
+            } else {
+                return None;
+            };
+            Some((rank, index, item))
+        })
+        .collect();
+    ranked.sort_by_key(|(rank, index, _)| (*rank, *index));
+    ranked.into_iter().map(|(_, _, item)| item).collect()
+}
+
+/// A contributed command typed as the whole message, with the text after its name.
+pub(crate) fn contributed_command_for_text(
+    text: &str,
+    items: &[CommandItem],
+) -> Option<(ContributionId, String)> {
+    let rest = text.trim().strip_prefix('/')?;
+    let (name, arguments) = match rest.split_once(char::is_whitespace) {
+        Some((name, arguments)) => (name, arguments.trim()),
+        None => (rest, ""),
+    };
+    if let Some(item) = items.iter().find(|item| item.name == name) {
+        return match &item.target {
+            CommandTarget::Contributed(id) => Some((id.clone(), arguments.to_string())),
+            _ => None,
+        };
+    }
+    let (owner, name) = name.split_once(':')?;
+    items.iter().find_map(|item| match &item.target {
+        CommandTarget::Contributed(id) if id.owner == owner && id.name == name => {
+            Some((id.clone(), arguments.to_string()))
+        }
+        _ => None,
+    })
+}
+
+pub(crate) fn app_command_for_text(text: &str, items: &[CommandItem]) -> Option<AppCommand> {
+    let name = text.trim().strip_prefix('/')?;
+    items.iter().find_map(|item| match item.target {
+        CommandTarget::App(command) if item.name == name => Some(command),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token(text: &str) -> Option<(Range<usize>, String)> {
+        command_token(text, text.len()).map(|token| (token.range, token.query))
+    }
+
+    #[test]
+    fn tokens_start_at_word_boundaries() {
+        assert_eq!(token("/"), Some((0..1, String::new())));
+        assert_eq!(token("/rev"), Some((0..4, "rev".into())));
+        assert_eq!(token("please /rev"), Some((7..11, "rev".into())));
+        assert_eq!(token("(/rev"), Some((1..5, "rev".into())));
+        assert_eq!(token("a/rev"), None);
+        assert_eq!(token("/rev iew"), None);
+        assert_eq!(token("/usr/bin"), None);
+        assert_eq!(token("/a+b"), None);
+    }
+
+    #[test]
+    fn mentions_and_skills_have_their_own_rules() {
+        let kind = |text: &str| {
+            completion_token(text, text.len()).map(|(kind, token)| (kind, token.query))
+        };
+        assert_eq!(
+            kind("see @src/ma"),
+            Some((TokenKind::Mention, "src/ma".into()))
+        );
+        assert_eq!(kind("mail me@example.com"), None);
+        assert_eq!(
+            kind("use $review"),
+            Some((TokenKind::Skill, "review".into()))
+        );
+        assert_eq!(kind("costs $5"), None);
+        assert_eq!(kind("/comp"), Some((TokenKind::Command, "comp".into())));
+    }
+
+    #[test]
+    fn token_covers_the_whole_name_around_the_cursor() {
+        let text = "/review now";
+        assert_eq!(
+            command_token(text, 3),
+            Some(CommandToken {
+                range: 0..7,
+                query: "re".into()
+            })
+        );
+        assert_eq!(command_token("/usr/bin", 4), None);
+        assert_eq!(command_token("é/x", 1), None);
+    }
+
+    fn agent(name: &str) -> SlashCommand {
+        SlashCommand {
+            name: name.into(),
+            description: String::new(),
+            input_hint: None,
+            is_skill: false,
+        }
+    }
+
+    #[test]
+    fn moon_commands_step_aside_for_agent_commands() {
+        let items = command_items(&[agent("review"), agent("model")], &[]);
+        let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(&names[..3], ["review", "model", "moon:model"]);
+        assert_eq!(
+            app_command_for_text(" /moon:model ", &items),
+            Some(AppCommand::Model)
+        );
+        assert_eq!(app_command_for_text("/model", &items), None);
+        assert_eq!(app_command_for_text("/new", &items), Some(AppCommand::New));
+        assert_eq!(app_command_for_text("/new chat", &items), None);
+    }
+
+    #[test]
+    fn details_show_argument_hints() {
+        let command = SlashCommand {
+            name: "review".into(),
+            description: "Review a pull request".into(),
+            input_hint: Some("[pr number]".into()),
+            is_skill: false,
+        };
+        assert_eq!(
+            command_items(&[command], &[])[0].detail,
+            "Review a pull request · <[pr number]>"
+        );
+    }
+
+    #[test]
+    fn prefix_matches_come_first() {
+        let items = command_items(
+            &[agent("compact"), agent("pr-comments"), agent("compress")],
+            &[],
+        );
+        let names: Vec<String> = filter_commands("COM", items)
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(names, ["compact", "compress", "pr-comments"]);
+    }
+
+    #[test]
+    fn contributed_commands_yield_to_the_agents_and_keep_their_arguments() {
+        let contributed = |name: &str, owner: &str| ContributedCommand {
+            id: ContributionId::new(owner, name),
+            command: SlashCommand {
+                name: name.to_string(),
+                description: "From an extension".into(),
+                input_hint: Some("since".into()),
+                is_skill: false,
+            },
+        };
+        let items = command_items(
+            &[agent("review")],
+            &[
+                contributed("standup", "git-tools"),
+                contributed("review", "lint-tools"),
+            ],
+        );
+        assert!(items.iter().any(|item| item.name == "standup"
+            && item.target
+                == CommandTarget::Contributed(ContributionId::new("git-tools", "standup"))
+            && item.detail == "From an extension · <since>"));
+        assert!(items.iter().any(|item| item.name == "lint-tools:review"
+            && item.target
+                == CommandTarget::Contributed(ContributionId::new("lint-tools", "review"))));
+        assert_eq!(
+            contributed_command_for_text(" /standup  yesterday ", &items),
+            Some((
+                ContributionId::new("git-tools", "standup"),
+                "yesterday".into()
+            ))
+        );
+        assert_eq!(
+            contributed_command_for_text("/lint-tools:review", &items),
+            Some((ContributionId::new("lint-tools", "review"), String::new()))
+        );
+        assert_eq!(contributed_command_for_text("/review", &items), None);
+        assert_eq!(
+            contributed_command_for_text("please /standup", &items),
+            None
+        );
+    }
+
+    #[test]
+    fn same_command_name_from_two_owners_requires_qualification() {
+        let first = ContributionId::new("first", "review");
+        let second = ContributionId::new("second", "review");
+        let commands = [
+            ContributedCommand {
+                id: first.clone(),
+                command: agent("review"),
+            },
+            ContributedCommand {
+                id: second.clone(),
+                command: agent("review"),
+            },
+        ];
+        let items = command_items(&[], &commands);
+        assert_eq!(contributed_command_for_text("/review", &items), None);
+        assert_eq!(
+            contributed_command_for_text("/first:review", &items),
+            Some((first, String::new()))
+        );
+        assert_eq!(
+            contributed_command_for_text("/second:review", &items),
+            Some((second.clone(), String::new()))
+        );
+        let items = command_items(&[], &commands[1..]);
+        assert_eq!(
+            contributed_command_for_text("/second:review", &items),
+            Some((second, String::new()))
+        );
+    }
+}
