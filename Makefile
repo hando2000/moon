@@ -1,0 +1,88 @@
+SHELL := /bin/sh
+UNAME_S := $(shell uname -s)
+
+REPO_DIR := $(CURDIR)
+MOON_BIN := $(REPO_DIR)/target/debug/moon
+CLI_TARGET := $(REPO_DIR)/target/debug/cli
+CLI_BIN ?= $(HOME)/.local/bin/moon
+
+ifeq ($(UNAME_S),Darwin)
+CARGO_FEATURES ?= gpui_platform/runtime_shaders
+else
+CARGO_FEATURES ?=
+endif
+FEATURES_FLAG := $(if $(strip $(CARGO_FEATURES)),--features $(CARGO_FEATURES),)
+
+PROFILE ?= standard
+DATA_DIR ?=
+PROJECT ?=
+ARGS ?=
+RUN_FLAGS = --profile $(PROFILE) $(if $(strip $(DATA_DIR)),--user-data-dir "$(DATA_DIR)",) $(ARGS) $(if $(strip $(PROJECT)),"$(PROJECT)",)
+
+.DEFAULT_GOAL := help
+.PHONY: help build run run-minimal run-creator install-cli uninstall-cli bundle-mac bundle-mac-install check test plugin-lints
+
+help:
+	@printf '%s\n' \
+	  'Moon IDE Makefile targets:' \
+	  '  make build               Build debug moon desktop and cli binaries' \
+	  '  make run                 Build (if needed) and start Moon (PROFILE=$(PROFILE))' \
+	  '  make run-minimal         Start Moon with minimal profile' \
+	  '  make run-creator         Start Moon with creator profile' \
+	  '  make install-cli         Build and install wrapper script to $(CLI_BIN)' \
+	  '  make uninstall-cli       Remove wrapper script at $(CLI_BIN)' \
+	  '  make bundle-mac          Build debug macOS .app bundle and open it' \
+	  '  make bundle-mac-install  Build debug macOS .app bundle, install to /Applications, and open it' \
+	  '  make check               Run check-rings, fmt check, and workspace cargo check' \
+	  '  make test                Run core, cli, bootstrap, and 7-crate unit/GPUI test suites' \
+	  '  make plugin-lints        Run cargo xtask plugin-lints' \
+	  '' \
+	  'Examples:' \
+	  '  make run PROJECT=.' \
+	  '  make run PROFILE=minimal DATA_DIR=/tmp/moon-min' \
+	  '  make install-cli && moon .'
+
+build:
+	CARGO_INCREMENTAL=0 cargo build --locked -p moon --bin moon -p cli --bin cli $(FEATURES_FLAG)
+
+run: build
+	"$(MOON_BIN)" $(RUN_FLAGS)
+
+run-minimal:
+	$(MAKE) run PROFILE=minimal
+
+run-creator:
+	$(MAKE) run PROFILE=creator
+
+install-cli: build
+	mkdir -p "$(dir $(CLI_BIN))"
+	printf '%s\n' \
+	  '#!/bin/sh' \
+	  'exec "$(CLI_TARGET)" --zed "$(MOON_BIN)" "$$@"' > "$(CLI_BIN)"
+	chmod +x "$(CLI_BIN)"
+	@printf 'Installed Moon CLI wrapper at %s\n' "$(CLI_BIN)"
+	@case ":$$PATH:" in *":$(patsubst %/,%,$(dir $(CLI_BIN))):"*) ;; *) printf 'Add to PATH: export PATH="%s:$$PATH"\n' "$(patsubst %/,%,$(dir $(CLI_BIN)))" ;; esac
+
+uninstall-cli:
+	rm -f "$(CLI_BIN)"
+	@printf 'Removed %s\n' "$(CLI_BIN)"
+
+bundle-mac:
+	./script/bundle-mac -d -l -o
+
+bundle-mac-install:
+	./script/bundle-mac -d -l -i -o
+
+check:
+	cargo xtask check-rings
+	cargo fmt --all -- --check
+	CARGO_INCREMENTAL=0 cargo check --workspace --locked $(FEATURES_FLAG)
+
+test:
+	CARGO_INCREMENTAL=0 cargo test --locked -p moon_kernel -p paths -p release_channel -p theme_settings -p ui_text --lib
+	CARGO_INCREMENTAL=0 cargo test --locked -p cli --bin cli
+	CARGO_INCREMENTAL=0 cargo test --locked -p moon --bin moon $(FEATURES_FLAG) bootstrap::tests
+	CARGO_INCREMENTAL=0 cargo test --locked -p auto_update -p title_bar -p settings_ui -p remote_connection --features remote_connection/test-support -p extensions_ui -p workspace -p agent_chat -p plugin_agent_native_dsh --lib --no-fail-fast
+
+plugin-lints:
+	CARGO_INCREMENTAL=0 cargo xtask plugin-lints
