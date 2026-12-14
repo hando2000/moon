@@ -1,0 +1,17 @@
+// Moon settings
+//
+// For information on how to configure Moon, see the Moon
+// documentation: https://zed.dev/docs/configuring-zed
+//
+// To see all of Moon's default settings without changing your
+// custom settings, run `moon: open default settings` from the
+// command palette (cmd-shift-p / ctrl-shift-p)
+{
+  "ui_font_size": 16,
+  "buffer_font_size": 12.5,
+  "theme": {
+    "mode": "system",
+    "light": "Moon Light",
+    "dark": "Moon Dark",
+  },
+}

@@ -1,0 +1,60 @@
+name: moon
+title: Moon
+base: core24
+version: "$RELEASE_VERSION"
+summary: The editor that doesn't get in your way
+description: |
+  Moon is a fast, native code editor built in Rust with a GPU-accelerated
+  renderer. It pairs the speed of a native app with the familiarity of
+  VS Code and stays out of your way.
+grade: stable
+confinement: classic
+compression: lzo
+website: https://github.com/handonn2000/moon/
+source-code: https://github.com/handonn2000/moon
+issues: https://github.com/handonn2000/moon/issues
+contact: https://github.com/handonn2000/moon/issues
+
+parts:
+  moon:
+    plugin: dump
+    source: "https://github.com/handonn2000/moon/releases/download/v$RELEASE_VERSION/moon-linux-x86_64.tar.gz"
+
+    organize:
+      # These renames seem to not be necessary, but it's tidier.
+      bin: usr/bin
+      libexec: usr/libexec
+
+    stage-packages:
+      - libasound2t64
+      # snapcraft has a lint that this is unused, but without it Moon exits with
+      # "Missing Vulkan entry points: LibraryLoadFailure" in wgpu.
+      - libvulkan1
+      # snapcraft has a lint that this is unused, but without it Moon exits with
+      # "NoWaylandLib" when run with Wayland.
+      - libwayland-client0
+      - libxcb1
+      - libxkbcommon-x11-0
+      - libxkbcommon0
+
+    build-attributes:
+      - enable-patchelf
+
+    prime:
+      # Omit unneeded files from the tarball
+      - -lib
+      - -licenses.md
+      - -share
+
+      # Omit unneeded files from stage-packages
+      - -etc
+      - -usr/share/doc
+      - -usr/share/lintian
+      - -usr/share/man
+
+apps:
+  moon:
+    command: usr/bin/moon
+    common-id: io.github.handonn2000.Moon
+    environment:
+      ZED_BUNDLE_TYPE: snap
