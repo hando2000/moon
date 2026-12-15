@@ -25,6 +25,7 @@ mod fold;
 mod folding_ranges;
 mod git;
 mod highlight_matching_bracket;
+pub mod hunk_source;
 pub mod hover_links;
 pub mod hover_popover;
 mod indent_guides;
@@ -1053,6 +1054,7 @@ pub struct Editor {
     style: Option<EditorStyle>,
     text_style_refinement: Option<TextStyleRefinement>,
     next_editor_action_id: EditorActionId,
+    external_hunk_sources: hunk_source::HunkSources,
     editor_actions: Rc<
         RefCell<BTreeMap<EditorActionId, Box<dyn Fn(&Editor, &mut Window, &mut Context<Self>)>>>,
     >,
@@ -2393,6 +2395,7 @@ impl Editor {
             style: None,
             next_editor_action_id: EditorActionId::default(),
             editor_actions: Rc::default(),
+            external_hunk_sources: hunk_source::HunkSources::default(),
             show_completions_on_input_override: None,
             custom_context_menu: None,
             show_git_blame_gutter: false,
