@@ -76,13 +76,14 @@ pub struct FakeProviderStatus {
 
 impl FakeProviderStatus {
     pub fn set(&self, id: AgentProfileId, availability: ProviderAvailability) {
+        // Same lock order as `skip`, so a concurrent skip cannot slip in between.
+        let mut statuses = self.statuses.lock();
         let mut skipped = self.skipped.lock();
         if let Some(before_skip) = skipped.get_mut(&id) {
             *before_skip = Some(availability);
             return;
         }
-        drop(skipped);
-        self.statuses.lock().insert(id, availability);
+        statuses.insert(id, availability);
     }
 
     pub fn refreshes(&self) -> Vec<Option<AgentProfileId>> {

@@ -96,7 +96,7 @@ pub struct CommandPattern {
 
 /// Decides every permission request from every provider (ADR-06).
 ///
-/// Contract (03 §2.1, checked by [`crate::contract_tests::permission_gate`]):
+/// Contract (03 §2.1, checked by `agent_spi::contract_tests::permission_gate`):
 /// - P1: never allows because time passed; only `cancel` ends the wait, with `Cancelled`.
 /// - P2: `AllowAlways` only for a simple `Exec`, never for `Edit`, compound, destructive or
 ///   out-of-workspace commands.
