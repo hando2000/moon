@@ -14,3 +14,5 @@ Use the `regen-golden` workflow with the target branch to regenerate macOS visua
 In the earlier cold run, setup included 47 seconds for `brew install lld` and 18 seconds for Rust installation. A separate shader `cargo check` took about 11 minutes, desktop tests took 11m18s, and the visual runner took about 4 minutes. G05b removed the redundant check; cache availability and runner queue time also affect subsequent runs.
 
 Linux and Windows workspace checks and plugin lints run on `workflow_dispatch`; boot tests also run on pushes to `main`. Desktop, selected crate and visual tests share one macOS job.
+
+`ci-ok` passes only when every job is `success` or `skipped`. A job GitHub could not give a runner ends as `abandoned`, which counts as a failure.
