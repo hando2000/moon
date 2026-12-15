@@ -88,6 +88,15 @@ impl Run {
                 if count > 0 {
                     self.review.reject(index % count).ok();
                 }
+                // Stronger than I1 (finding 2): Reject alone never removes a line a person typed,
+                // even one inside an agent hunk that the agent later rewrote around.
+                for line in &self.human_lines {
+                    assert!(
+                        self.review.current().contains(line.as_str()),
+                        "reject removed {line:?}\n{:#?}",
+                        self.review
+                    );
+                }
             }
             Step::Undo => {
                 self.review.undo_last().ok();

@@ -9,6 +9,10 @@ pub struct FileReview {
     baseline: String,
     agent: String,
     current: String,
+    /// Lines a person typed inside an agent hunk. They stay in C only, and any hunk showing one
+    /// is `Conflicted` even after the agent rewrites the file around them (finding 2). Matched
+    /// by content, which is good enough for the spike; G15 should track anchors instead.
+    human_lines: Vec<String>,
     decisions: Vec<Decision>,
 }
 
@@ -31,6 +35,7 @@ pub struct AgentHunk {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resolution {
     KeepMine,
+    TakeAgent,
     RestoreBaseline,
 }
 
@@ -46,6 +51,7 @@ struct Snapshot {
     baseline: String,
     agent: String,
     current: String,
+    human_lines: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +74,7 @@ impl FileReview {
             agent: baseline.clone(),
             current: baseline.clone(),
             baseline,
+            human_lines: Vec::new(),
             decisions: Vec::new(),
         }
     }
@@ -94,6 +101,7 @@ impl FileReview {
         let content = content.into();
         self.agent = content.clone();
         self.current = content;
+        self.forget_vanished_human_lines();
     }
 
     /// A person changed C. Edits outside every agent hunk are folded into B and A as well, so
@@ -125,6 +133,12 @@ impl FileReview {
                 .iter()
                 .any(|span| touches(span, &old_range))
             {
+                self.human_lines.extend(
+                    new_current[new_range]
+                        .iter()
+                        .filter(|line| !line.trim().is_empty())
+                        .map(|line| (*line).to_owned()),
+                );
                 continue;
             }
             let replacement: Vec<String> = new_current[new_range]
@@ -137,11 +151,21 @@ impl FileReview {
             ) {
                 baseline.splice(in_base, replacement.clone());
                 agent.splice(in_agent, replacement);
+            } else {
+                // The edit sits where B, A and C no longer line up (for example next to a line
+                // the agent wrote and a reject removed), so it cannot be folded. Keep it as the
+                // person's text so no later decision can drop it.
+                self.human_lines.extend(
+                    replacement
+                        .into_iter()
+                        .filter(|line| !line.trim().is_empty()),
+                );
             }
         }
         self.baseline = baseline.concat();
         self.agent = agent.concat();
         self.current = content;
+        self.forget_vanished_human_lines();
     }
 
     pub fn hunks(&self) -> Vec<AgentHunk> {
@@ -156,6 +180,10 @@ impl FileReview {
                     *agent_base == base_lines
                         && agent[agent_range.clone()] == current[current_lines.clone()]
                 });
+                let shows_human_line = current[current_lines.clone()]
+                    .iter()
+                    .any(|line| self.human_lines.iter().any(|human| human == line));
+                let exact = exact && !shows_human_line;
                 AgentHunk {
                     base_lines,
                     current_lines,
@@ -202,13 +230,23 @@ impl FileReview {
         if hunk.status != HunkStatus::Conflicted {
             bail!("hunk {index} is not conflicted");
         }
+        let agent_text = match how {
+            Resolution::TakeAgent => Some(self.agent_text_for(&hunk.base_lines)?),
+            Resolution::KeepMine | Resolution::RestoreBaseline => None,
+        };
         self.decide(DecisionKind::Resolve(how), |review| match how {
             Resolution::KeepMine => {
-                review.baseline = splice(
-                    &review.baseline,
-                    hunk.base_lines.clone(),
-                    &slice(&review.current, hunk.current_lines.clone()),
-                );
+                let mine = slice(&review.current, hunk.current_lines.clone());
+                review.baseline = splice(&review.baseline, hunk.base_lines.clone(), &mine);
+                review.forget_human_lines_in(&mine);
+            }
+            Resolution::TakeAgent => {
+                if let Some(agent_text) = &agent_text {
+                    let mine = slice(&review.current, hunk.current_lines.clone());
+                    review.current =
+                        splice(&review.current, hunk.current_lines.clone(), agent_text);
+                    review.forget_human_lines_in(&mine);
+                }
             }
             Resolution::RestoreBaseline => {
                 review.current = splice(
@@ -236,7 +274,36 @@ impl FileReview {
         self.baseline = before.baseline;
         self.agent = before.agent;
         self.current = before.current;
+        self.human_lines = before.human_lines;
         Ok(())
+    }
+
+    /// What the agent wrote over exactly this part of B. Fails when the person's edit spans more
+    /// or less than one agent hunk, where "the agent's version" is ambiguous.
+    fn agent_text_for(&self, base_lines: &Range<usize>) -> Result<String> {
+        let base = lines(&self.baseline);
+        let agent = lines(&self.agent);
+        let mut matching = hunks(&base, &agent)
+            .into_iter()
+            .filter(|(agent_base, _)| touches(agent_base, base_lines));
+        match (matching.next(), matching.next()) {
+            (Some((agent_base, agent_range)), None) if agent_base == *base_lines => {
+                Ok(agent[agent_range].concat())
+            }
+            _ => bail!("no single agent change covers this hunk"),
+        }
+    }
+
+    fn forget_human_lines_in(&mut self, text: &str) {
+        let removed = lines(text);
+        self.human_lines
+            .retain(|line| !removed.iter().any(|removed| removed == line));
+    }
+
+    fn forget_vanished_human_lines(&mut self) {
+        let current = lines(&self.current);
+        self.human_lines
+            .retain(|line| current.iter().any(|current| current == line));
     }
 
     fn pending(&self, index: usize) -> Result<AgentHunk> {
@@ -267,6 +334,7 @@ impl FileReview {
             baseline: self.baseline.clone(),
             agent: self.agent.clone(),
             current: self.current.clone(),
+            human_lines: self.human_lines.clone(),
         }
     }
 }

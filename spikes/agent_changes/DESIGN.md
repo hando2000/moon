@@ -14,7 +14,7 @@ CARGO_TARGET_DIR=…/moon-wt/_target/spike cargo test   # trong spikes/agent_cha
 - Accept: B ← C trên vùng. Reject: C ← B trên vùng. Resolve: `KeepMine` (B ← C) hoặc `RestoreBaseline` (C ← B), chỉ dùng cho hunk `Conflicted`.
 - Undo: mỗi quyết định lưu ảnh (B, A, C) trước và sau. Undo chỉ chạy khi trạng thái hiện tại đúng bằng ảnh "sau", để không đè lên sửa đổi đến sau quyết định.
 
-Bất biến 02a §1.12 được kiểm bằng proptest (`tests/invariants.rs`, 512 ca mỗi test). Kết quả: I1 không mất chữ người gõ, I2 Reject hết thì C == B gốc, I3 Accept hết thì B == C, I4 undo ∘ quyết định = đồng nhất. Cả bốn đều xanh. I5 (khởi động lại từ ledger) chưa làm, xem "Phiên sau".
+Bất biến 02a §1.12 được kiểm bằng proptest (`tests/invariants.rs`, 512 ca mỗi test). Kết quả: I1 không mất chữ người gõ (bản mạnh: Reject không bao giờ xoá chữ người), I2 Reject hết thì C == B gốc, I3 Accept hết thì B == C, I4 undo ∘ quyết định = đồng nhất. Cả bốn đều xanh. I5 (khởi động lại từ ledger) chưa làm, xem "Phiên sau".
 
 ## Baseline từ transcript (`src/baseline.rs`, `src/transcript.rs`)
 
@@ -38,13 +38,14 @@ Kết quả (`tests/replay.rs`, 8 test xanh):
 ## Phát hiện cần đưa vào G06/G15
 
 1. **Phải giữ cổng L1 cho Codex.** Ở mode auto, Codex chỉ gửi `item/started` (`fileChange`) mà không chờ. Lúc đó file đã hoặc sắp bị ghi, nên B chỉ đáng tin nếu có shadow hoặc git index. Đề xuất cho G25: luồng mặc định chạy Codex với approval cho file change, rồi broker tự trả `accept` sau khi `capture_baseline` xong (đúng Q3 "luồng mặc định không dùng mode tự ghi của CLI").
-2. **Lần ghi thứ hai "rửa" sửa của người nằm trong hunk agent.** Người sửa bên trong hunk agent, hunk thành `Conflicted`. Nếu agent sau đó ghi lại cả file, A = C mới chứa luôn chữ người, hunk thành `Pending`, và Reject sẽ xoá chữ người. Chữ đó vẫn khôi phục được bằng Undo, nên I1 bản yếu vẫn đúng, nhưng người dùng không thấy cảnh báo. G15 cần giữ một lớp "sửa của người" riêng: khi `record_agent_write`, vùng người đã sửa phải giữ `Conflicted` hoặc được gộp vào B. Phiên 2 viết test đỏ cho trường hợp này.
+2. **Lần ghi thứ hai "rửa" sửa của người nằm trong hunk agent.** Người sửa bên trong hunk agent, hunk thành `Conflicted`. Nếu agent sau đó ghi lại cả file, A = C mới chứa luôn chữ người, hunk thành `Pending`, và Reject sẽ xoá chữ người. Chữ đó vẫn khôi phục được bằng Undo, nên I1 bản yếu vẫn đúng, nhưng người dùng không thấy cảnh báo. Phiên 2 đã sửa: `FileReview` giữ danh sách dòng người gõ bên trong hunk agent; hunk nào còn hiện một dòng như vậy luôn là `Conflicted`, kể cả sau khi agent ghi lại (`tests/findings.rs`). Spike so theo nội dung dòng; G15 nên dùng anchor của buffer.
 3. **File agent tạo mới:** Reject cho ra file rỗng. G15 phải xoá file (và thư mục rỗng do agent tạo), nghĩa là ledger cần cờ `created` (đã có trong schema 02a §1.6).
 4. **Hunk kề nhau:** sửa của người kề sát hunk agent được coi là chạm và gây `Conflicted`. Cách này an toàn hơn (không gộp nhầm) nhưng sẽ báo conflict nhiều hơn `action_log` của Zed. Cần đo trên transcript thật ở phiên 2.
-5. Diff theo dòng là đủ cho mô hình. Port `action_log` (02a §1.2, đang ghi **[suy đoán]**) không bắt buộc cho đúng đắn, chỉ cần nếu muốn hunk mịn hơn dòng.
+5. **Sửa của người không gộp được thì phải được giữ như chữ của người.** Proptest phiên 2 tìm ra ca: agent chèn hai dòng, Reject một dòng (A vẫn còn dòng đó), rồi người chèn dòng mới ngay cạnh. Lúc này B, A, C không còn thẳng hàng nên sửa của người không gộp được vào B. Trước khi sửa, dòng của người chỉ nằm trong C, và lần Reject sau xoá mất nó. Sau khi sửa, dòng đó vào danh sách chữ của người. Proptest giờ kiểm bất biến mạnh hơn I1: Reject không bao giờ xoá một dòng người gõ.
+6. Diff theo dòng là đủ cho mô hình. Port `action_log` (02a §1.2, đang ghi **[suy đoán]**) không bắt buộc cho đúng đắn, chỉ cần nếu muốn hunk mịn hơn dòng.
 
 ## Phiên sau
 
-- Phiên 2: test đỏ cho phát hiện 2, rồi sửa mô hình (lớp sửa của người). `TakeAgent` cho `Conflicted`. Nhiều phiên cùng một file (layer S1/S2, 02a §1.5).
+- Phiên 2 (xong): phát hiện 2 và 5 đã sửa, có `Resolution::TakeAgent`. Còn lại: nhiều phiên cùng một file (layer S1/S2, 02a §1.5).
 - Phiên 3: ledger tối giản (ghi ảnh quyết định ra file, `applying`/`applied`) và test I5 bằng tiến trình con bị kill. Đo thời gian `capture_baseline` cho NFR (ước lượng < 20 ms ở ADR-02).
 - Cuối: cập nhật ADR-01..05 trong 02a theo phát hiện (vẫn là **Proposed**), gửi Codex review chéo, Han xác nhận ở cổng A.
