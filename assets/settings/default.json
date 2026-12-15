@@ -30,7 +30,7 @@
   // 9. "None"
   "base_keymap": "Zed",
   // The name of a font to use for rendering text in the editor
-  "buffer_font_family": "JetBrains Mono",
+  "buffer_font_family": "Geist Mono",
   // Set the buffer text's font fallbacks, this will be merged with
   // the platform's default fallbacks.
   "buffer_font_fallbacks": null,
@@ -40,7 +40,7 @@
     // "calt": false
   },
   // The default font size for text in the editor
-  "buffer_font_size": 12.5,
+  "buffer_font_size": 13,
   // The weight of the editor font in standard CSS units from 100 to 900.
   "buffer_font_weight": 400,
   // Set the buffer's line height.
@@ -56,8 +56,8 @@
   "buffer_line_height": "comfortable",
   // The name of a font to use for rendering text in the UI
   // You can set this to ".SystemUIFont" to use the system font, or to
-  // "Geist" for the previous default
-  "ui_font_family": "Inter",
+  // "Inter" for the previous default
+  "ui_font_family": "Geist",
   // Set the UI's font fallbacks, this will be merged with the platform's
   // default font fallbacks.
   "ui_font_fallbacks": null,
@@ -1822,7 +1822,7 @@
     "font_size": 12.5,
     // Set the terminal's font family. If this option is not included,
     // the terminal will default to matching the buffer's font family.
-    // "font_family": "JetBrains Mono",
+    // "font_family": "Geist Mono",
     // Set the terminal's font fallbacks. If this option is not included,
     // the terminal will default to matching the buffer's font fallbacks.
     // This will be merged with the platform's default font fallbacks
