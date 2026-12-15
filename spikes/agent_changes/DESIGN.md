@@ -14,7 +14,7 @@ CARGO_TARGET_DIR=…/moon-wt/_target/spike cargo test   # trong spikes/agent_cha
 - Accept: B ← C trên vùng. Reject: C ← B trên vùng. Resolve: `KeepMine` (B ← C) hoặc `RestoreBaseline` (C ← B), chỉ dùng cho hunk `Conflicted`.
 - Undo: mỗi quyết định lưu ảnh (B, A, C) trước và sau. Undo chỉ chạy khi trạng thái hiện tại đúng bằng ảnh "sau", để không đè lên sửa đổi đến sau quyết định.
 
-Bất biến 02a §1.12 được kiểm bằng proptest (`tests/invariants.rs`, 512 ca mỗi test). Kết quả: I1 không mất chữ người gõ (bản mạnh: Reject không bao giờ xoá chữ người), I2 Reject hết thì C == B gốc, I3 Accept hết thì B == C, I4 undo ∘ quyết định = đồng nhất. Cả bốn đều xanh. I5 (khởi động lại từ ledger) chưa làm, xem "Phiên sau".
+Bất biến 02a §1.12 được kiểm bằng proptest (phạm vi bằng chứng: xem mục "Sửa theo review G02-3") (`tests/invariants.rs`, 512 ca mỗi test). Kết quả: I1 không mất chữ người gõ (bản mạnh: Reject không bao giờ xoá chữ người), I2 Reject hết thì C == B gốc, I3 Accept hết thì B == C, I4 undo ∘ quyết định = đồng nhất. Cả bốn đều xanh. I5 (khởi động lại từ ledger) chưa làm, xem "Phiên sau".
 
 ## Baseline từ transcript (`src/baseline.rs`, `src/transcript.rs`)
 
@@ -85,6 +85,15 @@ Mục 5 (ADR chuyển Accepted) chờ Han ở cổng A, không tự đổi. Undo
 | 2 | Snapshot review không gắn với giao dịch quyết định, crash giữa chừng làm review lệch file | `Ledger::decide` ghi trong cùng một dòng log `applying` cả hai snapshot review (trước, sau). Recover trỏ review về snapshot khớp với file; file bị sửa sau crash thì lấy snapshot trước và coi nội dung file là sửa của người | `review_follows_the_file_after_a_crash_inside_a_decision` (kill trước và sau khi ghi file), `person_edit_after_a_crash_inside_a_decision_is_kept_as_theirs` |
 
 Hệ quả của mục 1: diff theo dòng vẫn đủ cho đúng đắn, nhưng làm conflict nhiều hơn khi agent sửa dòng người. G15 có thể dùng diff theo ký tự (như `action_log`) để giảm conflict; đó là tối ưu, không phải điều kiện an toàn.
+
+## Sửa theo review G02-3 (Codex)
+
+| Mục | Lỗi | Cách sửa | Test |
+|---|---|---|---|
+| 1 | `decide` ghi đè file mà không kiểm file còn như lúc dựng quyết định, nên sửa mới của người bị mất | Chỉ ghi khi file còn đúng `before`. Trên macOS, file mới được đổi chỗ bằng `renamex_np(RENAME_SWAP)`, rồi so lại nội dung vừa bị thay. Nếu có ai ghi chen vào giữa thì đổi lại, không ghi gì và log `conflict` | `decision_refuses_to_overwrite_a_newer_person_edit` |
+| 2 | Crash sau `applied` nhưng trước khi cập nhật con trỏ review thì review lệch file | Đổi thứ tự: ghi file → cập nhật con trỏ review → `applied`. Crash ở bất kỳ điểm nào trước `applied` thì recover trỏ review lại cho khớp file; sau `applied` thì con trỏ đã đúng sẵn | `review_follows_the_file_after_a_crash_inside_a_decision` (3 điểm crash), `recovery_is_idempotent_after_a_crash_before_applied` |
+
+Phạm vi của bằng chứng: I1 và I5 đạt cho các thao tác và điểm crash có trong test (property test của mô hình; kill tiến trình con ở 5 điểm của ledger). Vẫn còn một khe hở: tiến trình khác ghi đè chính đường dẫn đó ngay trong lúc đổi chỗ. Spike không đóng được khe này. Moon đóng nó bằng cách để buffer là nơi ghi duy nhất cho file đang mở, và coi mọi thay đổi mà file watcher báo về là conflict. G15 phải có test cho đường đi đó. Undo không qua được restart.
 
 ## Phát hiện cần đưa vào G06/G15
 

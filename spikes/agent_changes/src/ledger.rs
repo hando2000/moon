@@ -47,8 +47,18 @@ impl Ledger {
     /// Replace `path` with `after`, logging `applying` before the write and `applied` after it.
     pub fn apply(&self, id: u64, path: &Path, before: &[u8], after: &[u8]) -> Result<()> {
         self.begin(id, path, before, after)?;
-        write_atomically(path, after)?;
+        self.replace_or_conflict(id, path, before, after)?;
         self.append(&json!({ "id": id, "state": "applied" }))
+    }
+
+    /// Write `after` only if the file still holds `before`. Otherwise someone changed it since
+    /// the decision was built (review G02-3, item 1): log a conflict and leave their text alone.
+    fn replace_or_conflict(&self, id: u64, path: &Path, before: &[u8], after: &[u8]) -> Result<()> {
+        if replace_if_unchanged(path, before, after)? {
+            return Ok(());
+        }
+        self.append(&json!({ "id": id, "state": "conflict" }))?;
+        bail!("{} changed after the decision was made; nothing was written", path.display())
     }
 
     /// Apply a review decision: the file and the review state move together (review G02-2,
@@ -62,9 +72,29 @@ impl Ledger {
         before: &FileReview,
         after: &FileReview,
     ) -> Result<()> {
+        self.decide_without_completion(id, name, path, before, after)?;
+        self.append(&json!({ "id": id, "state": "applied" }))
+    }
+
+    /// Everything in `decide` except the final `applied` mark. Public so the crash test can stop
+    /// right before it.
+    pub fn decide_without_completion(
+        &self,
+        id: u64,
+        name: &str,
+        path: &Path,
+        before: &FileReview,
+        after: &FileReview,
+    ) -> Result<()> {
         let review_after = self.begin_decision(id, name, path, before, after)?;
-        write_atomically(path, after.current().as_bytes())?;
-        self.append(&json!({ "id": id, "state": "applied" }))?;
+        self.replace_or_conflict(
+            id,
+            path,
+            before.current().as_bytes(),
+            after.current().as_bytes(),
+        )?;
+        // The review moves before `applied` is logged (review G02-3, item 2): a crash between the
+        // two leaves the entry open, and recovery points the review at the file's content again.
         self.point_review(name, &review_after)
     }
 
@@ -277,6 +307,20 @@ impl Ledger {
 /// is new for every call and created with `create_new`, which fails instead of truncating or
 /// following anything already there (review G02-1, item 2).
 fn write_atomically(path: &Path, content: &[u8]) -> Result<()> {
+    let temporary = write_temporary(path, content)?;
+    if let Err(error) = fs::rename(&temporary, path) {
+        if let Err(cleanup) = fs::remove_file(&temporary) {
+            eprintln!("could not remove {}: {cleanup}", temporary.display());
+        }
+        return Err(error.into());
+    }
+    File::open(path.parent().context("path has no parent directory")?)?.sync_all()?;
+    Ok(())
+}
+
+/// A fresh, fsynced temporary file next to `path`, created with `create_new` so it never
+/// truncates or follows anything already there (review G02-1, item 2).
+fn write_temporary(path: &Path, content: &[u8]) -> Result<PathBuf> {
     let parent = path.parent().context("path has no parent directory")?;
     let name = path
         .file_name()
@@ -301,17 +345,61 @@ fn write_atomically(path: &Path, content: &[u8]) -> Result<()> {
             Err(error) => return Err(error).context("creating a temporary file"),
         }
     };
-    let written = file
-        .write_all(content)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&temporary, path));
+    let written = file.write_all(content).and_then(|()| file.sync_all());
     if let Err(error) = written {
         if let Err(cleanup) = fs::remove_file(&temporary) {
             eprintln!("could not remove {}: {cleanup}", temporary.display());
         }
         return Err(error.into());
     }
-    File::open(parent)?.sync_all()?;
+    Ok(temporary)
+}
+
+/// Replace `path` with `content` only if it currently holds `expected`. Returns `false`, writing
+/// nothing, when it does not.
+///
+/// On macOS the new file is swapped in with `renamex_np(RENAME_SWAP)` and the swapped-out content
+/// is compared again, so a write that lands between the first check and the swap is detected and
+/// swapped back instead of lost. A writer that rewrites the path in place during the swap itself
+/// is still possible; Moon closes that gap by making the buffer the only writer for open files
+/// and treating any other change the watcher reports as a conflict.
+fn replace_if_unchanged(path: &Path, expected: &[u8], content: &[u8]) -> Result<bool> {
+    let on_disk = |path: &Path| match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    };
+    if on_disk(path)? != expected {
+        return Ok(false);
+    }
+    #[cfg(target_os = "macos")]
+    if path.exists() {
+        let temporary = write_temporary(path, content)?;
+        swap(&temporary, path)?;
+        let replaced = on_disk(&temporary)?;
+        if replaced != expected {
+            swap(&temporary, path)?;
+            fs::remove_file(&temporary)?;
+            return Ok(false);
+        }
+        fs::remove_file(&temporary)?;
+        File::open(path.parent().context("path has no parent directory")?)?.sync_all()?;
+        return Ok(true);
+    }
+    write_atomically(path, content)?;
+    Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+fn swap(first: &Path, second: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let first = std::ffi::CString::new(first.as_os_str().as_bytes())?;
+    let second = std::ffi::CString::new(second.as_os_str().as_bytes())?;
+    // SAFETY: both pointers are valid NUL-terminated paths for the duration of the call.
+    let result = unsafe { libc::renamex_np(first.as_ptr(), second.as_ptr(), libc::RENAME_SWAP) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error()).context("swapping files");
+    }
     Ok(())
 }
 

@@ -60,6 +60,14 @@ fn crash_child() {
                 std::fs::write(&file, after.current()).expect("write");
             }
         }
+        "decision_before_applied" => {
+            let (before, after) = pending_and_rejected();
+            std::fs::write(&file, before.current()).expect("agent wrote the file");
+            ledger.save_review("lib", &before).expect("save");
+            ledger
+                .decide_without_completion(7, "lib", &file, &before, &after)
+                .expect("decide");
+        }
         other => panic!("unknown crash point {other}"),
     }
     std::process::abort();
@@ -264,6 +272,7 @@ fn review_follows_the_file_after_a_crash_inside_a_decision() {
     for (point, expected_outcome) in [
         ("decision_before_write", Recovery::Cancelled { id: 7 }),
         ("decision_after_write", Recovery::Completed { id: 7 }),
+        ("decision_before_applied", Recovery::Completed { id: 7 }),
     ] {
         let directory = scratch(point);
         crash_at(point, &directory);
@@ -294,4 +303,38 @@ fn person_edit_after_a_crash_inside_a_decision_is_kept_as_theirs() {
     assert_eq!(review.current(), "fn a() { 1 } // mine\nfn b() {}\n");
     assert_eq!(review.hunks()[0].status, HunkStatus::Conflicted);
     assert!(review.reject(0).is_err());
+}
+
+/// Review G02-3, item 1: a person's edit that lands after the decision was built is never
+/// overwritten.
+#[test]
+fn decision_refuses_to_overwrite_a_newer_person_edit() {
+    let directory = scratch("newer-edit");
+    let file = directory.join("lib.rs");
+    let (before, after) = pending_and_rejected();
+    std::fs::write(&file, before.current()).expect("agent wrote the file");
+    std::fs::write(&file, "fn a() { 1 }\nfn b() {}\n// HUMAN\n").expect("person edits");
+
+    let ledger = Ledger::open(directory.join("ledger")).expect("ledger");
+    assert!(ledger.decide(9, "lib", &file, &before, &after).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("file"),
+        "fn a() { 1 }\nfn b() {}\n// HUMAN\n"
+    );
+    // The entry was closed as a conflict, so there is nothing left to recover.
+    assert_eq!(ledger.recover().expect("recover"), []);
+}
+
+#[test]
+fn recovery_is_idempotent_after_a_crash_before_applied() {
+    let directory = scratch("idempotent");
+    crash_at("decision_before_applied", &directory);
+    let ledger = Ledger::open(directory.join("ledger")).expect("ledger");
+    assert_eq!(ledger.recover().expect("recover"), [Recovery::Completed { id: 7 }]);
+    let first = ledger.load_review("lib").expect("load");
+    assert_eq!(ledger.recover().expect("recover again"), []);
+    let second = ledger.load_review("lib").expect("load again");
+    assert_eq!(first.hunks(), second.hunks());
+    assert_eq!(first.current(), std::fs::read_to_string(directory.join("lib.rs")).expect("file"));
+    assert_eq!(first.origins(), second.origins());
 }
