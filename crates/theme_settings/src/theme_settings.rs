@@ -452,8 +452,8 @@ fn moon_themes_keep_editor_and_panel_colors_distinct() -> anyhow::Result<()> {
         "../../../assets/themes/moon/moon.json"
     ))?);
     for (name, background, panel, accent) in [
-        ("Moon Dark", 0x0e0f13, 0x15171d, 0xa9bcff),
-        ("Moon Light", 0xfafaf7, 0xf1f0ec, 0x3552c8),
+        ("Moon Dark", 0x10131c, 0x161a26, 0x9fb4ff),
+        ("Moon Light", 0xfafbfd, 0xeceef4, 0x4555b0),
     ] {
         let theme = family
             .themes

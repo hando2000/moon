@@ -261,3 +261,26 @@ fn generator_rejects_invalid_extensions() -> anyhow::Result<()> {
     assert!(super::gen_theme::generate_theme(&source, &extensions).is_err());
     Ok(())
 }
+
+#[test]
+fn generated_theme_keeps_legacy_keys() -> anyhow::Result<()> {
+    let source =
+        serde_json_lenient::from_str(include_str!("../../../../assets/design-tokens/tokens.json"))?;
+    let extensions = serde_json_lenient::from_str(include_str!(
+        "../../../../assets/design-tokens/moon-extensions.json"
+    ))?;
+    let mut theme = super::gen_theme::generate_theme(&source, &extensions)?;
+    super::gen_theme::validate_legacy_keys(&theme)?;
+    theme["themes"][0]["style"]
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("missing style"))?
+        .remove("panel.background");
+    assert!(super::gen_theme::validate_legacy_keys(&theme).is_err());
+    let mut theme = super::gen_theme::generate_theme(&source, &extensions)?;
+    theme["themes"][1]["style"]["syntax"]
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("missing syntax"))?
+        .remove("selector");
+    assert!(super::gen_theme::validate_legacy_keys(&theme).is_err());
+    Ok(())
+}
