@@ -47,7 +47,7 @@ impl FileLayers {
             if name == session {
                 review.agent_write(content.clone());
             } else {
-                review.human_edit(content.clone());
+                review.session_edit(content.clone());
             }
         }
         self.current = content;
@@ -101,7 +101,7 @@ impl FileLayers {
     fn propagate(&mut self, from: &str, content: String) {
         for (name, review) in &mut self.layers {
             if name != from {
-                review.human_edit(content.clone());
+                review.session_edit(content.clone());
             }
         }
         self.current = content;

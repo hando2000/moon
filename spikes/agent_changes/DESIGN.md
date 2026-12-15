@@ -66,10 +66,21 @@ Chi phí `capture_baseline` (đọc file, ghi blob, fsync, rename, fsync thư m�
 
 Ước lượng < 20 ms của ADR-02 đúng. Chi phí chủ yếu nằm ở fsync, không ở kích thước file. Lưu ý: `sync_all` trên macOS là `fsync`, không phải `F_FULLFSYNC`. Muốn bền cả khi mất điện thì G15 phải dùng `F_FULLFSYNC`, và lúc đó con số sẽ cao hơn. Cần đo lại trong G15.
 
+## Sửa theo review G02-1 (Codex)
+
+| Mục | Lỗi Codex tìm ra | Cách sửa | Test |
+|---|---|---|---|
+| 1 | So theo nội dung: dòng người gõ trùng chữ với dòng agent, hoặc dòng trắng, bị Reject xoá | Mỗi dòng của C mang một `Origin` (Baseline, Agent, Human, OtherSession), giữ theo vị trí qua mọi thay đổi bằng diff. Hunk có dòng Human thì không bao giờ `Pending` | `tests/findings.rs`: dòng trùng chữ agent, dòng trắng, 5 lần agent ghi lại |
+| 2 | File tạm tên cố định `*.moon-tmp` bị truncate, xoá file người dùng nằm cạnh | Tên tạm mới cho mỗi lần ghi, tạo bằng `create_new` (không truncate, không theo symlink), dọn khi lỗi | `apply_leaves_neighbour_files_alone` |
+| 3 | File dirty vượt giới hạn shadow rơi về git index, Reject xoá chữ chưa commit; sửa của người sau `begin_turn` không vào shadow | File dirty không shadow được → `Unavailable`, Reject bị từ chối. Sửa của người trước lần ghi đầu của agent cập nhật shadow | `dirty_file_over_the_shadow_limit_has_no_baseline`, `human_edit_before_the_first_ungated_write_is_kept` |
+| 4 | I5 chưa chứng minh; dòng log ghi dở chưa xử lý | Ledger lưu trạng thái review (B, A, C + origin từng dòng) và dựng lại được. Dòng log cuối ghi dở thì bị cắt bỏ; dòng hỏng ở giữa log thì dừng với lỗi | `review_state_survives_a_crash` (kill tiến trình con, so hunk, trạng thái, origin), `torn_last_log_line_is_dropped_and_logging_continues` |
+
+Mục 5 (ADR chuyển Accepted) chờ Han ở cổng A, không tự đổi. Undo không qua được restart trong spike (lịch sử quyết định không được lưu); G15 cần lưu cả lịch sử này nếu muốn ⌘Z sau khi mở lại.
+
 ## Phát hiện cần đưa vào G06/G15
 
 1. **Phải giữ cổng L1 cho Codex.** Ở mode auto, Codex chỉ gửi `item/started` (`fileChange`) mà không chờ. Lúc đó file đã hoặc sắp bị ghi, nên B chỉ đáng tin nếu có shadow hoặc git index. Đề xuất cho G25: luồng mặc định chạy Codex với approval cho file change, rồi broker tự trả `accept` sau khi `capture_baseline` xong (đúng Q3 "luồng mặc định không dùng mode tự ghi của CLI").
-2. **Lần ghi thứ hai "rửa" sửa của người nằm trong hunk agent.** Người sửa bên trong hunk agent, hunk thành `Conflicted`. Nếu agent sau đó ghi lại cả file, A = C mới chứa luôn chữ người, hunk thành `Pending`, và Reject sẽ xoá chữ người. Chữ đó vẫn khôi phục được bằng Undo, nên I1 bản yếu vẫn đúng, nhưng người dùng không thấy cảnh báo. Phiên 2 đã sửa: `FileReview` giữ danh sách dòng người gõ bên trong hunk agent; hunk nào còn hiện một dòng như vậy luôn là `Conflicted`, kể cả sau khi agent ghi lại (`tests/findings.rs`). Spike so theo nội dung dòng; G15 nên dùng anchor của buffer.
+2. **Lần ghi thứ hai "rửa" sửa của người nằm trong hunk agent.** Người sửa bên trong hunk agent, hunk thành `Conflicted`. Nếu agent sau đó ghi lại cả file, A = C mới chứa luôn chữ người, hunk thành `Pending`, và Reject sẽ xoá chữ người. Chữ đó vẫn khôi phục được bằng Undo, nên I1 bản yếu vẫn đúng, nhưng người dùng không thấy cảnh báo. Phiên 2 đã sửa: `FileReview` giữ danh sách dòng người gõ bên trong hunk agent; hunk nào còn hiện một dòng như vậy luôn là `Conflicted`, kể cả sau khi agent ghi lại (`tests/findings.rs`). Sau review G02-1, nguồn gốc được giữ theo vị trí dòng (`Origin` cho từng dòng của C), không so nội dung nữa.
 3. **File agent tạo mới:** Reject cho ra file rỗng. G15 phải xoá file (và thư mục rỗng do agent tạo), nghĩa là ledger cần cờ `created` (đã có trong schema 02a §1.6).
 4. **Hunk kề nhau:** sửa của người kề sát hunk agent được coi là chạm và gây `Conflicted`. Cách này an toàn hơn (không gộp nhầm) nhưng sẽ báo conflict nhiều hơn `action_log` của Zed. Cần đo trên transcript thật ở phiên 2.
 5. **Sửa của người không gộp được thì phải được giữ như chữ của người.** Proptest phiên 2 tìm ra ca: agent chèn hai dòng, Reject một dòng (A vẫn còn dòng đó), rồi người chèn dòng mới ngay cạnh. Lúc này B, A, C không còn thẳng hàng nên sửa của người không gộp được vào B. Trước khi sửa, dòng của người chỉ nằm trong C, và lần Reject sau xoá mất nó. Sau khi sửa, dòng đó vào danh sách chữ của người. Proptest giờ kiểm bất biến mạnh hơn I1: Reject không bao giờ xoá một dòng người gõ.

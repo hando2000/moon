@@ -1,6 +1,7 @@
 //! I5 and NFR-08: kill a real child process between the ledger's two phases, then recover.
 
 use agent_changes_spike::ledger::{Ledger, Recovery};
+use agent_changes_spike::model::{FileReview, HunkStatus};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -40,6 +41,13 @@ fn crash_child() {
         "after_write" => {
             ledger.begin(1, &file, BEFORE, AFTER).expect("begin");
             std::fs::write(&file, AFTER).expect("write");
+        }
+        "review" => {
+            let mut review = FileReview::new(REVIEW_START);
+            for step in REVIEW_STEPS.iter().take(REVIEW_STEPS_BEFORE_CRASH) {
+                play(&mut review, step);
+                ledger.save_review("lib", &review).expect("save");
+            }
         }
         other => panic!("unknown crash point {other}"),
     }
@@ -134,4 +142,99 @@ fn capture_baseline_cost() {
         eprintln!("capture_baseline {size} bytes: median {median:?}");
         assert!(median < Duration::from_millis(100), "{size} bytes took {median:?}");
     }
+}
+
+const REVIEW_START: &str = "one\ntwo\nthree\nfour\n";
+const REVIEW_STEPS: [(&str, &str); 6] = [
+    ("agent", "one\nTWO\nthree\nfour\n"),
+    ("human", "one\nTWO\nmine\nthree\nfour\n"),
+    ("agent", "one\nTWO\nmine\nthree\nFOUR\n"),
+    ("reject_last", ""),
+    ("human", "zero\none\nTWO\nmine\nthree\nfour\n"),
+    ("agent", "zero\none\nTWO!\nmine\nthree\nfour\n"),
+];
+const REVIEW_STEPS_BEFORE_CRASH: usize = 5;
+
+fn play(review: &mut FileReview, (kind, content): &(&str, &str)) {
+    match *kind {
+        "agent" => review.agent_write(*content),
+        "human" => review.human_edit(*content),
+        "reject_last" => {
+            let last = review.hunks().len().checked_sub(1).expect("a hunk to reject");
+            review.reject(last).expect("last hunk is pending");
+        }
+        other => panic!("unknown step {other}"),
+    }
+}
+
+/// I5: after a crash, the review rebuilt from the ledger shows the same hunks, statuses and
+/// line origins as the review that was running.
+#[test]
+fn review_state_survives_a_crash() {
+    let directory = scratch("review");
+    crash_at("review", &directory);
+
+    let mut expected = FileReview::new(REVIEW_START);
+    for step in REVIEW_STEPS.iter().take(REVIEW_STEPS_BEFORE_CRASH) {
+        play(&mut expected, step);
+    }
+    let restored = Ledger::open(directory.join("ledger"))
+        .expect("ledger")
+        .load_review("lib")
+        .expect("load");
+    assert_eq!(restored.hunks(), expected.hunks());
+    assert_eq!(restored.current(), expected.current());
+    assert_eq!(restored.origins(), expected.origins());
+    assert!(
+        restored
+            .hunks()
+            .iter()
+            .any(|hunk| hunk.status == HunkStatus::Conflicted),
+        "the person's line must still block a blind decision after restart"
+    );
+}
+
+/// Review G02-1, item 2: writing a file never touches another file next to it, whatever its name.
+#[test]
+fn apply_leaves_neighbour_files_alone() {
+    let directory = scratch("neighbours");
+    let file = directory.join("file.rs");
+    std::fs::write(&file, BEFORE).expect("seed");
+    for neighbour in ["file.moon-tmp", "file.rs.moon-tmp", ".file.rs.moon-tmp"] {
+        std::fs::write(directory.join(neighbour), b"precious").expect("neighbour");
+    }
+    let ledger = Ledger::open(directory.join("ledger")).expect("ledger");
+    ledger.apply(1, &file, BEFORE, AFTER).expect("apply");
+
+    assert_eq!(std::fs::read(&file).expect("file"), AFTER);
+    for neighbour in ["file.moon-tmp", "file.rs.moon-tmp", ".file.rs.moon-tmp"] {
+        assert_eq!(
+            std::fs::read(directory.join(neighbour)).expect("neighbour kept"),
+            b"precious",
+            "{neighbour}"
+        );
+    }
+    let leftovers = std::fs::read_dir(&directory)
+        .expect("list")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().contains("moon-tmp-"))
+        .count();
+    assert_eq!(leftovers, 0, "temporary files must be renamed away");
+}
+
+#[test]
+fn torn_last_log_line_is_dropped_and_logging_continues() {
+    let directory = scratch("torn");
+    let file = directory.join("lib.rs");
+    std::fs::write(&file, BEFORE).expect("seed");
+    let ledger = Ledger::open(directory.join("ledger")).expect("ledger");
+    ledger.begin(1, &file, BEFORE, AFTER).expect("begin");
+    let log = directory.join("ledger/decisions.jsonl");
+    let mut torn = std::fs::read(&log).expect("log");
+    torn.extend_from_slice(br#"{"id":1,"sta"#);
+    std::fs::write(&log, torn).expect("tear");
+
+    assert_eq!(ledger.recover().expect("recover"), [Recovery::Cancelled { id: 1 }]);
+    let log = std::fs::read_to_string(&log).expect("log");
+    assert!(log.lines().all(|line| serde_json::from_str::<serde_json::Value>(line).is_ok()));
 }

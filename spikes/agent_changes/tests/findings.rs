@@ -40,3 +40,44 @@ fn keep_mine_accepts_the_person_version() {
     assert!(review.hunks().is_empty());
     assert_eq!(review.baseline(), "a\nB!\nc\n");
 }
+
+/// Review G02-1, item 1: a line the person typed that repeats the agent's text is still theirs.
+#[test]
+fn human_line_equal_to_agent_text_survives_reject() {
+    let mut review = FileReview::new("base\n");
+    review.agent_write("agent\n");
+    review.human_edit("agent\nagent\n");
+    review.agent_write("agent\nagent\n");
+    assert_eq!(review.hunks()[0].status, HunkStatus::Conflicted);
+    assert!(review.reject(0).is_err());
+    assert_eq!(review.current(), "agent\nagent\n");
+}
+
+#[test]
+fn blank_lines_the_person_typed_count_too() {
+    let mut review = FileReview::new("a\nb\n");
+    review.agent_write("a\nB\nb\n");
+    review.human_edit("a\nB\n\n   \nb\n");
+    review.agent_write("a\nB\n\n   \nb\nc\n");
+    let hunks = review.hunks();
+    assert_eq!(hunks[0].status, HunkStatus::Conflicted);
+    assert!(review.reject(0).is_err());
+}
+
+#[test]
+fn many_agent_writes_never_turn_a_person_line_into_the_agent_s() {
+    let mut review = FileReview::new("one\ntwo\n");
+    review.agent_write("one\nTWO\n");
+    review.human_edit("one\nTWO\nmine\n");
+    for round in 0..5 {
+        review.agent_write(format!("one\nTWO {round}\nmine\n"));
+    }
+    while let Some(index) = review
+        .hunks()
+        .iter()
+        .position(|hunk| hunk.status == HunkStatus::Pending)
+    {
+        review.reject(index).expect("pending hunk rejects");
+    }
+    assert!(review.current().contains("mine\n"));
+}

@@ -112,17 +112,38 @@ fn reject_all_restores_the_workspace_for_every_fixture() {
     }
 }
 
-/// Why L3 exists: without the turn-start shadow, an ungated write falls back to the git index and
-/// Reject throws away the person's uncommitted line.
+/// Review G02-1, item 3: a dirty file too large to shadow must not fall back to the git index,
+/// where Reject would throw away the person's uncommitted line. Its B is unknown, so Reject is
+/// refused instead.
 #[test]
-fn without_shadow_reject_loses_uncommitted_work() {
+fn dirty_file_over_the_shadow_limit_has_no_baseline() {
     let mut workspace = workspace(true);
     let mut turn = play(include_str!("fixtures/codex_auto.jsonl"), &mut workspace, 0);
-    assert_eq!(source(&turn, "/w/src/lib.rs"), BaselineSource::GitIndex);
-    turn.reject_all(&mut workspace).expect("reject all");
+    assert_eq!(source(&turn, "/w/src/lib.rs"), BaselineSource::Unavailable);
+    // README.md is clean, so the index is still a trustworthy B for it.
+    assert_eq!(source(&turn, "/w/README.md"), BaselineSource::GitIndex);
+    assert!(turn.reject_all(&mut workspace).is_err());
     assert_eq!(
         workspace.disk.get("/w/src/lib.rs").map(String::as_str),
-        Some(LIB_INDEX)
+        Some("// unsaved note\nfn a() { 2 }\nfn b() {}\n")
+    );
+}
+
+/// A person edits a clean file after the turn starts and before the agent's first ungated write.
+#[test]
+fn human_edit_before_the_first_ungated_write_is_kept() {
+    let mut workspace = workspace(true);
+    let script = [
+        r##"{"fake":"human_edit","path":"/w/README.md","content":"# Moon\nmy note\n"}"##,
+        r##"{"fake":"write","path":"/w/README.md","content":"# Moon\nmy note\nagent line\n"}"##,
+    ]
+    .join("\n");
+    let mut turn = play(&script, &mut workspace, 2 * 1024 * 1024);
+    assert_eq!(source(&turn, "/w/README.md"), BaselineSource::Shadow);
+    turn.reject_all(&mut workspace).expect("reject all");
+    assert_eq!(
+        workspace.disk.get("/w/README.md").map(String::as_str),
+        Some("# Moon\nmy note\n")
     );
 }
 

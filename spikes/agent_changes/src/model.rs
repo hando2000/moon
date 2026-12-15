@@ -9,11 +9,21 @@ pub struct FileReview {
     baseline: String,
     agent: String,
     current: String,
-    /// Lines a person typed inside an agent hunk. They stay in C only, and any hunk showing one
-    /// is `Conflicted` even after the agent rewrites the file around them (finding 2). Matched
-    /// by content, which is good enough for the spike; G15 should track anchors instead.
-    human_lines: Vec<String>,
+    /// Who wrote each line of C, kept by position through every change. A hunk that shows a
+    /// person's line is never `Pending`, even after the agent rewrites the file around it
+    /// (finding 2) or the line repeats text the agent also wrote (review G02-1, item 1).
+    origins: Vec<Origin>,
     decisions: Vec<Decision>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Baseline,
+    Agent,
+    Human,
+    /// Written by another agent session on the same file. It does not block Accept or Reject by
+    /// itself: the hunk is `Pending` only while C matches this session's A exactly.
+    OtherSession,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +61,7 @@ struct Snapshot {
     baseline: String,
     agent: String,
     current: String,
-    human_lines: Vec<String>,
+    origins: Vec<Origin>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,8 +83,8 @@ impl FileReview {
         Self {
             agent: baseline.clone(),
             current: baseline.clone(),
+            origins: vec![Origin::Baseline; lines(&baseline).len()],
             baseline,
-            human_lines: Vec::new(),
             decisions: Vec::new(),
         }
     }
@@ -95,20 +105,43 @@ impl FileReview {
         &self.decisions
     }
 
+    pub fn origins(&self) -> &[Origin] {
+        &self.origins
+    }
+
+    /// Rebuild a review saved by the ledger. The decision history is not restored: undo does not
+    /// survive a restart in the spike.
+    pub fn restore(baseline: String, agent: String, current: String, origins: Vec<Origin>) -> Self {
+        Self {
+            baseline,
+            agent,
+            current,
+            origins,
+            decisions: Vec::new(),
+        }
+    }
+
     /// The agent wrote the whole file. Real CLIs read the file first, so `content` already holds
     /// whatever the person typed before the agent read it.
     pub fn agent_write(&mut self, content: impl Into<String>) {
         let content = content.into();
         self.agent = content.clone();
-        self.current = content;
-        self.forget_vanished_human_lines();
+        self.set_current(content, Origin::Agent);
     }
 
     /// A person changed C. Edits outside every agent hunk are folded into B and A as well, so
     /// they never show up as agent changes and Reject can never undo them (invariant I1).
     /// Edits that touch an agent hunk stay only in C and turn that hunk `Conflicted`.
     pub fn human_edit(&mut self, content: impl Into<String>) {
-        let content = content.into();
+        self.outside_edit(content.into(), Origin::Human);
+    }
+
+    /// Another session wrote the file, or a decision on another session's layer changed it.
+    pub fn session_edit(&mut self, content: impl Into<String>) {
+        self.outside_edit(content.into(), Origin::OtherSession);
+    }
+
+    fn outside_edit(&mut self, content: String, origin: Origin) {
         let old_current = lines(&self.current);
         let new_current = lines(&content);
         let agent_spans: Vec<Range<usize>> = hunks(&lines(&self.baseline), &old_current)
@@ -133,14 +166,6 @@ impl FileReview {
                 .iter()
                 .any(|span| touches(span, &old_range))
             {
-                // A line the agent itself wrote is not the person's, even when it comes back
-                // through an outside edit (for example another session's reject).
-                self.human_lines.extend(
-                    new_current[new_range]
-                        .iter()
-                        .filter(|line| !line.trim().is_empty() && !agent_view.contains(line))
-                        .map(|line| (*line).to_owned()),
-                );
                 continue;
             }
             let replacement: Vec<String> = new_current[new_range]
@@ -153,19 +178,14 @@ impl FileReview {
             ) {
                 baseline.splice(in_base, replacement.clone());
                 agent.splice(in_agent, replacement);
-            } else {
-                // The edit sits where B, A and C no longer line up (for example next to a line
-                // the agent wrote and a reject removed), so it cannot be folded. Keep it as the
-                // person's text so no later decision can drop it.
-                self.human_lines.extend(replacement.into_iter().filter(|line| {
-                    !line.trim().is_empty() && !agent_view.contains(&line.as_str())
-                }));
             }
+            // Otherwise the edit sits where B, A and C no longer line up (for example next to a
+            // line the agent wrote and a reject removed). It stays only in C, marked by origin,
+            // so no later decision can drop it.
         }
         self.baseline = baseline.concat();
         self.agent = agent.concat();
-        self.current = content;
-        self.forget_vanished_human_lines();
+        self.set_current(content, origin);
     }
 
     pub fn hunks(&self) -> Vec<AgentHunk> {
@@ -180,9 +200,10 @@ impl FileReview {
                     *agent_base == base_lines
                         && agent[agent_range.clone()] == current[current_lines.clone()]
                 });
-                let shows_human_line = current[current_lines.clone()]
-                    .iter()
-                    .any(|line| self.human_lines.iter().any(|human| human == line));
+                let shows_human_line = self
+                    .origins
+                    .get(current_lines.clone())
+                    .is_some_and(|origins| origins.contains(&Origin::Human));
                 let exact = exact && !shows_human_line;
                 AgentHunk {
                     base_lines,
@@ -212,11 +233,12 @@ impl FileReview {
     pub fn reject(&mut self, index: usize) -> Result<()> {
         let hunk = self.pending(index)?;
         self.decide(DecisionKind::Reject, |review| {
-            review.current = splice(
+            let restored = splice(
                 &review.current,
                 hunk.current_lines.clone(),
                 &slice(&review.baseline, hunk.base_lines.clone()),
             );
+            review.set_current(restored, Origin::Baseline);
         });
         Ok(())
     }
@@ -238,22 +260,27 @@ impl FileReview {
             Resolution::KeepMine => {
                 let mine = slice(&review.current, hunk.current_lines.clone());
                 review.baseline = splice(&review.baseline, hunk.base_lines.clone(), &mine);
-                review.forget_human_lines_in(&mine);
             }
             Resolution::TakeAgent => {
                 if let Some(agent_text) = &agent_text {
-                    let mine = slice(&review.current, hunk.current_lines.clone());
-                    review.current =
-                        splice(&review.current, hunk.current_lines.clone(), agent_text);
-                    review.forget_human_lines_in(&mine);
+                    let taken = splice(&review.current, hunk.current_lines.clone(), agent_text);
+                    // Mark the region by hand: a line the person typed that happens to equal
+                    // the agent's text would otherwise keep its Human origin.
+                    let start = hunk.current_lines.start;
+                    review.set_current(taken, Origin::Agent);
+                    let end = start + lines(agent_text).len();
+                    if let Some(origins) = review.origins.get_mut(start..end) {
+                        origins.fill(Origin::Agent);
+                    }
                 }
             }
             Resolution::RestoreBaseline => {
-                review.current = splice(
+                let restored = splice(
                     &review.current,
                     hunk.current_lines.clone(),
                     &slice(&review.baseline, hunk.base_lines.clone()),
                 );
+                review.set_current(restored, Origin::Baseline);
             }
         });
         Ok(())
@@ -274,7 +301,7 @@ impl FileReview {
         self.baseline = before.baseline;
         self.agent = before.agent;
         self.current = before.current;
-        self.human_lines = before.human_lines;
+        self.origins = before.origins;
         Ok(())
     }
 
@@ -294,16 +321,22 @@ impl FileReview {
         }
     }
 
-    fn forget_human_lines_in(&mut self, text: &str) {
-        let removed = lines(text);
-        self.human_lines
-            .retain(|line| !removed.iter().any(|removed| removed == line));
-    }
-
-    fn forget_vanished_human_lines(&mut self) {
-        let current = lines(&self.current);
-        self.human_lines
-            .retain(|line| current.iter().any(|current| current == line));
+    /// Replace C, keeping the origin of every unchanged line and giving `changed` to the rest.
+    fn set_current(&mut self, content: String, changed: Origin) {
+        let old = lines(&self.current);
+        let new = lines(&content);
+        let mut origins = Vec::with_capacity(new.len());
+        for op in capture_diff_slices(Algorithm::Myers, &old, &new) {
+            match op {
+                DiffOp::Equal { old_index, len, .. } => origins.extend(
+                    (old_index..old_index + len)
+                        .map(|line| self.origins.get(line).copied().unwrap_or(changed)),
+                ),
+                other => origins.extend(std::iter::repeat_n(changed, other.new_range().len())),
+            }
+        }
+        self.origins = origins;
+        self.current = content;
     }
 
     fn pending(&self, index: usize) -> Result<AgentHunk> {
@@ -334,7 +367,7 @@ impl FileReview {
             baseline: self.baseline.clone(),
             agent: self.agent.clone(),
             current: self.current.clone(),
-            human_lines: self.human_lines.clone(),
+            origins: self.origins.clone(),
         }
     }
 }

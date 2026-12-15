@@ -1,7 +1,7 @@
 use crate::model::FileReview;
 use crate::transcript::TranscriptEvent;
 use anyhow::{Result, anyhow, bail};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Where a file's B came from, in the order 02a §1.4 tries them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +41,10 @@ pub struct TrackedFile {
 /// against transcript events instead of a live CLI.
 pub struct Turn {
     shadow: BTreeMap<String, String>,
+    /// Dirty or untracked files too large to shadow. Their B is unknown, so they must never fall
+    /// back to the git index (review G02-1, item 3).
+    unshadowed: BTreeSet<String>,
+    shadow_limit: usize,
     files: BTreeMap<String, TrackedFile>,
     git_index: Option<BTreeMap<String, String>>,
 }
@@ -48,14 +52,22 @@ pub struct Turn {
 impl Turn {
     /// `begin_turn`: shadow every dirty or untracked file no larger than `shadow_limit` bytes.
     pub fn begin(workspace: &Workspace, shadow_limit: usize) -> Self {
-        let shadow = workspace
-            .disk
-            .iter()
-            .filter(|(path, content)| workspace.is_dirty(path) && content.len() <= shadow_limit)
-            .map(|(path, content)| (path.clone(), content.clone()))
-            .collect();
+        let mut shadow = BTreeMap::new();
+        let mut unshadowed = BTreeSet::new();
+        for (path, content) in &workspace.disk {
+            if !workspace.is_dirty(path) {
+                continue;
+            }
+            if content.len() <= shadow_limit {
+                shadow.insert(path.clone(), content.clone());
+            } else {
+                unshadowed.insert(path.clone());
+            }
+        }
         Self {
             shadow,
+            unshadowed,
+            shadow_limit,
             files: BTreeMap::new(),
             git_index: workspace.git_index.clone(),
         }
@@ -91,8 +103,19 @@ impl Turn {
                 workspace.disk.insert(path.clone(), content.clone());
             }
             TranscriptEvent::HumanEdit { path, content } => {
-                if let Some(file) = self.files.get_mut(path) {
-                    file.review.human_edit(content.clone());
+                match self.files.get_mut(path) {
+                    Some(file) => file.review.human_edit(content.clone()),
+                    // Moon sees the person's edit before any agent touches the file, so the
+                    // shadow must follow it; otherwise B would predate the edit and Reject would
+                    // throw it away.
+                    None if content.len() <= self.shadow_limit => {
+                        self.unshadowed.remove(path);
+                        self.shadow.insert(path.clone(), content.clone());
+                    }
+                    None => {
+                        self.shadow.remove(path);
+                        self.unshadowed.insert(path.clone());
+                    }
                 }
                 workspace.disk.insert(path.clone(), content.clone());
             }
@@ -123,6 +146,9 @@ impl Turn {
     fn fallback_baseline(&self, path: &str) -> (BaselineSource, String) {
         if let Some(content) = self.shadow.get(path) {
             return (BaselineSource::Shadow, content.clone());
+        }
+        if self.unshadowed.contains(path) {
+            return (BaselineSource::Unavailable, String::new());
         }
         match &self.git_index {
             Some(index) => (

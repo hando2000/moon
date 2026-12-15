@@ -1,3 +1,4 @@
+use crate::model::{FileReview, Origin};
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
@@ -71,8 +72,21 @@ impl Ledger {
             Err(error) => return Err(error.into()),
         };
         let mut open: Vec<Value> = Vec::new();
-        for line in log.lines().filter(|line| !line.trim().is_empty()) {
-            let entry: Value = serde_json::from_str(line)?;
+        // A crash can leave the last line half written. Only the final line may be torn: an
+        // unreadable line anywhere else means the log is damaged and recovery must stop.
+        let complete = log.is_empty() || log.ends_with('\n');
+        if !complete {
+            // Cut the torn tail so the next append starts on a fresh line.
+            let keep = log.rfind('\n').map_or(0, |end| end + 1);
+            write_atomically(&self.log_path(), &log.as_bytes()[..keep])?;
+        }
+        let entries: Vec<&str> = log.lines().filter(|line| !line.trim().is_empty()).collect();
+        for (position, line) in entries.iter().enumerate() {
+            let entry: Value = match serde_json::from_str(line) {
+                Ok(entry) => entry,
+                Err(_) if !complete && position + 1 == entries.len() => break,
+                Err(error) => return Err(error).context("damaged decision log"),
+            };
             let id = entry["id"].as_u64();
             match entry["state"].as_str() {
                 Some("applying") => open.push(entry),
@@ -98,6 +112,55 @@ impl Ledger {
             outcomes.push(outcome);
         }
         Ok(outcomes)
+    }
+
+    /// Persist a file's review state: B, A and C as blobs plus the origin of every line of C.
+    /// This is what restarting Moon needs to recompute the same hunks (I5).
+    pub fn save_review(&self, name: &str, review: &FileReview) -> Result<()> {
+        let record = json!({
+            "baseline": self.store_blob(review.baseline().as_bytes())?,
+            "agent": self.store_blob(review.agent().as_bytes())?,
+            "current": self.store_blob(review.current().as_bytes())?,
+            "origins": review.origins().iter().map(|origin| match origin {
+                Origin::Baseline => 'B',
+                Origin::Agent => 'A',
+                Origin::Human => 'H',
+                Origin::OtherSession => 'O',
+            }).collect::<String>(),
+        });
+        fs::create_dir_all(self.root.join("reviews"))?;
+        write_atomically(
+            &self.root.join("reviews").join(format!("{name}.json")),
+            record.to_string().as_bytes(),
+        )
+    }
+
+    pub fn load_review(&self, name: &str) -> Result<FileReview> {
+        let record: Value = serde_json::from_slice(&fs::read(
+            self.root.join("reviews").join(format!("{name}.json")),
+        )?)?;
+        let text = |key: &str| -> Result<String> {
+            let blob = record[key].as_str().with_context(|| format!("review without {key}"))?;
+            Ok(String::from_utf8(self.blob(blob)?)?)
+        };
+        let origins = record["origins"]
+            .as_str()
+            .context("review without origins")?
+            .chars()
+            .map(|code| match code {
+                'B' => Ok(Origin::Baseline),
+                'A' => Ok(Origin::Agent),
+                'H' => Ok(Origin::Human),
+                'O' => Ok(Origin::OtherSession),
+                other => Err(anyhow::anyhow!("unknown origin {other}")),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(FileReview::restore(
+            text("baseline")?,
+            text("agent")?,
+            text("current")?,
+            origins,
+        ))
     }
 
     fn store_blob(&self, content: &[u8]) -> Result<String> {
@@ -128,17 +191,49 @@ impl Ledger {
     }
 }
 
+/// Write to a fresh temporary file next to `path`, then rename it over `path`. The temporary name
+/// is new for every call and created with `create_new`, which fails instead of truncating or
+/// following anything already there (review G02-1, item 2).
 fn write_atomically(path: &Path, content: &[u8]) -> Result<()> {
-    let temporary = path.with_extension("moon-tmp");
-    let mut file = File::create(&temporary)?;
-    file.write_all(content)?;
-    file.sync_all()?;
-    fs::rename(&temporary, path)?;
-    if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
+    let parent = path.parent().context("path has no parent directory")?;
+    let name = path
+        .file_name()
+        .context("path has no file name")?
+        .to_string_lossy();
+    let mut attempt = 0u32;
+    let (temporary, mut file) = loop {
+        let candidate = parent.join(format!(
+            ".{name}.moon-tmp-{}-{}-{attempt}",
+            std::process::id(),
+            TEMPORARY_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
+                attempt += 1;
+            }
+            Err(error) => return Err(error).context("creating a temporary file"),
+        }
+    };
+    let written = file
+        .write_all(content)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&temporary, path));
+    if let Err(error) = written {
+        if let Err(cleanup) = fs::remove_file(&temporary) {
+            eprintln!("could not remove {}: {cleanup}", temporary.display());
+        }
+        return Err(error.into());
     }
+    File::open(parent)?.sync_all()?;
     Ok(())
 }
+
+static TEMPORARY_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Stable across runs, unlike `DefaultHasher`. G15 should use SHA-256 as 02a §1.6 says.
 fn fnv1a(bytes: &[u8]) -> u64 {
