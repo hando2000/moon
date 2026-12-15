@@ -238,11 +238,12 @@ pub(crate) fn generate_theme(source: &Value, extensions: &Value) -> Result<Value
         Ok(value.clone())
     };
     let mut themes = Vec::new();
+    // G10 will rename these themes and migrate saved settings.
     for (theme, name, appearance) in [
-        ("nocturne", "Moon Nocturne", "dark"),
-        ("daymoon", "Moon Daymoon", "light"),
+        ("nocturne", "Moon Dark", "dark"),
+        ("daymoon", "Moon Light", "light"),
         ("eclipse", "Moon Eclipse", "dark"),
-        ("nocturne", "Moon Nocturne Translucent", "dark"),
+        ("nocturne", "Moon Dark Translucent", "dark"),
     ] {
         let mut style = Map::new();
         for &(key, token) in MAPPINGS {

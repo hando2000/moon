@@ -189,10 +189,10 @@ fn generated_theme_has_expected_variants_and_colors() -> anyhow::Result<()> {
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("missing themes"))?;
     assert_eq!(themes.len(), 4);
-    assert_eq!(themes[0]["name"], "Moon Nocturne");
-    assert_eq!(themes[1]["name"], "Moon Daymoon");
+    assert_eq!(themes[0]["name"], "Moon Dark");
+    assert_eq!(themes[1]["name"], "Moon Light");
     assert_eq!(themes[2]["name"], "Moon Eclipse");
-    assert_eq!(themes[3]["name"], "Moon Nocturne Translucent");
+    assert_eq!(themes[3]["name"], "Moon Dark Translucent");
     assert_eq!(themes[1]["style"]["moon.accent.agent.pressed"], "#865a1b");
     assert_eq!(themes[0]["style"]["editor.background"], "#10131c");
     Ok(())
