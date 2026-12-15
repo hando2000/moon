@@ -204,4 +204,4 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
-          python3 -c 'import json, os, sys; results=json.loads(os.environ["RESULTS"]); failed=[name for name, job in results.items() if job["result"] in ("failure", "cancelled")]; print("Failed or cancelled:", ", ".join(failed) if failed else "none"); sys.exit(bool(failed))'
+          python3 -c 'import json, os, sys; results=json.loads(os.environ["RESULTS"]); failed=[name + "=" + job["result"] for name, job in results.items() if job["result"] not in ("success", "skipped")]; print("Not passed:", ", ".join(failed) if failed else "none"); sys.exit(bool(failed))'
