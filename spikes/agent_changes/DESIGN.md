@@ -35,6 +35,37 @@ Kết quả (`tests/replay.rs`, 8 test xanh):
 - Nếu không có shadow, Reject trả file dirty về bản index và **mất dòng người chưa commit**. Đây là lý do bắt buộc có L3.
 - Ngoài git, file không được shadow sẽ không có B và Reject bị từ chối. Hành vi này đúng như L5.
 
+## Nhiều phiên cùng một file (`src/layers.rs`)
+
+Mỗi phiên có một `FileReview` riêng. B của phiên đó là văn bản ngay trước lần ghi đầu tiên của nó, nên đã chứa thay đổi Pending của các phiên trước. Mọi thay đổi do người khác làm (người dùng, phiên khác, quyết định ở lớp khác) tới mỗi lớp như một sửa từ bên ngoài: không chạm hunk của lớp thì gộp vào B và A của lớp đó, chạm thì hunk thành `Conflicted`. Kết quả (`tests/layers.rs`, 5 test xanh):
+- Hai phiên sửa hai vùng khác nhau: mỗi hunk thuộc đúng phiên của nó, và hunk của Codex không hiện thành thay đổi của Claude.
+- Codex ghi đè hunk Pending của Claude: hunk Claude thành `Conflicted`, Reject của Claude bị chặn.
+- Reject của Codex trả hunk Claude về `Pending`. Reject tiếp Claude thì file về đúng bản gốc.
+- Accept của Codex không ảnh hưởng Claude. Lớp dưới review xong thì được gỡ, lớp trên thành baseline gốc.
+
+Spike chưa phân biệt "Conflicted bởi người" với "bởi phiên khác" (02a `ConflictSource`). G15 cần ghi nguồn khi lan sửa sang lớp khác.
+
+## Ledger và khôi phục sau crash (`src/ledger.rs`)
+
+Blob lưu theo địa chỉ nội dung (ghi file tạm, fsync, rename, fsync thư mục). Quyết định ghi hai pha vào log JSON-lines, fsync sau mỗi dòng. Test (`tests/ledger.rs`) chạy một tiến trình con thật và `abort()` nó ở ba điểm:
+
+| Crash ở | Sau khi mở lại | Kết quả |
+|---|---|---|
+| ngay sau `capture_baseline` và lần ghi của agent | blob B còn trên đĩa | B không mất (NFR-08) |
+| giữa `applying` và lần ghi file | file vẫn là `before` | `Cancelled`; chạy recover lần nữa không đổi gì |
+| sau lần ghi file, trước `applied` | file đã là `after` | `Completed` |
+| như dòng 2, rồi người sửa file trước khi mở lại | file không khớp bên nào | `Conflict`, không đụng file |
+
+Chi phí `capture_baseline` (đọc file, ghi blob, fsync, rename, fsync thư mục), trung vị 15 lần trên máy Han (Apple Silicon, SSD):
+
+| Kích thước | Trung vị |
+|---|---|
+| 1 KB | 6,4 ms |
+| 100 KB | 6,7 ms |
+| 1 MB | 9,6 ms |
+
+Ước lượng < 20 ms của ADR-02 đúng. Chi phí chủ yếu nằm ở fsync, không ở kích thước file. Lưu ý: `sync_all` trên macOS là `fsync`, không phải `F_FULLFSYNC`. Muốn bền cả khi mất điện thì G15 phải dùng `F_FULLFSYNC`, và lúc đó con số sẽ cao hơn. Cần đo lại trong G15.
+
 ## Phát hiện cần đưa vào G06/G15
 
 1. **Phải giữ cổng L1 cho Codex.** Ở mode auto, Codex chỉ gửi `item/started` (`fileChange`) mà không chờ. Lúc đó file đã hoặc sắp bị ghi, nên B chỉ đáng tin nếu có shadow hoặc git index. Đề xuất cho G25: luồng mặc định chạy Codex với approval cho file change, rồi broker tự trả `accept` sau khi `capture_baseline` xong (đúng Q3 "luồng mặc định không dùng mode tự ghi của CLI").
@@ -46,6 +77,6 @@ Kết quả (`tests/replay.rs`, 8 test xanh):
 
 ## Phiên sau
 
-- Phiên 2 (xong): phát hiện 2 và 5 đã sửa, có `Resolution::TakeAgent`. Còn lại: nhiều phiên cùng một file (layer S1/S2, 02a §1.5).
-- Phiên 3: ledger tối giản (ghi ảnh quyết định ra file, `applying`/`applied`) và test I5 bằng tiến trình con bị kill. Đo thời gian `capture_baseline` cho NFR (ước lượng < 20 ms ở ADR-02).
+- Phiên 2 (xong): phát hiện 2 và 5 đã sửa, có `Resolution::TakeAgent`.
+- Phiên 3 (xong): nhiều phiên cùng một file, ledger hai pha với test kill tiến trình con, đo `capture_baseline`.
 - Cuối: cập nhật ADR-01..05 trong 02a theo phát hiện (vẫn là **Proposed**), gửi Codex review chéo, Han xác nhận ở cổng A.
