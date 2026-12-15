@@ -81,20 +81,10 @@ group turns on debug sessions. `project` itself does not depend on `dap` or `ext
 
 ## Profiles
 
-A profile is data owned by the app, not by the kernel. `moon_kernel::RuntimeProfile` is only an id
-and a list of feature tags.
+The desktop starts one default `RuntimeProfile` with every `FeatureGroup`. The kernel inspector
+is enabled only in debug builds. `RuntimeProfile` and `FeatureGroup` remain kernel mechanisms
+for declaring and activating plugins. The five bootstrap stages activate first; then each feature
+and agent starts independently. Failures are logged without preventing the other features from starting.
 
-- Desktop: `DesktopProfile` and `FeatureGroup` in `apps/desktop/src/moon/runtime_profiles.rs`.
-  `standard` (default), `minimal` and `creator`; choose with `moon --profile <id>` or `MOON_PROFILE`.
-- Remote server: `headless-server` and `headless-minimal` in `apps/remote_server/src/server.rs`;
-  choose with `MOON_REMOTE_PROFILE`.
-
-To add a profile, add a variant and its feature list in the host crate; the kernel does not change.
-To add a feature group, add a `FeatureGroup` variant, its tag, and its features in `ide_features`.
-
-The app starts features in two phases. First the five bootstrap stages activate; a failure there
-stops Moon from opening. Then `start_feature_groups` starts each feature of the profile as its own
-plugin (`moon.feature.<group>.<feature>`) and each agent through its own `init`. A feature or agent
-that fails is logged and left out, and the rest of Moon still opens.
-Every profile is built into the same binary, so a profile saves memory and work only for what it
-does not start. See `docs/memory-benchmark.md` for how to measure Moon profile costs locally using `script/memory-benchmark`. Moon profile costs have yet to be published.
+The remote server retains its own `headless-server` and `headless-minimal` profiles, selected with
+`MOON_REMOTE_PROFILE`.

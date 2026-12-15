@@ -76,11 +76,6 @@ pub(crate) struct Args {
     #[arg(hide = true)]
     pub(crate) askpass: Option<String>,
 
-    /// The runtime profile, which decides what Moon starts: "standard", "minimal" or "creator".
-    /// Defaults to the `MOON_PROFILE` environment variable, the saved profile preference, or "standard".
-    #[arg(long, value_name = "PROFILE", value_parser = parse_runtime_profile)]
-    pub(crate) profile: Option<DesktopProfile>,
-
     #[arg(long, hide = true)]
     pub(crate) dump_all_actions: bool,
 
@@ -89,37 +84,34 @@ pub(crate) struct Args {
     pub(crate) printenv: bool,
 }
 
-pub(crate) fn parse_runtime_profile(id: &str) -> std::result::Result<DesktopProfile, String> {
-    if let Some(profile) = DesktopProfile::from_id(id) {
-        return Ok(profile);
+pub(crate) fn remove_legacy_profile_arguments(
+    arguments: impl IntoIterator<Item = impl Into<std::ffi::OsString>>,
+) -> (Vec<std::ffi::OsString>, bool) {
+    let mut arguments = arguments.into_iter().map(Into::into);
+    let mut filtered = Vec::new();
+    let mut removed = false;
+    if let Some(program) = arguments.next() {
+        filtered.push(program);
     }
-    if id.trim().to_ascii_lowercase().starts_with("headless") {
-        return Err(format!(
-            "the {} profile is for the remote server; run `moon --profile minimal` for a lean editor",
-            id.trim()
-        ));
+    while let Some(argument) = arguments.next() {
+        if argument == "--" {
+            filtered.push(argument);
+            filtered.extend(arguments);
+            break;
+        }
+        if argument == "--profile" {
+            removed = true;
+            arguments.next();
+        } else if argument
+            .to_str()
+            .is_some_and(|value| value.starts_with("--profile="))
+        {
+            removed = true;
+        } else {
+            filtered.push(argument);
+        }
     }
-    if matches!(
-        id.trim().to_ascii_lowercase().as_str(),
-        "agent-focus" | "agent"
-    ) {
-        return Err(format!(
-            "the {} profile was removed because it saved almost nothing over standard; run `moon --profile standard`",
-            id.trim()
-        ));
-    }
-    Err(format!(
-        "unknown profile {id:?}; choose standard, minimal or creator"
-    ))
-}
-
-/// The `--profile` flag, then the `MOON_PROFILE` environment variable, then "standard".
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn runtime_profile_from(
-    flag: Option<DesktopProfile>,
-    environment: Option<String>,
-) -> std::result::Result<DesktopProfile, String> {
-    crate::moon::runtime_profiles::resolve_runtime_profile(flag, environment, None)
+    (filtered, removed)
 }
 
 pub(crate) fn open_request_from_args(args: &Args) -> RawOpenRequest {

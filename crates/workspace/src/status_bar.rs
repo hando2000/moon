@@ -1,12 +1,12 @@
 use crate::{ItemHandle, MultiWorkspace, Pane};
 use gpui::{
-    AnyView, App, Context, Decorations, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
-    ParentElement, Render, Role, SharedString, Styled, Subscription, WeakEntity, Window,
+    AnyView, App, Context, Decorations, Entity, FocusHandle, Focusable, IntoElement, ParentElement,
+    Render, Role, SharedString, Styled, Subscription, WeakEntity, Window,
 };
 use settings::{SettingsContent, update_settings_file};
 use std::{any::TypeId, sync::Arc};
 use theme::CLIENT_SIDE_DECORATION_ROUNDING;
-use ui::{ContextMenu, IconPosition, PopoverMenu, Tooltip, prelude::*, right_click_menu};
+use ui::{ContextMenu, IconPosition, prelude::*, right_click_menu};
 
 /// Describes how a status-bar item can be hidden by the user.
 ///
@@ -202,104 +202,6 @@ impl StatusBar {
                         render_hideable_item("status-bar-right", index, item.as_ref(), cx)
                     }),
             )
-            .when_some(self.render_profile_menu(cx), |this, profile_menu| {
-                this.child(profile_menu)
-            })
-    }
-
-    fn render_profile_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let active_profile_id = cx.try_global::<crate::welcome::WelcomeProfile>()?.0;
-        let profile_name = match active_profile_id {
-            "minimal" => "Minimal",
-            "creator" => "Creator",
-            _ => "Standard",
-        };
-        let label = format!("Profile: {profile_name}");
-        let profiles: [(&'static str, &'static str, &'static str); 3] = [
-            (
-                "standard",
-                "Standard",
-                "Full IDE with agents, git, and debugger",
-            ),
-            ("minimal", "Minimal", "Editor, file finder, and search"),
-            (
-                "creator",
-                "Creator",
-                "Standard plus plugin kernel inspector",
-            ),
-        ];
-
-        Some(
-            PopoverMenu::new("status-bar-profile-menu")
-                .anchor(gpui::Anchor::BottomRight)
-                .trigger_with_tooltip(
-                    Button::new("status-bar-profile-trigger", label)
-                        .label_size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .style(ButtonStyle::Subtle)
-                        .end_icon(
-                            Icon::new(IconName::ChevronDown)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                        .tab_index(0isize),
-                    Tooltip::text(ui_text::text!("Switch runtime profile")),
-                )
-                .menu(move |window, cx| {
-                    ContextMenu::build(window, cx, |mut menu, _, cx| {
-                        let switcher = cx
-                            .try_global::<crate::welcome::WelcomeProfileSwitcher>()
-                            .map(|switcher| switcher.0);
-                        for (id, name, description) in profiles {
-                            let is_active = active_profile_id == id;
-                            menu = menu.custom_entry(
-                                move |_window, _cx| {
-                                    h_flex()
-                                        .w_full()
-                                        .gap_2()
-                                        .justify_between()
-                                        .child(
-                                            v_flex()
-                                                .min_w_0()
-                                                .child(
-                                                    Label::new(name).size(LabelSize::Small).weight(
-                                                        if is_active {
-                                                            FontWeight::MEDIUM
-                                                        } else {
-                                                            FontWeight::NORMAL
-                                                        },
-                                                    ),
-                                                )
-                                                .child(
-                                                    Label::new(description)
-                                                        .size(LabelSize::XSmall)
-                                                        .color(Color::Muted),
-                                                ),
-                                        )
-                                        .when(is_active, |this| {
-                                            this.child(
-                                                Icon::new(IconName::Check)
-                                                    .size(IconSize::Small)
-                                                    .color(Color::Accent),
-                                            )
-                                        })
-                                        .when(!is_active, |this| {
-                                            this.child(div().w(px(14.)).h(px(14.)).flex_none())
-                                        })
-                                        .into_any_element()
-                                },
-                                move |window, cx| {
-                                    if !is_active && let Some(switch_profile) = switcher {
-                                        switch_profile(id, window, cx);
-                                    }
-                                },
-                            );
-                        }
-                        menu
-                    })
-                    .into()
-                }),
-        )
     }
 }
 

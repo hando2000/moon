@@ -16,24 +16,24 @@ use extension_host::{ExtensionManifest, ExtensionOperation, ExtensionStore};
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use git::{GitHostingProviderRegistry, parse_git_remote_url};
 use gpui::{
-    Action, Anchor, App, BorrowAppContext as _, ClipboardItem, Context, DismissEvent, Entity,
-    EventEmitter, Focusable, FontWeight, Global, InteractiveElement, KeyContext, ParentElement,
-    Render, Styled, Task, TaskExt, TextStyle, UniformListScrollHandle, WeakEntity, Window, actions,
-    point, uniform_list,
+    Action, App, BorrowAppContext as _, ClipboardItem, Context, DismissEvent, Entity, EventEmitter,
+    Focusable, FontWeight, Global, InteractiveElement, KeyContext, ParentElement, Render, Styled,
+    Task, TaskExt, TextStyle, UniformListScrollHandle, WeakEntity, Window, actions, point,
+    uniform_list,
 };
 
 use picker::{Picker, PickerDelegate};
 use project::DirectoryLister;
 
-use moon_actions::{ExtensionCategoryFilter, OpenSettingsAtTarget, OpenSettingsPage};
+use moon_actions::ExtensionCategoryFilter;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::Settings;
 use strum::IntoEnumIterator as _;
 use theme_settings::ThemeSettings;
 use ui::{
-    Banner, Chip, ContextMenu, Divider, ListItem, ListItemSpacing, PopoverMenu, ScrollableHandle,
-    StatusPill, StatusTone, ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle,
+    Banner, Chip, ContextMenu, Divider, ListItem, ListItemSpacing, ScrollableHandle, StatusPill,
+    StatusTone, ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle,
     ToggleButtonSimple, Tooltip, WithScrollbar, prelude::*,
 };
 use util::ResultExt;
@@ -426,8 +426,6 @@ struct BuiltInFeatureRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BuiltInProfileSummary {
-    profile_id: &'static str,
-    profile_name: &'static str,
     features: Vec<BuiltInFeatureRow>,
 }
 
@@ -441,12 +439,7 @@ fn built_in_profile_summary(profile: Option<(&str, &[&str])>) -> BuiltInProfileS
         "previews",
         "extensions",
     ];
-    let (raw_profile_id, tags) = profile.unwrap_or(("standard", DEFAULT_TAGS));
-    let (profile_id, profile_name) = match raw_profile_id {
-        "minimal" => ("minimal", "Minimal"),
-        "creator" => ("creator", "Creator"),
-        _ => ("standard", "Standard"),
-    };
+    let tags = profile.map_or(DEFAULT_TAGS, |(_, tags)| tags);
 
     let features = vec![
         BuiltInFeatureRow {
@@ -499,11 +492,7 @@ fn built_in_profile_summary(profile: Option<(&str, &[&str])>) -> BuiltInProfileS
         },
     ];
 
-    BuiltInProfileSummary {
-        profile_id,
-        profile_name,
-        features,
-    }
+    BuiltInProfileSummary { features }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1977,108 +1966,6 @@ impl ExtensionsPage {
             .try_global::<workspace::welcome::WelcomeProfile>()
             .map(|profile| (profile.0, profile.1));
         let summary = built_in_profile_summary(welcome_profile);
-        let active_profile_id = summary.profile_id;
-        let has_switcher = cx
-            .try_global::<workspace::welcome::WelcomeProfileSwitcher>()
-            .is_some();
-
-        let change_profile_control = if has_switcher {
-            let profiles: [(&'static str, &'static str, &'static str); 3] = [
-                (
-                    "standard",
-                    "Standard",
-                    "Full IDE with agents, git, and debugger",
-                ),
-                ("minimal", "Minimal", "Editor, file finder, and search"),
-                (
-                    "creator",
-                    "Creator",
-                    "Standard plus plugin kernel inspector",
-                ),
-            ];
-            PopoverMenu::new("change-profile-menu")
-                .anchor(Anchor::TopRight)
-                .trigger(
-                    Button::new("change-profile", ui_text::text!("Change profile…"))
-                        .style(ButtonStyle::Outlined)
-                        .size(ButtonSize::Medium)
-                        .end_icon(
-                            Icon::new(IconName::ChevronDown)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        ),
-                )
-                .menu(move |window, cx| {
-                    ContextMenu::build(window, cx, |mut menu, _, cx| {
-                        let switcher = cx
-                            .try_global::<workspace::welcome::WelcomeProfileSwitcher>()
-                            .map(|switcher| switcher.0);
-                        for (id, name, description) in profiles {
-                            let is_active = active_profile_id == id;
-                            menu = menu.custom_entry(
-                                move |_window, _cx| {
-                                    h_flex()
-                                        .w_full()
-                                        .gap_2()
-                                        .justify_between()
-                                        .child(
-                                            v_flex()
-                                                .min_w_0()
-                                                .child(
-                                                    Label::new(name).size(LabelSize::Small).weight(
-                                                        if is_active {
-                                                            FontWeight::MEDIUM
-                                                        } else {
-                                                            FontWeight::NORMAL
-                                                        },
-                                                    ),
-                                                )
-                                                .child(
-                                                    Label::new(description)
-                                                        .size(LabelSize::XSmall)
-                                                        .color(Color::Muted),
-                                                ),
-                                        )
-                                        .when(is_active, |this| {
-                                            this.child(
-                                                Icon::new(IconName::Check)
-                                                    .size(IconSize::Small)
-                                                    .color(Color::Accent),
-                                            )
-                                        })
-                                        .when(!is_active, |this| {
-                                            this.child(div().w(px(14.)).h(px(14.)).flex_none())
-                                        })
-                                        .into_any_element()
-                                },
-                                move |window, cx| {
-                                    if !is_active && let Some(switch_profile) = switcher {
-                                        switch_profile(id, window, cx);
-                                    }
-                                },
-                            );
-                        }
-                        menu
-                    })
-                    .into()
-                })
-                .into_any_element()
-        } else {
-            Button::new("change-profile", ui_text::text!("Change profile…"))
-                .style(ButtonStyle::Outlined)
-                .size(ButtonSize::Medium)
-                .on_click(|_event, window, cx| {
-                    window.dispatch_action(
-                        Box::new(OpenSettingsPage {
-                            page: "General".into(),
-                            target: Some(OpenSettingsAtTarget::User),
-                        }),
-                        cx,
-                    );
-                })
-                .into_any_element()
-        };
-
         v_flex()
             .min_w_0()
             .p_4()
@@ -2099,16 +1986,12 @@ impl ExtensionsPage {
                             .child(
                                 Headline::new(ui_text::text!("Built-in features"))
                                     .size(HeadlineSize::Small),
-                            )
-                            .child(change_profile_control),
+                            ),
                     )
                     .child(
-                        Label::new(ui_text::text!(
-                            "Set by the profile ({profile}). They start once with Moon; changing them restarts Moon.",
-                            profile = summary.profile_name
-                        ))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
+                        Label::new(ui_text::text!("Built-in features start with Moon."))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
                     ),
             )
             .child(
@@ -2119,7 +2002,7 @@ impl ExtensionsPage {
                         let status_pill = if feature.enabled {
                             StatusPill::new(ui_text::text!("✓ On")).tone(StatusTone::Success)
                         } else {
-                            StatusPill::new(ui_text::text!("Off in this profile"))
+                            StatusPill::new(ui_text::text!("Unavailable in this build"))
                                 .tone(StatusTone::Muted)
                         };
 
@@ -2752,7 +2635,7 @@ impl Render for ExtensionsPage {
                             )
                             .child(
                                 Label::new(ui_text::text!(
-                                    "Built-in features are configured by your active profile. Extensions add languages, themes, tools, and agent capabilities."
+                                    "Extensions add languages, themes, tools, and agent capabilities."
                                 ))
                                 .size(LabelSize::Small)
                                 .color(Color::Muted),
@@ -2828,32 +2711,35 @@ mod tests {
     }
 
     #[test]
-    fn built_in_features_reflect_active_profile() {
-        let minimal = built_in_profile_summary(Some(("minimal", &[])));
-        assert_eq!(minimal.profile_name, "Minimal");
-        assert_eq!(minimal.features.len(), 8);
-        assert!(minimal.features[0].enabled); // Editor and languages
-        assert!(minimal.features[1].enabled); // Search
-        assert!(minimal.features[2..].iter().all(|feature| !feature.enabled));
-
-        let standard = built_in_profile_summary(None);
-        assert_eq!(standard.profile_name, "Standard");
-        assert!(standard.features[..7].iter().all(|feature| feature.enabled));
-        assert!(!standard.features[7].enabled); // Plugin inspector off in Standard
-
-        let creator = built_in_profile_summary(Some((
-            "creator",
+    fn built_in_features_reflect_default_profile() {
+        let default = built_in_profile_summary(Some((
+            "default",
             &[
+                "agents",
+                "terminal",
                 "git",
                 "debugger",
-                "terminal",
-                "agents",
+                "code-navigation",
                 "previews",
+                "extensions",
+            ],
+        )));
+        assert!(default.features[..7].iter().all(|feature| feature.enabled));
+        assert!(!default.features[7].enabled);
+        let debug = built_in_profile_summary(Some((
+            "default",
+            &[
+                "agents",
+                "terminal",
+                "git",
+                "debugger",
+                "code-navigation",
+                "previews",
+                "extensions",
                 "kernel-inspector",
             ],
         )));
-        assert_eq!(creator.profile_name, "Creator");
-        assert!(creator.features.iter().all(|feature| feature.enabled));
+        assert!(debug.features.iter().all(|feature| feature.enabled));
     }
 
     #[test]

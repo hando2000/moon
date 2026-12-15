@@ -234,7 +234,9 @@ fn main() {
     #[cfg(unix)]
     util::prevent_root_execution();
 
-    let args = Args::parse();
+    let (arguments, removed_legacy_profile) =
+        args::remove_legacy_profile_arguments(std::env::args_os());
+    let args = Args::parse_from(arguments);
 
     // `moon --askpass` Makes zed operate in nc/netcat mode for use with askpass
     #[cfg(not(target_os = "windows"))]
@@ -263,7 +265,7 @@ fn main() {
         return;
     }
 
-    let mut restart_arguments = if let Some(directory) = args.user_data_dir.as_deref() {
+    let restart_arguments = if let Some(directory) = args.user_data_dir.as_deref() {
         let directory = match paths::set_custom_data_dir(directory) {
             Ok(directory) => directory,
             Err(error) => {
@@ -279,21 +281,12 @@ fn main() {
         Vec::new()
     };
 
-    let runtime_profile = match moon::runtime_profiles::resolve_runtime_profile(
-        args.profile,
-        std::env::var("MOON_PROFILE").ok(),
-        moon::runtime_profiles::read_persisted_runtime_profile(),
-    ) {
-        Ok(profile) => profile,
-        Err(error) => {
-            eprintln!("{error}");
-            process::exit(2);
-        }
-    };
-    restart_arguments.push(std::ffi::OsString::from("--profile"));
-    restart_arguments.push(std::ffi::OsString::from(
-        runtime_profile.kernel_profile().id,
-    ));
+    if let Err(error) =
+        moon::runtime_profiles::remove_legacy_profile(&paths::config_dir().join("runtime_profile"))
+    {
+        log::warn!("failed to remove obsolete runtime profile preference: {error}");
+    }
+    let runtime_profile = DesktopProfile;
 
     #[cfg(target_os = "windows")]
     match util::get_zed_cli_path() {
@@ -322,6 +315,9 @@ fn main() {
             eprintln!("Could not open log file: {}... Defaulting to stdout", err);
             zlog::init_output_stdout();
         };
+    }
+    if removed_legacy_profile {
+        log::warn!("ignoring obsolete --profile argument");
     }
     ztracing::init();
 

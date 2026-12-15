@@ -578,9 +578,6 @@ pub(crate) fn start_feature_groups(
         runtime_profile.kernel_profile().id,
         runtime_profile.kernel_profile().feature_tags,
     ));
-    cx.set_global(workspace::welcome::WelcomeProfileSwitcher(
-        crate::moon::runtime_profiles::switch_runtime_profile,
-    ));
     cx.set_global(welcome);
 }
 
@@ -716,112 +713,95 @@ mod tests {
     }
 
     #[test]
-    fn profile_flag_wins_over_the_environment_and_defaults_to_standard() {
-        assert_eq!(
-            runtime_profile_from(None, None),
-            Ok(DesktopProfile::Standard)
-        );
-        assert_eq!(
-            runtime_profile_from(None, Some("creator".into())),
-            Ok(DesktopProfile::Creator)
-        );
-        assert_eq!(
-            runtime_profile_from(Some(DesktopProfile::Minimal), Some("creator".into())),
-            Ok(DesktopProfile::Minimal)
-        );
-        assert_eq!(
-            runtime_profile_from(None, Some("  ".into())),
-            Ok(DesktopProfile::Standard)
-        );
-        assert!(
-            runtime_profile_from(None, Some("fast".into()))
-                .is_err_and(|error| error.starts_with("MOON_PROFILE: unknown profile"))
-        );
-    }
-
-    #[test]
-    fn profile_flag_parses_on_the_command_line() {
-        let args = Args::try_parse_from(["moon", "--profile", "minimal", "notes.md"]).unwrap();
-        assert_eq!(args.profile, Some(DesktopProfile::Minimal));
-        assert_eq!(args.paths_or_urls, ["notes.md"]);
-        assert_eq!(Args::try_parse_from(["moon"]).unwrap().profile, None);
-        for rejected in ["headless-server", "agent-focus", "bogus"] {
-            assert!(
-                Args::try_parse_from(["moon", "--profile", rejected]).is_err(),
-                "{rejected} is not a desktop profile"
+    fn legacy_profile_arguments_are_ignored() {
+        for arguments in [
+            vec!["moon", "--profile", "standard", "notes.md"],
+            vec!["moon", "--profile=standard", "notes.md"],
+        ] {
+            let (arguments, removed) = crate::args::remove_legacy_profile_arguments(arguments);
+            assert!(removed);
+            assert_eq!(
+                Args::try_parse_from(arguments)
+                    .expect("parse arguments")
+                    .paths_or_urls,
+                ["notes.md"]
             );
         }
+        let (arguments, removed) =
+            crate::args::remove_legacy_profile_arguments(["moon", "--", "--profile"]);
+        assert!(!removed);
+        assert_eq!(
+            Args::try_parse_from(arguments)
+                .expect("parse positional argument")
+                .paths_or_urls,
+            ["--profile"]
+        );
     }
 
     #[gpui::test]
-    fn each_profile_activates_its_feature_groups_after_the_bootstrap_stages(
+    fn default_profile_activates_its_feature_groups_after_the_bootstrap_stages(
         cx: &mut TestAppContext,
     ) {
-        for profile in [
-            DesktopProfile::Standard,
-            DesktopProfile::Minimal,
-            DesktopProfile::Creator,
-        ] {
-            let registry = PluginRegistry::new();
-            let stages = bootstrap_stage_manifests();
-            let last_stage = stages.len() - 1;
-            for (index, manifest) in stages.into_iter().enumerate() {
+        let profile = DesktopProfile;
+        let registry = PluginRegistry::new();
+        let stages = bootstrap_stage_manifests();
+        let last_stage = stages.len() - 1;
+        for (index, manifest) in stages.into_iter().enumerate() {
+            registry
+                .register(LegacyInitPlugin::new(manifest, move |plugin_context, _| {
+                    if index == last_stage {
+                        plugin_context.provide_shared(
+                            &BOOTSTRAP_IDE_FEATURES_KEY,
+                            Arc::new(IdeFeaturesReady),
+                        )?;
+                    }
+                    Ok(())
+                }))
+                .unwrap();
+        }
+        for group in profile.feature_groups() {
+            for feature in ide_features(group) {
                 registry
-                    .register(LegacyInitPlugin::new(manifest, move |plugin_context, _| {
-                        if index == last_stage {
-                            plugin_context.provide_shared(
-                                &BOOTSTRAP_IDE_FEATURES_KEY,
-                                Arc::new(IdeFeaturesReady),
-                            )?;
-                        }
-                        Ok(())
-                    }))
+                    .register(LegacyInitPlugin::new(
+                        feature_manifest(group, feature),
+                        |_, _| Ok(()),
+                    ))
                     .unwrap();
             }
-            for group in profile.feature_groups() {
-                for feature in ide_features(group) {
-                    registry
-                        .register(LegacyInitPlugin::new(
-                            feature_manifest(group, feature),
-                            |_, _| Ok(()),
-                        ))
-                        .unwrap();
-                }
-            }
-
-            let activated = cx.update(|cx| registry.activate_all(cx)).unwrap();
-            let features = activated
-                .iter()
-                .skip(5)
-                .map(|id| id.as_str().to_owned())
-                .collect::<Vec<_>>();
-            let expected = profile
-                .feature_groups()
-                .into_iter()
-                .flat_map(|group| {
-                    ide_features(group)
-                        .iter()
-                        .map(move |feature| format!("moon.feature.{}.{}", group.id(), feature.id))
-                })
-                .collect::<std::collections::BTreeSet<_>>();
-            assert_eq!(
-                features.len(),
-                expected.len(),
-                "{profile}: feature ids are unique"
-            );
-            assert_eq!(
-                features
-                    .into_iter()
-                    .collect::<std::collections::BTreeSet<_>>(),
-                expected,
-                "{profile}"
-            );
-            assert_eq!(
-                activated.get(4).map(|id| id.as_str()),
-                Some("moon.bootstrap.ide_and_agent_features"),
-                "{profile}: features start after every bootstrap stage"
-            );
         }
+
+        let activated = cx.update(|cx| registry.activate_all(cx)).unwrap();
+        let features = activated
+            .iter()
+            .skip(5)
+            .map(|id| id.as_str().to_owned())
+            .collect::<Vec<_>>();
+        let expected = profile
+            .feature_groups()
+            .into_iter()
+            .flat_map(|group| {
+                ide_features(group)
+                    .iter()
+                    .map(move |feature| format!("moon.feature.{}.{}", group.id(), feature.id))
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            features.len(),
+            expected.len(),
+            "{profile}: feature ids are unique"
+        );
+        assert_eq!(
+            features
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected,
+            "{profile}"
+        );
+        assert_eq!(
+            activated.get(4).map(|id| id.as_str()),
+            Some("moon.bootstrap.ide_and_agent_features"),
+            "{profile}: features start after every bootstrap stage"
+        );
         assert!(
             FeatureGroup::ALL
                 .into_iter()
