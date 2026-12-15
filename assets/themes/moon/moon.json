@@ -4,7 +4,7 @@
   "author": "Moon",
   "themes": [
     {
-      "name": "Moon Dark",
+      "name": "Moon Nocturne",
       "appearance": "dark",
       "style": {
         "background": "#0b0d14",
@@ -373,7 +373,7 @@
       }
     },
     {
-      "name": "Moon Light",
+      "name": "Moon Daymoon",
       "appearance": "light",
       "style": {
         "background": "#f3f4f8",
@@ -1111,7 +1111,7 @@
       }
     },
     {
-      "name": "Moon Dark Translucent",
+      "name": "Moon Nocturne Translucent",
       "appearance": "dark",
       "style": {
         "background": "#0b0d14e6",

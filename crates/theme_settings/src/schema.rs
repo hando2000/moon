@@ -6,12 +6,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::IntoGpui;
 pub use settings::{
-    FontStyleContent, HighlightStyleContent, StatusColorsContent, ThemeColorsContent,
-    ThemeStyleContent,
+    FontStyleContent, HighlightStyleContent, MoonColorsContent, StatusColorsContent,
+    ThemeColorsContent, ThemeStyleContent,
 };
 pub use settings::{FontWeightContent, WindowBackgroundContent};
 
-use theme::{StatusColorsRefinement, ThemeColorsRefinement};
+use theme::{
+    Appearance, MoonColorsRefinement, MoonTokens, StatusColorsRefinement, ThemeColorsRefinement,
+    parse_css_box_shadows,
+};
 
 const LIGHT_DIFF_HUNK_FILLED_OPACITY: f32 = 0.16;
 const LIGHT_DIFF_HUNK_HOLLOW_BACKGROUND_OPACITY: f32 = 0.08;
@@ -820,6 +823,73 @@ fn ensure_non_opaque(color: Hsla) -> Hsla {
 
 fn ensure_opaque(color: Hsla) -> Hsla {
     Hsla { a: 1.0, ..color }
+}
+
+pub fn moon_colors_refinement(content: &MoonColorsContent) -> MoonColorsRefinement {
+    let parse = |color: &Option<settings::ThemeColor>| {
+        color
+            .as_ref()
+            .and_then(|value| try_parse_color(value).ok())
+    };
+    MoonColorsRefinement {
+        accent_human: parse(&content.accent_human),
+        accent_human_hover: parse(&content.accent_human_hover),
+        accent_human_text: parse(&content.accent_human_text),
+        accent_human_subtle: parse(&content.accent_human_subtle),
+        accent_human_pressed: parse(&content.accent_human_pressed),
+        accent_agent: parse(&content.accent_agent),
+        accent_agent_hover: parse(&content.accent_agent_hover),
+        accent_agent_text: parse(&content.accent_agent_text),
+        accent_agent_subtle: parse(&content.accent_agent_subtle),
+        accent_agent_glow: parse(&content.accent_agent_glow),
+        accent_agent_pressed: parse(&content.accent_agent_pressed),
+        text_on_accent: parse(&content.text_on_accent),
+        text_on_agent: parse(&content.text_on_agent),
+        diff_agent: parse(&content.diff_agent),
+        diff_agent_bg: parse(&content.diff_agent_bg),
+        syntax_predictive: parse(&content.syntax_predictive),
+        ghost_selected_inactive: parse(&content.ghost_selected_inactive),
+        focus_glow: parse(&content.focus_glow),
+        border_control: parse(&content.border_control),
+        surface_sunken: parse(&content.surface_sunken),
+        surface_panel: parse(&content.surface_panel),
+        surface_elevated: parse(&content.surface_elevated),
+        surface_overlay: parse(&content.surface_overlay),
+        scrim_default: parse(&content.scrim_default),
+        scrim_eclipse: parse(&content.scrim_eclipse),
+        agent_cursor: parse(&content.agent_cursor),
+        rim_light_start: parse(&content.rim_light_start),
+        rim_light_end: parse(&content.rim_light_end),
+        terminator_light: parse(&content.terminator_light),
+        terminator_dark: parse(&content.terminator_dark),
+        shadow_color: parse(&content.shadow_color),
+    }
+}
+
+pub fn moon_tokens_from_content(content: &MoonColorsContent, appearance: Appearance) -> MoonTokens {
+    let mut tokens = MoonTokens::default_for_appearance(appearance);
+    apply_moon_tokens_override(&mut tokens, content);
+    tokens
+}
+
+pub fn apply_moon_tokens_override(tokens: &mut MoonTokens, content: &MoonColorsContent) {
+    if let Some(border_width) = content.border_width {
+        tokens.border_width = gpui::px(border_width);
+        if border_width >= 1.5 {
+            tokens.high_contrast = true;
+            for level in &mut tokens.elevation {
+                level.rim_alpha = 0.0;
+            }
+        }
+    }
+    if let Some(focus_glow_blur) = content.focus_glow_blur {
+        tokens.focus_glow_blur = gpui::px(focus_glow_blur);
+    }
+    if let Some(elevations) = &content.elevation {
+        for (slot, raw) in tokens.elevation.iter_mut().zip(elevations.iter()) {
+            slot.shadows = parse_css_box_shadows(raw);
+        }
+    }
 }
 
 fn try_parse_color(color: &str) -> anyhow::Result<Hsla> {

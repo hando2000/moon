@@ -1,6 +1,9 @@
 #![allow(missing_docs)]
 
-use crate::schema::{status_colors_refinement, syntax_overrides, theme_colors_refinement};
+use crate::schema::{
+    apply_moon_tokens_override, moon_colors_refinement, status_colors_refinement, syntax_overrides,
+    theme_colors_refinement,
+};
 use crate::{merge_accent_colors, merge_player_colors};
 use collections::HashMap;
 use gpui::{
@@ -656,6 +659,14 @@ impl ThemeSettings {
             arc_theme = Arc::new(theme);
         }
 
+        if let Some(legacy_name) = legacy_theme_name_alias(arc_theme.name.as_ref())
+            && let Some(theme_overrides) = self.theme_overrides.get(legacy_name)
+        {
+            let mut theme = (*arc_theme).clone();
+            ThemeSettings::modify_theme(&mut theme, theme_overrides);
+            arc_theme = Arc::new(theme);
+        }
+
         if let Some(theme_overrides) = self.theme_overrides.get(arc_theme.name.as_ref()) {
             let mut theme = (*arc_theme).clone();
             ThemeSettings::modify_theme(&mut theme, theme_overrides);
@@ -677,14 +688,26 @@ impl ThemeSettings {
             &status_color_refinement,
             base_theme.appearance.is_light(),
         );
+        let moon_color_refinement = moon_colors_refinement(&theme_overrides.moon);
         base_theme.styles.colors.refine(&theme_color_refinement);
         base_theme.styles.status.refine(&status_color_refinement);
+        base_theme.styles.moon.refine(&moon_color_refinement);
+        apply_moon_tokens_override(&mut base_theme.styles.moon_tokens, &theme_overrides.moon);
         merge_player_colors(&mut base_theme.styles.player, &theme_overrides.players);
         merge_accent_colors(&mut base_theme.styles.accents, &theme_overrides.accents);
         base_theme.styles.syntax = SyntaxTheme::merge(
             base_theme.styles.syntax.clone(),
             syntax_overrides(theme_overrides),
         );
+    }
+}
+
+fn legacy_theme_name_alias(canonical_name: &str) -> Option<&'static str> {
+    match canonical_name {
+        theme::MOON_NOCTURNE_THEME => Some("Moon Dark"),
+        theme::MOON_DAYMOON_THEME => Some("Moon Light"),
+        theme::MOON_NOCTURNE_TRANSLUCENT_THEME => Some("Moon Dark Translucent"),
+        _ => None,
     }
 }
 

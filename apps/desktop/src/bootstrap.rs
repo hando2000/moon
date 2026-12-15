@@ -708,7 +708,7 @@ mod tests {
             db::AppDatabase::test_new(),
         );
         startup.read(|cx| {
-            assert_eq!(cx.theme().name.as_ref(), "Moon Light");
+            assert_eq!(cx.theme().name.as_ref(), "Moon Daymoon");
         });
     }
 

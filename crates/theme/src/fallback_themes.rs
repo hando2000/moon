@@ -5,10 +5,12 @@ use gpui::{
 };
 
 use crate::{
-    AccentColors, Appearance, DEFAULT_DARK_THEME, PlayerColors, StatusColors,
-    StatusColorsRefinement, SyntaxTheme, SystemColors, Theme, ThemeColors, ThemeColorsRefinement,
-    ThemeFamily, ThemeStyles, default_color_scales,
+    AccentColors, Appearance, DEFAULT_DARK_THEME, MoonColors, MoonColorsRefinement, MoonTokens,
+    PlayerColors, StatusColors, StatusColorsRefinement, SyntaxTheme, SystemColors, Theme,
+    ThemeColors, ThemeColorsRefinement, ThemeFamily, ThemeStyles, apply_moon_color_defaults,
+    default_color_scales,
 };
+use refineable::Refineable;
 
 /// The default theme family for Zed.
 ///
@@ -106,17 +108,7 @@ pub(crate) fn zed_default_dark() -> Theme {
     };
 
     let player = PlayerColors::dark();
-    Theme {
-        id: "one_dark".to_string(),
-        name: DEFAULT_DARK_THEME.into(),
-        appearance: Appearance::Dark,
-        styles: ThemeStyles {
-            window_background_appearance: WindowBackgroundAppearance::Opaque,
-            system: SystemColors::default(),
-            accents: AccentColors(Arc::from(vec![
-                blue, orange, purple, teal, red, green, yellow,
-            ])),
-            colors: ThemeColors {
+    let colors = ThemeColors {
                 border: hsla(225. / 360., 13. / 100., 12. / 100., 1.),
                 border_variant: hsla(228. / 360., 8. / 100., 25. / 100., 1.),
                 border_focused: hsla(223. / 360., 78. / 100., 65. / 100., 1.),
@@ -261,51 +253,70 @@ pub(crate) fn zed_default_dark() -> Theme {
                 version_control_word_deleted: WORD_DELETED_COLOR,
                 version_control_conflict_marker_ours: crate::green().light().step_12().alpha(0.5),
                 version_control_conflict_marker_theirs: crate::blue().light().step_12().alpha(0.5),
-            },
-            status: StatusColors {
-                conflict: yellow,
-                conflict_background: yellow,
-                conflict_border: yellow,
-                created: green,
-                created_background: green,
-                created_border: green,
-                deleted: red,
-                deleted_background: red,
-                deleted_border: red,
-                error: red,
-                error_background: red,
-                error_border: red,
-                hidden: gray,
-                hidden_background: gray,
-                hidden_border: gray,
-                hint: blue,
-                hint_background: blue,
-                hint_border: blue,
-                ignored: gray,
-                ignored_background: gray,
-                ignored_border: gray,
-                info: blue,
-                info_background: blue,
-                info_border: blue,
-                modified: yellow,
-                modified_background: yellow,
-                modified_border: yellow,
-                predictive: gray,
-                predictive_background: gray,
-                predictive_border: gray,
-                renamed: blue,
-                renamed_background: blue,
-                renamed_border: blue,
-                success: green,
-                success_background: green,
-                success_border: green,
-                unreachable: gray,
-                unreachable_background: gray,
-                unreachable_border: gray,
-                warning: yellow,
-                warning_background: yellow,
-                warning_border: yellow,
-            },
+    };
+    let status = StatusColors {
+        conflict: yellow,
+        conflict_background: yellow,
+        conflict_border: yellow,
+        created: green,
+        created_background: green,
+        created_border: green,
+        deleted: red,
+        deleted_background: red,
+        deleted_border: red,
+        error: red,
+        error_background: red,
+        error_border: red,
+        hidden: gray,
+        hidden_background: gray,
+        hidden_border: gray,
+        hint: blue,
+        hint_background: blue,
+        hint_border: blue,
+        ignored: gray,
+        ignored_background: gray,
+        ignored_border: gray,
+        info: blue,
+        info_background: blue,
+        info_border: blue,
+        modified: yellow,
+        modified_background: yellow,
+        modified_border: yellow,
+        predictive: gray,
+        predictive_background: gray,
+        predictive_border: gray,
+        renamed: blue,
+        renamed_background: blue,
+        renamed_border: blue,
+        success: green,
+        success_background: green,
+        success_border: green,
+        unreachable: gray,
+        unreachable_background: gray,
+        unreachable_border: gray,
+        warning: yellow,
+        warning_background: yellow,
+        warning_border: yellow,
+    };
+    let mut moon = MoonColors::dark();
+    let mut moon_refinement = MoonColorsRefinement::default();
+    apply_moon_color_defaults(&colors, &status, Appearance::Dark, &mut moon_refinement);
+    moon.refine(&moon_refinement);
+
+    Theme {
+        id: "one_dark".to_string(),
+        name: DEFAULT_DARK_THEME.into(),
+        appearance: Appearance::Dark,
+        styles: ThemeStyles {
+            window_background_appearance: WindowBackgroundAppearance::Opaque,
+            system: SystemColors::default(),
+            accents: AccentColors(Arc::from(vec![
+                blue, orange, purple, teal, red, green, yellow,
+            ])),
+            colors,
+            status,
+            moon,
+            moon_tokens: MoonTokens::default_for_appearance(Appearance::Dark),
             player,
             syntax: Arc::new(SyntaxTheme::new(vec![
                 ("attribute".into(), purple.into()),

@@ -441,6 +441,60 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         }
     }
 
+    workspace_window.update(&mut cx, |workspace, window, cx| {
+        anyhow::ensure!(
+            workspace.active_pane().read(cx).items().next().is_some(),
+            "Theme visual tests require an open editor"
+        );
+        workspace.open_panel::<ProjectPanel>(window, cx);
+        workspace.split_pane(
+            workspace.active_pane().clone(),
+            workspace::SplitDirection::Right,
+            window,
+            cx,
+        );
+        Ok::<_, anyhow::Error>(())
+    })??;
+    cx.update(|cx| {
+        theme_settings::load_user_theme(
+            &theme::ThemeRegistry::global(cx),
+            include_bytes!("../../../assets/themes/moon/moon.json"),
+        )
+    })?;
+
+    for (test_name, theme_name) in [
+        ("moon_nocturne", theme::MOON_NOCTURNE_THEME),
+        ("moon_daymoon", theme::MOON_DAYMOON_THEME),
+        ("moon_eclipse", theme::MOON_ECLIPSE_THEME),
+    ] {
+        cx.update(|cx| {
+            let selected_theme = theme::ThemeRegistry::global(cx).get(theme_name)?;
+            let selected_theme = theme_settings::apply_increase_contrast(
+                selected_theme,
+                cx.accessibility_options().increase_contrast,
+            );
+            theme::GlobalTheme::update_theme(cx, selected_theme);
+            cx.refresh_windows();
+            Ok::<_, anyhow::Error>(())
+        })?;
+        cx.run_until_parked();
+        cx.update(|cx| {
+            anyhow::ensure!(
+                theme::GlobalTheme::theme(cx).name.as_ref() == theme_name,
+                "Failed to activate {theme_name}"
+            );
+            Ok::<_, anyhow::Error>(())
+        })?;
+        match run_visual_test(test_name, workspace_window.into(), &mut cx, update_baseline) {
+            Ok(TestResult::Passed) => passed += 1,
+            Ok(TestResult::BaselineUpdated(_)) => updated += 1,
+            Err(error) => {
+                eprintln!("✗ {test_name}: FAILED - {error}");
+                failed += 1;
+            }
+        }
+    }
+
     // Clean up the main workspace's worktree to stop background scanning tasks
     // This prevents "root path could not be canonicalized" errors when main() drops temp_dir
     workspace_window

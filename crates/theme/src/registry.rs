@@ -67,6 +67,17 @@ struct ThemeRegistryState {
     extensions_loaded: bool,
 }
 
+/// Resolves legacy Moon theme names (`"Moon Dark"`, `"Moon Light"`, `"Moon Dark Translucent"`)
+/// to their canonical names (`"Moon Nocturne"`, `"Moon Daymoon"`, `"Moon Nocturne Translucent"`).
+pub fn resolve_theme_name_alias(name: &str) -> &str {
+    match name {
+        "Moon Dark" => crate::MOON_NOCTURNE_THEME,
+        "Moon Light" => crate::MOON_DAYMOON_THEME,
+        "Moon Dark Translucent" => crate::MOON_NOCTURNE_TRANSLUCENT_THEME,
+        _ => name,
+    }
+}
+
 /// The registry for themes.
 pub struct ThemeRegistry {
     state: RwLock<ThemeRegistryState>,
@@ -245,14 +256,19 @@ impl ThemeRegistry {
             .collect()
     }
 
-    /// Returns the theme with the given name.
+    /// Returns the theme with the given name, falling back to canonical Moon theme aliases.
     pub fn get(&self, name: &str) -> Result<Arc<Theme>, ThemeNotFoundError> {
-        self.state
-            .read()
-            .themes
-            .get(name)
-            .ok_or_else(|| ThemeNotFoundError(name.to_string().into()))
-            .cloned()
+        let state = self.state.read();
+        if let Some(theme) = state.themes.get(name) {
+            return Ok(theme.clone());
+        }
+        let resolved = resolve_theme_name_alias(name);
+        if resolved != name
+            && let Some(theme) = state.themes.get(resolved)
+        {
+            return Ok(theme.clone());
+        }
+        Err(ThemeNotFoundError(name.to_string().into()))
     }
 
     /// Returns the default icon theme.
@@ -441,5 +457,50 @@ mod tests {
                 "missing icon asset {path}"
             );
         }
+    }
+
+    #[test]
+    fn legacy_moon_theme_names_resolve_to_canonical_themes() {
+        let registry = ThemeRegistry::new(Box::new(()));
+        let mut nocturne = crate::fallback_themes::zed_default_dark();
+        nocturne.id = "nocturne".to_string();
+        nocturne.name = crate::MOON_NOCTURNE_THEME.into();
+
+        let mut daymoon = crate::fallback_themes::zed_default_dark();
+        daymoon.id = "daymoon".to_string();
+        daymoon.name = crate::MOON_DAYMOON_THEME.into();
+        daymoon.appearance = Appearance::Light;
+
+        let mut translucent = crate::fallback_themes::zed_default_dark();
+        translucent.id = "translucent".to_string();
+        translucent.name = crate::MOON_NOCTURNE_TRANSLUCENT_THEME.into();
+
+        registry.insert_bundled_theme_families([ThemeFamily {
+            id: "moon".to_string(),
+            name: "Moon".into(),
+            author: "Moon".into(),
+            themes: vec![nocturne, daymoon, translucent],
+            scales: crate::default_color_scales(),
+        }]);
+
+        assert_eq!(
+            registry.get("Moon Dark").unwrap().name.as_ref(),
+            crate::MOON_NOCTURNE_THEME
+        );
+        assert_eq!(
+            registry.get("Moon Light").unwrap().name.as_ref(),
+            crate::MOON_DAYMOON_THEME
+        );
+        assert_eq!(
+            registry.get("Moon Dark Translucent").unwrap().name.as_ref(),
+            crate::MOON_NOCTURNE_TRANSLUCENT_THEME
+        );
+        assert!(registry.get("Missing Theme").is_err());
+
+        let mut custom_moon_dark = crate::fallback_themes::zed_default_dark();
+        custom_moon_dark.id = "custom-moon-dark".to_string();
+        custom_moon_dark.name = "Moon Dark".into();
+        registry.insert_themes([custom_moon_dark]);
+        assert_eq!(registry.get("Moon Dark").unwrap().id, "custom-moon-dark");
     }
 }

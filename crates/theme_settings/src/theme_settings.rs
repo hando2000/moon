@@ -16,15 +16,16 @@ use gpui::{App, Font, HighlightStyle, Pixels, Refineable, px};
 use gpui_util::ResultExt;
 use theme::{
     AccentColors, Appearance, AppearanceContent, DEFAULT_ICON_THEME_NAME, GlobalTheme,
-    LEGACY_DEFAULT_ICON_THEME_NAME, LoadThemes, PlayerColor, PlayerColors, StatusColors,
+    LEGACY_DEFAULT_ICON_THEME_NAME, LoadThemes, MoonColors, PlayerColor, PlayerColors, StatusColors,
     SyntaxTheme, SystemAppearance, SystemColors, Theme, ThemeColors, ThemeFamily, ThemeRegistry,
     ThemeSettingsProvider, ThemeStyles, default_color_scales, default_icon_theme, try_parse_color,
 };
 
 pub use crate::schema::{
-    FontStyleContent, FontWeightContent, HighlightStyleContent, StatusColorsContent,
-    ThemeColorsContent, ThemeContent, ThemeFamilyContent, ThemeStyleContent,
-    WindowBackgroundContent, status_colors_refinement, syntax_overrides, theme_colors_refinement,
+    FontStyleContent, FontWeightContent, HighlightStyleContent, MoonColorsContent,
+    StatusColorsContent, ThemeColorsContent, ThemeContent, ThemeFamilyContent, ThemeStyleContent,
+    WindowBackgroundContent, moon_colors_refinement, moon_tokens_from_content,
+    status_colors_refinement, syntax_overrides, theme_colors_refinement,
 };
 use crate::settings::adjust_buffer_font_size;
 pub use crate::settings::{
@@ -145,6 +146,24 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
         }
     })
     .detach();
+
+    cx.observe_accessibility(|cx| {
+        reload_theme(cx);
+    })
+    .detach();
+}
+
+/// Applies macOS Increase Contrast seam rules (Q21): keeps the selected theme active
+/// while upgrading pane/dock seams to `moon.border.control` when enabled.
+pub fn apply_increase_contrast(theme: Arc<Theme>, increase_contrast: bool) -> Arc<Theme> {
+    if !increase_contrast {
+        return theme;
+    }
+
+    let mut adjusted = (*theme).clone();
+    adjusted.styles.moon_tokens.high_contrast = true;
+    adjusted.styles.colors.pane_group_border = adjusted.styles.moon.border_control;
+    Arc::new(adjusted)
 }
 
 fn configured_theme(cx: &mut App) -> Arc<Theme> {
@@ -165,7 +184,8 @@ fn configured_theme(cx: &mut App) -> Arc<Theme> {
                 .unwrap_or_else(|_| themes.fallback_theme())
         }
     };
-    theme_settings.apply_theme_overrides(theme)
+    let theme = theme_settings.apply_theme_overrides(theme);
+    apply_increase_contrast(theme, cx.accessibility_options().increase_contrast)
 }
 
 fn configured_icon_theme(cx: &mut App) -> Arc<theme::IconTheme> {
@@ -329,6 +349,20 @@ pub fn refine_theme(theme: &ThemeContent) -> Theme {
     };
     merge_accent_colors(&mut refined_accent_colors, &theme.style.accents);
 
+    let mut refined_moon_colors = match theme.appearance {
+        AppearanceContent::Light => MoonColors::light(),
+        AppearanceContent::Dark => MoonColors::dark(),
+    };
+    let mut moon_colors_refinement = moon_colors_refinement(&theme.style.moon);
+    theme::apply_moon_color_defaults(
+        &refined_theme_colors,
+        &refined_status_colors,
+        appearance,
+        &mut moon_colors_refinement,
+    );
+    refined_moon_colors.refine(&moon_colors_refinement);
+    let moon_tokens = moon_tokens_from_content(&theme.style.moon, appearance);
+
     let syntax_highlights = theme.style.syntax.iter().map(|(syntax_token, highlight)| {
         (
             syntax_token.clone(),
@@ -365,6 +399,8 @@ pub fn refine_theme(theme: &ThemeContent) -> Theme {
             accents: refined_accent_colors,
             colors: refined_theme_colors,
             status: refined_status_colors,
+            moon: refined_moon_colors,
+            moon_tokens,
             player: refined_player_colors,
             syntax: syntax_theme,
         },
@@ -452,8 +488,10 @@ fn moon_themes_keep_editor_and_panel_colors_distinct() -> anyhow::Result<()> {
         "../../../assets/themes/moon/moon.json"
     ))?);
     for (name, background, panel, accent) in [
-        ("Moon Dark", 0x10131c, 0x161a26, 0x9fb4ff),
-        ("Moon Light", 0xfafbfd, 0xeceef4, 0x4555b0),
+        ("Moon Nocturne", 0x10131c, 0x161a26, 0x9fb4ff),
+        ("Moon Daymoon", 0xfafbfd, 0xeceef4, 0x4555b0),
+        ("Moon Eclipse", 0x000000, 0x0d0d0f, 0xc9d6ff),
+        ("Moon Nocturne Translucent", 0x10131c, 0x161a26, 0x9fb4ff),
     ] {
         let theme = family
             .themes
@@ -466,9 +504,267 @@ fn moon_themes_keep_editor_and_panel_colors_distinct() -> anyhow::Result<()> {
             gpui::Hsla::from(gpui::rgb(background))
         );
         assert_eq!(colors.panel_background, gpui::Hsla::from(gpui::rgb(panel)));
+        if name == "Moon Nocturne Translucent" {
+            assert_eq!(
+                colors.surface_background,
+                try_parse_color("#161a26e6")?
+            );
+            assert_eq!(
+                theme.window_background_appearance(),
+                gpui::WindowBackgroundAppearance::Transparent
+            );
+        }
         assert_eq!(colors.text_accent, gpui::Hsla::from(gpui::rgb(accent)));
         assert_eq!(colors.tab_active_background, colors.editor_background);
         assert_eq!(colors.tab_inactive_background, colors.panel_background);
     }
     Ok(())
+}
+
+#[test]
+fn moon_themes_refine_moon_colors_and_tokens_and_third_party_fallback() -> anyhow::Result<()> {
+    let family = refine_theme_family(serde_json::from_slice(include_bytes!(
+        "../../../assets/themes/moon/moon.json"
+    ))?);
+
+    let nocturne = family
+        .themes
+        .iter()
+        .find(|t| t.name.as_ref() == theme::MOON_NOCTURNE_THEME)
+        .context("missing Moon Nocturne")?;
+    assert_eq!(
+        nocturne.moon().accent_human,
+        try_parse_color("#9fb4ff")?
+    );
+    assert_eq!(
+        nocturne.moon().accent_agent,
+        try_parse_color("#f5c46b")?
+    );
+    assert_eq!(
+        nocturne.moon().border_control,
+        try_parse_color("#6c7490")?
+    );
+    assert_eq!(nocturne.moon_tokens().border_width, px(1.0));
+    assert_eq!(nocturne.moon_tokens().focus_glow_blur, px(8.0));
+    assert!(!nocturne.moon_tokens().high_contrast);
+    assert!(nocturne.moon_tokens().elevation[0].shadows.is_empty());
+    assert_eq!(nocturne.moon_tokens().elevation[2].shadows.len(), 2);
+
+    let eclipse = family
+        .themes
+        .iter()
+        .find(|t| t.name.as_ref() == theme::MOON_ECLIPSE_THEME)
+        .context("missing Moon Eclipse")?;
+    assert_eq!(
+        eclipse.moon().syntax_predictive,
+        try_parse_color("#ffe2a8")?
+    );
+    assert_eq!(
+        eclipse.moon().border_control,
+        try_parse_color("#d9d6cc")?
+    );
+    assert_eq!(eclipse.moon_tokens().border_width, px(1.5));
+    assert_eq!(eclipse.moon_tokens().focus_glow_blur, px(0.0));
+    assert!(eclipse.moon_tokens().high_contrast);
+    assert!(eclipse.moon_tokens().elevation[3].shadows.is_empty());
+
+    let third_party: ThemeContent = serde_json::from_value(serde_json::json!({
+        "name": "One Dark",
+        "appearance": "dark",
+        "style": {
+            "background": "#282c33",
+            "editor.background": "#21252b",
+            "panel.background": "#2f343e",
+            "elevated_surface.background": "#353b45",
+            "border": "#464c59",
+            "text.accent": "#61afef",
+            "warning": "#e5c07b"
+        }
+    }))?;
+    let refined_third_party = refine_theme(&third_party);
+    assert_eq!(
+        refined_third_party.moon().accent_human,
+        refined_third_party.colors().text_accent
+    );
+    assert_eq!(
+        refined_third_party.moon().accent_agent,
+        refined_third_party.status().warning
+    );
+    assert_eq!(
+        refined_third_party.moon().surface_sunken,
+        refined_third_party.colors().editor_background
+    );
+    assert_eq!(
+        refined_third_party.moon().border_control,
+        refined_third_party.colors().border
+    );
+    Ok(())
+}
+
+#[test]
+fn increase_contrast_upgrades_seam_to_border_control_without_switching_to_eclipse()
+-> anyhow::Result<()> {
+    let family = refine_theme_family(serde_json::from_slice(include_bytes!(
+        "../../../assets/themes/moon/moon.json"
+    ))?);
+    let nocturne = Arc::new(
+        family
+            .themes
+            .iter()
+            .find(|t| t.name.as_ref() == theme::MOON_NOCTURNE_THEME)
+            .context("missing Moon Nocturne")?
+            .clone(),
+    );
+    let daymoon = Arc::new(
+        family
+            .themes
+            .iter()
+            .find(|t| t.name.as_ref() == theme::MOON_DAYMOON_THEME)
+            .context("missing Moon Daymoon")?
+            .clone(),
+    );
+    let eclipse = Arc::new(
+        family
+            .themes
+            .iter()
+            .find(|t| t.name.as_ref() == theme::MOON_ECLIPSE_THEME)
+            .context("missing Moon Eclipse")?
+            .clone(),
+    );
+
+    for original in [nocturne, daymoon, eclipse] {
+        let disabled = apply_increase_contrast(original.clone(), false);
+        assert_eq!(
+            disabled.colors().pane_group_border,
+            original.colors().pane_group_border
+        );
+        assert_eq!(
+            disabled.moon_tokens().high_contrast,
+            original.moon_tokens().high_contrast
+        );
+
+        let enabled = apply_increase_contrast(original.clone(), true);
+        assert_eq!(enabled.name, original.name);
+        assert!(enabled.moon_tokens().high_contrast);
+        assert_eq!(
+            enabled.colors().pane_group_border,
+            original.moon().border_control
+        );
+        assert_eq!(enabled.colors().border, original.colors().border);
+        assert_eq!(
+            enabled.colors().border_variant,
+            original.colors().border_variant
+        );
+
+        let disabled_again = apply_increase_contrast(original.clone(), false);
+        assert_eq!(
+            disabled_again.colors().pane_group_border,
+            original.colors().pane_group_border
+        );
+    }
+    Ok(())
+}
+
+#[gpui::test]
+async fn saved_legacy_theme_names_and_overrides_load_canonical_themes(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::UpdateGlobal as _;
+
+    cx.update(|cx| {
+        let settings_store = SettingsStore::test(cx);
+        cx.set_global(settings_store);
+        init(theme::LoadThemes::JustBase, cx);
+        load_user_theme(
+            &ThemeRegistry::global(cx),
+            include_bytes!("../../../assets/themes/moon/moon.json"),
+        )
+        .unwrap();
+    });
+
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.theme.theme = Some(::settings::ThemeSelection::Static(
+                    ThemeName("Moon Dark".into()),
+                ));
+                settings.theme.theme_overrides.insert(
+                    "Moon Dark".to_string(),
+                    ThemeStyleContent {
+                        moon: MoonColorsContent {
+                            border_control: Some("#abcdef".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                );
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        assert_eq!(
+            GlobalTheme::theme(cx).name.as_ref(),
+            theme::MOON_NOCTURNE_THEME
+        );
+        assert_eq!(
+            GlobalTheme::theme(cx).moon().border_control,
+            try_parse_color("#abcdef").unwrap()
+        );
+    });
+
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.theme.theme = Some(::settings::ThemeSelection::Dynamic {
+                    mode: ThemeAppearanceMode::Light,
+                    light: ThemeName("Moon Light".into()),
+                    dark: ThemeName("Moon Dark".into()),
+                });
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        assert_eq!(
+            GlobalTheme::theme(cx).name.as_ref(),
+            theme::MOON_DAYMOON_THEME
+        );
+    });
+
+    cx.update(|cx| {
+        cx.set_reduce_motion(true);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn activates_each_registered_moon_theme(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        let settings_store = SettingsStore::test(cx);
+        cx.set_global(settings_store);
+        init(theme::LoadThemes::JustBase, cx);
+        load_user_theme(
+            &ThemeRegistry::global(cx),
+            include_bytes!("../../../assets/themes/moon/moon.json"),
+        )
+        .unwrap();
+    });
+
+    for theme_name in [
+        theme::MOON_NOCTURNE_THEME,
+        theme::MOON_DAYMOON_THEME,
+        theme::MOON_ECLIPSE_THEME,
+    ] {
+        cx.update(|cx| {
+            let selected_theme = ThemeRegistry::global(cx).get(theme_name).unwrap();
+            let selected_theme =
+                apply_increase_contrast(selected_theme, cx.accessibility_options().increase_contrast);
+            GlobalTheme::update_theme(cx, selected_theme);
+        });
+        cx.run_until_parked();
+        cx.read(|cx| assert_eq!(GlobalTheme::theme(cx).name.as_ref(), theme_name));
+    }
 }

@@ -60,6 +60,7 @@ impl VsCodeThemeConverter {
                 accents: Vec::new(), //TODO can we read this from the theme?
                 colors: theme_colors,
                 status: status_colors,
+                moon: Default::default(),
                 players: Vec::new(),
                 syntax: syntax_theme,
             },

@@ -46,8 +46,17 @@ pub use crate::styles::*;
 pub use crate::theme_settings_provider::*;
 pub use crate::ui_density::*;
 
+/// Canonical name for the Moon Nocturne theme.
+pub const MOON_NOCTURNE_THEME: &str = "Moon Nocturne";
+/// Canonical name for the Moon Daymoon theme.
+pub const MOON_DAYMOON_THEME: &str = "Moon Daymoon";
+/// Canonical name for the Moon Eclipse high-contrast theme.
+pub const MOON_ECLIPSE_THEME: &str = "Moon Eclipse";
+/// Canonical name for the translucent Moon Nocturne theme.
+pub const MOON_NOCTURNE_TRANSLUCENT_THEME: &str = "Moon Nocturne Translucent";
+
 /// The name of the default dark theme.
-pub const DEFAULT_DARK_THEME: &str = "Moon Dark";
+pub const DEFAULT_DARK_THEME: &str = MOON_NOCTURNE_THEME;
 
 /// Defines window border radius for platforms that use client side decorations.
 pub const CLIENT_SIDE_DECORATION_ROUNDING: Pixels = px(10.0);
@@ -278,6 +287,18 @@ impl Theme {
     #[inline(always)]
     pub fn status(&self) -> &StatusColors {
         &self.styles.status
+    }
+
+    /// Returns the [`MoonColors`] for the theme.
+    #[inline(always)]
+    pub fn moon(&self) -> &MoonColors {
+        &self.styles.moon
+    }
+
+    /// Returns the [`MoonTokens`] for the theme.
+    #[inline(always)]
+    pub fn moon_tokens(&self) -> &MoonTokens {
+        &self.styles.moon_tokens
     }
 
     /// Returns the [`Appearance`] for the theme.

@@ -394,9 +394,28 @@ pub mod project_panel {
     );
 }
 pub mod theme {
-    use gpui::actions;
+    use gpui::{Action, actions};
+    use schemars::JsonSchema;
+    use serde::Deserialize;
 
-    actions!(theme, [ToggleMode]);
+    actions!(
+        theme,
+        [
+            /// Toggles between light and dark theme appearance modes.
+            ToggleMode,
+            /// Cycles through Moon Nocturne, Moon Daymoon, and Moon Eclipse.
+            CycleMoonTheme,
+        ]
+    );
+
+    /// Sets the active Moon theme by name.
+    #[derive(PartialEq, Clone, Default, Debug, Deserialize, JsonSchema, Action)]
+    #[action(namespace = theme)]
+    #[serde(deny_unknown_fields)]
+    pub struct SetMoonTheme {
+        /// Canonical or legacy alias theme name to activate.
+        pub name: String,
+    }
 }
 
 pub mod theme_selector {

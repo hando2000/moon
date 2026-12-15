@@ -501,12 +501,11 @@ pub(crate) fn generate_theme(source: &Value, extensions: &Value) -> Result<Value
         Ok(value.clone())
     };
     let mut themes = Vec::new();
-    // G10 will rename these themes and migrate saved settings.
     for (theme, name, appearance) in [
-        ("nocturne", "Moon Dark", "dark"),
-        ("daymoon", "Moon Light", "light"),
+        ("nocturne", "Moon Nocturne", "dark"),
+        ("daymoon", "Moon Daymoon", "light"),
         ("eclipse", "Moon Eclipse", "dark"),
-        ("nocturne", "Moon Dark Translucent", "dark"),
+        ("nocturne", "Moon Nocturne Translucent", "dark"),
     ] {
         let mut style = Map::new();
         for &(key, token) in MAPPINGS {
@@ -836,10 +835,16 @@ pub(crate) fn validate_legacy_keys(theme: &Value) -> Result<()> {
     let reference: Value = serde_json_lenient::from_str(include_str!("moon_legacy_keys.json"))?;
     let themes = theme["themes"].as_array().context("missing themes")?;
     for (name, keys) in reference.as_object().context("missing legacy reference")? {
+        let canonical_name = match name.as_str() {
+            "Moon Dark" => "Moon Nocturne",
+            "Moon Light" => "Moon Daymoon",
+            "Moon Dark Translucent" => "Moon Nocturne Translucent",
+            other => other,
+        };
         let variant = themes
             .iter()
-            .find(|variant| variant["name"] == name.as_str())
-            .with_context(|| format!("missing legacy theme {name}"))?;
+            .find(|variant| variant["name"] == canonical_name)
+            .with_context(|| format!("missing legacy theme {canonical_name} (for {name})"))?;
         let style = variant["style"].as_object().context("missing style")?;
         for (group, object) in [
             ("style", style),
@@ -882,43 +887,7 @@ pub(crate) fn validate_coverage(source: &Value) -> Result<()> {
     Ok(())
 }
 
-// G10 must implement these readers and remove this list.
-const PENDING_CONSUMER: &[&str] = &[
-    "moon.accent.agent",
-    "moon.accent.agent.glow",
-    "moon.accent.agent.hover",
-    "moon.accent.agent.pressed",
-    "moon.accent.agent.subtle",
-    "moon.accent.agent.text",
-    "moon.accent.human",
-    "moon.accent.human.hover",
-    "moon.accent.human.pressed",
-    "moon.accent.human.subtle",
-    "moon.accent.human.text",
-    "moon.agent.cursor",
-    "moon.border.control",
-    "moon.border_width",
-    "moon.diff.agent",
-    "moon.diff.agent.bg",
-    "moon.elevation",
-    "moon.focus.glow",
-    "moon.focus_glow_blur",
-    "moon.ghost.selected.inactive",
-    "moon.rim_light.end",
-    "moon.rim_light.start",
-    "moon.scrim.default",
-    "moon.scrim.eclipse",
-    "moon.shadow.color",
-    "moon.surface.elevated",
-    "moon.surface.overlay",
-    "moon.surface.panel",
-    "moon.surface.sunken",
-    "moon.syntax.predictive",
-    "moon.terminator.dark",
-    "moon.terminator.light",
-    "moon.text.on_accent",
-    "moon.text.on_agent",
-];
+const PENDING_CONSUMER: &[&str] = &[];
 
 pub(crate) fn validate_consumers(theme: &Value, code: &str) -> Result<()> {
     let themes = theme["themes"].as_array().context("missing themes")?;
