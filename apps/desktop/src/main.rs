@@ -3,6 +3,8 @@
 
 mod args;
 mod bootstrap;
+#[cfg(all(feature = "egress-test", debug_assertions))]
+mod egress_test;
 mod moon;
 mod open_requests;
 mod reliability;

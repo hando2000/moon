@@ -14,6 +14,8 @@ mod usage_rings;
 pub use agent_chat_settings::{AgentChatSettings, CommitMessageSettings};
 pub use agent_panel::AgentPanel;
 pub use agent_spi::AgentProfileId;
+#[cfg(feature = "egress-test")]
+pub use session::AgentStore;
 pub use chat_panel::ChatPanel;
 pub use chat_view::ChatView;
 pub use commit_message::{

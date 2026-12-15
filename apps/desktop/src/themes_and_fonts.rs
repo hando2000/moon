@@ -136,7 +136,9 @@ pub(crate) async fn restore_or_create_workspace(
             .await?;
         }
     } else if matches!(kvp.read_kvp(FIRST_OPEN), Ok(None)) {
-        cx.update(|cx| show_onboarding_view(app_state, cx)).await?;
+        cx.update(|cx| show_onboarding_view(app_state.clone(), cx)).await?;
+        #[cfg(all(feature = "egress-test", debug_assertions))]
+        crate::egress_test::run(app_state, cx).await?;
     } else {
         cx.update(|cx| {
             workspace::open_new(
