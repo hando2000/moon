@@ -1,6 +1,6 @@
 # Các quyết định đã chốt
 
-Bản sao Q1–Q25 và D-26 từ `moon-program/decisions/decision-log.md`.
+Bản sao Q1–Q25, D-26 và D-27 từ `moon-program/decisions/decision-log.md`.
 
 | # | Chủ đề | Quyết định | Gói bị ảnh hưởng |
 |---|---|---|---|
@@ -41,3 +41,11 @@ Bản sao Q1–Q25 và D-26 từ `moon-program/decisions/decision-log.md`.
 **Hệ quả lên kế hoạch.** Thêm G09 (đợt 0) làm thay đổi code. Bỏ G39; BR-29 (hỏi trước khi restart khi còn phiên working) chuyển sang G44 cho restart cài update. UC-09 chỉ còn theme và settings; BR-28 và AC-09.1 bỏ. Onboarding còn 5 bước. Chi tiết: `architecture/ERRATA-01-single-mode.md`.
 
 **Vì sao.** Ít đường code và ít ma trận kiểm thử hơn; NFR đo trên một cấu hình; trải nghiệm đơn giản hơn cho người dùng đầu.
+
+### D-27 · Token 07 không nói thì lấy theo design/03 (2026-12-15, Han)
+
+**Quyết định.** Bổ sung cho Q22: token Moon cần mà `design/07` không định nghĩa thì lấy giá trị từ `design/03-design-system.md`, riêng scrim thường lấy theo `design/06-review-round1.md` R12 (`surface.overlay` × 0.67). Mỗi mục trong `moon-extensions.json` ghi rõ nguồn (07, 03 hoặc 06 R12). 07 vẫn thắng khi có giá trị.
+
+**Áp dụng ngay:** easing `drift` = `cubic-bezier(0.33, 0, 0.67, 1)`; `accent.human.pressed` Selene-500/700/400 và `accent.agent.pressed` Harvest-500/700/400 (N/D/E); Nocturne Translucent α ≥ 0.90.
+
+**Gói bị ảnh hưởng:** G01, G10. Nguồn: BLK-G01-1, Han trả lời "ok" trong thread.
