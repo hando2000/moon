@@ -114,6 +114,24 @@ impl TrustedWorktrees {
         cx.try_global::<Self>().map(|this| this.0.clone())
     }
 
+    pub fn agents_allowed(worktree_store: &Entity<WorktreeStore>, cx: &mut App) -> bool {
+        let Some(trusted) = Self::try_get_global(cx) else {
+            return false;
+        };
+        let worktree_ids: Vec<_> = worktree_store
+            .read(cx)
+            .visible_worktrees(cx)
+            .map(|worktree| worktree.read(cx).id())
+            .collect();
+        trusted.update(cx, |trusted, cx| {
+            let mut allowed = true;
+            for id in worktree_ids {
+                allowed &= trusted.can_trust_for_agent(worktree_store, id, cx);
+            }
+            allowed
+        })
+    }
+
     /// Whether the given project store has any restricted worktrees.
     pub fn has_restricted_worktrees(worktree_store: &Entity<WorktreeStore>, cx: &App) -> bool {
         Self::try_get_global(cx)
@@ -136,6 +154,7 @@ pub struct TrustedWorktreesStore {
     worktree_stores: HashMap<WeakEntity<WorktreeStore>, StoreData>,
     db_trusted_paths: DbTrustedPaths,
     trusted_paths: TrustedPaths,
+    automatically_trusted: HashMap<WeakEntity<WorktreeStore>, HashSet<WorktreeId>>,
     restricted: HashMap<WeakEntity<WorktreeStore>, HashSet<WorktreeId>>,
     worktree_trust_serialization: Task<()>,
 }
@@ -239,6 +258,7 @@ impl TrustedWorktreesStore {
         Self {
             db_trusted_paths,
             trusted_paths: HashMap::default(),
+            automatically_trusted: HashMap::default(),
             worktree_stores: HashMap::default(),
             restricted: HashMap::default(),
             worktree_trust_serialization: Task::ready(()),
@@ -433,6 +453,11 @@ impl TrustedWorktreesStore {
         for restricted_path in restricted_paths {
             match restricted_path {
                 PathTrust::Worktree(worktree_id) => {
+                    if let Some(automatically_trusted) =
+                        self.automatically_trusted.get_mut(&worktree_store)
+                    {
+                        automatically_trusted.remove(&worktree_id);
+                    }
                     self.restricted
                         .entry(worktree_store.clone())
                         .or_default()
@@ -453,6 +478,7 @@ impl TrustedWorktreesStore {
     /// Requires Zed's restart to take proper effect.
     pub fn clear_trusted_paths(&mut self) {
         self.trusted_paths.clear();
+        self.automatically_trusted.clear();
         self.db_trusted_paths.clear();
     }
 
@@ -466,10 +492,23 @@ impl TrustedWorktreesStore {
         worktree_id: WorktreeId,
         cx: &mut Context<Self>,
     ) -> bool {
-        if ProjectSettings::get_global(cx).session.trust_all_worktrees {
+        if ProjectSettings::get_global(cx).session.trust_all_worktrees
+            || self
+                .automatically_trusted
+                .get(&worktree_store.downgrade())
+                .is_some_and(|worktrees| worktrees.contains(&worktree_id))
+        {
             return true;
         }
+        self.can_trust_for_agent(worktree_store, worktree_id, cx)
+    }
 
+    pub fn can_trust_for_agent(
+        &mut self,
+        worktree_store: &Entity<WorktreeStore>,
+        worktree_id: WorktreeId,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let weak_worktree_store = worktree_store.downgrade();
         let Some(worktree) = worktree_store.read(cx).worktree_for_id(worktree_id, cx) else {
             return false;
@@ -601,7 +640,21 @@ impl TrustedWorktreesStore {
             },
         ) {
             if let Some(worktree_store) = worktree_store.upgrade() {
+                let weak_worktree_store = worktree_store.downgrade();
+                let previous = self.trusted_paths.get(&weak_worktree_store).cloned();
+                self.automatically_trusted
+                    .entry(weak_worktree_store.clone())
+                    .or_default()
+                    .extend(worktrees.iter().filter_map(|path| match path {
+                        PathTrust::Worktree(id) => Some(*id),
+                        PathTrust::AbsPath(_) => None,
+                    }));
                 self.trust(&worktree_store, worktrees, cx);
+                if let Some(previous) = previous {
+                    self.trusted_paths.insert(weak_worktree_store, previous);
+                } else {
+                    self.trusted_paths.remove(&weak_worktree_store);
+                }
             }
         }
     }

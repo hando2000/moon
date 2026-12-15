@@ -1,7 +1,7 @@
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use collections::HashSet;
-use gpui::{Entity, TestAppContext};
+use gpui::{Entity, TestAppContext, UpdateGlobal};
 use serde_json::json;
 use settings::SettingsStore;
 use util::path;
@@ -954,4 +954,91 @@ async fn test_invisible_worktree_stores_do_not_affect_trust(cx: &mut TestAppCont
         }),
         "only visible worktrees should be restricted"
     );
+}
+
+#[gpui::test]
+async fn agent_trust_excludes_automatic_trust(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/agent-project"), json!({ "AGENTS.md": "rules" }))
+        .await;
+    let project = Project::test(fs, [path!("/agent-project").as_ref()], cx).await;
+    let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
+    let worktree_id = worktree_store.read_with(cx, |store, cx| {
+        store.worktrees().next().expect("worktree").read(cx).id()
+    });
+    let trusted = init_trust_global(worktree_store.clone(), cx);
+    assert!(!trusted.update(cx, |store, cx| store.can_trust_for_agent(
+        &worktree_store,
+        worktree_id,
+        cx
+    )));
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |settings, cx| {
+            settings.update_user_settings(cx, |content| {
+                content.session.get_or_insert_default().trust_all_worktrees = Some(true);
+            });
+        })
+    });
+    trusted.update(cx, |store, cx| store.auto_trust_all(cx));
+    assert!(trusted.update(cx, |store, cx| store.can_trust(
+        &worktree_store,
+        worktree_id,
+        cx
+    )));
+    let saved = Rc::new(RefCell::new(DbTrustedPaths::default()));
+    trusted.update(cx, |store, cx| {
+        let saved = saved.clone();
+        store.schedule_serialization(cx, move |paths, _| {
+            *saved.borrow_mut() = paths;
+            gpui::Task::ready(())
+        });
+    });
+    assert!(saved.borrow().values().all(|paths| paths.is_empty()));
+    assert!(!trusted.update(cx, |store, cx| store.can_trust_for_agent(
+        &worktree_store,
+        worktree_id,
+        cx
+    )));
+    trusted.update(cx, |store, cx| {
+        store.trust(
+            &worktree_store,
+            HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
+            cx,
+        )
+    });
+    assert!(trusted.update(cx, |store, cx| store.can_trust_for_agent(
+        &worktree_store,
+        worktree_id,
+        cx
+    )));
+    trusted.update(cx, |store, cx| {
+        let saved = saved.clone();
+        store.schedule_serialization(cx, move |paths, _| {
+            *saved.borrow_mut() = paths;
+            gpui::Task::ready(())
+        });
+    });
+    assert!(
+        saved
+            .borrow()
+            .get(&None)
+            .is_some_and(|paths| paths.contains(std::path::Path::new(path!("/agent-project"))))
+    );
+    cx.update(|cx| {
+        cx.remove_global::<TrustedWorktrees>();
+        init(saved.borrow().clone(), cx);
+        track_worktree_trust(worktree_store.clone(), None, None, None, cx);
+        SettingsStore::update_global(cx, |settings, cx| {
+            settings.update_user_settings(cx, |content| {
+                content.session.get_or_insert_default().trust_all_worktrees = Some(false);
+            });
+        });
+    });
+    let reopened = cx.update(|cx| TrustedWorktrees::try_get_global(cx).expect("trust store"));
+    assert!(reopened.update(cx, |store, cx| store.can_trust_for_agent(
+        &worktree_store,
+        worktree_id,
+        cx
+    )));
 }

@@ -241,7 +241,7 @@ fn open_new_chat_in_panel(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Option<Entity<ChatView>> {
-    let session = create_session(workspace, kind.clone(), cx)?;
+    let session = create_session(workspace, kind.clone(), window, cx)?;
     let store = store_for(workspace, cx);
     store.update(cx, |store, cx| store.update_agent_if_due(&kind, cx));
     let project = workspace.project().clone();
@@ -256,7 +256,7 @@ pub(crate) fn ask_agent_about_selection(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    if !agent_chat_enabled(cx) {
+    if !agent_chat_enabled(cx) || !crate::agent_panel::ensure_agent_trusted(workspace, window, cx) {
         return;
     }
     let Some(editor) = workspace
@@ -1523,6 +1523,32 @@ mod tests {
         )
         .await;
         let project = Project::test(fs, [std::path::Path::new("/proj")], cx).await;
+        let worktrees = project.read_with(cx, |project, _| project.worktree_store());
+        cx.update(|cx| {
+            project::trusted_worktrees::track_worktree_trust(
+                worktrees.clone(),
+                None,
+                None,
+                None,
+                cx,
+            );
+            let trusted = project::trusted_worktrees::TrustedWorktrees::try_get_global(cx)
+                .expect("trust store");
+            let ids: Vec<_> = worktrees
+                .read(cx)
+                .visible_worktrees(cx)
+                .map(|worktree| worktree.read(cx).id())
+                .collect();
+            trusted.update(cx, |trusted, cx| {
+                trusted.trust(
+                    &worktrees,
+                    ids.into_iter()
+                        .map(project::trusted_worktrees::PathTrust::Worktree)
+                        .collect(),
+                    cx,
+                )
+            });
+        });
         let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
@@ -1564,7 +1590,7 @@ mod tests {
             cx.new(|cx| Editor::multi_line(window, cx))
         });
         let empty_item: Box<dyn ItemHandle> = Box::new(empty_editor);
-        let file_item: Box<dyn ItemHandle> = Box::new(file_editor.clone());
+        let file_item: Box<dyn ItemHandle> = Box::new(file_editor);
         toolbar_item.update_in(cx, |item, window, cx| {
             assert_eq!(
                 item.set_active_pane_item(Some(empty_item.as_ref()), window, cx),

@@ -129,17 +129,42 @@ fn new_chat(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    if let Some(session) = create_session(workspace, kind, cx) {
+    if let Some(session) = create_session(workspace, kind, window, cx) {
         open_chat(workspace, session, window, cx);
     }
+}
+
+pub(crate) fn ensure_agent_trusted(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> bool {
+    let worktrees = workspace.project().read(cx).worktree_store();
+    if project::trusted_worktrees::TrustedWorktrees::agents_allowed(&worktrees, cx) {
+        return true;
+    }
+    workspace.show_toast(
+        Toast::new(
+            NotificationId::unique::<AgentPanel>(),
+            ui_text::text!("Agents are paused in Restricted mode").to_string(),
+        )
+        .autohide(),
+        cx,
+    );
+    workspace.show_worktree_trust_security_modal(false, window, cx);
+    false
 }
 
 pub(crate) fn create_session(
     workspace: &mut Workspace,
     kind: AgentProfileId,
+    window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Option<Entity<AgentSession>> {
     let project = workspace.project().clone();
+    if !ensure_agent_trusted(workspace, window, cx) {
+        return None;
+    }
     if project.read(cx).is_via_remote_server() {
         workspace.show_toast(
             Toast::new(
@@ -156,7 +181,11 @@ pub(crate) fn create_session(
         .next()
         .unwrap_or_else(|| paths::home_dir().clone());
     let store = store_for(workspace, cx);
-    Some(store.update(cx, |store, cx| store.create_session(kind, cwd, cx)))
+    Some(store.update(cx, |store, cx| {
+        let session = store.create_session(kind, cwd, cx);
+        session.update(cx, |session, _| session.bind_native_project(&project));
+        session
+    }))
 }
 
 pub(crate) fn chat_view_for(
@@ -339,6 +368,16 @@ impl AgentPanel {
     }
 
     fn fork(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        if !self
+            .workspace
+            .update(cx, |workspace, cx| {
+                ensure_agent_trusted(workspace, window, cx)
+            })
+            .log_err()
+            .unwrap_or(false)
+        {
+            return;
+        }
         let task = self
             .store
             .update(cx, |store, cx| store.fork_session(&id, false, cx));

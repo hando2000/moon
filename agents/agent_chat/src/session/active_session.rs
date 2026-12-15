@@ -108,6 +108,7 @@ pub struct AgentSession {
     pub(super) run_failed: bool,
     pub(super) harness: Arc<dyn Harness>,
     pub(super) agent_loop: Arc<dyn AgentLoop>,
+    project: Option<gpui::WeakEntity<project::Project>>,
     native_project: Option<gpui::WeakEntity<project::Project>>,
     native_sandbox: Option<Arc<agent_spi::SandboxSelection>>,
     pub(super) capabilities: AgentCapabilities,
@@ -199,6 +200,7 @@ impl AgentSession {
             run_failed: false,
             harness,
             agent_loop,
+            project: None,
             native_project: None,
             native_sandbox: None,
             capabilities,
@@ -747,6 +749,11 @@ impl AgentSession {
     }
 
     fn hand_to_agent(&mut self, prompt: Prompt, new_turn: bool, cx: &mut Context<Self>) {
+        if !self.project_is_trusted(cx) {
+            self.user_stopped = true;
+            self.fail_run("Agents are paused in Restricted mode".to_string(), cx);
+            return;
+        }
         if new_turn && (self.restart_on_next_send || self.metadata.dropped_prompt.is_some()) {
             self.run = None;
             self.restart_on_next_send = false;
@@ -927,6 +934,7 @@ impl AgentSession {
     }
 
     pub(crate) fn bind_native_project(&mut self, project: &gpui::Entity<project::Project>) {
+        self.project = Some(project.downgrade());
         if let Some(sandbox) = self.agent_loop.default_sandbox(&self.metadata.cwd) {
             self.native_project = Some(project.downgrade());
             if self.native_sandbox.is_none() {
@@ -943,7 +951,28 @@ impl AgentSession {
         }
     }
 
+    fn project_is_trusted(&self, cx: &mut App) -> bool {
+        self.project
+            .as_ref()
+            .and_then(|project| project.upgrade())
+            .is_some_and(|project| {
+                let worktrees = project.read(cx).worktree_store();
+                let roots: Vec<_> = worktrees
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .map(|worktree| worktree.read(cx).abs_path())
+                    .collect();
+                (roots.is_empty() || roots.iter().any(|root| self.metadata.cwd.starts_with(root)))
+                    && project::trusted_worktrees::TrustedWorktrees::agents_allowed(&worktrees, cx)
+            })
+    }
+
     pub(super) fn start_run(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
+        if !self.project_is_trusted(cx) {
+            self.user_stopped = true;
+            self.fail_run("Agents are paused in Restricted mode".to_string(), cx);
+            return;
+        }
         self.restart_on_next_send = false;
         self.unsent_settings = false;
         self.runs_started += 1;
@@ -1054,7 +1083,7 @@ impl AgentSession {
             mode: agent_spi::fixed_agent_mode(Default::default()),
             permission_gate: None,
             session_id: Default::default(),
-            trusted: true,
+            trusted: self.project_is_trusted(cx),
         };
 
         let run = spawn_agent_work(cx, async move {
