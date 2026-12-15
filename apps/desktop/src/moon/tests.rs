@@ -3377,6 +3377,13 @@ async fn test_every_action_runs_without_the_debugger(cx: &mut TestAppContext) {
         .unwrap();
     assert!(project.read_with(cx, |project, _| project.dap_store().is_none()));
 
+    let terminals_created = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let _count_terminals = cx.update(|cx| {
+        let terminals_created = terminals_created.clone();
+        cx.observe_new::<terminal::Terminal>(move |_, _, _| {
+            terminals_created.set(terminals_created.get() + 1);
+        })
+    });
     let action_names = cx.update(|cx| cx.all_action_names().to_vec());
     let mut dispatched = 0;
     for action_name in action_names {
@@ -3399,15 +3406,13 @@ async fn test_every_action_runs_without_the_debugger(cx: &mut TestAppContext) {
             });
         cx.run_until_parked();
         // A real shell's PTY thread runs outside the test scheduler and fails the test at the end,
-        // far from its cause; name the action that opened it instead.
-        let opened_shell = project.read_with(cx, |project, _| {
-            project
-                .local_terminal_handles()
-                .iter()
-                .any(|terminal| terminal.upgrade().is_some())
-        });
-        assert!(
-            !opened_shell,
+        // far from its cause; name the action that opened it instead. Counting every new
+        // `Terminal` also catches one that opens and closes within the same action, and
+        // `run_until_parked` above has finished the action's async work, so a terminal is never
+        // blamed on the next action.
+        assert_eq!(
+            terminals_created.get(),
+            0,
             "{action_name} opened a shell; add it to STARTS_SHELLS"
         );
         dispatched += 1;

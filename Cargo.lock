@@ -7301,6 +7301,7 @@ dependencies = [
  "tabular_data_preview",
  "tasks_ui",
  "tempfile",
+ "terminal",
  "terminal_view",
  "theme",
  "theme_extension",
