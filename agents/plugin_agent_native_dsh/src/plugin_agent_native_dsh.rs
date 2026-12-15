@@ -52,11 +52,16 @@ pub fn init(cx: &mut App) -> Result<()> {
     }
     agent_spi::ensure_agent_registry(cx);
     let environment = process_environment();
+    let credential_store = Arc::new(moon_credentials::KeychainStore);
     for plugin in [
         Arc::new(ConfiguredNativeAgentPlugin {
             environment: environment.clone(),
+            credential_store: credential_store.clone(),
         }) as Arc<dyn Plugin>,
-        Arc::new(NativeAgentSettingsPlugin { environment }),
+        Arc::new(NativeAgentSettingsPlugin {
+            environment,
+            credential_store,
+        }),
     ] {
         match kernel.register_arc(plugin) {
             Ok(()) | Err(KernelError::DuplicatePlugin { .. }) => {}
