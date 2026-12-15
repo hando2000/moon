@@ -1,0 +1,21 @@
+# Add a pattern here whenever a new UI crate or visual asset directory is introduced.
+crates/ui*/**
+crates/theme*/**
+crates/gpui*/**
+assets/themes/**
+assets/fonts/**
+assets/icons/**
+crates/editor/**
+crates/workspace/**
+crates/title_bar/**
+crates/agent_ui/**
+crates/settings_ui/**
+crates/onboarding/**
+crates/agent_chat/**
+agents/agent_ui/**
+agents/agent_chat/**
+crates/moon_bar/**
+crates/moon_notify/**
+crates/splash/**
+apps/desktop/test_fixtures/visual_tests/**
+**/visual_test_runner.rs

@@ -15,6 +15,31 @@ env:
   CARGO_INCREMENTAL: '0'
   RUST_BACKTRACE: '1'
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.changes.outputs.rust }}
+      desktop: ${{ steps.changes.outputs.desktop }}
+      visual: ${{ steps.changes.outputs.visual }}
+      crates: ${{ steps.changes.outputs.crates }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Test change detection
+        run: python3 -m unittest discover -s script/ci -p 'test_*.py'
+      - id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            result=$(python3 script/ci/changes.py --base "$BASE_SHA")
+          else
+            result=$(python3 script/ci/changes.py --full)
+          fi
+          RESULT="$result" python3 -c 'import json, os; d=json.loads(os.environ["RESULT"]); f=open(os.environ["GITHUB_OUTPUT"], "a"); [print(f"{k}={json.dumps(v, separators=chr(44)+chr(58))}", file=f) for k,v in d.items()]'
   release_metadata:
     runs-on: ubuntu-24.04
     steps:
@@ -24,7 +49,14 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/desktop/Cargo.toml | head -1)
           test -n "$version"
           script/changelog-section "$version"
-  check_macos:
+  macos:
+    needs: changes
+    if: >-
+      needs.changes.outputs.crates != '[]' ||
+      ((needs.changes.outputs.desktop == 'true' || needs.changes.outputs.visual == 'true') &&
+       (github.event.pull_request.stack == null ||
+        github.event.pull_request.stack.base.ref == github.event.pull_request.base.ref ||
+        github.event.pull_request.stack.position == github.event.pull_request.stack.size))
     runs-on: macos-15
     timeout-minutes: 120
     steps:
@@ -37,11 +69,28 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - name: Run desktop tests
+        if: >-
+          needs.changes.outputs.desktop == 'true' &&
+          (github.event.pull_request.stack == null ||
+           github.event.pull_request.stack.base.ref == github.event.pull_request.base.ref ||
+           github.event.pull_request.stack.position == github.event.pull_request.stack.size)
         run: cargo test --locked -p moon --bin moon
+      - name: Test affected crates
+        if: needs.changes.outputs.crates != '[]'
+        env:
+          CRATES: ${{ needs.changes.outputs.crates }}
+        run: |
+          python3 -c 'import json, os, subprocess; crates=json.loads(os.environ["CRATES"]); subprocess.run(["cargo", "test", "--locked", *sum((["-p", name] for name in crates), [])], check=True)'
       - name: Run visual regression tests
+        id: visual
+        if: >-
+          needs.changes.outputs.visual == 'true' &&
+          (github.event.pull_request.stack == null ||
+           github.event.pull_request.stack.base.ref == github.event.pull_request.base.ref ||
+           github.event.pull_request.stack.position == github.event.pull_request.stack.size)
         run: cargo run --locked -p moon --bin moon_visual_test_runner --features visual-tests
       - name: Upload visual test output
-        if: failure()
+        if: failure() && steps.visual.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
           name: visual-test-output
@@ -85,7 +134,7 @@ jobs:
         run: cargo check --workspace --locked
 
   boot_tests:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
     name: Boot and plugin lifecycle tests
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -145,3 +194,14 @@ jobs:
         run: cargo install --locked cargo-dylint@6.3.2 dylint-link@6.4.0
       - name: Lint the crates that can implement plugins
         run: cargo xtask plugin-lints
+
+  ci-ok:
+    if: always()
+    needs: [changes, release_metadata, macos, check_linux, check_windows, boot_tests, plugin_lints]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check job results
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 -c 'import json, os, sys; results=json.loads(os.environ["RESULTS"]); failed=[name for name, job in results.items() if job["result"] in ("failure", "cancelled")]; print("Failed or cancelled:", ", ".join(failed) if failed else "none"); sys.exit(bool(failed))'
