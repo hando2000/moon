@@ -3,3 +3,6 @@
 
 # Ensure the WSL script always has LF line endings, even on Windows
 apps/desktop/resources/windows/zed.sh text eol=lf
+
+# Treat visual test golden PNGs as binary so git does not diff or text-merge them.
+apps/desktop/test_fixtures/visual_tests/*.png binary

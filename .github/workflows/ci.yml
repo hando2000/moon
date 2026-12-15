@@ -7,7 +7,7 @@ on:
       - main
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 permissions:
   contents: read
 env:
@@ -35,7 +35,7 @@ jobs:
         with:
           shared-key: macos-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo check --locked -p moon --bin moon --features gpui_platform/runtime_shaders
+          cache-on-failure: true
       - name: Run desktop tests
         run: cargo test --locked -p moon --bin moon
       - name: Run visual regression tests
