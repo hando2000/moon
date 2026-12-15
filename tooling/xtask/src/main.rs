@@ -13,6 +13,10 @@ struct Args {
 
 #[derive(Subcommand)]
 enum CliCommand {
+    /// Generates Moon themes from design tokens.
+    GenTheme,
+    /// Checks generated Moon tokens and contrast.
+    CheckTokens,
     /// Checks workspace crate ring boundaries and plugin effect hygiene.
     CheckRings(tasks::check_rings::CheckRingsArgs),
     /// Runs the plugin Dylint rules on every crate that can implement a plugin.
@@ -38,6 +42,8 @@ fn main() -> Result<()> {
     let args = Args::parse();
 
     match args.command {
+        CliCommand::GenTheme => tasks::gen_theme::run_generate(),
+        CliCommand::CheckTokens => tasks::gen_theme::run_check(),
         CliCommand::CheckRings(args) => tasks::check_rings::run_check_rings(args),
         CliCommand::PluginLints(args) => tasks::check_rings::run_plugin_lints(args),
         CliCommand::Clippy(args) => tasks::clippy::run_clippy(args),

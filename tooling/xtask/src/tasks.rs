@@ -11,5 +11,4 @@ pub mod wsl_sandbox_tests;
 #[cfg(test)]
 mod token_source;
 
-#[cfg(test)]
-mod gen_theme;
+pub mod gen_theme;

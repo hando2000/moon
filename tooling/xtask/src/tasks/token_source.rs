@@ -147,3 +147,117 @@ fn generator_rejects_invalid_sources_and_computes_contrast() -> anyhow::Result<(
     assert!(contrast_ratio("invalid", "#000000").is_err());
     Ok(())
 }
+
+#[test]
+fn contrast_composites_translucent_foreground() -> anyhow::Result<()> {
+    use super::gen_theme::contrast_ratio;
+    let ratio = contrast_ratio("#00000080", "#ffffff")?;
+    assert!((ratio - 4.004).abs() < 0.01);
+    assert!(contrast_ratio("#000000", "#ffffff80").is_err());
+    Ok(())
+}
+
+#[test]
+fn generator_rejects_duplicate_names_missing_themes_and_invalid_colors() -> anyhow::Result<()> {
+    use super::gen_theme::validate_colors;
+    let source: serde_json_lenient::Value =
+        serde_json_lenient::from_str(include_str!("../../../../assets/design-tokens/tokens.json"))?;
+    let mut duplicate = source.clone();
+    duplicate["color"]["tokens"][1]["name"] = duplicate["color"]["tokens"][0]["name"].clone();
+    assert!(validate_colors(&duplicate).is_err());
+    let mut missing = source.clone();
+    missing["color"]["tokens"][0]["value"]
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("missing theme values"))?
+        .remove("daymoon");
+    assert!(validate_colors(&missing).is_err());
+    let mut invalid = source;
+    invalid["color"]["tokens"][0]["value"]["daymoon"] = "#abcdef00ff".into();
+    assert!(validate_colors(&invalid).is_err());
+    Ok(())
+}
+
+#[test]
+fn generated_theme_has_expected_variants_and_colors() -> anyhow::Result<()> {
+    let source =
+        serde_json_lenient::from_str(include_str!("../../../../assets/design-tokens/tokens.json"))?;
+    let extensions = serde_json_lenient::from_str(include_str!(
+        "../../../../assets/design-tokens/moon-extensions.json"
+    ))?;
+    let theme = super::gen_theme::generate_theme(&source, &extensions)?;
+    let themes = theme["themes"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing themes"))?;
+    assert_eq!(themes.len(), 4);
+    assert_eq!(themes[0]["name"], "Moon Nocturne");
+    assert_eq!(themes[1]["name"], "Moon Daymoon");
+    assert_eq!(themes[2]["name"], "Moon Eclipse");
+    assert_eq!(themes[3]["name"], "Moon Nocturne Translucent");
+    assert_eq!(themes[1]["style"]["moon.accent.agent.pressed"], "#865a1b");
+    assert_eq!(themes[0]["style"]["editor.background"], "#10131c");
+    Ok(())
+}
+
+#[test]
+fn generated_constants_include_values_and_easing() -> anyhow::Result<()> {
+    let source =
+        serde_json_lenient::from_str(include_str!("../../../../assets/design-tokens/tokens.json"))?;
+    let extensions = serde_json_lenient::from_str(include_str!(
+        "../../../../assets/design-tokens/moon-extensions.json"
+    ))?;
+    let constants = super::gen_theme::generate_constants(&source, &extensions)?;
+    assert!(constants.contains("pub const RADIUS_MD: f32 = 6.0;"));
+    assert!(constants.contains("pub const DURATION_QUICK: u64 = 90;"));
+    assert!(constants.contains("pub const EASING_DRIFT: [f32; 4]"));
+    Ok(())
+}
+
+#[test]
+fn contrast_report_rejects_low_contrast() -> anyhow::Result<()> {
+    let source =
+        serde_json_lenient::from_str(include_str!("../../../../assets/design-tokens/tokens.json"))?;
+    let extensions = serde_json_lenient::from_str(include_str!(
+        "../../../../assets/design-tokens/moon-extensions.json"
+    ))?;
+    let mut theme = super::gen_theme::generate_theme(&source, &extensions)?;
+    assert!(super::gen_theme::contrast_report(&theme).is_ok());
+    theme["themes"][1]["style"]["moon.text.on_accent"] = "#5468cf".into();
+    assert!(super::gen_theme::contrast_report(&theme).is_err());
+    Ok(())
+}
+
+#[test]
+fn coverage_rejects_unmapped_semantic_tokens() -> anyhow::Result<()> {
+    let mut source: serde_json_lenient::Value =
+        serde_json_lenient::from_str(include_str!("../../../../assets/design-tokens/tokens.json"))?;
+    super::gen_theme::validate_coverage(&source)?;
+    source["color"]["tokens"][0]["name"] = "unmapped-new-token".into();
+    assert!(super::gen_theme::validate_coverage(&source).is_err());
+    Ok(())
+}
+
+#[test]
+fn consumer_check_rejects_unlisted_keys() -> anyhow::Result<()> {
+    let source =
+        serde_json_lenient::from_str(include_str!("../../../../assets/design-tokens/tokens.json"))?;
+    let extensions = serde_json_lenient::from_str(include_str!(
+        "../../../../assets/design-tokens/moon-extensions.json"
+    ))?;
+    let mut theme = super::gen_theme::generate_theme(&source, &extensions)?;
+    super::gen_theme::validate_consumers(&theme, "")?;
+    theme["themes"][0]["style"]["moon.unknown"] = "#000000".into();
+    assert!(super::gen_theme::validate_consumers(&theme, "").is_err());
+    Ok(())
+}
+
+#[test]
+fn generator_rejects_invalid_extensions() -> anyhow::Result<()> {
+    let source =
+        serde_json_lenient::from_str(include_str!("../../../../assets/design-tokens/tokens.json"))?;
+    let mut extensions: serde_json_lenient::Value = serde_json_lenient::from_str(include_str!(
+        "../../../../assets/design-tokens/moon-extensions.json"
+    ))?;
+    extensions["tokens"][0]["value"]["daymoon"] = "#oops".into();
+    assert!(super::gen_theme::generate_theme(&source, &extensions).is_err());
+    Ok(())
+}
