@@ -1030,8 +1030,19 @@ impl Editor {
             return;
         }
 
-        let buffers = self.buffer.read(cx).all_buffers();
-        for branch_buffer in buffers {
+        // Only branch buffers have a base to merge into; in an ordinary editor this action has
+        // nothing to apply and must not save.
+        let branch_buffers: Vec<_> = self
+            .buffer
+            .read(cx)
+            .all_buffers()
+            .into_iter()
+            .filter(|buffer| buffer.read(cx).base_buffer().is_some())
+            .collect();
+        if branch_buffers.is_empty() {
+            return;
+        }
+        for branch_buffer in branch_buffers {
             branch_buffer.update(cx, |branch_buffer, cx| {
                 branch_buffer.merge_into_base(Vec::new(), cx);
             });
