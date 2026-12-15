@@ -1,0 +1,50 @@
+# G02 spike: theo dõi thay đổi của agent
+
+Spike này kiểm hai ý của `02a` trước khi G06 đóng băng interface: trạng thái hunk suy ra từ (B, A, C) cộng nhật ký quyết định (ADR-03), và baseline nhiều lớp dựng lại từ transcript CLI (ADR-01, ADR-02). Crate nằm ngoài workspace Moon (`[workspace]` rỗng trong `Cargo.toml`). Không crate nào của Moon phụ thuộc vào nó, và nó không được merge vào API.
+
+```
+CARGO_TARGET_DIR=…/moon-wt/_target/spike cargo test   # trong spikes/agent_changes
+```
+
+## Mô hình (`src/model.rs`)
+
+- `FileReview` giữ ba văn bản cho một cặp (phiên, file): B baseline, A kết quả agent, C hiện tại. Không lưu trạng thái hunk.
+- Hunk = vùng khác nhau của diff(B, C) theo dòng. Hunk là `Pending` khi diff(B, A) có đúng vùng đó với cùng nội dung; ngược lại là `Conflicted`.
+- Sửa của người ở vùng không chạm hunk agent được gộp vào cả B và A. Vì vậy nó không bao giờ hiện thành thay đổi của agent, và Reject không xoá được nó. Sửa chạm (giao hoặc kề) một hunk agent chỉ ở lại trong C, nên hunk đó thành `Conflicted`.
+- Accept: B ← C trên vùng. Reject: C ← B trên vùng. Resolve: `KeepMine` (B ← C) hoặc `RestoreBaseline` (C ← B), chỉ dùng cho hunk `Conflicted`.
+- Undo: mỗi quyết định lưu ảnh (B, A, C) trước và sau. Undo chỉ chạy khi trạng thái hiện tại đúng bằng ảnh "sau", để không đè lên sửa đổi đến sau quyết định.
+
+Bất biến 02a §1.12 được kiểm bằng proptest (`tests/invariants.rs`, 512 ca mỗi test). Kết quả: I1 không mất chữ người gõ, I2 Reject hết thì C == B gốc, I3 Accept hết thì B == C, I4 undo ∘ quyết định = đồng nhất. Cả bốn đều xanh. I5 (khởi động lại từ ledger) chưa làm, xem "Phiên sau".
+
+## Baseline từ transcript (`src/baseline.rs`, `src/transcript.rs`)
+
+| Lớp | Ở spike | Nguồn tín hiệu |
+|---|---|---|
+| L1 PreWrite | đọc đĩa lúc CLI xin quyền ghi | Claude: `control_request` `can_use_tool` với `Edit`/`MultiEdit`/`Write`/`NotebookEdit` (`input.file_path`). Codex: server request `item/fileChange/requestApproval` (`params.changes[].path`), CLI chờ `{"decision"}` rồi mới ghi |
+| L3 Shadow | chép file dirty hoặc untracked lúc `begin_turn`, giới hạn kích thước mỗi file | git status |
+| L4 GitIndex | blob index; file chưa tồn tại thì B rỗng | git index |
+| L5 Unavailable | không có B; Reject bị từ chối | ngoài git, file không được shadow |
+
+Transcript chỉ chứa giao thức, không chứa tác động lên đĩa. Fake agent đọc thêm dòng `{"fake": "write" | "human_edit" | "turn_end"}` để mô phỏng tác động đó. Fixture trong `tests/fixtures/` là bản tổng hợp theo đúng dạng frame mà `plugin_agent_claude` và `plugin_agent_codex` đang xử lý, không phải transcript thật của Han, nên không chứa dữ liệu cá nhân.
+
+Kết quả (`tests/replay.rs`, 8 test xanh):
+- Claude có cổng: B của file dirty là nội dung trên đĩa ngay trước khi ghi (gồm cả dòng chưa commit). File mới có B rỗng. Yêu cầu quyền `Bash` không bị coi là cổng ghi.
+- Codex có cổng: một lần approval phủ mọi file trong patch.
+- Codex ở mode tự ghi (không có cổng): file dirty lấy B từ shadow, file sạch lấy từ git index, file mới tạo có B rỗng.
+- Reject hết thì workspace trở về như trước turn với cả ba fixture.
+- Nếu không có shadow, Reject trả file dirty về bản index và **mất dòng người chưa commit**. Đây là lý do bắt buộc có L3.
+- Ngoài git, file không được shadow sẽ không có B và Reject bị từ chối. Hành vi này đúng như L5.
+
+## Phát hiện cần đưa vào G06/G15
+
+1. **Phải giữ cổng L1 cho Codex.** Ở mode auto, Codex chỉ gửi `item/started` (`fileChange`) mà không chờ. Lúc đó file đã hoặc sắp bị ghi, nên B chỉ đáng tin nếu có shadow hoặc git index. Đề xuất cho G25: luồng mặc định chạy Codex với approval cho file change, rồi broker tự trả `accept` sau khi `capture_baseline` xong (đúng Q3 "luồng mặc định không dùng mode tự ghi của CLI").
+2. **Lần ghi thứ hai "rửa" sửa của người nằm trong hunk agent.** Người sửa bên trong hunk agent, hunk thành `Conflicted`. Nếu agent sau đó ghi lại cả file, A = C mới chứa luôn chữ người, hunk thành `Pending`, và Reject sẽ xoá chữ người. Chữ đó vẫn khôi phục được bằng Undo, nên I1 bản yếu vẫn đúng, nhưng người dùng không thấy cảnh báo. G15 cần giữ một lớp "sửa của người" riêng: khi `record_agent_write`, vùng người đã sửa phải giữ `Conflicted` hoặc được gộp vào B. Phiên 2 viết test đỏ cho trường hợp này.
+3. **File agent tạo mới:** Reject cho ra file rỗng. G15 phải xoá file (và thư mục rỗng do agent tạo), nghĩa là ledger cần cờ `created` (đã có trong schema 02a §1.6).
+4. **Hunk kề nhau:** sửa của người kề sát hunk agent được coi là chạm và gây `Conflicted`. Cách này an toàn hơn (không gộp nhầm) nhưng sẽ báo conflict nhiều hơn `action_log` của Zed. Cần đo trên transcript thật ở phiên 2.
+5. Diff theo dòng là đủ cho mô hình. Port `action_log` (02a §1.2, đang ghi **[suy đoán]**) không bắt buộc cho đúng đắn, chỉ cần nếu muốn hunk mịn hơn dòng.
+
+## Phiên sau
+
+- Phiên 2: test đỏ cho phát hiện 2, rồi sửa mô hình (lớp sửa của người). `TakeAgent` cho `Conflicted`. Nhiều phiên cùng một file (layer S1/S2, 02a §1.5).
+- Phiên 3: ledger tối giản (ghi ảnh quyết định ra file, `applying`/`applied`) và test I5 bằng tiến trình con bị kill. Đo thời gian `capture_baseline` cho NFR (ước lượng < 20 ms ở ADR-02).
+- Cuối: cập nhật ADR-01..05 trong 02a theo phát hiện (vẫn là **Proposed**), gửi Codex review chéo, Han xác nhận ở cổng A.

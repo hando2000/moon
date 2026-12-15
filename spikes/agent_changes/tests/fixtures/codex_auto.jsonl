@@ -1,0 +1,5 @@
+{"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"fileChange","id":"f1","changes":[{"path":"/w/src/lib.rs"},{"path":"/w/README.md"},{"path":"/w/src/new.rs","kind":"add"}]}}}
+{"fake":"write","path":"/w/src/lib.rs","content":"// unsaved note\nfn a() { 2 }\nfn b() {}\n"}
+{"fake":"write","path":"/w/README.md","content":"# Moon\nAuto edit.\n"}
+{"fake":"write","path":"/w/src/new.rs","content":"pub fn new() {}\n"}
+{"fake":"turn_end"}
