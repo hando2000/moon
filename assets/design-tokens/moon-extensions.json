@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "tokens": [
+    {"name":"scrim-default","value":{"nocturne":"#07080d7a","daymoon":"#0b0d1430","eclipse":"#00000091"},"source":"07 §7 (Nocturne); 06 R12 (surface.overlay × 0.67)"},
+    {"name":"scrim-eclipse","value":{"nocturne":"#07080db8","daymoon":"#0b0d1447","eclipse":"#000000d9"},"source":"07 §7; 06 R12 (surface.overlay)"},
+    {"name":"border-width","value":{"nocturne":1,"daymoon":1,"eclipse":1.5},"source":"07 §8; 03 §3.5"},
+    {"name":"focus-glow-blur","value":{"nocturne":8,"daymoon":8,"eclipse":0},"source":"07 §3"},
+    {"name":"rim-alpha","value":{"nocturne":[0,0.10,0.14,0.18,0.22,0.28],"daymoon":[0,0.9,0.9,0.95,1.0,1.0],"eclipse":[0,0,0,0,0,0]},"source":"03 §3.6"},
+    {"name":"easing-drift","value":[0.33,0,0.67,1],"source":"03 §4"},
+    {"name":"accent-human-pressed","value":{"nocturne":"#7c93f2","daymoon":"#4555b0","eclipse":"#9fb4ff"},"source":"03 §5.1"},
+    {"name":"accent-agent-pressed","value":{"nocturne":"#e0a54a","daymoon":"#865a1b","eclipse":"#f5c46b"},"source":"03 §5.1"},
+    {"name":"nocturne-translucent","value":{"surface-opacity":0.9,"opaque":["editor","terminal"]},"source":"03 §3.9"}
+  ]
+}

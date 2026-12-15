@@ -48,8 +48,8 @@ mod tests {
 
     #[test]
     fn extensions_identify_sources_for_required_tokens() -> anyhow::Result<()> {
-        let contents = std::fs::read_to_string("assets/design-tokens/moon-extensions.json")?;
-        let source: serde_json_lenient::Value = serde_json_lenient::from_str(&contents)?;
+        let contents = include_str!("../../../../assets/design-tokens/moon-extensions.json");
+        let source: serde_json_lenient::Value = serde_json_lenient::from_str(contents)?;
         let tokens = source["tokens"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("missing extension tokens"))?;
@@ -73,6 +73,33 @@ mod tests {
                     .as_str()
                     .is_some_and(|source| !source.is_empty()),
                 "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extensions_preserve_approved_values() -> anyhow::Result<()> {
+        let source: serde_json_lenient::Value = serde_json_lenient::from_str(include_str!(
+            "../../../../assets/design-tokens/moon-extensions.json"
+        ))?;
+        let tokens = source["tokens"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing tokens"))?;
+        for (name, theme, expected) in [
+            ("scrim-default", "nocturne", "#07080d7a"),
+            ("scrim-default", "daymoon", "#0b0d1430"),
+            ("accent-human-pressed", "eclipse", "#9fb4ff"),
+            ("accent-agent-pressed", "daymoon", "#865a1b"),
+        ] {
+            let token = tokens
+                .iter()
+                .find(|token| token["name"] == name)
+                .ok_or_else(|| anyhow::anyhow!("missing {name}"))?;
+            assert_eq!(
+                token["value"][theme].as_str(),
+                Some(expected),
+                "{name} {theme}"
             );
         }
         Ok(())
