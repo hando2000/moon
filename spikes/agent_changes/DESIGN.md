@@ -6,6 +6,18 @@ Spike này kiểm hai ý của `02a` trước khi G06 đóng băng interface: tr
 CARGO_TARGET_DIR=…/moon-wt/_target/spike cargo test   # trong spikes/agent_changes
 ```
 
+## Kết luận và giới hạn
+
+Spike chứng minh được:
+- Mô hình (B, A, C) + nguồn gốc từng dòng: với mọi chuỗi thao tác proptest sinh ra (agent ghi cả file hoặc sửa một phần dòng, người sửa, Accept, Reject, Undo), Reject không làm giảm số dòng do người gõ, và I2–I4 đúng.
+- Ledger: kill tiến trình con ở 6 điểm (sau chụp baseline, trước ghi file, sau ghi file, sau đổi chỗ đè lên sửa của người, trước `applied`, người sửa sau crash) thì recover cho file và review khớp nhau, chữ người còn nguyên, chạy recover lại không đổi gì.
+- Baseline: lấy đúng B cho các fixture tổng hợp theo dạng frame của Claude và Codex. File không lấy được B đáng tin thì `Unavailable` và Reject bị từ chối.
+
+Spike chưa chứng minh, G15 phải chứng minh:
+- Tiến trình khác ghi đè đúng đường dẫn đó trong lúc đổi chỗ, hoặc ghi tiếp sau đó. Spike phát hiện được việc ghi chen trước khi đổi chỗ, nhưng không chặn được mọi kiểu ghi đồng thời. G15 cần coi buffer là nơi ghi duy nhất cho file đang mở và coi thay đổi do watcher báo là conflict, kèm test. Đây là giả định thiết kế, chưa có bằng chứng.
+- Transcript thật của Claude và Codex (fixture ở đây là tổng hợp), watcher thật, `F_FULLFSYNC`, Undo sau khi khởi động lại.
+- Diff theo dòng: đủ cho các bất biến trong test, nhưng gây conflict nhiều hơn khi agent sửa dòng của người. Chưa chứng minh là đủ về trải nghiệm.
+
 ## Mô hình (`src/model.rs`)
 
 - `FileReview` giữ ba văn bản cho một cặp (phiên, file): B baseline, A kết quả agent, C hiện tại. Không lưu trạng thái hunk.
@@ -14,7 +26,7 @@ CARGO_TARGET_DIR=…/moon-wt/_target/spike cargo test   # trong spikes/agent_cha
 - Accept: B ← C trên vùng. Reject: C ← B trên vùng. Resolve: `KeepMine` (B ← C) hoặc `RestoreBaseline` (C ← B), chỉ dùng cho hunk `Conflicted`.
 - Undo: mỗi quyết định lưu ảnh (B, A, C) trước và sau. Undo chỉ chạy khi trạng thái hiện tại đúng bằng ảnh "sau", để không đè lên sửa đổi đến sau quyết định.
 
-Bất biến 02a §1.12 được kiểm bằng proptest (phạm vi bằng chứng: xem mục "Sửa theo review G02-3") (`tests/invariants.rs`, 512 ca mỗi test). Kết quả: I1 không mất chữ người gõ (bản mạnh: Reject không bao giờ xoá chữ người), I2 Reject hết thì C == B gốc, I3 Accept hết thì B == C, I4 undo ∘ quyết định = đồng nhất. Cả bốn đều xanh. I5 (khởi động lại từ ledger) chưa làm, xem "Phiên sau".
+Bất biến 02a §1.12 được kiểm bằng proptest (`tests/invariants.rs`, 512 ca mỗi test): I1 không mất chữ người gõ, I2 Reject hết thì C == B gốc, I3 Accept hết thì B == C, I4 undo ∘ quyết định = đồng nhất. I5 được kiểm ở ledger (`tests/ledger.rs`). Phạm vi của bằng chứng xem mục "Kết luận và giới hạn".
 
 ## Baseline từ transcript (`src/baseline.rs`, `src/transcript.rs`)
 
@@ -93,7 +105,7 @@ Hệ quả của mục 1: diff theo dòng vẫn đủ cho đúng đắn, nhưng 
 | 1 | `decide` ghi đè file mà không kiểm file còn như lúc dựng quyết định, nên sửa mới của người bị mất | Chỉ ghi khi file còn đúng `before`. Trên macOS, file mới được đổi chỗ bằng `renamex_np(RENAME_SWAP)`, rồi so lại nội dung vừa bị thay. Nếu có ai ghi chen vào giữa thì đổi lại, không ghi gì và log `conflict` | `decision_refuses_to_overwrite_a_newer_person_edit` |
 | 2 | Crash sau `applied` nhưng trước khi cập nhật con trỏ review thì review lệch file | Đổi thứ tự: ghi file → cập nhật con trỏ review → `applied`. Crash ở bất kỳ điểm nào trước `applied` thì recover trỏ review lại cho khớp file; sau `applied` thì con trỏ đã đúng sẵn | `review_follows_the_file_after_a_crash_inside_a_decision` (3 điểm crash), `recovery_is_idempotent_after_a_crash_before_applied` |
 
-Phạm vi của bằng chứng: I1 và I5 đạt cho các thao tác và điểm crash có trong test (property test của mô hình; kill tiến trình con ở 5 điểm của ledger). Vẫn còn một khe hở: tiến trình khác ghi đè chính đường dẫn đó ngay trong lúc đổi chỗ. Spike không đóng được khe này. Moon đóng nó bằng cách để buffer là nơi ghi duy nhất cho file đang mở, và coi mọi thay đổi mà file watcher báo về là conflict. G15 phải có test cho đường đi đó. Undo không qua được restart.
+Phạm vi của bằng chứng: xem "Kết luận và giới hạn" ở đầu file. Sau review G02-4, đường dẫn file tạm được ghi vào log trước khi đổi chỗ; nếu Moon chết ngay sau khi đổi chỗ đè lên sửa của người, recover đặt sửa đó trở lại (`crash_right_after_swapping_over_a_person_edit_puts_it_back`, `edit_between_check_and_swap_is_swapped_back`).
 
 ## Phát hiện cần đưa vào G06/G15
 
@@ -101,8 +113,8 @@ Phạm vi của bằng chứng: I1 và I5 đạt cho các thao tác và điểm 
 2. **Lần ghi thứ hai "rửa" sửa của người nằm trong hunk agent.** Người sửa bên trong hunk agent, hunk thành `Conflicted`. Nếu agent sau đó ghi lại cả file, A = C mới chứa luôn chữ người, hunk thành `Pending`, và Reject sẽ xoá chữ người. Chữ đó vẫn khôi phục được bằng Undo, nên I1 bản yếu vẫn đúng, nhưng người dùng không thấy cảnh báo. Phiên 2 đã sửa: `FileReview` giữ danh sách dòng người gõ bên trong hunk agent; hunk nào còn hiện một dòng như vậy luôn là `Conflicted`, kể cả sau khi agent ghi lại (`tests/findings.rs`). Sau review G02-1, nguồn gốc được giữ theo vị trí dòng (`Origin` cho từng dòng của C), không so nội dung nữa.
 3. **File agent tạo mới:** Reject cho ra file rỗng. G15 phải xoá file (và thư mục rỗng do agent tạo), nghĩa là ledger cần cờ `created` (đã có trong schema 02a §1.6).
 4. **Hunk kề nhau:** sửa của người kề sát hunk agent được coi là chạm và gây `Conflicted`. Cách này an toàn hơn (không gộp nhầm) nhưng sẽ báo conflict nhiều hơn `action_log` của Zed. Cần đo trên transcript thật ở phiên 2.
-5. **Sửa của người không gộp được thì phải được giữ như chữ của người.** Proptest phiên 2 tìm ra ca: agent chèn hai dòng, Reject một dòng (A vẫn còn dòng đó), rồi người chèn dòng mới ngay cạnh. Lúc này B, A, C không còn thẳng hàng nên sửa của người không gộp được vào B. Trước khi sửa, dòng của người chỉ nằm trong C, và lần Reject sau xoá mất nó. Sau khi sửa, dòng đó vào danh sách chữ của người. Proptest giờ kiểm bất biến mạnh hơn I1: Reject không bao giờ xoá một dòng người gõ.
-6. Diff theo dòng là đủ cho mô hình. Port `action_log` (02a §1.2, đang ghi **[suy đoán]**) không bắt buộc cho đúng đắn, chỉ cần nếu muốn hunk mịn hơn dòng.
+5. **Sửa của người không gộp được thì phải được giữ như chữ của người.** Proptest phiên 2 tìm ra ca: agent chèn hai dòng, Reject một dòng (A vẫn còn dòng đó), rồi người chèn dòng mới ngay cạnh. Lúc này B, A, C không còn thẳng hàng nên sửa của người không gộp được vào B. Trước khi sửa, dòng của người chỉ nằm trong C, và lần Reject sau xoá mất nó. Sau khi sửa, dòng đó vào danh sách chữ của người. Proptest giờ kiểm thêm: trong các chuỗi thao tác được sinh, Reject không làm giảm số dòng do người gõ.
+6. Diff theo dòng đủ cho các bất biến trong test (xem "Kết luận và giới hạn"). Port `action_log` (02a §1.2, đang ghi **[suy đoán]**) không bắt buộc cho đúng đắn, chỉ cần nếu muốn hunk mịn hơn dòng.
 
 ## Phiên sau
 

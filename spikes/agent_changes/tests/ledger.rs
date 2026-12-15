@@ -1,6 +1,6 @@
 //! I5 and NFR-08: kill a real child process between the ledger's two phases, then recover.
 
-use agent_changes_spike::ledger::{Ledger, Recovery};
+use agent_changes_spike::ledger::{Hooks, Ledger, Recovery};
 use agent_changes_spike::model::{FileReview, HunkStatus};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -59,6 +59,21 @@ fn crash_child() {
             if point == "decision_after_write" {
                 std::fs::write(&file, after.current()).expect("write");
             }
+        }
+        "swap_over_edit" => {
+            let (before, after) = pending_and_rejected();
+            std::fs::write(&file, before.current()).expect("agent wrote the file");
+            ledger.save_review("lib", &before).expect("save");
+            let edited = file.clone();
+            let hooks = Hooks {
+                between_check_and_swap: Some(Box::new(move || {
+                    std::fs::write(&edited, PERSON_EDIT).expect("person edits");
+                })),
+                abort_after_swap: true,
+            };
+            ledger
+                .decide_with_hooks(7, "lib", &file, &before, &after, hooks)
+                .expect("decide");
         }
         "decision_before_applied" => {
             let (before, after) = pending_and_rejected();
@@ -337,4 +352,63 @@ fn recovery_is_idempotent_after_a_crash_before_applied() {
     assert_eq!(first.hunks(), second.hunks());
     assert_eq!(first.current(), std::fs::read_to_string(directory.join("lib.rs")).expect("file"));
     assert_eq!(first.origins(), second.origins());
+}
+
+const PERSON_EDIT: &str = "fn a() { 1 }\nfn b() {}\n// HUMAN\n";
+
+/// Review G02-4, item 1: the person edits after the check, and Moon dies right after swapping.
+/// Their text sits in the logged temporary file; recovery puts it back and the review sees it.
+#[test]
+fn crash_right_after_swapping_over_a_person_edit_puts_it_back() {
+    let directory = scratch("swap-over-edit");
+    crash_at("swap_over_edit", &directory);
+
+    let ledger = Ledger::open(directory.join("ledger")).expect("ledger");
+    assert_eq!(ledger.recover().expect("recover"), [Recovery::Conflict { id: 7 }]);
+    assert_eq!(
+        std::fs::read_to_string(directory.join("lib.rs")).expect("file"),
+        PERSON_EDIT
+    );
+    let mut review = ledger.load_review("lib").expect("load");
+    assert_eq!(review.current(), PERSON_EDIT);
+    // Rejecting every agent change afterwards still keeps the person's line.
+    while let Some(index) = review
+        .hunks()
+        .iter()
+        .position(|hunk| hunk.status == agent_changes_spike::model::HunkStatus::Pending)
+    {
+        review.reject(index).expect("pending hunk rejects");
+    }
+    assert!(review.current().contains("HUMAN"));
+    let leftovers = std::fs::read_dir(&directory)
+        .expect("list")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().contains("moon-tmp-"))
+        .count();
+    assert_eq!(leftovers, 0);
+    assert_eq!(ledger.recover().expect("recover again"), []);
+}
+
+/// The same edit without a crash: the swap is undone at once and nothing is lost.
+#[test]
+fn edit_between_check_and_swap_is_swapped_back() {
+    let directory = scratch("swap-back");
+    let file = directory.join("lib.rs");
+    let (before, after) = pending_and_rejected();
+    std::fs::write(&file, before.current()).expect("agent wrote the file");
+    let edited = file.clone();
+    let hooks = Hooks {
+        between_check_and_swap: Some(Box::new(move || {
+            std::fs::write(&edited, PERSON_EDIT).expect("person edits");
+        })),
+        abort_after_swap: false,
+    };
+    let ledger = Ledger::open(directory.join("ledger")).expect("ledger");
+    assert!(
+        ledger
+            .decide_with_hooks(8, "lib", &file, &before, &after, hooks)
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&file).expect("file"), PERSON_EDIT);
+    assert_eq!(ledger.recover().expect("recover"), []);
 }

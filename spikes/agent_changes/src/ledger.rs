@@ -47,14 +47,54 @@ impl Ledger {
     /// Replace `path` with `after`, logging `applying` before the write and `applied` after it.
     pub fn apply(&self, id: u64, path: &Path, before: &[u8], after: &[u8]) -> Result<()> {
         self.begin(id, path, before, after)?;
-        self.replace_or_conflict(id, path, before, after)?;
+        self.replace_or_conflict(id, path, before, after, &mut Hooks::default())?;
         self.append(&json!({ "id": id, "state": "applied" }))
     }
 
     /// Write `after` only if the file still holds `before`. Otherwise someone changed it since
     /// the decision was built (review G02-3, item 1): log a conflict and leave their text alone.
-    fn replace_or_conflict(&self, id: u64, path: &Path, before: &[u8], after: &[u8]) -> Result<()> {
-        if replace_if_unchanged(path, before, after)? {
+    ///
+    /// The temporary file's path is logged before the swap (review G02-4, item 1): if Moon dies
+    /// right after swapping, the replaced content sits in that file, and recovery puts it back
+    /// when it is not what the decision expected.
+    fn replace_or_conflict(
+        &self,
+        id: u64,
+        path: &Path,
+        before: &[u8],
+        after: &[u8],
+        hooks: &mut Hooks,
+    ) -> Result<()> {
+        let unchanged = read_or_empty(path)? == before;
+        if unchanged {
+            #[cfg(target_os = "macos")]
+            if path.exists() {
+                let temporary = write_temporary(path, after)?;
+                self.append(&json!({
+                    "id": id,
+                    "state": "swapping",
+                    "temporary": temporary.to_string_lossy(),
+                }))?;
+                if let Some(between) = hooks.between_check_and_swap.take() {
+                    between();
+                }
+                swap(&temporary, path)?;
+                if hooks.abort_after_swap {
+                    std::process::abort();
+                }
+                let replaced = read_or_empty(&temporary)?;
+                if replaced != before {
+                    swap(&temporary, path)?;
+                }
+                fs::remove_file(&temporary)?;
+                File::open(path.parent().context("path has no parent directory")?)?.sync_all()?;
+                if replaced == before {
+                    return Ok(());
+                }
+                self.append(&json!({ "id": id, "state": "conflict" }))?;
+                bail!("{} changed while the decision was being written; it was put back", path.display());
+            }
+            write_atomically(path, after)?;
             return Ok(());
         }
         self.append(&json!({ "id": id, "state": "conflict" }))?;
@@ -72,8 +112,30 @@ impl Ledger {
         before: &FileReview,
         after: &FileReview,
     ) -> Result<()> {
-        self.decide_without_completion(id, name, path, before, after)?;
+        self.decide_with_hooks(id, name, path, before, after, Hooks::default())?;
         self.append(&json!({ "id": id, "state": "applied" }))
+    }
+
+    /// `decide` up to, but not including, the `applied` mark, with points where the crash tests
+    /// can interfere. Not for production use.
+    pub fn decide_with_hooks(
+        &self,
+        id: u64,
+        name: &str,
+        path: &Path,
+        before: &FileReview,
+        after: &FileReview,
+        mut hooks: Hooks,
+    ) -> Result<()> {
+        let review_after = self.begin_decision(id, name, path, before, after)?;
+        self.replace_or_conflict(
+            id,
+            path,
+            before.current().as_bytes(),
+            after.current().as_bytes(),
+            &mut hooks,
+        )?;
+        self.point_review(name, &review_after)
     }
 
     /// Everything in `decide` except the final `applied` mark. Public so the crash test can stop
@@ -86,16 +148,9 @@ impl Ledger {
         before: &FileReview,
         after: &FileReview,
     ) -> Result<()> {
-        let review_after = self.begin_decision(id, name, path, before, after)?;
-        self.replace_or_conflict(
-            id,
-            path,
-            before.current().as_bytes(),
-            after.current().as_bytes(),
-        )?;
         // The review moves before `applied` is logged (review G02-3, item 2): a crash between the
         // two leaves the entry open, and recovery points the review at the file's content again.
-        self.point_review(name, &review_after)
+        self.decide_with_hooks(id, name, path, before, after, Hooks::default())
     }
 
     /// The first phase of `decide`. Public so the crash test can stop between the phases.
@@ -145,6 +200,7 @@ impl Ledger {
             Err(error) => return Err(error.into()),
         };
         let mut open: Vec<Value> = Vec::new();
+        let mut swaps: std::collections::HashMap<u64, PathBuf> = std::collections::HashMap::new();
         // A crash can leave the last line half written. Only the final line may be torn: an
         // unreadable line anywhere else means the log is damaged and recovery must stop.
         let complete = log.is_empty() || log.ends_with('\n');
@@ -163,6 +219,11 @@ impl Ledger {
             let id = entry["id"].as_u64();
             match entry["state"].as_str() {
                 Some("applying") => open.push(entry),
+                Some("swapping") => {
+                    if let (Some(id), Some(temporary)) = (id, entry["temporary"].as_str()) {
+                        swaps.insert(id, PathBuf::from(temporary));
+                    }
+                }
                 Some(_) => open.retain(|pending| pending["id"].as_u64() != id),
                 None => bail!("log entry without state: {line}"),
             }
@@ -171,9 +232,21 @@ impl Ledger {
         for entry in open {
             let id = entry["id"].as_u64().context("log entry without id")?;
             let path = PathBuf::from(entry["path"].as_str().context("log entry without path")?);
-            let on_disk = fs::read(&path).unwrap_or_default();
             let after = self.blob(entry["after"].as_str().context("no after blob")?)?;
             let before = self.blob(entry["before"].as_str().context("no before blob")?)?;
+            if let Some(temporary) = swaps.get(&id).filter(|temporary| temporary.exists()) {
+                let held = read_or_empty(temporary)?;
+                // `after` means the swap never ran; `before` means it replaced the expected text.
+                // Anything else is someone's edit the swap pushed aside: put it back.
+                if held != after && held != before {
+                    #[cfg(target_os = "macos")]
+                    swap(temporary, &path)?;
+                    #[cfg(not(target_os = "macos"))]
+                    write_atomically(&path, &held)?;
+                }
+                fs::remove_file(temporary)?;
+            }
+            let on_disk = read_or_empty(&path)?;
             let (outcome, state) = if on_disk == after {
                 (Recovery::Completed { id }, "applied")
             } else if on_disk == before {
@@ -355,39 +428,19 @@ fn write_temporary(path: &Path, content: &[u8]) -> Result<PathBuf> {
     Ok(temporary)
 }
 
-/// Replace `path` with `content` only if it currently holds `expected`. Returns `false`, writing
-/// nothing, when it does not.
-///
-/// On macOS the new file is swapped in with `renamex_np(RENAME_SWAP)` and the swapped-out content
-/// is compared again, so a write that lands between the first check and the swap is detected and
-/// swapped back instead of lost. A writer that rewrites the path in place during the swap itself
-/// is still possible; Moon closes that gap by making the buffer the only writer for open files
-/// and treating any other change the watcher reports as a conflict.
-fn replace_if_unchanged(path: &Path, expected: &[u8], content: &[u8]) -> Result<bool> {
-    let on_disk = |path: &Path| match fs::read(path) {
+/// Test hooks for `Ledger::decide_with_hooks`.
+#[derive(Default)]
+pub struct Hooks {
+    pub between_check_and_swap: Option<Box<dyn FnOnce()>>,
+    pub abort_after_swap: bool,
+}
+
+fn read_or_empty(path: &Path) -> std::io::Result<Vec<u8>> {
+    match fs::read(path) {
         Ok(bytes) => Ok(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(error),
-    };
-    if on_disk(path)? != expected {
-        return Ok(false);
     }
-    #[cfg(target_os = "macos")]
-    if path.exists() {
-        let temporary = write_temporary(path, content)?;
-        swap(&temporary, path)?;
-        let replaced = on_disk(&temporary)?;
-        if replaced != expected {
-            swap(&temporary, path)?;
-            fs::remove_file(&temporary)?;
-            return Ok(false);
-        }
-        fs::remove_file(&temporary)?;
-        File::open(path.parent().context("path has no parent directory")?)?.sync_all()?;
-        return Ok(true);
-    }
-    write_atomically(path, content)?;
-    Ok(true)
 }
 
 #[cfg(target_os = "macos")]
