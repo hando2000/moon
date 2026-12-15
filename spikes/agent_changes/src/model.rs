@@ -133,10 +133,12 @@ impl FileReview {
                 .iter()
                 .any(|span| touches(span, &old_range))
             {
+                // A line the agent itself wrote is not the person's, even when it comes back
+                // through an outside edit (for example another session's reject).
                 self.human_lines.extend(
                     new_current[new_range]
                         .iter()
-                        .filter(|line| !line.trim().is_empty())
+                        .filter(|line| !line.trim().is_empty() && !agent_view.contains(line))
                         .map(|line| (*line).to_owned()),
                 );
                 continue;
@@ -155,11 +157,9 @@ impl FileReview {
                 // The edit sits where B, A and C no longer line up (for example next to a line
                 // the agent wrote and a reject removed), so it cannot be folded. Keep it as the
                 // person's text so no later decision can drop it.
-                self.human_lines.extend(
-                    replacement
-                        .into_iter()
-                        .filter(|line| !line.trim().is_empty()),
-                );
+                self.human_lines.extend(replacement.into_iter().filter(|line| {
+                    !line.trim().is_empty() && !agent_view.contains(&line.as_str())
+                }));
             }
         }
         self.baseline = baseline.concat();

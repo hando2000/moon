@@ -3,5 +3,6 @@
 //! rebuilt from CLI transcripts (ADR-01, ADR-02). See `DESIGN.md`.
 
 pub mod baseline;
+pub mod layers;
 pub mod model;
 pub mod transcript;
