@@ -1459,7 +1459,13 @@ impl Render for Dock {
                 .focus_follows_mouse(self.focus_follows_mouse, cx)
                 .flex()
                 .bg(cx.theme().colors().panel_background)
-                .border_color(cx.theme().colors().border)
+                // Increase Contrast only upgrades seams (07 §8), so the dock seam follows the
+                // pane-group seam there instead of changing the global border color.
+                .border_color(if cx.theme().moon_tokens().high_contrast {
+                    cx.theme().colors().pane_group_border
+                } else {
+                    cx.theme().colors().border
+                })
                 .overflow_hidden()
                 .map(|this| match self.position().axis() {
                     // Width and height are always set on the workspace wrapper in

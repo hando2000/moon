@@ -162,12 +162,7 @@ pub fn apply_increase_contrast(theme: Arc<Theme>, increase_contrast: bool) -> Ar
 
     let mut adjusted = (*theme).clone();
     adjusted.styles.moon_tokens.high_contrast = true;
-    if adjusted.name.as_ref() != theme::MOON_ECLIPSE_THEME {
-        let seam = adjusted.styles.moon.border_control;
-        adjusted.styles.colors.border = seam;
-        adjusted.styles.colors.border_variant = seam;
-        adjusted.styles.colors.pane_group_border = seam;
-    }
+    adjusted.styles.colors.pane_group_border = adjusted.styles.moon.border_control;
     Arc::new(adjusted)
 }
 
@@ -637,31 +632,36 @@ fn increase_contrast_upgrades_seam_to_border_control_without_switching_to_eclips
             .clone(),
     );
 
-    let unchanged = apply_increase_contrast(nocturne.clone(), false);
-    assert_eq!(unchanged.colors().border, nocturne.colors().border);
-    assert!(!unchanged.moon_tokens().high_contrast);
+    for original in [nocturne, daymoon, eclipse] {
+        let disabled = apply_increase_contrast(original.clone(), false);
+        assert_eq!(
+            disabled.colors().pane_group_border,
+            original.colors().pane_group_border
+        );
+        assert_eq!(
+            disabled.moon_tokens().high_contrast,
+            original.moon_tokens().high_contrast
+        );
 
-    let hc_nocturne = apply_increase_contrast(nocturne.clone(), true);
-    assert_eq!(hc_nocturne.name.as_ref(), theme::MOON_NOCTURNE_THEME);
-    assert!(hc_nocturne.moon_tokens().high_contrast);
-    assert_eq!(hc_nocturne.colors().border, nocturne.moon().border_control);
-    assert_eq!(
-        hc_nocturne.colors().border_variant,
-        nocturne.moon().border_control
-    );
-    assert_eq!(
-        hc_nocturne.colors().pane_group_border,
-        nocturne.moon().border_control
-    );
+        let enabled = apply_increase_contrast(original.clone(), true);
+        assert_eq!(enabled.name, original.name);
+        assert!(enabled.moon_tokens().high_contrast);
+        assert_eq!(
+            enabled.colors().pane_group_border,
+            original.moon().border_control
+        );
+        assert_eq!(enabled.colors().border, original.colors().border);
+        assert_eq!(
+            enabled.colors().border_variant,
+            original.colors().border_variant
+        );
 
-    let hc_daymoon = apply_increase_contrast(daymoon.clone(), true);
-    assert_eq!(hc_daymoon.name.as_ref(), theme::MOON_DAYMOON_THEME);
-    assert!(hc_daymoon.moon_tokens().high_contrast);
-    assert_eq!(hc_daymoon.colors().border, daymoon.moon().border_control);
-
-    let hc_eclipse = apply_increase_contrast(eclipse.clone(), true);
-    assert_eq!(hc_eclipse.name.as_ref(), theme::MOON_ECLIPSE_THEME);
-    assert_eq!(hc_eclipse.colors().border, eclipse.colors().border);
+        let disabled_again = apply_increase_contrast(original.clone(), false);
+        assert_eq!(
+            disabled_again.colors().pane_group_border,
+            original.colors().pane_group_border
+        );
+    }
     Ok(())
 }
 
