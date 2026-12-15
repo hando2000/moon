@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/moon_credentials",
     "crates/activity_indicator",
     "agents/agent_chat",
     "agents/agent_chat_settings_content",
@@ -210,6 +211,7 @@ publish = false
 edition = "2024"
 
 [workspace.dependencies]
+moon_credentials = { path = "crates/moon_credentials" }
 
 #
 # Workspace member crates

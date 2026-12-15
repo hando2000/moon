@@ -13,6 +13,7 @@ path = "src/agent_harness.rs"
 doctest = false
 
 [dependencies]
+moon_credentials.workspace = true
 agent_spi.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
@@ -39,6 +40,7 @@ moon_kernel.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+zeroize.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "test-util"] }

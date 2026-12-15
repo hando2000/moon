@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD as BASE64_URL};
 use http_client::HttpClient;
+use moon_credentials::{CredentialKey, CredentialStore, KeychainStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -182,12 +183,18 @@ pub struct Detected {
 /// The slots Moon saves each agent's logins into.
 pub struct Stores {
     data_dir: PathBuf,
+    store: Arc<dyn CredentialStore>,
 }
 
 impl Stores {
     pub fn new(data_dir: &Path) -> Self {
+        Self::with_store(data_dir, Arc::new(KeychainStore))
+    }
+
+    pub fn with_store(data_dir: &Path, store: Arc<dyn CredentialStore>) -> Self {
         Self {
             data_dir: data_dir.to_path_buf(),
+            store,
         }
     }
 
@@ -233,7 +240,7 @@ impl Stores {
         backend: &impl CredentialSlotBackend,
         account_id: &str,
     ) -> Result<(), String> {
-        let slot_file = self.slot_file(backend.slug(), account_id)?;
+        self.slot_file(backend.slug(), account_id)?;
         let _operation = OPERATIONS.lock().await;
         let live = self.refresh_live(backend).await?;
         match &live {
@@ -252,9 +259,14 @@ impl Stores {
             }
             _ => {}
         }
-        let slot = read_slot(&slot_file).ok_or_else(|| {
-            ui_text::text!("That saved login no longer exists. Refresh and try again.").to_string()
-        })?;
+        let slot = self
+            .read_slots(backend.slug())?
+            .into_iter()
+            .find(|slot| slot.id == account_id)
+            .ok_or_else(|| {
+                ui_text::text!("That saved login no longer exists. Refresh and try again.")
+                    .to_string()
+            })?;
         backend.activate_slot(&slot).await
     }
 
@@ -264,7 +276,7 @@ impl Stores {
         account_id: &str,
     ) -> Result<UsageRequest, String> {
         let slug = backend.slug();
-        let slot_file = self.slot_file(slug, account_id)?;
+        self.slot_file(slug, account_id)?;
         let _operation = OPERATIONS.lock().await;
         let live_key = backend.live_account_key();
         if live_key.is_some_and(|key| slot_id_for(slug, &key) == account_id)
@@ -275,7 +287,10 @@ impl Stores {
         {
             return Err(reason);
         }
-        let slot = read_slot(&slot_file)
+        let slot = self
+            .read_slots(slug)?
+            .into_iter()
+            .find(|slot| slot.id == account_id)
             .ok_or_else(|| ui_text::text!("That saved login no longer exists").to_string())?;
         backend.slot_usage_request(&slot)
     }
@@ -286,7 +301,7 @@ impl Stores {
         account_id: &str,
     ) -> Result<(), String> {
         let slug = backend.slug();
-        let slot_file = self.slot_file(slug, account_id)?;
+        self.slot_file(slug, account_id)?;
         let _operation = OPERATIONS.lock().await;
         let live = self.refresh_live(backend).await?;
         if live.is_some_and(|live| slot_id_for(slug, &live.account_key) == account_id) {
@@ -295,7 +310,9 @@ impl Stores {
             )
             .to_string());
         }
-        remove_if_exists(&slot_file)
+        let mut slots = self.read_slots(slug)?;
+        slots.retain(|slot| slot.id != account_id);
+        self.save_slots(slug, &slots)
     }
 
     pub async fn refresh_live(
@@ -337,35 +354,68 @@ impl Stores {
             .join(format!("{account_id}.json")))
     }
 
+    fn key<'a>(&self, slug: &'a str) -> CredentialKey<'a> {
+        CredentialKey {
+            service: "moon.account-slots",
+            account: slug,
+        }
+    }
+
+    fn save_slots(&self, slug: &str, slots: &[Slot]) -> Result<(), String> {
+        let bytes = serde_json::to_vec(slots).map_err(|error| error.to_string())?;
+        self.store
+            .write(&self.key(slug), &bytes)
+            .map_err(|error| error.to_string())
+    }
+
     pub fn read_slots(&self, slug: &str) -> Result<Vec<Slot>, String> {
+        let key = self.key(slug);
+        let mut slots: Vec<Slot> = match self.store.read(&key).map_err(|error| error.to_string())? {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string())?,
+            None => Vec::new(),
+        };
         let dir = self.slots_dir_for_slug(slug);
         let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => {
-                return Err(ui_text::text!(
-                    "Couldn't read {path}: {error}",
-                    path = dir.display(),
-                    error = error
-                )
-                .to_string());
-            }
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("Couldn't read {}: {error}", dir.display())),
         };
-        let mut slots: Vec<Slot> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
+        if let Some(entries) = entries {
+            for entry in entries {
+                let path = entry.map_err(|error| error.to_string())?.path();
+                if !path
+                    .extension()
                     .is_some_and(|extension| extension == "json")
-            })
-            .filter_map(|path| {
-                let slot = read_slot(&path);
-                if slot.is_none() {
-                    log::warn!("skipping unreadable saved login {}", path.display());
+                {
+                    continue;
                 }
-                slot
-            })
-            .collect();
+                let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+                let legacy: Slot = serde_json::from_slice(&bytes)
+                    .map_err(|error| format!("Couldn't read {}: {error}", path.display()))?;
+                if let Some(existing) = slots.iter().find(|slot| slot.id == legacy.id) {
+                    let existing =
+                        serde_json::to_value(existing).map_err(|error| error.to_string())?;
+                    let legacy =
+                        serde_json::to_value(&legacy).map_err(|error| error.to_string())?;
+                    if existing != legacy {
+                        return Err(format!("Saved login conflicts with {}", path.display()));
+                    }
+                } else {
+                    slots.push(legacy);
+                    self.save_slots(slug, &slots)?;
+                }
+                let expected = serde_json::to_vec(&slots).map_err(|error| error.to_string())?;
+                let saved = self
+                    .store
+                    .read(&key)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| "Saved login could not be verified".to_string())?;
+                if saved.as_slice() != expected {
+                    return Err("Saved login could not be verified".to_string());
+                }
+                remove_if_exists(&path)?;
+            }
+        }
         slots.sort_by(|a, b| {
             (a.created_at.unwrap_or(a.saved_at), &a.id)
                 .cmp(&(b.created_at.unwrap_or(b.saved_at), &b.id))
@@ -374,32 +424,27 @@ impl Stores {
     }
 
     pub fn write_slot(&self, slug: &str, slot: &Slot) -> Result<(), String> {
-        let dir = self.slots_dir_for_slug(slug);
-        if let Some(root) = dir.parent() {
-            private_dir(root)?;
-        }
-        private_dir(&dir)?;
-        let file = dir.join(format!("{}.json", slot.id));
-        let created_at = match read_slot(&file) {
-            Some(existing) => existing.created_at.unwrap_or(existing.saved_at),
-            None => slot.created_at.unwrap_or_else(|| {
-                self.read_slots(slug)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|sibling| sibling.created_at.unwrap_or(sibling.saved_at) + 1)
-                    .max()
-                    .unwrap_or(slot.saved_at)
-                    .max(slot.saved_at)
-            }),
-        };
-        let full = Slot {
+        let mut slots = self.read_slots(slug)?;
+        let created_at = slots
+            .iter()
+            .find(|existing| existing.id == slot.id)
+            .map(|existing| existing.created_at.unwrap_or(existing.saved_at))
+            .unwrap_or_else(|| {
+                slot.created_at.unwrap_or_else(|| {
+                    slots
+                        .iter()
+                        .map(|sibling| sibling.created_at.unwrap_or(sibling.saved_at) + 1)
+                        .max()
+                        .unwrap_or(slot.saved_at)
+                        .max(slot.saved_at)
+                })
+            });
+        slots.retain(|existing| existing.id != slot.id);
+        slots.push(Slot {
             created_at: Some(created_at),
             ..slot.clone()
-        };
-        let json = serde_json::to_string_pretty(&full).map_err(|error| {
-            ui_text::text!("Couldn't serialize the saved login: {error}", error = error).to_string()
-        })?;
-        write_file_atomic(&file, json.as_bytes(), true)
+        });
+        self.save_slots(slug, &slots)
     }
 }
 
@@ -609,5 +654,85 @@ mod tests {
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o640)).unwrap();
         write_file_atomic(&config, b"{\"a\":1}", false).unwrap();
         assert_eq!(mode(&config), 0o640);
+    }
+}
+
+#[cfg(test)]
+mod credential_store_tests {
+    use super::*;
+    use moon_credentials::MemoryStore;
+
+    fn slot() -> Slot {
+        Slot {
+            id: slot_id_for("test", "account"),
+            harness: AgentProfileId::new_static("test"),
+            account_key: "account".into(),
+            profile: Profile {
+                email: "test@example.com".into(),
+                display_name: None,
+                organization: None,
+                plan: None,
+            },
+            credentials: serde_json::json!({"token": "secret"}),
+            identity: None,
+            saved_at: 1,
+            created_at: None,
+        }
+    }
+
+    #[test]
+    fn slots_are_stored_without_creating_credential_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemoryStore::default());
+        let stores = Stores::with_store(directory.path(), store);
+        stores.write_slot("test", &slot()).unwrap();
+        assert_eq!(
+            stores.read_slots("test").unwrap()[0].credentials["token"],
+            "secret"
+        );
+        assert!(!stores.slots_dir_for_slug("test").exists());
+    }
+
+    struct FailingStore;
+    impl CredentialStore for FailingStore {
+        fn read(
+            &self,
+            _: &CredentialKey<'_>,
+        ) -> anyhow::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+            Ok(None)
+        }
+        fn write(&self, _: &CredentialKey<'_>, _: &[u8]) -> anyhow::Result<()> {
+            anyhow::bail!("denied")
+        }
+        fn delete(&self, _: &CredentialKey<'_>) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_migration_preserves_legacy_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let stores = Stores::with_store(directory.path(), Arc::new(FailingStore));
+        let slot = slot();
+        let file = stores.slot_file("test", &slot.id).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, serde_json::to_vec(&slot).unwrap()).unwrap();
+        assert!(stores.read_slots("test").is_err());
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn legacy_slot_is_migrated_and_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let stores = Stores::with_store(directory.path(), Arc::new(MemoryStore::default()));
+        let slot = slot();
+        let file = stores.slot_file("test", &slot.id).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, serde_json::to_vec(&slot).unwrap()).unwrap();
+        assert_eq!(
+            stores.read_slots("test").unwrap()[0].credentials["token"],
+            "secret"
+        );
+        assert!(!file.exists());
     }
 }

@@ -16,6 +16,7 @@ doctest = false
 default = []
 
 [dependencies]
+moon_credentials.workspace = true
 agent_spi.workspace = true
 anyhow.workspace = true
 cap-std = "4.0.3"

@@ -468,7 +468,7 @@ fn claude_usage_windows(body: &Value) -> Option<PlanUsage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_harness::accounts::{Account, Stores, read_slot, slot_id_for};
+    use agent_harness::accounts::{Account, Stores, slot_id_for};
     use std::sync::Mutex;
 
     fn stores(root: &Path, keychain: Option<FakeKeychain>) -> (Stores, ClaudeSlotBackend) {
@@ -477,7 +477,13 @@ mod tests {
             config_file: root.join("claude.json"),
             keychain: keychain.map(|keychain| Box::new(keychain) as Box<dyn Keychain>),
         };
-        (Stores::new(&root.join("data")), backend)
+        (
+            Stores::with_store(
+                &root.join("data"),
+                Arc::new(moon_credentials::MemoryStore::default()),
+            ),
+            backend,
+        )
     }
 
     #[derive(Default)]
@@ -585,11 +591,7 @@ mod tests {
     }
 
     fn slot_count(stores: &Stores, backend: &impl CredentialSlotBackend) -> usize {
-        std::fs::read_dir(stores.slots_dir_for_slug(backend.slug()))
-            .unwrap()
-            .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-            .count()
+        stores.read_slots(backend.slug()).unwrap().len()
     }
 
     #[cfg(unix)]
@@ -662,7 +664,7 @@ mod tests {
         #[cfg(unix)]
         {
             assert_eq!(mode(&backend.credentials_file()), 0o600);
-            assert_eq!(mode(&stores.slots_dir_for_slug("claude-code")), 0o700);
+            assert!(!stores.slots_dir_for_slug("claude-code").exists());
         }
 
         std::fs::write(&backend.config_file, "{ definitely not json").unwrap();
@@ -725,12 +727,12 @@ mod tests {
         assert_eq!(credentials["pluginSecrets"]["live"], true);
         assert!(credentials["pluginSecrets"].get("old").is_none());
 
-        let bob_slot = read_slot(
-            &stores
-                .slot_file("claude-code", &slot_id_for("claude-code", "uuid-bob"))
-                .unwrap(),
-        )
-        .unwrap();
+        let bob_slot = stores
+            .read_slots("claude-code")
+            .unwrap()
+            .into_iter()
+            .find(|slot| slot.id == slot_id_for("claude-code", "uuid-bob"))
+            .unwrap();
         assert_eq!(
             bob_slot.credentials["claudeAiOauth"]["accessToken"], "token-bob",
             "the replaced login was backed up before the switch"
