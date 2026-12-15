@@ -3342,6 +3342,10 @@ async fn test_every_action_runs_without_the_debugger(cx: &mut TestAppContext) {
         "terminal_panel::ToggleFocus",
         "workspace::OpenInTerminal",
         "editor::SpawnNearestTask",
+        // Seen starting a PTY on the CI runner only (PR #5): rerunning a task and focusing the
+        // debugger's terminal can both open a shell.
+        "terminal::RerunTask",
+        "debugger::FocusTerminal",
     ];
 
     let app_state = init_test(cx);
