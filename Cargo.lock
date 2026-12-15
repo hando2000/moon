@@ -247,6 +247,7 @@ dependencies = [
  "ui_text",
  "util",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

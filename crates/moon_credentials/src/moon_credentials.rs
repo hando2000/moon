@@ -16,8 +16,10 @@ pub trait CredentialStore: Send + Sync {
     }
 }
 
+type Secrets = HashMap<(String, String), Zeroizing<Vec<u8>>>;
+
 #[derive(Default)]
-pub struct MemoryStore(Mutex<HashMap<(String, String), Zeroizing<Vec<u8>>>>);
+pub struct MemoryStore(Mutex<Secrets>);
 
 impl CredentialStore for MemoryStore {
     fn read(&self, key: &CredentialKey<'_>) -> Result<Option<Zeroizing<Vec<u8>>>> {

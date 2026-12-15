@@ -14,7 +14,7 @@ use crate::{
     PROGRAMMATIC_TOOL_LOOP_ID, ProgrammaticToolLoop, ReadSandboxFile,
 };
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(debug_assertions)]
 const DEEPSEEK_API_KEY_VAR: &str = "MOON_NATIVE_DEEPSEEK_API_KEY";
 const DEEPSEEK_MODEL_VAR: &str = "MOON_NATIVE_DEEPSEEK_MODEL";
 const DEEPSEEK_LOOP_VAR: &str = "MOON_NATIVE_DEEPSEEK_LOOP";
@@ -256,6 +256,7 @@ fn sync_native_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(debug_assertions)]
     use gpui::BorrowAppContext as _;
 
     fn environment(variables: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -283,10 +284,32 @@ mod tests {
                 b"stored-key",
             )
             .unwrap();
-        let config = NativeAgentConfig::resolve(None, environment(&[]), &store)
-            .unwrap()
-            .unwrap();
+        let config = NativeAgentConfig::resolve(
+            None,
+            environment(&[("MOON_NATIVE_DEEPSEEK_API_KEY", "environment-key")]),
+            &store,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(config.api_key, "stored-key");
+    }
+
+    #[test]
+    fn test_environment_key_only_available_in_debug_builds() {
+        let config = NativeAgentConfig::resolve(
+            None,
+            environment(&[("MOON_NATIVE_DEEPSEEK_API_KEY", "environment-key")]),
+            &moon_credentials::MemoryStore::default(),
+        )
+        .unwrap();
+        if cfg!(debug_assertions) {
+            assert_eq!(
+                config.map(|config| config.api_key),
+                Some("environment-key".into())
+            );
+        } else {
+            assert!(config.is_none());
+        }
     }
 
     #[test]
@@ -351,6 +374,7 @@ mod tests {
         assert!(from_settings != from_environment);
     }
 
+    #[cfg(debug_assertions)]
     fn set_native_agent_settings(content: NativeAgentSettingsContent, cx: &mut App) {
         cx.update_global(|store: &mut SettingsStore, cx| {
             store.update_user_settings(cx, |settings| {
@@ -359,12 +383,14 @@ mod tests {
         });
     }
 
+    #[cfg(debug_assertions)]
     fn native_harness(cx: &App) -> Option<Arc<dyn agent_spi::Harness>> {
         agent_spi::agent_registry(cx)
             .get(&AgentProfileId::new_static("dsh-native"))
             .map(|descriptor| (descriptor.harness_factory)())
     }
 
+    #[cfg(debug_assertions)]
     fn native_loop_id(cx: &App) -> Option<String> {
         let descriptor =
             agent_spi::agent_registry(cx).get(&AgentProfileId::new_static("dsh-native"))?;
