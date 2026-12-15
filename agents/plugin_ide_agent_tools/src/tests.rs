@@ -216,6 +216,10 @@ async fn verify_editor_turn(
                 steering,
                 interrupt: CancellationToken::new(),
                 permission,
+                mode: agent_spi::fixed_agent_mode(Default::default()),
+                permission_gate: None,
+                session_id: Default::default(),
+                trusted: true,
             },
         )
         .await
@@ -696,6 +700,10 @@ async fn read_only_and_dont_ask_block_buffer_edits_and_git_staging(cx: &mut Test
                     steering,
                     interrupt: CancellationToken::new(),
                     permission: permission_receiver,
+                    mode: agent_spi::fixed_agent_mode(Default::default()),
+                    permission_gate: None,
+                    session_id: Default::default(),
+                    trusted: true,
                 },
             )
             .await

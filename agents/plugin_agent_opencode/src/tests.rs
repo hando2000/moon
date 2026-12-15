@@ -457,6 +457,10 @@ impl TurnWire {
                 steering,
                 interrupt: interrupt.clone(),
                 permission: permission_rx,
+                mode: agent_harness::fixed_agent_mode(Default::default()),
+                permission_gate: None,
+                session_id: Default::default(),
+                trusted: true,
             },
             permission: request.permission.for_choices(super::PERMISSION_CHOICES),
             request,
@@ -3353,6 +3357,10 @@ async fn stop_during_boot_ends_the_run_and_kills_the_server() {
                 steering,
                 interrupt: interrupt.clone(),
                 permission: tokio::sync::watch::channel(agent_harness::PermissionMode::Ask).1,
+                mode: agent_harness::fixed_agent_mode(Default::default()),
+                permission_gate: None,
+                session_id: Default::default(),
+                trusted: true,
             },
         ),
     )
@@ -3414,6 +3422,10 @@ async fn a_missing_project_folder_is_reported_as_such() {
                 steering,
                 interrupt: tokio_util::sync::CancellationToken::new(),
                 permission: tokio::sync::watch::channel(agent_harness::PermissionMode::Ask).1,
+                mode: agent_harness::fixed_agent_mode(Default::default()),
+                permission_gate: None,
+                session_id: Default::default(),
+                trusted: true,
             },
         )
         .await

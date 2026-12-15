@@ -785,8 +785,21 @@ pub struct RunControls {
     >,
     pub steering: mpsc::Receiver<Steer>,
     pub interrupt: CancellationToken,
-    /// Permission mode changes made while the run is going.
+    /// Permission mode changes made while the run is going. Only used when Settings › Agents ›
+    /// Advanced is on (Q3).
     pub permission: watch::Receiver<PermissionMode>,
+    pub mode: watch::Receiver<crate::AgentMode>,
+    /// Every permission request goes here once adapters move to it (G25). `None` means the
+    /// broker is not ready, and adapters deny instead of allowing (P6).
+    pub permission_gate: Option<Arc<dyn crate::PermissionGate>>,
+    pub session_id: SharedString,
+    /// `false` means the worktree is not trusted and the adapter must not spawn (BR-31, BR-32).
+    pub trusted: bool,
+}
+
+/// A mode receiver that never changes, for runs that do not switch modes.
+pub fn fixed_agent_mode(mode: crate::AgentMode) -> watch::Receiver<crate::AgentMode> {
+    watch::channel(mode).1
 }
 
 #[derive(Clone, Debug)]
@@ -1025,6 +1038,11 @@ pub struct HarnessDescriptor {
     pub commit_message: CommitMessageConfig,
     pub capabilities: AgentCapabilities,
     pub quota_provider: Option<Arc<dyn AccountQuotaProvider>>,
+    /// Checks the provider locally (03 §2.3); G26 fills it in for each adapter.
+    pub probe: Option<Arc<dyn crate::ProviderProbe>>,
+    /// A one-color logo, tinted by status (BR-18). `brand_rgb` stays for compatibility and is
+    /// never used to color UI.
+    pub logo_mono: IconName,
     pub harness_factory: HarnessFactory,
     pub loop_factory: Option<AgentLoopFactory>,
 }
@@ -1047,9 +1065,21 @@ impl HarnessDescriptor {
             commit_message: CommitMessageConfig::default(),
             capabilities: AgentCapabilities::default(),
             quota_provider: None,
+            probe: None,
+            logo_mono: IconName::AgentBot,
             harness_factory: Arc::new(harness_factory),
             loop_factory: None,
         }
+    }
+
+    pub fn with_probe(mut self, probe: Arc<dyn crate::ProviderProbe>) -> Self {
+        self.probe = Some(probe);
+        self
+    }
+
+    pub fn with_logo_mono(mut self, logo_mono: IconName) -> Self {
+        self.logo_mono = logo_mono;
+        self
     }
 
     pub fn with_priority(mut self, priority: i32) -> Self {

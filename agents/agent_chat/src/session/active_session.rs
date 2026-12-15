@@ -1051,6 +1051,10 @@ impl AgentSession {
             steering: steering_rx,
             interrupt: interrupt.clone(),
             permission: permission_rx,
+            mode: agent_spi::fixed_agent_mode(Default::default()),
+            permission_gate: None,
+            session_id: Default::default(),
+            trusted: true,
         };
 
         let run = spawn_agent_work(cx, async move {
