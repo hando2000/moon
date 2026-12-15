@@ -5,6 +5,7 @@ pub mod history_manager;
 pub mod invalid_item_view;
 pub mod item;
 mod modal_layer;
+pub mod moon_frame;
 mod multi_workspace;
 #[cfg(test)]
 mod multi_workspace_tests;
@@ -6835,6 +6836,8 @@ impl Workspace {
             .on_action(cx.listener(Self::move_focused_panel_to_next_position))
             .on_action(cx.listener(Self::reopen_last_picker))
             .on_action(cx.listener(Self::toggle_theme_mode))
+            .on_action(cx.listener(moon_frame::cycle_moon_theme))
+            .on_action(cx.listener(moon_frame::set_moon_theme))
             .when(!active_item_is_read_only, |this| {
                 this.on_action(cx.listener(|workspace, action: &Save, window, cx| {
                     workspace

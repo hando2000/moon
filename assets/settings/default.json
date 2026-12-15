@@ -8,8 +8,8 @@
   // - "dark": Use the theme indicated by the "dark" field
   "theme": {
     "mode": "system",
-    "light": "Moon Light",
-    "dark": "Moon Dark",
+    "light": "Moon Daymoon",
+    "dark": "Moon Nocturne",
   },
   "icon_theme": {
     "mode": "system",

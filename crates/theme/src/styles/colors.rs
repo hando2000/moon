@@ -6,8 +6,8 @@ use std::sync::Arc;
 use strum::{AsRefStr, EnumIter, IntoEnumIterator};
 
 use crate::{
-    AccentColors, ActiveTheme, PlayerColors, StatusColors, StatusColorsRefinement, SyntaxTheme,
-    SystemColors,
+    AccentColors, ActiveTheme, MoonColors, MoonColorsRefinement, MoonTokens, PlayerColors,
+    StatusColors, StatusColorsRefinement, SyntaxTheme, SystemColors,
 };
 
 #[derive(Refineable, Clone, Debug, PartialEq)]
@@ -590,6 +590,11 @@ pub struct ThemeStyles {
 
     #[refineable]
     pub status: StatusColors,
+
+    #[refineable]
+    pub moon: MoonColors,
+
+    pub moon_tokens: MoonTokens,
 
     pub player: PlayerColors,
 

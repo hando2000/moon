@@ -12658,6 +12658,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_json_lenient",
+ "smallvec",
  "strum",
  "syntax_theme",
  "thiserror 2.0.17",

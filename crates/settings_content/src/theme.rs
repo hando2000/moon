@@ -343,8 +343,8 @@ pub enum ThemeSelection {
     },
 }
 
-pub const DEFAULT_LIGHT_THEME: &'static str = "Moon Light";
-pub const DEFAULT_DARK_THEME: &'static str = "Moon Dark";
+pub const DEFAULT_LIGHT_THEME: &'static str = "Moon Daymoon";
+pub const DEFAULT_DARK_THEME: &'static str = "Moon Nocturne";
 
 impl Default for ThemeSelection {
     fn default() -> Self {
@@ -539,6 +539,9 @@ pub struct ThemeStyleContent {
 
     #[serde(flatten, default)]
     pub status: StatusColorsContent,
+
+    #[serde(flatten, default)]
+    pub moon: MoonColorsContent,
 
     #[serde(default)]
     pub players: Vec<PlayerColorContent>,
@@ -1302,6 +1305,114 @@ pub struct StatusColorsContent {
     pub warning_border: Option<ThemeColor>,
 }
 
+/// Moon-specific theme color and layout token overrides read from `moon.*` keys.
+#[with_fallible_options]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+#[serde(default)]
+pub struct MoonColorsContent {
+    #[serde(rename = "moon.accent.human")]
+    pub accent_human: Option<ThemeColor>,
+
+    #[serde(rename = "moon.accent.human.hover")]
+    pub accent_human_hover: Option<ThemeColor>,
+
+    #[serde(rename = "moon.accent.human.text")]
+    pub accent_human_text: Option<ThemeColor>,
+
+    #[serde(rename = "moon.accent.human.subtle")]
+    pub accent_human_subtle: Option<ThemeColor>,
+
+    #[serde(rename = "moon.accent.human.pressed")]
+    pub accent_human_pressed: Option<ThemeColor>,
+
+    #[serde(rename = "moon.accent.agent")]
+    pub accent_agent: Option<ThemeColor>,
+
+    #[serde(rename = "moon.accent.agent.hover")]
+    pub accent_agent_hover: Option<ThemeColor>,
+
+    #[serde(rename = "moon.accent.agent.text")]
+    pub accent_agent_text: Option<ThemeColor>,
+
+    #[serde(rename = "moon.accent.agent.subtle")]
+    pub accent_agent_subtle: Option<ThemeColor>,
+
+    #[serde(rename = "moon.accent.agent.glow")]
+    pub accent_agent_glow: Option<ThemeColor>,
+
+    #[serde(rename = "moon.accent.agent.pressed")]
+    pub accent_agent_pressed: Option<ThemeColor>,
+
+    #[serde(rename = "moon.text.on_accent")]
+    pub text_on_accent: Option<ThemeColor>,
+
+    #[serde(rename = "moon.text.on_agent")]
+    pub text_on_agent: Option<ThemeColor>,
+
+    #[serde(rename = "moon.diff.agent")]
+    pub diff_agent: Option<ThemeColor>,
+
+    #[serde(rename = "moon.diff.agent.bg")]
+    pub diff_agent_bg: Option<ThemeColor>,
+
+    #[serde(rename = "moon.syntax.predictive")]
+    pub syntax_predictive: Option<ThemeColor>,
+
+    #[serde(rename = "moon.ghost.selected.inactive")]
+    pub ghost_selected_inactive: Option<ThemeColor>,
+
+    #[serde(rename = "moon.focus.glow")]
+    pub focus_glow: Option<ThemeColor>,
+
+    #[serde(rename = "moon.border.control")]
+    pub border_control: Option<ThemeColor>,
+
+    #[serde(rename = "moon.surface.sunken")]
+    pub surface_sunken: Option<ThemeColor>,
+
+    #[serde(rename = "moon.surface.panel")]
+    pub surface_panel: Option<ThemeColor>,
+
+    #[serde(rename = "moon.surface.elevated")]
+    pub surface_elevated: Option<ThemeColor>,
+
+    #[serde(rename = "moon.surface.overlay")]
+    pub surface_overlay: Option<ThemeColor>,
+
+    #[serde(rename = "moon.scrim.default")]
+    pub scrim_default: Option<ThemeColor>,
+
+    #[serde(rename = "moon.scrim.eclipse")]
+    pub scrim_eclipse: Option<ThemeColor>,
+
+    #[serde(rename = "moon.agent.cursor")]
+    pub agent_cursor: Option<ThemeColor>,
+
+    #[serde(rename = "moon.rim_light.start")]
+    pub rim_light_start: Option<ThemeColor>,
+
+    #[serde(rename = "moon.rim_light.end")]
+    pub rim_light_end: Option<ThemeColor>,
+
+    #[serde(rename = "moon.terminator.light")]
+    pub terminator_light: Option<ThemeColor>,
+
+    #[serde(rename = "moon.terminator.dark")]
+    pub terminator_dark: Option<ThemeColor>,
+
+    #[serde(rename = "moon.shadow.color")]
+    pub shadow_color: Option<ThemeColor>,
+
+    #[serde(rename = "moon.border_width")]
+    pub border_width: Option<f32>,
+
+    #[serde(rename = "moon.focus_glow_blur")]
+    pub focus_glow_blur: Option<f32>,
+
+    #[serde(rename = "moon.elevation")]
+    pub elevation: Option<Vec<String>>,
+}
+
 /// The background appearance of the window.
 #[derive(Debug, PartialEq, Clone, Copy, Serialize, Deserialize, JsonSchema, MergeFrom)]
 #[serde(rename_all = "snake_case")]
@@ -1471,6 +1582,83 @@ mod tests {
             font_weight_def["default"].as_f64(),
             Some(FontWeightContent::NORMAL.0 as f64),
             "FontWeightContent should have default of 400.0"
+        );
+    }
+
+    #[test]
+    fn test_moon_colors_content_deserializes_all_34_keys_and_defaults() {
+        let selection = ThemeSelection::default();
+        assert_eq!(
+            selection,
+            ThemeSelection::Dynamic {
+                mode: ThemeAppearanceMode::System,
+                light: ThemeName("Moon Daymoon".into()),
+                dark: ThemeName("Moon Nocturne".into()),
+            }
+        );
+
+        let empty: ThemeStyleContent = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(empty.moon, MoonColorsContent::default());
+
+        let populated: ThemeStyleContent = serde_json::from_value(json!({
+            "moon.accent.human": "#9fb4ff",
+            "moon.accent.human.hover": "#c9d6ff",
+            "moon.accent.human.text": "#9fb4ff",
+            "moon.accent.human.subtle": "#9fb4ff24",
+            "moon.accent.human.pressed": "#7c93f2",
+            "moon.accent.agent": "#f5c46b",
+            "moon.accent.agent.hover": "#ffe2a8",
+            "moon.accent.agent.text": "#f5c46b",
+            "moon.accent.agent.subtle": "#f5c46b1f",
+            "moon.accent.agent.glow": "#f5c46b47",
+            "moon.accent.agent.pressed": "#e0a54a",
+            "moon.text.on_accent": "#07080d",
+            "moon.text.on_agent": "#07080d",
+            "moon.diff.agent": "#f5c46b",
+            "moon.diff.agent.bg": "#f5c46b14",
+            "moon.syntax.predictive": "#c4914a",
+            "moon.ghost.selected.inactive": "#9fb4ff14",
+            "moon.focus.glow": "#9fb4ff3d",
+            "moon.border.control": "#6c7490",
+            "moon.surface.sunken": "#07080d",
+            "moon.surface.panel": "#161a26",
+            "moon.surface.elevated": "#1e2333",
+            "moon.surface.overlay": "#07080db8",
+            "moon.scrim.default": "#07080d7a",
+            "moon.scrim.eclipse": "#07080db8",
+            "moon.agent.cursor": "#f5c46b",
+            "moon.rim_light.start": "#c9d6ff2e",
+            "moon.rim_light.end": "#c9d6ff00",
+            "moon.terminator.light": "#c9d6ff",
+            "moon.terminator.dark": "#9fb4ff00",
+            "moon.shadow.color": "#07080d",
+            "moon.border_width": 1.5,
+            "moon.focus_glow_blur": 8.0,
+            "moon.elevation": [
+                "none",
+                "0px 1px 2px 0px #07080d66",
+                "0px 1px 2px 0px #07080d80, 0px 6px 16px -2px #07080d73"
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(
+            populated.moon.accent_human.as_deref(),
+            Some("#9fb4ff")
+        );
+        assert_eq!(
+            populated.moon.accent_agent_pressed.as_deref(),
+            Some("#e0a54a")
+        );
+        assert_eq!(
+            populated.moon.syntax_predictive.as_deref(),
+            Some("#c4914a")
+        );
+        assert_eq!(populated.moon.border_width, Some(1.5));
+        assert_eq!(populated.moon.focus_glow_blur, Some(8.0));
+        assert_eq!(
+            populated.moon.elevation.as_ref().map(Vec::len),
+            Some(3)
         );
     }
 }

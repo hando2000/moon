@@ -556,7 +556,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 "Monokai Light",
                 "Monokai Pro Dark",
                 "Monokai Pro Light",
-                "Moon Dark",
+                "Moon Nocturne",
             ]
         );
     });
@@ -651,7 +651,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 "Monokai Light",
                 "Monokai Pro Dark",
                 "Monokai Pro Light",
-                "Moon Dark",
+                "Moon Nocturne",
             ]
         );
     });
@@ -715,7 +715,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 "Monokai Light",
                 "Monokai Pro Dark",
                 "Monokai Pro Light",
-                "Moon Dark",
+                "Moon Nocturne",
             ]
         );
 
@@ -782,7 +782,7 @@ async fn test_uninstalling_an_extension_restores_the_bundled_theme_it_replaced(
                         "name": "Catppuccin",
                         "version": "1.0.0",
                         "themes": {
-                            "Moon Dark": "themes/catppuccin.json"
+                            "Moon Nocturne": "themes/catppuccin.json"
                         }
                     }"#,
                     "themes": {
@@ -791,7 +791,7 @@ async fn test_uninstalling_an_extension_restores_the_bundled_theme_it_replaced(
                             "author": "Someone",
                             "themes": [
                                 {
-                                    "name": "Moon Dark",
+                                    "name": "Moon Nocturne",
                                     "appearance": "dark",
                                     "style": {}
                                 }

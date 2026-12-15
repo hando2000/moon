@@ -189,10 +189,10 @@ fn generated_theme_has_expected_variants_and_colors() -> anyhow::Result<()> {
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("missing themes"))?;
     assert_eq!(themes.len(), 4);
-    assert_eq!(themes[0]["name"], "Moon Dark");
-    assert_eq!(themes[1]["name"], "Moon Light");
+    assert_eq!(themes[0]["name"], "Moon Nocturne");
+    assert_eq!(themes[1]["name"], "Moon Daymoon");
     assert_eq!(themes[2]["name"], "Moon Eclipse");
-    assert_eq!(themes[3]["name"], "Moon Dark Translucent");
+    assert_eq!(themes[3]["name"], "Moon Nocturne Translucent");
     assert_eq!(themes[1]["style"]["moon.accent.agent.pressed"], "#865a1b");
     assert_eq!(themes[0]["style"]["editor.background"], "#10131c");
     Ok(())
@@ -244,9 +244,11 @@ fn consumer_check_rejects_unlisted_keys() -> anyhow::Result<()> {
         "../../../../assets/design-tokens/moon-extensions.json"
     ))?;
     let mut theme = super::gen_theme::generate_theme(&source, &extensions)?;
-    super::gen_theme::validate_consumers(&theme, "")?;
-    theme["themes"][0]["style"]["moon.unknown"] = "#000000".into();
+    let consumer_source = include_str!("../../../../crates/settings_content/src/theme.rs");
+    super::gen_theme::validate_consumers(&theme, consumer_source)?;
     assert!(super::gen_theme::validate_consumers(&theme, "").is_err());
+    theme["themes"][0]["style"]["moon.unknown"] = "#000000".into();
+    assert!(super::gen_theme::validate_consumers(&theme, consumer_source).is_err());
     Ok(())
 }
 
