@@ -268,7 +268,7 @@ fn review_follows_the_file_after_a_crash_inside_a_decision() {
         let directory = scratch(point);
         crash_at(point, &directory);
         let ledger = Ledger::open(directory.join("ledger")).expect("ledger");
-        assert_eq!(ledger.recover().expect("recover"), [expected_outcome.clone()]);
+        assert_eq!(ledger.recover().expect("recover"), std::slice::from_ref(&expected_outcome));
 
         let on_disk = std::fs::read_to_string(directory.join("lib.rs")).expect("file");
         let review = ledger.load_review("lib").expect("load");
