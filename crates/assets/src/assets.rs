@@ -98,14 +98,16 @@ mod tests {
         let strings = name_table + usize::from(read_u16(name_table + 4)?);
         (0..count).find_map(|index| {
             let record = name_table + 6 + 12 * index;
-            let (platform, name_id) = (read_u16(record)?, read_u16(record + 6)?);
-            if platform != 3 || name_id != 1 {
+            let (platform, encoding, name_id) =
+                (read_u16(record)?, read_u16(record + 2)?, read_u16(record + 6)?);
+            // Windows platform, Unicode BMP or full repertoire: both are UTF-16BE.
+            if platform != 3 || !matches!(encoding, 1 | 10) || name_id != 1 {
                 return None;
             }
             let length = usize::from(read_u16(record + 8)?);
-            let start = strings + usize::from(read_u16(record + 10)?);
+            let start = strings.checked_add(usize::from(read_u16(record + 10)?))?;
             let units: Vec<u16> = font
-                .get(start..start + length)?
+                .get(start..start.checked_add(length)?)?
                 .chunks_exact(2)
                 .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
                 .collect();
