@@ -86,6 +86,269 @@ const MAPPINGS: &[(&str, &str)] = &[
     ("moon.focus_glow_blur", "focus-glow-blur"),
 ];
 
+// Legacy keys without dedicated semantic tokens use the closest token for their role.
+const LEGACY: &[(&str, &str, &str)] = &[
+    (
+        "panel.background",
+        "surface-panel",
+        "closest surface-panel role",
+    ),
+    (
+        "tab.inactive_background",
+        "surface-panel",
+        "closest surface-panel role",
+    ),
+    (
+        "tab_bar.background",
+        "surface-panel",
+        "closest surface-panel role",
+    ),
+    (
+        "editor.subheader.background",
+        "surface-panel",
+        "closest surface-panel role",
+    ),
+    (
+        "tab.active_background",
+        "surface-editor",
+        "closest surface-editor role",
+    ),
+    (
+        "toolbar.background",
+        "surface-editor",
+        "closest surface-editor role",
+    ),
+    (
+        "panel.overlay_background",
+        "surface-elevated",
+        "closest surface-elevated role",
+    ),
+    (
+        "panel.overlay_hover",
+        "element-hover",
+        "closest element-hover role",
+    ),
+    (
+        "text.accent",
+        "accent-human-text",
+        "closest accent-human-text role",
+    ),
+    (
+        "icon.accent",
+        "accent-human-text",
+        "closest accent-human-text role",
+    ),
+    (
+        "renamed",
+        "accent-human-text",
+        "closest accent-human-text role",
+    ),
+    (
+        "renamed.border",
+        "accent-human-text",
+        "closest accent-human-text role",
+    ),
+    (
+        "editor.foreground",
+        "text-primary",
+        "closest text-primary role",
+    ),
+    ("icon", "text-primary", "closest text-primary role"),
+    (
+        "icon.muted",
+        "text-secondary",
+        "closest text-secondary role",
+    ),
+    ("hint", "text-secondary", "closest text-secondary role"),
+    (
+        "hint.border",
+        "text-secondary",
+        "closest text-secondary role",
+    ),
+    (
+        "icon.placeholder",
+        "text-tertiary",
+        "closest text-tertiary role",
+    ),
+    (
+        "editor.hover_line_number",
+        "text-tertiary",
+        "closest text-tertiary role",
+    ),
+    (
+        "icon.disabled",
+        "text-disabled",
+        "closest text-disabled role",
+    ),
+    ("hidden", "text-disabled", "closest text-disabled role"),
+    ("ignored", "text-disabled", "closest text-disabled role"),
+    ("unreachable", "text-disabled", "closest text-disabled role"),
+    (
+        "panel.focused_border",
+        "border-focus",
+        "closest border-focus role",
+    ),
+    (
+        "pane.focused_border",
+        "border-focus",
+        "closest border-focus role",
+    ),
+    (
+        "drop_target.border",
+        "border-focus",
+        "closest border-focus role",
+    ),
+    (
+        "border.disabled",
+        "border-default",
+        "closest border-default role",
+    ),
+    (
+        "element.selection_background",
+        "editor-selection",
+        "closest editor-selection role",
+    ),
+    (
+        "drop_target.background",
+        "ghost-selected",
+        "closest ghost-selected role",
+    ),
+    (
+        "editor.highlighted_line.background",
+        "ghost-selected",
+        "closest ghost-selected role",
+    ),
+    (
+        "editor.document_highlight.read_background",
+        "editor-match",
+        "closest editor-match role",
+    ),
+    (
+        "editor.document_highlight.write_background",
+        "editor-match-active",
+        "closest editor-match-active role",
+    ),
+    (
+        "editor.active_wrap_guide",
+        "editor-indent-guide-active",
+        "closest editor-indent-guide-active role",
+    ),
+    ("conflict", "status-warning", "closest status-warning role"),
+    (
+        "conflict.border",
+        "status-warning",
+        "closest status-warning role",
+    ),
+    (
+        "warning.border",
+        "status-warning",
+        "closest status-warning role",
+    ),
+    (
+        "conflict.background",
+        "status-warning-bg",
+        "closest status-warning-bg role",
+    ),
+    ("created.border", "diff-added", "closest diff-added role"),
+    (
+        "deleted.border",
+        "diff-removed",
+        "closest diff-removed role",
+    ),
+    (
+        "modified.border",
+        "diff-modified",
+        "closest diff-modified role",
+    ),
+    (
+        "version_control.word_added",
+        "diff-added-bg",
+        "closest diff-added-bg role",
+    ),
+    (
+        "version_control.conflict_marker.ours",
+        "diff-added-bg",
+        "closest diff-added-bg role",
+    ),
+    (
+        "version_control.word_deleted",
+        "diff-removed-bg",
+        "closest diff-removed-bg role",
+    ),
+    (
+        "version_control.conflict_marker.theirs",
+        "accent-human-subtle",
+        "closest accent-human-subtle role",
+    ),
+    (
+        "renamed.background",
+        "accent-human-subtle",
+        "closest accent-human-subtle role",
+    ),
+    ("error.border", "status-error", "closest status-error role"),
+    (
+        "success.border",
+        "status-success",
+        "closest status-success role",
+    ),
+    ("info.border", "status-info", "closest status-info role"),
+    (
+        "hidden.background",
+        "element-disabled",
+        "closest element-disabled role",
+    ),
+    (
+        "ignored.background",
+        "element-disabled",
+        "closest element-disabled role",
+    ),
+    (
+        "unreachable.background",
+        "element-disabled",
+        "closest element-disabled role",
+    ),
+    (
+        "hidden.border",
+        "border-subtle",
+        "closest border-subtle role",
+    ),
+    (
+        "ignored.border",
+        "border-subtle",
+        "closest border-subtle role",
+    ),
+    (
+        "unreachable.border",
+        "border-subtle",
+        "closest border-subtle role",
+    ),
+    (
+        "hint.background",
+        "element-background",
+        "closest element-background role",
+    ),
+    (
+        "predictive",
+        "syntax-predictive",
+        "closest syntax-predictive role",
+    ),
+    (
+        "predictive.border",
+        "syntax-predictive",
+        "closest syntax-predictive role",
+    ),
+    (
+        "predictive.background",
+        "accent-agent-subtle",
+        "closest accent-agent-subtle role",
+    ),
+    (
+        "title_bar.inactive_background",
+        "surface-app",
+        "closest surface-app role",
+    ),
+];
+
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json_lenient::Value;
@@ -249,6 +512,20 @@ pub(crate) fn generate_theme(source: &Value, extensions: &Value) -> Result<Value
         for &(key, token) in MAPPINGS {
             style.insert(key.into(), lookup(token, theme)?);
         }
+        for &(key, token, _) in LEGACY {
+            style.insert(key.into(), lookup(token, theme)?);
+        }
+        for key in [
+            "border.transparent",
+            "ghost_element.background",
+            "ghost_element.disabled",
+            "scrollbar.thumb.border",
+            "scrollbar.track.background",
+            "scrollbar.track.border",
+        ] {
+            style.insert(key.into(), json!("#00000000"));
+        }
+        style.insert("background.appearance".into(), json!("opaque"));
         let mut syntax = Map::new();
         for token in tokens {
             let token_name = token["name"].as_str().context("missing name")?;
@@ -262,6 +539,25 @@ pub(crate) fn generate_theme(source: &Value, extensions: &Value) -> Result<Value
                     .replace('-', "_");
                 syntax.insert(name, json!({"color": lookup(token_name, theme)?}));
             }
+        }
+        for (key, token) in [
+            ("embedded", "syntax-variable"),
+            ("primary", "syntax-variable"),
+            ("enum", "syntax-type"),
+            ("variant", "syntax-constant"),
+            ("hint", "syntax-comment"),
+            ("selector", "syntax-keyword"),
+            ("selector.pseudo", "syntax-keyword"),
+            ("punctuation.bracket", "syntax-punctuation"),
+            ("punctuation.delimiter", "syntax-punctuation"),
+            ("punctuation.list_marker", "syntax-punctuation"),
+            ("punctuation.markup", "syntax-punctuation"),
+            ("punctuation.special", "syntax-punctuation"),
+            ("string.special", "syntax-string"),
+            ("string.special.symbol", "syntax-string"),
+            ("text.literal", "syntax-string"),
+        ] {
+            syntax.insert(key.into(), json!({"color": lookup(token, theme)?}));
         }
         let mut elevation = vec![json!("none")];
         for shadow in source["shadow"]["tokens"]
@@ -509,6 +805,7 @@ pub fn run_check() -> Result<()> {
     )?)?;
     validate_coverage(&source)?;
     let theme = generate_theme(&source, &extensions)?;
+    validate_legacy_keys(&theme)?;
     let mut expected_theme = serde_json_lenient::to_string_pretty(&theme)?;
     expected_theme.push('\n');
     for (path, expected) in [
@@ -532,6 +829,36 @@ pub fn run_check() -> Result<()> {
         .unwrap_or_else(|| root.join("target"));
     fs::create_dir_all(target.join("tokens"))?;
     fs::write(target.join("tokens/contrast-report.md"), report)?;
+    Ok(())
+}
+
+pub(crate) fn validate_legacy_keys(theme: &Value) -> Result<()> {
+    let reference: Value = serde_json_lenient::from_str(include_str!("moon_legacy_keys.json"))?;
+    let themes = theme["themes"].as_array().context("missing themes")?;
+    for (name, keys) in reference.as_object().context("missing legacy reference")? {
+        let variant = themes
+            .iter()
+            .find(|variant| variant["name"] == name.as_str())
+            .with_context(|| format!("missing legacy theme {name}"))?;
+        let style = variant["style"].as_object().context("missing style")?;
+        for (group, object) in [
+            ("style", style),
+            (
+                "syntax",
+                style
+                    .get("syntax")
+                    .and_then(Value::as_object)
+                    .context("missing syntax")?,
+            ),
+        ] {
+            for key in keys[group].as_array().context("missing reference keys")? {
+                let key = key.as_str().context("invalid reference key")?;
+                if object.get(key).is_none_or(Value::is_null) {
+                    bail!("{name}: missing {group} key {key}");
+                }
+            }
+        }
+    }
     Ok(())
 }
 
