@@ -18,6 +18,30 @@ use std::{any::type_name, fmt};
 use std::{sync::Arc, time::Duration};
 pub use url::{Host, Url};
 
+pub fn reject_zed_host(host: Option<&str>) -> Result<()> {
+    if let Some(host) = host {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        anyhow::ensure!(
+            host != "zed.dev" && !host.ends_with(".zed.dev"),
+            "Moon does not contact zed.dev"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod host_tests {
+    #[test]
+    fn blocks_zed_and_subdomains_only() {
+        for host in ["zed.dev", "API.ZED.DEV.", "a.b.zed.dev"] {
+            assert!(super::reject_zed_host(Some(host)).is_err());
+        }
+        for host in ["notzed.dev", "zed.dev.example.com", "example.com"] {
+            assert!(super::reject_zed_host(Some(host)).is_ok());
+        }
+    }
+}
+
 #[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RedirectPolicy {
     #[default]
@@ -204,6 +228,9 @@ impl HttpClient for HttpClientWithProxy {
         &self,
         req: Request<AsyncBody>,
     ) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
+        if let Err(error) = reject_zed_host(req.uri().host()) {
+            return Box::pin(async move { Err(error) });
+        }
         self.client.send(req)
     }
 
@@ -337,6 +364,9 @@ impl HttpClient for HttpClientWithUrl {
         &self,
         req: Request<AsyncBody>,
     ) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
+        if let Err(error) = reject_zed_host(req.uri().host()) {
+            return Box::pin(async move { Err(error) });
+        }
         self.client.send(req)
     }
 

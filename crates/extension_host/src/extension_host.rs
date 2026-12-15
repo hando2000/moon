@@ -128,6 +128,16 @@ static SUPPRESSED_EXTENSIONS: LazyLock<FxHashSet<&str>> = LazyLock::new(|| {
 });
 
 /// Returns the [`SchemaVersion`] range that is compatible with this version of Zed.
+fn remote_extensions_enabled() -> Result<()> {
+    anyhow::bail!("Remote extensions are disabled in Moon")
+}
+
+#[cfg(test)]
+#[test]
+fn remote_extensions_are_disabled() {
+    assert!(remote_extensions_enabled().is_err());
+}
+
 pub fn schema_version_range() -> RangeInclusive<SchemaVersion> {
     SchemaVersion::ZERO..=SchemaVersion::CURRENT
 }
@@ -790,6 +800,9 @@ impl ExtensionStore {
         query: &[(&str, &str)],
         cx: &mut Context<ExtensionStore>,
     ) -> Task<Result<Vec<ExtensionMetadata>>> {
+        if let Err(error) = remote_extensions_enabled() {
+            return Task::ready(Err(error));
+        }
         let url = self.http_client.build_zed_api_url(path, query);
         let http_client = self.http_client.clone();
         cx.spawn(async move |_, _| {
@@ -839,6 +852,9 @@ impl ExtensionStore {
         operation: ExtensionOperation,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        if let Err(error) = remote_extensions_enabled() {
+            return Task::ready(Err(error));
+        }
         let extension_dir = self.installed_dir.join(extension_id.as_ref());
         let staging_dir = self.staging_dir.clone();
         let http_client = self.http_client.clone();

@@ -526,6 +526,25 @@ async fn test_extension_store(cx: &mut TestAppContext) {
         )
     });
 
+    let search = store.update(cx, |store, cx| store.fetch_extensions(None, None, cx));
+    assert!(
+        search
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Remote extensions are disabled")
+    );
+    let upgrade = store.update(cx, |store, cx| {
+        store.upgrade_extension("example".into(), "1.0.0".into(), cx)
+    });
+    assert!(
+        upgrade
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Remote extensions are disabled")
+    );
+
     cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
     store.read_with(cx, |store, _| {
         let index = &store.extension_index;
