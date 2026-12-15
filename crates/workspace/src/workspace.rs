@@ -87,7 +87,7 @@ pub use persistence::{
         DockData, DockStructure, ItemId, MultiWorkspaceState, SerializedMultiWorkspace,
         SerializedProjectGroup, SerializedWorkspaceLocation, SessionWorkspace,
     },
-    read_serialized_multi_workspaces,
+    read_serialized_multi_workspaces, record_recovered_buffer,
 };
 use persistence::{SerializedWindowBounds, model::SerializedWorkspace};
 use postage::stream::Stream;
@@ -984,7 +984,7 @@ pub fn init(app_state: Arc<AppState>, cx: &mut App) {
     toast_layer::init(cx);
     history_manager::init(app_state.fs.clone(), cx);
 
-    cx.on_app_quit(flush_windows_serialization_on_quit).detach();
+    persistence::init_recovery(cx);
 
     cx.on_action(|_: &CloseWindow, cx| Workspace::close_global(cx))
         .on_action(|_: &Reload, cx| reload(cx))
@@ -1505,6 +1505,8 @@ pub struct Workspace {
     terminal_provider: Option<Box<dyn TerminalProvider>>,
     debugger_provider: Option<Arc<dyn DebuggerProvider>>,
     serializable_items_tx: UnboundedSender<Box<dyn SerializableItemHandle>>,
+    item_serialization_completions:
+        HashMap<EntityId, (Arc<()>, futures::channel::oneshot::Receiver<()>)>,
     _items_serializer: Task<Result<()>>,
     session_id: Option<String>,
     scheduled_tasks: Vec<Task<()>>,
@@ -1945,6 +1947,7 @@ impl Workspace {
             terminal_provider: None,
             debugger_provider: None,
             serializable_items_tx,
+            item_serialization_completions: HashMap::default(),
             _items_serializer,
             session_id: Some(session_id),
 
@@ -3678,10 +3681,8 @@ impl Workspace {
                 if allow_hot_exit_serialization {
                     workspace.update(cx, |workspace, cx| {
                         for (pane, item) in dirty_items {
-                            if let Some(task) = item
-                                .to_serializable_item_handle(cx)
-                                .and_then(|handle| handle.serialize(workspace, true, cx))
-                            {
+                            if let Some(handle) = item.to_serializable_item_handle(cx) {
+                                let task = workspace.serialize_item_in_order(handle, true, cx);
                                 serialize_tasks.push((pane, item, task));
                             } else {
                                 remaining_dirty_items.push((pane, item));
@@ -3690,7 +3691,7 @@ impl Workspace {
                     })?;
 
                     for (pane, item, task) in serialize_tasks {
-                        if task.await.log_err().is_none() {
+                        if task.await.log_err() != Some(true) {
                             remaining_dirty_items.push((pane, item));
                         }
                     }
@@ -6343,13 +6344,13 @@ impl Workspace {
             });
         let item_tasks = serializable_items
             .into_values()
-            .filter_map(|item| {
+            .map(|item| {
                 let item_id = item.item_id();
-                let task = item.serialize(self, false, cx)?;
-                Some(async move {
+                let task = self.serialize_item_in_order(item, false, cx);
+                async move {
                     task.await
                         .with_context(|| format!("flushing serialization of item {item_id:?}"))
-                })
+                }
             })
             .collect::<Vec<_>>();
         let bounds_task = self.save_window_bounds(window, cx);
@@ -6569,6 +6570,75 @@ impl Workspace {
         }
     }
 
+    fn serialize_item_in_order(
+        &mut self,
+        item: Box<dyn SerializableItemHandle>,
+        closing: bool,
+        cx: &mut App,
+    ) -> Task<Result<bool>> {
+        let item_id = item.item_id();
+        let (completion_sender, completion_receiver) = futures::channel::oneshot::channel();
+        let generation = Arc::new(());
+        let previous = self
+            .item_serialization_completions
+            .insert(item_id, (generation.clone(), completion_receiver))
+            .map(|(_, receiver)| receiver);
+        let (result_sender, result_receiver) = futures::channel::oneshot::channel();
+        let workspace = self.weak_self.clone();
+        cx.spawn(async move |cx| {
+            if let Some(previous) = previous {
+                // A cancelled predecessor has dropped its sender and cannot write any more.
+                if previous.await.is_err() {
+                    log::warn!("previous serialization of item {item_id:?} was cancelled");
+                }
+            }
+            let result = match workspace
+                .update(cx, |workspace, cx| item.serialize(workspace, closing, cx))
+            {
+                Ok(Some(task)) => task.await.map(|()| true),
+                Ok(None) => Ok(false),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = &result {
+                let message = format!("Could not preserve unsaved changes: {error:#}");
+                workspace
+                    .update(cx, |workspace, cx| {
+                        persistence::note_serialization_failure(cx);
+                        struct ItemSerializationFailed;
+                        workspace.show_notification(
+                            NotificationId::unique::<ItemSerializationFailed>(),
+                            cx,
+                            |cx| cx.new(|cx| MessageNotification::new(message, cx)),
+                        );
+                    })
+                    .log_err();
+            }
+            if completion_sender.send(()).is_err() {
+                log::debug!("no later serialization is waiting for item {item_id:?}");
+            }
+            workspace
+                .update(cx, |workspace, _| {
+                    if workspace
+                        .item_serialization_completions
+                        .get(&item_id)
+                        .is_some_and(|(current, _)| Arc::ptr_eq(current, &generation))
+                    {
+                        workspace.item_serialization_completions.remove(&item_id);
+                    }
+                })
+                .log_err();
+            if result_sender.send(result).is_err() {
+                log::debug!("serialization result for item {item_id:?} is no longer needed");
+            }
+        })
+        .detach();
+        cx.spawn(async move |_| {
+            result_receiver
+                .await
+                .context("item serialization task was cancelled")?
+        })
+    }
+
     async fn serialize_items(
         this: &WeakEntity<Self>,
         items_rx: UnboundedReceiver<Box<dyn SerializableItemHandle>>,
@@ -6590,9 +6660,9 @@ impl Workspace {
             // We use into_iter() here so that the references to the items are moved into
             // the tasks and not kept alive while we're sleeping.
             for (_, item) in unique_items.into_iter() {
-                if let Ok(Some(task)) =
-                    this.update(cx, |workspace, cx| item.serialize(workspace, false, cx))
-                {
+                if let Ok(task) = this.update(cx, |workspace, cx| {
+                    workspace.serialize_item_in_order(item, false, cx)
+                }) {
                     cx.background_spawn(async move { task.await.log_err() })
                         .detach();
                 }
@@ -10416,7 +10486,9 @@ pub async fn flush_windows_serialization(
     futures::future::join_all(flush_tasks).await;
 }
 
-fn flush_windows_serialization_on_quit(cx: &mut App) -> impl Future<Output = ()> + use<> {
+pub(crate) fn flush_windows_serialization_on_quit(
+    cx: &mut App,
+) -> impl Future<Output = ()> + use<> {
     let workspace_windows = cx
         .windows()
         .into_iter()
@@ -11877,6 +11949,121 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_flush_waits_for_earlier_item_serialization(cx: &mut TestAppContext) {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        init_test(cx);
+        cx.update(register_serializable_item::<TestItem>);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let (release_sender, release_receiver) = futures::channel::oneshot::channel::<()>();
+        let release_receiver = Arc::new(Mutex::new(Some(release_receiver)));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let sequence = Arc::new(AtomicUsize::new(0));
+        let executor = cx.background_executor.clone();
+        let item = cx.new(|cx| {
+            TestItem::new(cx).with_serialize({
+                let writes = writes.clone();
+                let sequence = sequence.clone();
+                move || {
+                    let index = sequence.fetch_add(1, Ordering::SeqCst);
+                    let receiver = release_receiver.lock().expect("lock").take();
+                    let writes = writes.clone();
+                    Some(executor.spawn(async move {
+                        if let Some(receiver) = receiver {
+                            receiver.await?;
+                        }
+                        writes.lock().expect("lock").push(index);
+                        Ok(())
+                    }))
+                }
+            })
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+            workspace
+                .enqueue_item_serialization(Box::new(item.clone()))
+                .expect("enqueue");
+        });
+        cx.run_until_parked();
+        let flush = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.flush_serialization(window, cx)
+        });
+        cx.run_until_parked();
+        release_sender.send(()).expect("release");
+        flush.await;
+        cx.run_until_parked();
+        assert_eq!(*writes.lock().expect("lock"), vec![0, 1]);
+    }
+
+    #[gpui::test]
+    async fn test_close_waits_after_serialization_caller_is_dropped(cx: &mut TestAppContext) {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        init_test(cx);
+        cx.update(register_serializable_item::<TestItem>);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "one": "" })).await;
+        let project = Project::test(fs, ["root".as_ref()], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let (release_sender, release_receiver) = futures::channel::oneshot::channel::<()>();
+        let release_receiver = Arc::new(Mutex::new(Some(release_receiver)));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let sequence = Arc::new(AtomicUsize::new(0));
+        let executor = cx.background_executor.clone();
+        let item = cx.new(|cx| {
+            TestItem::new(cx).with_dirty(true).with_serialize({
+                let writes = writes.clone();
+                let sequence = sequence.clone();
+                move || {
+                    let index = sequence.fetch_add(1, Ordering::SeqCst);
+                    let receiver = release_receiver.lock().expect("lock").take();
+                    let writes = writes.clone();
+                    Some(executor.spawn(async move {
+                        if let Some(receiver) = receiver {
+                            receiver.await?;
+                        }
+                        writes.lock().expect("lock").push(index);
+                        Ok(())
+                    }))
+                }
+            })
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+            workspace
+                .enqueue_item_serialization(Box::new(item.clone()))
+                .expect("enqueue");
+        });
+        cx.run_until_parked();
+        let flush = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.flush_serialization(window, cx)
+        });
+        drop(flush);
+        let close = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.prepare_to_close(CloseIntent::CloseWindow, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(writes.lock().expect("lock").is_empty());
+        release_sender.send(()).expect("release");
+        assert!(close.await.expect("prepare close"));
+        cx.run_until_parked();
+        assert_eq!(*writes.lock().expect("lock"), vec![0, 1, 2]);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.item_serialization_completions.is_empty());
+        });
+    }
+
+    #[gpui::test]
     async fn test_close_window_with_worktrees_hot_exits(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -12177,6 +12364,9 @@ mod tests {
             "a save/discard prompt should be shown for the dirty scratch item \
              when its serialization fails"
         );
+        workspace.read_with(cx, |workspace, _| {
+            assert!(!workspace.notification_views().is_empty());
+        });
         cx.simulate_prompt_answer("Don't Save");
         cx.executor().run_until_parked();
 

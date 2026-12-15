@@ -232,6 +232,9 @@ impl Domain for EditorDb {
                 PRIMARY KEY(workspace_id, path, start)
             );
         ),
+        sql! (
+            ALTER TABLE editors ADD COLUMN file_was_present INTEGER DEFAULT NULL;
+        ),
     ];
 }
 
@@ -244,12 +247,22 @@ const MAX_QUERY_PLACEHOLDERS: usize = 32000;
 
 impl EditorDb {
     query! {
+        pub fn get_serialized_editor_with_file_state(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<(SerializedEditor, bool)>> {
+            SELECT path, buffer_path, contents, language, mtime_seconds, mtime_nanos,
+                   COALESCE(file_was_present, mtime_seconds IS NOT NULL)
+            FROM editors WHERE item_id = ? AND workspace_id = ?
+        }
+    }
+
+    #[cfg(test)]
+    query! {
         pub fn get_serialized_editor(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<SerializedEditor>> {
             SELECT path, buffer_path, contents, language, mtime_seconds, mtime_nanos FROM editors
             WHERE item_id = ? AND workspace_id = ?
         }
     }
 
+    #[cfg(test)]
     query! {
         pub async fn save_serialized_editor(item_id: ItemId, workspace_id: WorkspaceId, serialized_editor: SerializedEditor) -> Result<()> {
             INSERT INTO editors
@@ -388,6 +401,7 @@ WHERE EXISTS (SELECT 1 FROM editors WHERE item_id = ?1 AND workspace_id = ?2);
         item_id: ItemId,
         workspace_id: WorkspaceId,
         serialized_editor: SerializedEditor,
+        file_was_present: Option<bool>,
         initial_view: Option<EditorViewState>,
     ) -> Result<()> {
         self.write(move |conn| {
@@ -398,9 +412,9 @@ WHERE EXISTS (SELECT 1 FROM editors WHERE item_id = ?1 AND workspace_id = ?2);
 
             conn.exec_bound(sql!(
                 INSERT INTO editors
-                    (item_id, workspace_id, path, buffer_path, contents, language, mtime_seconds, mtime_nanos)
+                    (item_id, workspace_id, path, buffer_path, contents, language, mtime_seconds, mtime_nanos, file_was_present)
                 VALUES
-                    (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                 ON CONFLICT DO UPDATE SET
                     item_id = ?1,
                     workspace_id = ?2,
@@ -409,8 +423,9 @@ WHERE EXISTS (SELECT 1 FROM editors WHERE item_id = ?1 AND workspace_id = ?2);
                     contents = ?5,
                     language = ?6,
                     mtime_seconds = ?7,
-                    mtime_nanos = ?8
-            ))?((item_id, workspace_id, serialized_editor))?;
+                    mtime_nanos = ?8,
+                    file_was_present = ?9
+            ))?((item_id, workspace_id, serialized_editor, file_was_present))?;
 
             if !editor_exists && let Some(initial_view) = initial_view {
                 save_initial_view(conn, item_id, workspace_id, initial_view).log_err();
@@ -555,10 +570,18 @@ mod tests {
                 1111,
                 workspace_id,
                 serialized_editor.clone(),
+                Some(true),
                 Some(initial_view()),
             )
             .await
             .unwrap();
+        assert_eq!(
+            editor_db
+                .get_serialized_editor_with_file_state(1111, workspace_id)
+                .unwrap()
+                .map(|(_, was_present)| was_present),
+            Some(true)
+        );
         assert_eq!(
             editor_db.get_scroll_position(1111, workspace_id).unwrap(),
             Some((5, 1.0, 2.0))
@@ -581,10 +604,18 @@ mod tests {
                 1111,
                 workspace_id,
                 serialized_editor,
+                Some(false),
                 Some(initial_view()),
             )
             .await
             .unwrap();
+        assert_eq!(
+            editor_db
+                .get_serialized_editor_with_file_state(1111, workspace_id)
+                .unwrap()
+                .map(|(_, was_present)| was_present),
+            Some(false)
+        );
         assert_eq!(
             editor_db.get_scroll_position(1111, workspace_id).unwrap(),
             Some((8, 0.0, 0.0))

@@ -3985,6 +3985,138 @@ async fn test_reload_restores_project_windows_and_tabs(cx: &mut TestAppContext) 
     );
 }
 
+#[cfg(unix)]
+#[gpui::test]
+async fn test_crash_recovery_child(cx: &mut TestAppContext) {
+    let Some(directory) = std::env::var_os("MOON_CRASH_RECOVERY_TEST_DIR") else {
+        return;
+    };
+    let directory = PathBuf::from(directory);
+    cx.executor().allow_parking();
+    let database = db::open_db::<db::AppMigrator>(&directory, db::GlobalDbScope).await;
+    cx.update(|cx| cx.set_global(db::AppDatabase(database)));
+    let app_state = init_test(cx);
+    cx.update(init);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/recovery"), json!({"file.txt": "disk"}))
+        .await;
+    let window = open_test_project_window_with_tabs(
+        &app_state,
+        Path::new(path!("/recovery")),
+        &[rel_path("file.txt")],
+        cx,
+    )
+    .await;
+    window
+        .update(cx, |multi_workspace, window, cx| {
+            let workspace = multi_workspace.workspace().clone();
+            workspace.update(cx, |workspace, cx| {
+                let editor = workspace.active_item_as::<Editor>(cx).expect("editor");
+                editor.update(cx, |editor, cx| editor.insert(" unsaved", window, cx));
+            });
+        })
+        .expect("window");
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    window
+        .update(cx, |multi_workspace, window, cx| {
+            multi_workspace.workspace().update(cx, |workspace, cx| {
+                let editor = workspace.active_item_as::<Editor>(cx).expect("editor");
+                editor.update(cx, |editor, cx| editor.insert(" second", window, cx));
+            });
+        })
+        .expect("window");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    let session = cx.read(|cx| app_state.session.read(cx).id().to_owned());
+    std::fs::write(directory.join("ready"), session).expect("signal readiness");
+    loop {
+        std::thread::park();
+    }
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn test_kill_9_restores_unsaved_buffer(cx: &mut TestAppContext) {
+    use session::Session;
+    use std::{process::Stdio, time::Instant};
+
+    cx.executor().allow_parking();
+    let directory = std::env::temp_dir().join(format!("moon-crash-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).expect("create test directory");
+    let mut child = smol::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "moon::tests::test_crash_recovery_child",
+            "--nocapture",
+        ])
+        .env("MOON_CRASH_RECOVERY_TEST_DIR", &directory)
+        .kill_on_drop(true)
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("start child");
+    let start = Instant::now();
+    while !directory.join("ready").exists() {
+        if let Some(status) = child.try_status().expect("check child") {
+            panic!("recovery child exited before it was ready: {status}");
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            child.kill().expect("stop timed-out child");
+            child.status().await.expect("reap timed-out child");
+            panic!("recovery child did not become ready");
+        }
+        cx.background_executor
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+    let session_id = std::fs::read_to_string(directory.join("ready")).expect("read session");
+    child.kill().expect("kill child");
+    let status = child.status().await.expect("reap child");
+    use std::os::unix::process::ExitStatusExt as _;
+    assert_eq!(status.signal(), Some(9));
+
+    let database = db::open_db::<db::AppMigrator>(&directory, db::GlobalDbScope).await;
+    cx.update(|cx| cx.set_global(db::AppDatabase(database)));
+    let app_state = init_test(cx);
+    cx.update(init);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/recovery"), json!({"file.txt": "disk"}))
+        .await;
+    cx.update(|cx| {
+        app_state.session.update(cx, |session, _| {
+            session.replace_session_for_test(Session::test_with_old_session(session_id));
+        })
+    });
+    crate::restore_or_create_workspace(app_state, &mut cx.to_async())
+        .await
+        .expect("restore");
+    cx.run_until_parked();
+    let restored = cx.read(|cx| {
+        cx.windows()
+            .into_iter()
+            .filter_map(|window| window.downcast::<MultiWorkspace>())
+            .find_map(|window| {
+                window
+                    .read_with(cx, |multi_workspace, cx| {
+                        multi_workspace
+                            .workspace()
+                            .read(cx)
+                            .active_item_as::<Editor>(cx)
+                            .map(|editor| (editor.read(cx).text(cx), editor.read(cx).is_dirty(cx)))
+                    })
+                    .ok()
+                    .flatten()
+            })
+    });
+    assert_eq!(restored, Some((" unsaved seconddisk".to_string(), true)));
+    std::fs::remove_dir_all(directory).expect("remove test directory");
+}
+
 #[gpui::test]
 async fn test_closing_a_window_releases_its_project_and_project_extensions(
     cx: &mut TestAppContext,

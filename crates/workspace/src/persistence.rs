@@ -19,7 +19,7 @@ use db::{
     sqlez::{connection::Connection, domain::Domain},
     sqlez_macros::sql,
 };
-use gpui::{Axis, Bounds, Task, WindowBounds, WindowId, point, size};
+use gpui::{AppContext as _, Axis, Bounds, Task, WindowBounds, WindowId, point, size};
 use project::{
     ProjectGroupKey,
     bookmark_store::SerializedBookmark,
@@ -60,6 +60,171 @@ use self::model::{DockStructure, SerializedWorkspaceLocation, SessionWorkspace};
 // > <..> the maximum value of a host parameter number is SQLITE_MAX_VARIABLE_NUMBER,
 // > which defaults to <..> 32766 for SQLite versions after 3.32.0.
 const MAX_QUERY_PLACEHOLDERS: usize = 32000;
+
+const RECOVERY_SESSION_KEY: &str = "moon_recovery_session_running";
+
+#[derive(Debug, PartialEq, Eq)]
+enum PreviousRecoverySession {
+    Clean,
+    Interrupted,
+    SerializationFailed,
+}
+
+async fn begin_recovery_session(store: &KeyValueStore) -> Result<PreviousRecoverySession> {
+    let previous = match store.read_kvp(RECOVERY_SESSION_KEY)?.as_deref() {
+        Some("failed") => PreviousRecoverySession::SerializationFailed,
+        Some(_) => PreviousRecoverySession::Interrupted,
+        None => PreviousRecoverySession::Clean,
+    };
+    store
+        .write_kvp(RECOVERY_SESSION_KEY.to_string(), "running".to_string())
+        .await?;
+    Ok(previous)
+}
+
+async fn finish_recovery_session(store: &KeyValueStore, serialization_failed: bool) -> Result<()> {
+    if serialization_failed {
+        store
+            .write_kvp(RECOVERY_SESSION_KEY.to_string(), "failed".to_string())
+            .await
+    } else {
+        store.delete_kvp(RECOVERY_SESSION_KEY.to_string()).await
+    }
+}
+
+struct RecoverySession {
+    interrupted: bool,
+    workspace: Option<gpui::WeakEntity<crate::Workspace>>,
+    restored_buffers: HashSet<gpui::EntityId>,
+    dismissed: bool,
+    serialization_failed: Arc<std::sync::atomic::AtomicBool>,
+    initialization_error: Option<String>,
+}
+
+impl gpui::Global for RecoverySession {}
+
+struct RecoveryNotification;
+struct RecoveryInitializationFailed;
+
+pub(crate) fn init_recovery(cx: &mut App) {
+    let store = KeyValueStore::global(cx);
+    let recovery_state = cx
+        .foreground_executor()
+        .block_on(begin_recovery_session(&store));
+    let initialization_failed = recovery_state.is_err();
+    let (interrupted, initialization_error) = match recovery_state {
+        Ok(PreviousRecoverySession::Interrupted) => (true, None),
+        Ok(PreviousRecoverySession::Clean) => (false, None),
+        Ok(PreviousRecoverySession::SerializationFailed) => (
+            false,
+            Some("The previous session could not preserve all unsaved changes.".to_string()),
+        ),
+        Err(error) => {
+            log::error!("Unable to initialize crash recovery: {error:#}");
+            (
+                false,
+                Some(format!("Could not enable crash recovery: {error:#}")),
+            )
+        }
+    };
+    cx.set_global(RecoverySession {
+        interrupted,
+        workspace: None,
+        restored_buffers: HashSet::default(),
+        dismissed: false,
+        serialization_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        initialization_error,
+    });
+    cx.observe_new::<crate::Workspace>(|workspace, _, cx| {
+        let workspace_handle = cx.weak_entity();
+        let session = cx.global_mut::<RecoverySession>();
+        let error = session.initialization_error.take();
+        let show_recovery = session.interrupted && session.workspace.is_none();
+        if show_recovery {
+            session.workspace = Some(workspace_handle);
+        }
+        if let Some(error) = error {
+            use crate::notifications::{
+                NotificationId, simple_message_notification::MessageNotification,
+            };
+            workspace.show_notification(
+                NotificationId::unique::<RecoveryInitializationFailed>(),
+                cx,
+                |cx| cx.new(|cx| MessageNotification::new(error, cx)),
+            );
+        }
+        if show_recovery {
+            show_recovery_notification(workspace, 0, cx);
+        }
+    })
+    .detach();
+    cx.on_app_quit(move |cx| {
+        let flush = crate::flush_windows_serialization_on_quit(cx);
+        let store = store.clone();
+        let serialization_failed = cx.global::<RecoverySession>().serialization_failed.clone();
+        async move {
+            flush.await;
+            if !initialization_failed {
+                finish_recovery_session(
+                    &store,
+                    serialization_failed.load(std::sync::atomic::Ordering::SeqCst),
+                )
+                .await
+                .log_err();
+            }
+        }
+    })
+    .detach();
+}
+
+pub(crate) fn note_serialization_failure(cx: &mut App) {
+    if let Some(session) = cx.try_global::<RecoverySession>() {
+        session
+            .serialization_failed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn show_recovery_notification(
+    workspace: &mut crate::Workspace,
+    count: usize,
+    cx: &mut gpui::Context<crate::Workspace>,
+) {
+    use crate::notifications::{NotificationId, simple_message_notification::MessageNotification};
+    let message =
+        format!("Moon closed unexpectedly. Unsaved changes in {count} files were restored.");
+    workspace.show_notification(NotificationId::unique::<RecoveryNotification>(), cx, |cx| {
+        let notification =
+            cx.new(|cx| MessageNotification::new(message, cx).show_suppress_button(false));
+        cx.subscribe(&notification, |_, _, _: &gpui::DismissEvent, cx| {
+            cx.global_mut::<RecoverySession>().dismissed = true;
+        })
+        .detach();
+        notification
+    });
+}
+
+pub fn record_recovered_buffer(buffer_id: gpui::EntityId, cx: &mut App) {
+    let Some(session) = cx.try_global::<RecoverySession>() else {
+        return;
+    };
+    if !session.interrupted || session.dismissed {
+        return;
+    }
+    let session = cx.global_mut::<RecoverySession>();
+    if !session.restored_buffers.insert(buffer_id) {
+        return;
+    }
+    let count = session.restored_buffers.len();
+    let workspace = session.workspace.clone();
+    if let Some(workspace) = workspace {
+        workspace
+            .update(cx, |workspace, cx| {
+                show_recovery_notification(workspace, count, cx);
+            })
+            .log_err();
+    }
+}
 
 fn parse_timestamp(text: &str) -> DateTime<Utc> {
     NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S")
@@ -2909,12 +3074,76 @@ mod tests {
     };
     use gpui::TaskExt;
 
-    use gpui::AppContext as _;
     use pretty_assertions::assert_eq;
     use project::Project;
     use remote::SshConnectionOptions;
     use serde_json::json;
     use std::{thread, time::Duration};
+
+    #[gpui::test]
+    async fn test_recovery_marker_distinguishes_crash_and_clean_exit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        crate::tests::init_test(cx);
+        let store = cx.update(|cx| KeyValueStore::global(cx));
+        assert_eq!(
+            begin_recovery_session(&store).await.expect("first launch"),
+            PreviousRecoverySession::Clean
+        );
+        assert_eq!(
+            begin_recovery_session(&store).await.expect("after crash"),
+            PreviousRecoverySession::Interrupted
+        );
+        finish_recovery_session(&store, false)
+            .await
+            .expect("clean exit");
+        assert_eq!(
+            begin_recovery_session(&store)
+                .await
+                .expect("after clean exit"),
+            PreviousRecoverySession::Clean
+        );
+        finish_recovery_session(&store, true)
+            .await
+            .expect("failed serialization");
+        assert_eq!(
+            begin_recovery_session(&store)
+                .await
+                .expect("after failed serialization"),
+            PreviousRecoverySession::SerializationFailed
+        );
+    }
+
+    #[gpui::test]
+    async fn test_recovery_banner_counts_restored_buffers(cx: &mut gpui::TestAppContext) {
+        crate::tests::init_test(cx);
+        let store = cx.update(|cx| KeyValueStore::global(cx));
+        begin_recovery_session(&store)
+            .await
+            .expect("previous launch");
+        cx.update(init_recovery);
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| crate::Workspace::test_new(project, window, cx));
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.notification_views().len()),
+            1
+        );
+        let first = cx.update(|_, cx| cx.new(|_| ())).entity_id();
+        let second = cx.update(|_, cx| cx.new(|_| ())).entity_id();
+        cx.update(|_, cx| record_recovered_buffer(first, cx));
+        cx.update(|_, cx| record_recovered_buffer(first, cx));
+        cx.update(|_, cx| record_recovered_buffer(second, cx));
+        assert_eq!(
+            cx.update(|_, cx| cx.global::<RecoverySession>().restored_buffers.len()),
+            2
+        );
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.notification_views().len()),
+            1
+        );
+    }
 
     /// Creates a unique directory in a FakeFs, returning the path.
     /// Uses a UUID suffix to avoid collisions with other tests sharing the global DB.

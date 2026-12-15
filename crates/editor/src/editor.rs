@@ -3164,17 +3164,33 @@ impl Editor {
     fn update_deleted_file_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let file_deleted = self.mode.is_full() && self.buffer.read(cx).has_deleted_file(cx);
         if file_deleted && !self.shows_deleted_file_placeholder {
-            self.set_placeholder_text(
-                &ui_text::text!("File not found. It was deleted or moved."),
-                window,
-                cx,
-            );
+            self.set_placeholder_text(&ui_text::text!("File no longer exists"), window, cx);
             self.shows_deleted_file_placeholder = true;
         } else if !file_deleted && self.shows_deleted_file_placeholder {
             self.placeholder_display_map = None;
             self.shows_deleted_file_placeholder = false;
             cx.notify();
         }
+    }
+
+    fn restore_deleted_file_from_git(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        let task = (|| -> Result<_> {
+            let project = self.project.as_ref().context("No project is available")?;
+            let buffer = self
+                .buffer
+                .read(cx)
+                .as_singleton()
+                .context("No file is open")?;
+            let git_store = project.read(cx).git_store().clone();
+            let (repository, path) = git_store
+                .read(cx)
+                .repository_and_path_for_buffer_id(buffer.read(cx).remote_id(), cx)
+                .context("This file is not in a Git repository")?;
+            Ok(repository.update(cx, |repository, cx| {
+                repository.checkout_files("HEAD", vec![path], cx)
+            }))
+        })();
+        task.unwrap_or_else(|error| Task::ready(Err(error)))
     }
 
     pub fn set_cursor_shape(&mut self, cursor_shape: CursorShape, cx: &mut Context<Self>) {
@@ -12147,7 +12163,49 @@ impl Focusable for Editor {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        EditorElement::new(&cx.entity(), self.create_style(cx))
+        if !self.shows_deleted_file_placeholder {
+            return EditorElement::new(&cx.entity(), self.create_style(cx)).into_any_element();
+        }
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .p_2()
+                    .child(Label::new("File no longer exists"))
+                    .child(div().debug_selector(|| "deleted-file-close".into()).child(
+                        Button::new("deleted-file-close", "Close").on_click(|_, window, cx| {
+                            window.dispatch_action(
+                                Box::new(workspace::pane::CloseActiveItem::default()),
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .debug_selector(|| "deleted-file-restore".into())
+                            .child(
+                                Button::new("deleted-file-restore", "Restore from Git").on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.restore_deleted_file_from_git(cx)
+                                            .detach_and_prompt_err(
+                                                "Could not restore file from Git",
+                                                window,
+                                                cx,
+                                                |_, _, _| None,
+                                            );
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(EditorElement::new(&cx.entity(), self.create_style(cx))),
+            )
+            .into_any_element()
     }
 }
 

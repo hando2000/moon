@@ -701,23 +701,26 @@ impl SerializableItem for Editor {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Entity<Self>>> {
-        let serialized_editor = match EditorDb::global(cx)
-            .get_serialized_editor(item_id, workspace_id)
+        let (serialized_editor, file_was_present) = match EditorDb::global(cx)
+            .get_serialized_editor_with_file_state(item_id, workspace_id)
             .context("Failed to query editor state")
         {
-            Ok(Some(serialized_editor)) => {
+            Ok(Some((serialized_editor, file_was_present))) => {
                 if ProjectSettings::get_global(cx)
                     .session
                     .restore_unsaved_buffers
                 {
-                    serialized_editor
+                    (serialized_editor, file_was_present)
                 } else {
-                    SerializedEditor {
-                        abs_path: serialized_editor.abs_path,
-                        contents: None,
-                        language: None,
-                        mtime: None,
-                    }
+                    (
+                        SerializedEditor {
+                            abs_path: serialized_editor.abs_path,
+                            contents: None,
+                            language: None,
+                            mtime: serialized_editor.mtime,
+                        },
+                        file_was_present,
+                    )
                 }
             }
             Ok(None) => {
@@ -776,12 +779,15 @@ impl SerializableItem for Editor {
                     });
 
                     cx.update(|window, cx| {
-                        cx.new(|cx| {
+                        let buffer_id = buffer.entity_id();
+                        let editor = cx.new(|cx| {
                             let mut editor = Editor::for_buffer(buffer, Some(project), window, cx);
 
                             editor.read_metadata_from_db(item_id, workspace_id, window, cx);
                             editor
-                        })
+                        });
+                        workspace::record_recovered_buffer(buffer_id, cx);
+                        editor
                     })
                 }
             }),
@@ -791,6 +797,7 @@ impl SerializableItem for Editor {
                 mtime,
                 ..
             } => {
+                let recovered_contents = contents.is_some();
                 let opened_buffer = project.update(cx, |project, cx| {
                     let (worktree, path) = project.find_worktree(&abs_path, cx)?;
                     let project_path = ProjectPath {
@@ -807,20 +814,27 @@ impl SerializableItem for Editor {
                             .context("Failed to open path in project")?;
 
                         buffer.update(cx, |buffer, cx| {
-                            mark_missing_file_as_deleted(buffer, cx);
+                            if file_was_present {
+                                mark_missing_file_as_deleted(buffer, cx);
+                            }
                             if let Some(contents) = contents {
                                 restore_serialized_buffer_contents(buffer, contents, mtime, cx);
                             }
                         });
 
                         cx.update(|window, cx| {
-                            cx.new(|cx| {
+                            let buffer_id = buffer.entity_id();
+                            let editor = cx.new(|cx| {
                                 let mut editor =
                                     Editor::for_buffer(buffer, Some(project), window, cx);
 
                                 editor.read_metadata_from_db(item_id, workspace_id, window, cx);
                                 editor
-                            })
+                            });
+                            if recovered_contents {
+                                workspace::record_recovered_buffer(buffer_id, cx);
+                            }
+                            editor
                         })
                     }),
                     None => {
@@ -838,19 +852,26 @@ impl SerializableItem for Editor {
                                 })?;
 
                             buffer.update(cx, |buffer, cx| {
-                                mark_missing_file_as_deleted(buffer, cx);
+                                if file_was_present {
+                                    mark_missing_file_as_deleted(buffer, cx);
+                                }
                                 if let Some(contents) = contents {
                                     restore_serialized_buffer_contents(buffer, contents, mtime, cx);
                                 }
                             });
 
                             cx.update(|window, cx| {
-                                cx.new(|cx| {
+                                let buffer_id = buffer.entity_id();
+                                let editor = cx.new(|cx| {
                                     let mut editor =
                                         Editor::for_buffer(buffer, Some(project), window, cx);
                                     editor.read_metadata_from_db(item_id, workspace_id, window, cx);
                                     editor
-                                })
+                                });
+                                if recovered_contents {
+                                    workspace::record_recovered_buffer(buffer_id, cx);
+                                }
+                                editor
                             })
                         })
                     }
@@ -924,6 +945,10 @@ impl SerializableItem for Editor {
 
         let is_dirty = buffer.read(cx).is_dirty();
         let mtime = buffer.read(cx).saved_mtime();
+        let file_was_present = buffer
+            .read(cx)
+            .file()
+            .map(|file| file.disk_state() != DiskState::New);
         let content_language_detection_enabled =
             buffer.read(cx).content_language_detection_enabled();
 
@@ -976,9 +1001,15 @@ impl SerializableItem for Editor {
                 mtime,
             };
             log::debug!("Serializing editor {item_id:?} in workspace {workspace_id:?}");
-            db.save_serialized_editor_with_initial_view(item_id, workspace_id, editor, initial_view)
-                .await
-                .context("failed to save serialized editor")
+            db.save_serialized_editor_with_initial_view(
+                item_id,
+                workspace_id,
+                editor,
+                file_was_present,
+                initial_view,
+            )
+            .await
+            .context("failed to save serialized editor")
         }))
     }
 
@@ -2273,6 +2304,126 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_restore_deleted_file_from_git_preserves_unsaved_buffer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        init_test(cx, |_| {});
+        let directory =
+            std::env::temp_dir().join(format!("moon-recovery-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("create repository directory");
+        async fn git(directory: &Path, args: &[&str]) {
+            assert!(
+                util::command::new_command("git")
+                    .arg("-C")
+                    .arg(directory)
+                    .args(args)
+                    .status()
+                    .await
+                    .expect("run git")
+                    .success()
+            );
+        }
+        git(&directory, &["init", "-q"]).await;
+        let path = directory.join("file.txt");
+        std::fs::write(&path, "committed").expect("write file");
+        git(&directory, &["add", "file.txt"]).await;
+        git(
+            &directory,
+            &[
+                "-c",
+                "user.name=Moon Test",
+                "-c",
+                "user.email=moon@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "initial",
+            ],
+        )
+        .await;
+        std::fs::remove_file(&path).expect("delete file");
+
+        let fs = Arc::new(fs::RealFs::new(None, cx.executor()));
+        let project = Project::test(fs, [directory.as_path()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+        let db = cx.update(|_, cx| workspace::WorkspaceDb::global(cx));
+        let editor_db = cx.update(|_, cx| EditorDb::global(cx));
+        let workspace_id = db.next_id().await.expect("workspace id");
+        let item_id = 9876;
+        editor_db
+            .save_serialized_editor(
+                item_id,
+                workspace_id,
+                SerializedEditor {
+                    abs_path: Some(path.clone()),
+                    contents: Some("unsaved".to_string()),
+                    language: None,
+                    mtime: Some(MTime::from_seconds_and_nanos(1, 0)),
+                },
+            )
+            .await
+            .expect("save editor");
+        let editor = deserialize_editor(item_id, workspace_id, workspace, project, cx).await;
+        editor
+            .update_in(cx, |editor, _, cx| editor.restore_deleted_file_from_git(cx))
+            .await
+            .expect("restore from Git");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("restored file"),
+            "committed"
+        );
+        editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.text(cx), "unsaved");
+            assert!(editor.is_dirty(cx));
+        });
+        std::fs::remove_dir_all(directory).expect("remove repository directory");
+    }
+
+    #[gpui::test]
+    async fn test_restored_new_file_is_not_marked_deleted(cx: &mut gpui::TestAppContext) {
+        init_test(cx, |_| {});
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({})).await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+        let db = cx.update(|_, cx| workspace::WorkspaceDb::global(cx));
+        let editor_db = cx.update(|_, cx| EditorDb::global(cx));
+        let workspace_id = db.next_id().await.expect("workspace id");
+        let item_id = 9877;
+        editor_db
+            .save_serialized_editor(
+                item_id,
+                workspace_id,
+                SerializedEditor {
+                    abs_path: Some(PathBuf::from(path!("/project/new.txt"))),
+                    contents: Some("unsaved".to_string()),
+                    language: None,
+                    mtime: None,
+                },
+            )
+            .await
+            .expect("save editor");
+        let editor = deserialize_editor(item_id, workspace_id, workspace, project, cx).await;
+        editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.text(cx), "unsaved");
+            assert!(editor.is_dirty(cx));
+            let buffer = editor.buffer().read(cx).as_singleton().expect("buffer");
+            assert_eq!(
+                buffer.read(cx).file().expect("file").disk_state(),
+                DiskState::New
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_deserialize(cx: &mut gpui::TestAppContext) {
         init_test(cx, |_| {});
 
@@ -2380,12 +2531,18 @@ mod tests {
             };
 
             editor_db
-                .save_serialized_editor(item_id, workspace_id, serialized_editor)
+                .save_serialized_editor_with_initial_view(
+                    item_id,
+                    workspace_id,
+                    serialized_editor,
+                    Some(true),
+                    None,
+                )
                 .await
                 .unwrap();
 
             let deserialized =
-                deserialize_editor(item_id, workspace_id, workspace, project, cx).await;
+                deserialize_editor(item_id, workspace_id, workspace.clone(), project, cx).await;
 
             deserialized.update(cx, |editor, cx| {
                 assert_eq!(editor.text(cx), "unsaved");
@@ -2394,7 +2551,34 @@ mod tests {
                 assert_eq!(buffer.file().unwrap().disk_state(), DiskState::Deleted);
             });
             deserialized.update(cx, |editor, cx| {
-                assert!(editor.placeholder_text(cx).is_some());
+                assert_eq!(
+                    editor.placeholder_text(cx).as_deref(),
+                    Some("File no longer exists")
+                );
+            });
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.add_item_to_active_pane(
+                    Box::new(deserialized.clone()),
+                    None,
+                    true,
+                    window,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            let close_bounds = cx.debug_bounds("deleted-file-close").expect("close button");
+            assert!(cx.debug_bounds("deleted-file-restore").is_some());
+            cx.focus(&deserialized);
+            cx.simulate_click(close_bounds.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert!(
+                cx.has_pending_prompt(),
+                "closing a dirty recovered file must prompt"
+            );
+            cx.simulate_prompt_answer("Don't Save");
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, cx| {
+                assert!(workspace.active_item(cx).is_none());
             });
         }
 
