@@ -961,6 +961,9 @@ mod tests {
             workspace::AppState::test(cx);
             editor::init(cx);
             init(cx);
+            // Tests in one process share the key-value store, so another test may have
+            // persisted that chats open in the panel.
+            cx.set_global(OpensInPanel(false));
         });
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = new_store(directory.path(), cx);
