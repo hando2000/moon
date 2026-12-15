@@ -1,0 +1,6 @@
+# Moon crates with contract tests; add new contract-test crates here.
+agent_spi
+workspace_spi
+moon_kernel
+moon_credentials
+agent_harness
