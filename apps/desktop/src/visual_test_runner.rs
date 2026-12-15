@@ -467,13 +467,15 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         ("moon_daymoon", theme::MOON_DAYMOON_THEME),
         ("moon_eclipse", theme::MOON_ECLIPSE_THEME),
     ] {
-        use gpui::UpdateGlobal as _;
         cx.update(|cx| {
-            settings::SettingsStore::update_global(cx, |store, cx| {
-                store
-                    .set_user_settings(&format!(r#"{{"theme":"{theme_name}"}}"#), cx)
-                    .result()
-            })
+            let selected_theme = theme::ThemeRegistry::global(cx).get(theme_name)?;
+            let selected_theme = theme_settings::apply_increase_contrast(
+                selected_theme,
+                cx.accessibility_options().increase_contrast,
+            );
+            theme::GlobalTheme::update_theme(cx, selected_theme);
+            cx.refresh_windows();
+            Ok::<_, anyhow::Error>(())
         })?;
         cx.run_until_parked();
         cx.update(|cx| {

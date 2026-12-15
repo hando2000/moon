@@ -739,3 +739,32 @@ async fn saved_legacy_theme_names_and_overrides_load_canonical_themes(
     });
     cx.run_until_parked();
 }
+
+#[gpui::test]
+async fn activates_each_registered_moon_theme(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        let settings_store = SettingsStore::test(cx);
+        cx.set_global(settings_store);
+        init(theme::LoadThemes::JustBase, cx);
+        load_user_theme(
+            &ThemeRegistry::global(cx),
+            include_bytes!("../../../assets/themes/moon/moon.json"),
+        )
+        .unwrap();
+    });
+
+    for theme_name in [
+        theme::MOON_NOCTURNE_THEME,
+        theme::MOON_DAYMOON_THEME,
+        theme::MOON_ECLIPSE_THEME,
+    ] {
+        cx.update(|cx| {
+            let selected_theme = ThemeRegistry::global(cx).get(theme_name).unwrap();
+            let selected_theme =
+                apply_increase_contrast(selected_theme, cx.accessibility_options().increase_contrast);
+            GlobalTheme::update_theme(cx, selected_theme);
+        });
+        cx.run_until_parked();
+        cx.read(|cx| assert_eq!(GlobalTheme::theme(cx).name.as_ref(), theme_name));
+    }
+}
