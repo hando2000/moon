@@ -295,7 +295,7 @@ fn controls_answering(
         steering,
         interrupt: token.clone(),
         permission: tokio::sync::watch::channel(agent_harness::PermissionMode::Ask).1,
-        mode: agent_harness::fixed_agent_mode(Default::default()),
+        mode: tokio::sync::watch::channel(Default::default()).1,
         permission_gate: None,
         session_id: Default::default(),
         trusted: true,

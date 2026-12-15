@@ -239,6 +239,8 @@ mod agent_tool;
 #[cfg(any(test, feature = "test-support"))]
 pub mod contracts;
 #[cfg(any(test, feature = "test-support"))]
+pub mod contract_tests;
+#[cfg(any(test, feature = "test-support"))]
 mod fakes;
 mod contributions;
 mod model_provider;

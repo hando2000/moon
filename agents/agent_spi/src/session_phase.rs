@@ -25,6 +25,7 @@ pub enum SessionPhase {
 /// What went wrong in a harness, as the UI needs it. `agent_harness` classifies each CLI's
 /// errors (G27), because only it knows their shapes.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HarnessErrorKind {
     RateLimited { until: Option<DateTime<Utc>> },
     Offline,

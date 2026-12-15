@@ -9,7 +9,7 @@ pub use agent_spi::{
     PlanUsage, ReasoningLevel, RunControls, RunRequest, SUBAGENT_INPUT_KEEP, SUBAGENT_MODEL_KEYS,
     SandboxLevel, Skill, SkillRef, SlashCommand, SmallModelHint, Steer, SteerMessage, SteeringMode,
     TodoItem, TodoStatus, ToolCall, ToolDiff, TurnSettings, UsageWindow, UserInputAnswer,
-    UserInputQuestion, agent_placeholder_titles, declare_agent_placeholder_title, fixed_agent_mode,
+    UserInputQuestion, agent_placeholder_titles, declare_agent_placeholder_title,
     declare_agent_profile_spellings, default_permission_description, default_permission_label,
     standard_permission_choices,
 };

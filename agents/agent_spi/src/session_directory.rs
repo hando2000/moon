@@ -19,6 +19,7 @@ pub enum ContextChip {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TurnOrigin {
     Orbit,
     InlineAsk,
@@ -94,6 +95,7 @@ pub struct SessionSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SessionTarget {
     Session(SessionHandle),
     ToolRow {
@@ -103,6 +105,7 @@ pub enum SessionTarget {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum SessionDirectoryEvent {
     PhaseChanged {
         session: SessionHandle,

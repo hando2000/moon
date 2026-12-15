@@ -69,12 +69,19 @@ impl PermissionGate for FakePermissionGate {
 #[derive(Default)]
 pub struct FakeProviderStatus {
     statuses: Mutex<HashMap<AgentProfileId, ProviderAvailability>>,
-    skipped: Mutex<HashMap<AgentProfileId, ProviderAvailability>>,
+    /// What each skipped provider showed before it was skipped; `None` when it had no status.
+    skipped: Mutex<HashMap<AgentProfileId, Option<ProviderAvailability>>>,
     refreshes: Mutex<Vec<Option<AgentProfileId>>>,
 }
 
 impl FakeProviderStatus {
     pub fn set(&self, id: AgentProfileId, availability: ProviderAvailability) {
+        let mut skipped = self.skipped.lock();
+        if let Some(before_skip) = skipped.get_mut(&id) {
+            *before_skip = Some(availability);
+            return;
+        }
+        drop(skipped);
         self.statuses.lock().insert(id, availability);
     }
 
@@ -111,12 +118,20 @@ impl ProviderStatusSource for FakeProviderStatus {
         let mut statuses = self.statuses.lock();
         let mut before_skip = self.skipped.lock();
         if skipped {
-            let previous = statuses
-                .insert(id.clone(), ProviderAvailability::Skipped)
-                .unwrap_or(ProviderAvailability::Detecting);
+            if before_skip.contains_key(id) {
+                return;
+            }
+            let previous = statuses.insert(id.clone(), ProviderAvailability::Skipped);
             before_skip.insert(id.clone(), previous);
         } else if let Some(previous) = before_skip.remove(id) {
-            statuses.insert(id.clone(), previous);
+            match previous {
+                Some(previous) => {
+                    statuses.insert(id.clone(), previous);
+                }
+                None => {
+                    statuses.remove(id);
+                }
+            }
         }
     }
 }
@@ -206,8 +221,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        CommandPattern, PermissionKind, ProviderStatusSource, assert_permission_gate_contract,
-        assert_provider_status_contract, decision_without_gate,
+        CommandPattern, PermissionKind, ProviderStatusSource, contract_tests,
+        decision_without_gate,
     };
 
     fn exec_request() -> PermissionRequest {
@@ -225,7 +240,7 @@ mod tests {
 
     #[test]
     fn fake_gate_meets_the_permission_contract() -> anyhow::Result<()> {
-        futures::executor::block_on(assert_permission_gate_contract(&FakePermissionGate::default()))
+        futures::executor::block_on(contract_tests::permission_gate(&FakePermissionGate::default()))
     }
 
     #[test]
@@ -246,7 +261,13 @@ mod tests {
     fn fake_gate_without_an_answer_waits_for_cancel() {
         let gate = FakePermissionGate::default();
         let cancel = CancellationToken::new();
-        let waiting = gate.decide(exec_request(), AgentMode::Edit, cancel.clone());
+        let mut waiting = std::pin::pin!(gate.decide(exec_request(), AgentMode::Edit, cancel.clone()));
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(
+            waiting.as_mut().poll(&mut context).is_pending(),
+            "an unanswered request keeps waiting"
+        );
         cancel.cancel();
         assert_eq!(
             futures::executor::block_on(waiting),
@@ -279,7 +300,7 @@ mod tests {
     #[test]
     fn fake_provider_status_meets_the_contract_and_undoes_skip() -> anyhow::Result<()> {
         let source = FakeProviderStatus::default();
-        assert_provider_status_contract(&source)?;
+        contract_tests::provider_status(&source)?;
         let codex = AgentProfileId::from("codex");
         source.set(
             codex.clone(),
@@ -289,40 +310,33 @@ mod tests {
             },
         );
         source.skip(&codex, true);
+        source.skip(&codex, true);
         assert_eq!(source.status(&codex), ProviderAvailability::Skipped);
         source.skip(&codex, false);
         assert!(source.status(&codex).is_ready());
+        assert!(
+            !source
+                .all()
+                .iter()
+                .any(|(id, _)| id.0.as_ref() == "contract.never-registered"),
+            "undoing a skip of an unknown provider leaves nothing behind"
+        );
         Ok(())
     }
 
     #[gpui::test]
-    fn fake_directory_refuses_untrusted_worktrees_and_missing_providers(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn fake_directory_meets_the_session_directory_contract(cx: &mut gpui::TestAppContext) {
         let directory = FakeSessionDirectory::new();
         let window = cx.add_empty_window();
         window.update(|window, cx| {
             *directory.trusted.borrow_mut() = false;
-            assert_eq!(
-                directory.start_turn(
-                    TurnRequest::new("fix it", crate::TurnOrigin::Orbit),
-                    window,
-                    cx
-                ),
-                Err(StartRefused::Restricted)
-            );
-            assert!(directory.sessions(cx).is_empty(), "D1: no session created");
+            contract_tests::session_directory_untrusted(directory.as_ref(), window, cx)
+                .expect("D1");
 
             *directory.trusted.borrow_mut() = true;
             *directory.provider_ready.borrow_mut() = false;
-            assert_eq!(
-                directory.start_turn(
-                    TurnRequest::new("fix it", crate::TurnOrigin::MoonBar),
-                    window,
-                    cx
-                ),
-                Err(StartRefused::NoProviderReady)
-            );
+            contract_tests::session_directory_without_provider(directory.as_ref(), window, cx)
+                .expect("D2");
 
             *directory.provider_ready.borrow_mut() = true;
             let handle = directory
