@@ -134,3 +134,16 @@ mod tests {
         Ok(())
     }
 }
+
+#[test]
+fn generator_rejects_invalid_sources_and_computes_contrast() -> anyhow::Result<()> {
+    use super::gen_theme::{contrast_ratio, validate_colors};
+    let mut source: serde_json_lenient::Value =
+        serde_json_lenient::from_str(include_str!("../../../../assets/design-tokens/tokens.json"))?;
+    validate_colors(&source)?;
+    source["version"] = 2.into();
+    assert!(validate_colors(&source).is_err());
+    assert!((contrast_ratio("#ffffff", "#000000")? - 21.0).abs() < 0.001);
+    assert!(contrast_ratio("invalid", "#000000").is_err());
+    Ok(())
+}
