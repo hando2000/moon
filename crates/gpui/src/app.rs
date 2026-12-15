@@ -708,6 +708,7 @@ pub struct App {
     pub(crate) keystroke_observers: SubscriberSet<(), KeystrokeObserver>,
     pub(crate) keystroke_interceptors: SubscriberSet<(), KeystrokeObserver>,
     pub(crate) keyboard_layout_observers: SubscriberSet<(), Handler>,
+    pub(crate) accessibility_observers: SubscriberSet<(), Handler>,
     pub(crate) thermal_state_observers: SubscriberSet<(), Handler>,
     pub(crate) system_wake_observers: SubscriberSet<(), Handler>,
     pub(crate) release_listeners: SubscriberSet<EntityId, ReleaseListener>,
@@ -842,6 +843,7 @@ impl App {
                 keystroke_observers: SubscriberSet::new(),
                 keystroke_interceptors: SubscriberSet::new(),
                 keyboard_layout_observers: SubscriberSet::new(),
+                accessibility_observers: SubscriberSet::new(),
                 thermal_state_observers: SubscriberSet::new(),
                 system_wake_observers: SubscriberSet::new(),
                 global_observers: SubscriberSet::new(),
@@ -887,6 +889,20 @@ impl App {
                         cx.keyboard_layout_observers
                             .clone()
                             .retain(&(), move |callback| (callback)(cx));
+                    });
+                }
+            }
+        }));
+
+        platform.on_accessibility_change(Box::new({
+            let app = Rc::downgrade(&app);
+            move || {
+                if let Some(app) = app.upgrade() {
+                    app.borrow_mut().update(|cx| {
+                        cx.refresh_windows();
+                        cx.accessibility_observers
+                            .clone()
+                            .retain(&(), |callback| callback(cx));
                     });
                 }
             }
@@ -1056,10 +1072,31 @@ impl App {
         self.platform.is_cursor_visible()
     }
 
+    /// Returns the current system accessibility preferences.
+    pub fn accessibility_options(&self) -> crate::AccessibilityOptions {
+        self.platform.accessibility_options()
+    }
+
+    /// Observes changes to system accessibility preferences.
+    pub fn observe_accessibility(
+        &mut self,
+        mut callback: impl FnMut(&mut App) + 'static,
+    ) -> Subscription {
+        let (subscription, activate) = self.accessibility_observers.insert(
+            (),
+            Box::new(move |cx| {
+                callback(cx);
+                true
+            }),
+        );
+        activate();
+        subscription
+    }
+
     /// Returns whether non-essential animations (e.g. loading spinners) should
     /// be rendered in a static state instead of animating.
     pub fn reduce_motion(&self) -> bool {
-        self.reduce_motion
+        self.reduce_motion || self.platform.accessibility_options().reduce_motion
     }
 
     /// Sets whether non-essential animations (e.g. loading spinners) should be
@@ -1068,6 +1105,9 @@ impl App {
         if self.reduce_motion != reduce_motion {
             self.reduce_motion = reduce_motion;
             self.refresh_windows();
+            self.accessibility_observers
+                .clone()
+                .retain(&(), |callback| callback(self));
         }
     }
 
@@ -3143,6 +3183,18 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{AppContext, Context, Empty, IntoElement, Render, TestAppContext, Window};
+
+    #[gpui::test]
+    fn accessibility_observers_see_motion_changes(cx: &mut TestAppContext) {
+        let observed = Rc::new(Cell::new(false));
+        cx.update(|cx| {
+            let observed = observed.clone();
+            cx.observe_accessibility(move |cx| observed.set(cx.reduce_motion()))
+                .detach();
+            cx.set_reduce_motion(true);
+        });
+        assert!(observed.get());
+    }
 
     struct RenderCounter(Rc<Cell<usize>>);
 

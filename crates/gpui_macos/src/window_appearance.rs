@@ -19,11 +19,15 @@ pub(crate) unsafe fn window_appearance_from_native(appearance: id) -> WindowAppe
         } else if name == NSAppearanceNameDarkAqua {
             WindowAppearance::Dark
         } else {
-            println!(
-                "unknown appearance: {:?}",
-                CStr::from_ptr(name.UTF8String())
-            );
-            WindowAppearance::Light
+            let name = CStr::from_ptr(name.UTF8String()).to_string_lossy();
+            match name.as_ref() {
+                "NSAppearanceNameAccessibilityHighContrastDarkAqua" => WindowAppearance::Dark,
+                "NSAppearanceNameAccessibilityHighContrastAqua" => WindowAppearance::Light,
+                _ => {
+                    log::warn!("unknown appearance: {name}");
+                    WindowAppearance::Light
+                }
+            }
         }
     }
 }

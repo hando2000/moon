@@ -522,6 +522,32 @@ mod easing {
         }
     }
 
+    /// Evaluate a CSS cubic Bézier easing curve by solving its x coordinate.
+    pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32) -> impl Fn(f32) -> f32 {
+        move |x| {
+            if x <= 0.0 {
+                return 0.0;
+            }
+            if x >= 1.0 {
+                return 1.0;
+            }
+            let coordinate = |t: f32, a: f32, b: f32| {
+                let inverse = 1.0 - t;
+                3.0 * inverse * inverse * t * a + 3.0 * inverse * t * t * b + t * t * t
+            };
+            let (mut lower, mut upper) = (0.0, 1.0);
+            for _ in 0..24 {
+                let middle = (lower + upper) * 0.5;
+                if coordinate(middle, x1, x2) < x {
+                    lower = middle;
+                } else {
+                    upper = middle;
+                }
+            }
+            coordinate((lower + upper) * 0.5, y1, y2)
+        }
+    }
+
     /// The Quint ease-out function, which starts quickly and decelerates to a stop
     pub fn ease_out_quint() -> impl Fn(f32) -> f32 {
         move |delta| 1.0 - (1.0 - delta).powi(5)
@@ -565,6 +591,16 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn cubic_bezier_solves_x_and_preserves_endpoints() {
+        let curve = cubic_bezier(0.22, 1.0, 0.36, 1.0);
+        assert_eq!(curve(0.0), 0.0);
+        assert_eq!(curve(1.0), 1.0);
+        assert!((curve(0.5) - 0.96138).abs() < 0.002);
+        let linear = cubic_bezier(0.0, 0.0, 1.0, 1.0);
+        assert!((linear(0.25) - 0.25).abs() < 0.0001);
+    }
 
     struct AnimationTestView {
         rendered_deltas: Rc<RefCell<Vec<f32>>>,
