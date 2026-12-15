@@ -26,12 +26,27 @@ jobs:
           script/changelog-section "$version"
   check_macos:
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - run: brew install lld
       - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --locked -p moon --bin moon --features gpui_platform/runtime_shaders
+      - name: Run desktop tests
+        run: cargo test --locked -p moon --bin moon
+      - name: Run visual regression tests
+        run: cargo run --locked -p moon --bin moon_visual_test_runner --features visual-tests
+      - name: Upload visual test output
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-test-output
+          path: target/visual_tests
+          if-no-files-found: ignore
   check_linux:
     if: github.event_name == 'workflow_dispatch'
     name: cargo check (Linux)
