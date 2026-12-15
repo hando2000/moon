@@ -20,6 +20,33 @@ mod tests {
     }
 
     #[test]
+    fn easing_curves_are_structured() -> anyhow::Result<()> {
+        let source: serde_json_lenient::Value = serde_json_lenient::from_str(include_str!(
+            "../../../../assets/design-tokens/tokens.json"
+        ))?;
+        let tokens = source["easing"]["tokens"]
+            .as_array()
+            .expect("easing tokens");
+        for (name, expected) in [
+            ("easing-moon-ease", [0.22, 1.0, 0.36, 1.0]),
+            ("easing-tide", [0.65, 0.0, 0.35, 1.0]),
+            ("easing-moonset", [0.55, 0.0, 0.75, 0.25]),
+            ("easing-eclipse", [0.7, 0.0, 0.84, 0.0]),
+        ] {
+            let token = tokens
+                .iter()
+                .find(|token| token["name"] == name)
+                .expect("curve");
+            let values = token["value"].as_array().expect("curve values");
+            assert_eq!(values.len(), expected.len());
+            for (value, expected) in values.iter().zip(expected) {
+                assert_eq!(value.as_f64(), Some(expected), "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn canonical_color_tokens_are_preserved() -> anyhow::Result<()> {
         let source: Source = serde_json_lenient::from_str(include_str!(
             "../../../../assets/design-tokens/tokens.json"
