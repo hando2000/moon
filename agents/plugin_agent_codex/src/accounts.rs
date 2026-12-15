@@ -246,7 +246,13 @@ mod tests {
         let backend = CodexSlotBackend {
             codex_home: root.join("codex"),
         };
-        (Stores::new(&root.join("data")), backend)
+        (
+            Stores::with_store(
+                &root.join("data"),
+                Arc::new(moon_credentials::MemoryStore::default()),
+            ),
+            backend,
+        )
     }
 
     fn id_token(email: &str, openai: Value) -> String {

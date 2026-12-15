@@ -3,6 +3,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use agent_spi::{AGENT_REGISTRY_SERVICE, AgentProfileId, AgentTool};
 use anyhow::{Context as _, Result};
 use gpui::{App, SharedString};
+use moon_credentials::{CredentialKey, CredentialStore, KeychainStore};
 use moon_kernel::{Plugin, PluginContext, PluginId, PluginManifest, PluginRegistry};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ use crate::{
     PROGRAMMATIC_TOOL_LOOP_ID, ProgrammaticToolLoop, ReadSandboxFile,
 };
 
+#[cfg(debug_assertions)]
 const DEEPSEEK_API_KEY_VAR: &str = "MOON_NATIVE_DEEPSEEK_API_KEY";
 const DEEPSEEK_MODEL_VAR: &str = "MOON_NATIVE_DEEPSEEK_MODEL";
 const DEEPSEEK_LOOP_VAR: &str = "MOON_NATIVE_DEEPSEEK_LOOP";
@@ -26,8 +28,7 @@ pub(crate) const NATIVE_AGENT_SETTINGS_PLUGIN_ID: PluginId =
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
 pub struct NativeAgentSettingsContent {
     /// The model provider the native agent uses. Its API key is read from the provider's
-    /// environment variable, `MOON_NATIVE_DEEPSEEK_API_KEY` for DeepSeek, and the agent is
-    /// only available while that variable is set.
+    /// Keychain for DeepSeek.
     ///
     /// Default: "deepseek"
     pub provider: Option<NativeAgentProvider>,
@@ -81,14 +82,25 @@ impl NativeAgentConfig {
     pub(crate) fn resolve(
         content: Option<&NativeAgentSettingsContent>,
         environment_variable: impl Fn(&str) -> Option<String>,
-    ) -> Option<Self> {
+        store: &dyn CredentialStore,
+    ) -> Result<Option<Self>> {
         let content = content.cloned().unwrap_or_default();
         let provider = content.provider.unwrap_or_default();
-        let api_key = match provider {
-            NativeAgentProvider::Deepseek => environment_variable(DEEPSEEK_API_KEY_VAR)?,
+        let key = CredentialKey {
+            service: "moon.provider",
+            account: "deepseek",
+        };
+        let api_key = store
+            .read(&key)?
+            .map(|secret| String::from_utf8(secret.to_vec()))
+            .transpose()?;
+        #[cfg(debug_assertions)]
+        let api_key = api_key.or_else(|| environment_variable(DEEPSEEK_API_KEY_VAR));
+        let Some(api_key) = api_key else {
+            return Ok(None);
         };
         if api_key.trim().is_empty() {
-            return None;
+            return Ok(None);
         }
         let model = content
             .model
@@ -104,12 +116,12 @@ impl NativeAgentConfig {
                     }
                     _ => NativeAgentToolLoop::React,
                 });
-        Some(Self {
+        Ok(Some(Self {
             provider,
             api_key,
             model,
             tool_loop,
-        })
+        }))
     }
 
     fn current(cx: &App, environment: &Environment) -> Option<Self> {
@@ -118,7 +130,13 @@ impl NativeAgentConfig {
                 .merged_settings()
                 .namespace::<NativeAgentSettingsContent>()
         });
-        Self::resolve(content, |name| environment(name))
+        match Self::resolve(content, |name| environment(name), &KeychainStore) {
+            Ok(config) => config,
+            Err(error) => {
+                log::error!("failed to read DeepSeek credential: {error:#}");
+                None
+            }
+        }
     }
 }
 
@@ -238,6 +256,7 @@ fn sync_native_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(debug_assertions)]
     use gpui::BorrowAppContext as _;
 
     fn environment(variables: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -254,14 +273,70 @@ mod tests {
     }
 
     #[test]
+    fn test_native_agent_reads_keychain_before_debug_environment() {
+        let store = moon_credentials::MemoryStore::default();
+        store
+            .write(
+                &CredentialKey {
+                    service: "moon.provider",
+                    account: "deepseek",
+                },
+                b"stored-key",
+            )
+            .unwrap();
+        let config = NativeAgentConfig::resolve(
+            None,
+            environment(&[("MOON_NATIVE_DEEPSEEK_API_KEY", "environment-key")]),
+            &store,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.api_key, "stored-key");
+    }
+
+    #[test]
+    fn test_environment_key_only_available_in_debug_builds() {
+        let config = NativeAgentConfig::resolve(
+            None,
+            environment(&[("MOON_NATIVE_DEEPSEEK_API_KEY", "environment-key")]),
+            &moon_credentials::MemoryStore::default(),
+        )
+        .unwrap();
+        if cfg!(debug_assertions) {
+            assert_eq!(
+                config.map(|config| config.api_key),
+                Some("environment-key".into())
+            );
+        } else {
+            assert!(config.is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
     fn test_native_agent_needs_an_api_key() {
-        assert!(NativeAgentConfig::resolve(None, environment(&[])).is_none());
         assert!(
-            NativeAgentConfig::resolve(None, environment(&[(DEEPSEEK_API_KEY_VAR, " ")])).is_none()
+            NativeAgentConfig::resolve(
+                None,
+                environment(&[]),
+                &moon_credentials::MemoryStore::default()
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            NativeAgentConfig::resolve(
+                None,
+                environment(&[(DEEPSEEK_API_KEY_VAR, " ")]),
+                &moon_credentials::MemoryStore::default()
+            )
+            .unwrap()
+            .is_none()
         );
     }
 
     #[test]
+    #[cfg(debug_assertions)]
     fn test_native_agent_settings_override_environment_variables() {
         let environment = environment(&[
             (DEEPSEEK_API_KEY_VAR, "key"),
@@ -269,7 +344,13 @@ mod tests {
             (DEEPSEEK_LOOP_VAR, PROGRAMMATIC_TOOL_LOOP_ID),
         ]);
 
-        let from_environment = NativeAgentConfig::resolve(None, &environment).unwrap();
+        let from_environment = NativeAgentConfig::resolve(
+            None,
+            &environment,
+            &moon_credentials::MemoryStore::default(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(from_environment.model, "deepseek-from-env");
         assert_eq!(
             from_environment.tool_loop,
@@ -281,12 +362,19 @@ mod tests {
             model: Some("deepseek-from-settings".to_string()),
             tool_loop: Some(NativeAgentToolLoop::React),
         };
-        let from_settings = NativeAgentConfig::resolve(Some(&settings), &environment).unwrap();
+        let from_settings = NativeAgentConfig::resolve(
+            Some(&settings),
+            &environment,
+            &moon_credentials::MemoryStore::default(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(from_settings.model, "deepseek-from-settings");
         assert_eq!(from_settings.tool_loop, NativeAgentToolLoop::React);
         assert!(from_settings != from_environment);
     }
 
+    #[cfg(debug_assertions)]
     fn set_native_agent_settings(content: NativeAgentSettingsContent, cx: &mut App) {
         cx.update_global(|store: &mut SettingsStore, cx| {
             store.update_user_settings(cx, |settings| {
@@ -295,12 +383,14 @@ mod tests {
         });
     }
 
+    #[cfg(debug_assertions)]
     fn native_harness(cx: &App) -> Option<Arc<dyn agent_spi::Harness>> {
         agent_spi::agent_registry(cx)
             .get(&AgentProfileId::new_static("dsh-native"))
             .map(|descriptor| (descriptor.harness_factory)())
     }
 
+    #[cfg(debug_assertions)]
     fn native_loop_id(cx: &App) -> Option<String> {
         let descriptor =
             agent_spi::agent_registry(cx).get(&AgentProfileId::new_static("dsh-native"))?;
@@ -310,6 +400,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(debug_assertions)]
     fn test_native_agent_restarts_when_its_settings_change(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             let store = SettingsStore::test(cx);
@@ -406,10 +497,15 @@ mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
     fn test_native_agent_defaults() {
-        let config =
-            NativeAgentConfig::resolve(None, environment(&[(DEEPSEEK_API_KEY_VAR, "key")]))
-                .unwrap();
+        let config = NativeAgentConfig::resolve(
+            None,
+            environment(&[(DEEPSEEK_API_KEY_VAR, "key")]),
+            &moon_credentials::MemoryStore::default(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(config.provider, NativeAgentProvider::Deepseek);
         assert_eq!(config.model, DEFAULT_DEEPSEEK_MODEL);
         assert_eq!(config.tool_loop, NativeAgentToolLoop::React);

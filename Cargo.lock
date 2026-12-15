@@ -233,6 +233,7 @@ dependencies = [
  "http_client",
  "libc",
  "log",
+ "moon_credentials",
  "moon_kernel",
  "semver",
  "serde",
@@ -246,6 +247,7 @@ dependencies = [
  "ui_text",
  "util",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -7335,6 +7337,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "moon_credentials"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "security-framework",
+ "zeroize",
+]
+
+[[package]]
 name = "moon_env_vars"
 version = "0.1.0"
 dependencies = [
@@ -9294,6 +9305,7 @@ dependencies = [
  "gpui",
  "icons",
  "log",
+ "moon_credentials",
  "moon_kernel",
  "security-framework",
  "serde",
@@ -9318,6 +9330,7 @@ dependencies = [
  "gpui",
  "icons",
  "log",
+ "moon_credentials",
  "moon_kernel",
  "serde_json",
  "sha2",
@@ -9340,6 +9353,7 @@ dependencies = [
  "gpui",
  "http_client",
  "log",
+ "moon_credentials",
  "moon_kernel",
  "rhai",
  "schemars",

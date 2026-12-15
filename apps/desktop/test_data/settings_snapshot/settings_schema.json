@@ -10246,7 +10246,7 @@
               "type": "null"
             }
           ],
-          "description": "The model provider the native agent uses. Its API key is read from the provider's\nenvironment variable, `MOON_NATIVE_DEEPSEEK_API_KEY` for DeepSeek, and the agent is\nonly available while that variable is set.\n\nDefault: \"deepseek\""
+          "description": "The model provider the native agent uses. Its API key is read from the provider's\nKeychain for DeepSeek.\n\nDefault: \"deepseek\""
         },
         "model": {
           "type": [
