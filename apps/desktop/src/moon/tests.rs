@@ -3320,11 +3320,29 @@ async fn test_every_action_runs_without_the_debugger(cx: &mut TestAppContext) {
         "workspace::CloseProject",
         "workspace::Restart",
     ];
-    // The test platform can't reveal files, and the test themes lack the onboarding page's.
-    const UNSUPPORTED_IN_TESTS: &[&str] = &["editor::RevealInFileManager", "moon::OpenOnboarding"];
+    // The test platform can't reveal files or show the system character palette, and the test
+    // themes lack the onboarding page's.
+    const UNSUPPORTED_IN_TESTS: &[&str] = &[
+        "editor::RevealInFileManager",
+        "editor::ShowCharacterPalette",
+        "cli::RegisterMoonScheme",
+        "cli::InstallCliBinary",
+        "moon::OpenOnboarding",
+    ];
     // New chats start the CLI agents installed on the machine, which run outside the test
     // scheduler.
     const STARTS_EXTERNAL_AGENTS: &str = "agent_chat::New";
+    // These open a real shell, whose PTY reader thread runs outside the test scheduler.
+    const STARTS_SHELLS: &[&str] = &[
+        "workspace::NewTerminal",
+        "workspace::NewCenterTerminal",
+        "task::Spawn",
+        "task::Rerun",
+        "terminal_panel::Toggle",
+        "terminal_panel::ToggleFocus",
+        "workspace::OpenInTerminal",
+        "editor::SpawnNearestTask",
+    ];
 
     let app_state = init_test(cx);
     cx.update(|cx| project_debugger::init(false, cx));
@@ -3358,6 +3376,7 @@ async fn test_every_action_runs_without_the_debugger(cx: &mut TestAppContext) {
     for action_name in action_names {
         if CLOSING_ACTIONS.contains(&action_name)
             || UNSUPPORTED_IN_TESTS.contains(&action_name)
+            || STARTS_SHELLS.contains(&action_name)
             || action_name.starts_with(STARTS_EXTERNAL_AGENTS)
         {
             continue;

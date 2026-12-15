@@ -619,7 +619,12 @@ fn compare_images(actual: &RgbaImage, expected: &RgbaImage) -> ImageComparison {
                 image::Rgba([0, 0, 0, 0])
             };
 
-            if pixels_are_similar(&actual_pixel, &expected_pixel) {
+            if x < actual.width()
+                && y < actual.height()
+                && x < expected.width()
+                && y < expected.height()
+                && pixels_are_similar(&actual_pixel, &expected_pixel)
+            {
                 matching_pixels += 1;
                 // Semi-transparent green for matching pixels
                 diff_image.put_pixel(x, y, image::Rgba([0, 255, 0, 64]));
@@ -648,6 +653,18 @@ fn pixels_are_similar(a: &image::Rgba<u8>, b: &image::Rgba<u8>) -> bool {
         && (a.0[1] as i16 - b.0[1] as i16).abs() <= TOLERANCE
         && (a.0[2] as i16 - b.0[2] as i16).abs() <= TOLERANCE
         && (a.0[3] as i16 - b.0[3] as i16).abs() <= TOLERANCE
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn different_dimensions_do_not_match() {
+        let actual = RgbaImage::new(1, 1);
+        let expected = RgbaImage::new(2, 1);
+        assert!(compare_images(&actual, &expected).match_percentage < MATCH_THRESHOLD);
+    }
 }
 
 #[cfg(target_os = "macos")]
