@@ -127,6 +127,17 @@ pub fn guess_compositor() -> &'static str {
     }
 }
 
+/// System accessibility preferences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AccessibilityOptions {
+    /// Whether decorative motion should be reduced.
+    pub reduce_motion: bool,
+    /// Whether the system requests increased contrast.
+    pub increase_contrast: bool,
+    /// Whether interface audio is enabled.
+    pub ui_audio_enabled: bool,
+}
+
 #[expect(missing_docs)]
 pub trait Platform: 'static {
     fn background_executor(&self) -> BackgroundExecutor;
@@ -157,6 +168,11 @@ pub trait Platform: 'static {
 
     /// Returns the appearance of the application's windows.
     fn window_appearance(&self) -> WindowAppearance;
+
+    fn accessibility_options(&self) -> AccessibilityOptions {
+        AccessibilityOptions::default()
+    }
+    fn on_accessibility_change(&self, _callback: Box<dyn FnMut()>) {}
 
     /// Overrides the appearance (light/dark) applied to the app's windows, independent
     /// of the OS-wide setting. Pass `None` to clear the override and follow the system

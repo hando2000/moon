@@ -158,6 +158,10 @@ unsafe fn build_classes() {
             );
 
             decl.add_method(
+                sel!(onAccessibilityChange:),
+                on_accessibility_change as extern "C" fn(&mut Object, Sel, id),
+            );
+            decl.add_method(
                 sel!(onThermalStateChange:),
                 on_thermal_state_change as extern "C" fn(&mut Object, Sel, id),
             );
@@ -188,6 +192,7 @@ pub(crate) struct MacPlatformState {
     find_pasteboard: Pasteboard,
     reopen: Option<Box<dyn FnMut()>>,
     on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
+    on_accessibility_change: Option<Box<dyn FnMut()>>,
     on_thermal_state_change: Option<Box<dyn FnMut()>>,
     on_system_wake: Option<Box<dyn FnMut()>>,
     system_wake_observer_registered: bool,
@@ -247,6 +252,7 @@ impl MacPlatform {
             finish_launching: None,
             dock_menu: None,
             on_keyboard_layout_change: None,
+            on_accessibility_change: None,
             on_thermal_state_change: None,
             on_system_wake: None,
             system_wake_observer_registered: false,
@@ -688,6 +694,24 @@ impl Platform for MacPlatform {
             renderer_context,
             self.1,
         )))
+    }
+
+    fn accessibility_options(&self) -> gpui::AccessibilityOptions {
+        unsafe {
+            let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+            let reduce_motion: BOOL = msg_send![workspace, accessibilityDisplayShouldReduceMotion];
+            let increase_contrast: BOOL =
+                msg_send![workspace, accessibilityDisplayShouldIncreaseContrast];
+            gpui::AccessibilityOptions {
+                reduce_motion: reduce_motion == YES,
+                increase_contrast: increase_contrast == YES,
+                ui_audio_enabled: false,
+            }
+        }
+    }
+
+    fn on_accessibility_change(&self, callback: Box<dyn FnMut()>) {
+        self.0.lock().on_accessibility_change = Some(callback);
     }
 
     fn window_appearance(&self) -> WindowAppearance {
@@ -1340,6 +1364,13 @@ extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
             object: process_info
         ];
 
+        let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let workspace_center: id = msg_send![workspace, notificationCenter];
+        let accessibility_name =
+            ns_string("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification");
+        let _: () = msg_send![workspace_center, addObserver: this as id
+            selector: sel!(onAccessibilityChange:) name: accessibility_name object: nil];
+
         let observer = this as *mut Object as id;
         let platform = get_mac_platform(this);
         let callback = {
@@ -1433,6 +1464,27 @@ extern "C" fn on_keyboard_layout_change(this: &mut Object, _: Sel, _: id) {
             .lock()
             .on_keyboard_layout_change
             .get_or_insert(callback);
+    }
+}
+
+extern "C" fn on_accessibility_change(this: &mut Object, _: Sel, _: id) {
+    let platform = unsafe { get_mac_platform(this) };
+    let platform_ptr = platform as *const MacPlatform as *mut c_void;
+    unsafe {
+        DispatchQueue::main().exec_async_f(platform_ptr, deliver);
+    }
+    extern "C" fn deliver(context: *mut c_void) {
+        let platform = unsafe { &*(context as *const MacPlatform) };
+        let mut state = platform.0.lock();
+        if let Some(mut callback) = state.on_accessibility_change.take() {
+            drop(state);
+            callback();
+            platform
+                .0
+                .lock()
+                .on_accessibility_change
+                .get_or_insert(callback);
+        }
     }
 }
 
