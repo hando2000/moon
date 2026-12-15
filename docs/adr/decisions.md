@@ -49,3 +49,7 @@ Bản sao Q1–Q25, D-26 và D-27 từ `moon-program/decisions/decision-log.md`.
 **Áp dụng ngay:** easing `drift` = `cubic-bezier(0.33, 0, 0.67, 1)`; `accent.human.pressed` Selene-500/700/400 và `accent.agent.pressed` Harvest-500/700/400 (N/D/E); Nocturne Translucent α ≥ 0.90.
 
 **Gói bị ảnh hưởng:** G01, G10. Nguồn: BLK-G01-1, Han trả lời "ok" trong thread.
+
+## D-28 · ADR-01..05 Accepted (2026-12-15)
+
+ADR-01..05 chuyển Accepted sau spike G02 và review chéo. Bổ sung cho ADR-02, ADR-03, ADR-04 và rủi ro còn lại cho G15: xem `spikes/agent_changes/DESIGN.md`.
