@@ -2,11 +2,13 @@
 resolver = "2"
 members = [
     "crates/moon_credentials",
+    "crates/moon_notify",
     "crates/activity_indicator",
     "agents/agent_chat",
     "agents/agent_chat_settings_content",
     "agents/agent_harness",
     "agents/agent_spi",
+    "agents/agent_changes",
     "crates/askpass",
     "crates/assets",
     "crates/auto_update",
@@ -222,6 +224,8 @@ agent_chat = { path = "agents/agent_chat" }
 agent_chat_settings_content = { path = "agents/agent_chat_settings_content" }
 agent_harness = { path = "agents/agent_harness" }
 agent_spi = { path = "agents/agent_spi" }
+agent_changes = { path = "agents/agent_changes" }
+moon_notify = { path = "crates/moon_notify" }
 askpass = { path = "crates/askpass" }
 assets = { path = "crates/assets" }
 auto_update = { path = "crates/auto_update" }
