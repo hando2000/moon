@@ -1,5 +1,6 @@
 mod accents;
 mod colors;
+pub mod moon_generated;
 mod players;
 mod status;
 mod syntax;
