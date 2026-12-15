@@ -166,11 +166,9 @@
   },
   "unnecessary_code_fade": 0.3,
   "theme_overrides": {},
-  "auto_install_extensions": {
-    "html": true
-  },
+  "auto_install_extensions": {},
   "auto_update_extensions": {},
-  "suggest_extensions": true,
+  "suggest_extensions": false,
   "granted_extension_capabilities": [
     {
       "kind": "process:exec",
@@ -620,8 +618,8 @@
     "while_working": "queue",
     "confirm_quit_while_working": true,
     "prevent_idle_sleep": true,
-    "claude_in_chrome": true,
-    "commit_message": {}
+    "commit_message": {},
+    "claude_in_chrome": true
   },
   "agent_review": {
     "retention_days": 7,

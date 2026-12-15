@@ -274,15 +274,30 @@ impl http_client::HttpClient for ReqwestClient {
     > {
         let (parts, body) = req.into_parts();
 
+        if let Err(error) = http_client::reject_zed_host(parts.uri.host()) {
+            return async move { Err(error) }.boxed();
+        }
+
         let mut request_builder = self.client.request(parts.method, parts.uri.to_string());
         request_builder = request_builder.headers(parts.headers);
-        if let Some(redirect_policy) = parts.extensions.get::<RedirectPolicy>() {
-            request_builder = request_builder.redirect_policy(match redirect_policy {
-                RedirectPolicy::NoFollow => redirect::Policy::none(),
-                RedirectPolicy::FollowLimit(limit) => redirect::Policy::limited(*limit as usize),
-                RedirectPolicy::FollowAll => redirect::Policy::limited(100),
-            });
-        }
+        let limit = match parts.extensions.get::<RedirectPolicy>() {
+            Some(RedirectPolicy::FollowLimit(limit)) => *limit as usize,
+            Some(RedirectPolicy::FollowAll) => 100,
+            Some(RedirectPolicy::NoFollow) => 0,
+            None => 10,
+        };
+        request_builder =
+            request_builder.redirect_policy(redirect::Policy::custom(move |attempt| {
+                if let Err(error) = http_client::reject_zed_host(attempt.url().host_str()) {
+                    attempt.error(error.to_string())
+                } else if limit == 0 {
+                    attempt.stop()
+                } else if attempt.previous().len() >= limit {
+                    attempt.error("too many redirects")
+                } else {
+                    attempt.follow()
+                }
+            }));
         if let Some(timeout) = parts.extensions.get::<RequestTimeout>() {
             request_builder = request_builder.timeout(timeout.0);
         }
@@ -332,6 +347,32 @@ mod tests {
     };
 
     use crate::ReqwestClient;
+
+    #[test]
+    fn rejects_zed_requests_and_redirects() {
+        let client = ReqwestClient::new();
+        let request = HttpRequest::builder()
+            .uri("https://api.zed.dev/")
+            .body(AsyncBody::empty())
+            .unwrap();
+        assert!(futures::executor::block_on(client.send(request)).is_err());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0; 1024];
+            assert!(stream.read(&mut buffer).unwrap() > 0);
+            stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: https://zed.dev/\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let request = HttpRequest::builder()
+            .uri(format!("http://{address}/"))
+            .follow_redirects(http_client::RedirectPolicy::FollowAll)
+            .body(AsyncBody::empty())
+            .unwrap();
+        assert!(futures::executor::block_on(client.send(request)).is_err());
+        server.join().unwrap();
+    }
 
     /// Regression test: `StreamReader::poll_next` used to drop the reader it
     /// `take()`s whenever the reader returned `Poll::Pending`, so the next

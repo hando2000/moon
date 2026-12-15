@@ -85,16 +85,55 @@ impl UpdateLock {
 }
 
 fn verify_digest(hasher: Sha256, expected_digest: Option<&str>, url: &str) -> Result<()> {
-    let Some(expected_digest) = expected_digest else {
-        log::warn!("no digest published for {url}, skipping download verification");
-        return Ok(());
-    };
+    let expected_digest =
+        expected_digest.with_context(|| format!("no SHA-256 digest published for {url}"))?;
     let actual_digest = format!("{:x}", hasher.finalize());
     anyhow::ensure!(
         actual_digest.eq_ignore_ascii_case(expected_digest),
         "download from {url} failed SHA-256 verification: expected {expected_digest}, got {actual_digest}"
     );
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn verify_signing_teams(current: &str, update: &str) -> Result<()> {
+    fn team(output: &str) -> Option<&str> {
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix("TeamIdentifier="))
+            .filter(|team| !team.is_empty() && *team != "not set")
+    }
+    let current = team(current).context("running app has no signing Team ID")?;
+    let update = team(update).context("update has no signing Team ID")?;
+    anyhow::ensure!(
+        current == update,
+        "update signing Team ID does not match running app"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn verify_app_signature(path: &Path) -> Result<String> {
+    let output = new_command("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(path)
+        .output()
+        .await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "invalid app signature for {path:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = new_command("/usr/bin/codesign")
+        .args(["--display", "--verbose=4"])
+        .arg(path)
+        .output()
+        .await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "cannot inspect app signature for {path:?}"
+    );
+    Ok(String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
 #[cfg(target_os = "linux")]
@@ -1313,6 +1352,20 @@ async fn install_release_macos(
         background_executor,
     };
 
+    #[cfg(target_os = "macos")]
+    {
+        let verification = async {
+            let current = verify_app_signature(&running_app_path).await?;
+            let update = verify_app_signature(Path::new(&mounted_app_path)).await?;
+            verify_signing_teams(&current, &update)
+        }
+        .await;
+        if let Err(error) = verification {
+            unmounter.unmount().await;
+            return Err(error);
+        }
+    }
+
     let mut cmd = new_command("rsync");
     cmd.args(["-av", "--delete", "--exclude", "Icon?"])
         .arg(&mounted_app_path)
@@ -1479,6 +1532,44 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn digest_verification_requires_a_matching_digest() {
+        let hasher = Sha256::new();
+        let empty_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert!(verify_digest(hasher.clone(), Some(empty_digest), "test").is_ok());
+        assert!(verify_digest(hasher.clone(), Some(&empty_digest.to_uppercase()), "test").is_ok());
+        assert!(verify_digest(hasher.clone(), Some("bad"), "test").is_err());
+        assert!(verify_digest(hasher, None, "test").is_err());
+    }
+
+    #[test]
+    fn signing_team_must_be_present_and_match() {
+        assert!(verify_signing_teams("TeamIdentifier=ABC123\n", "TeamIdentifier=ABC123\n").is_ok());
+        assert!(verify_signing_teams("TeamIdentifier=ABC123\n", "TeamIdentifier=OTHER\n").is_err());
+        assert!(
+            verify_signing_teams("TeamIdentifier=not set\n", "TeamIdentifier=not set\n").is_err()
+        );
+        assert!(verify_signing_teams("", "").is_err());
+    }
+
+    #[test]
+    fn macos_entitlements_exclude_unneeded_personal_data_access() {
+        let entitlements = include_str!("../../../apps/desktop/resources/zed.entitlements");
+        for permission in [
+            "camera",
+            "addressbook",
+            "calendars",
+            "location",
+            "photos-library",
+        ] {
+            assert!(
+                !entitlements.contains(permission),
+                "unexpected entitlement: {permission}"
+            );
+        }
+        assert!(entitlements.contains("com.apple.security.cs.allow-jit"));
+    }
+
     pub(super) struct InstallOverride(pub Rc<dyn Fn(&Path, &AsyncApp) -> Result<Option<PathBuf>>>);
     impl Global for InstallOverride {}
 
@@ -1586,6 +1677,7 @@ mod tests {
                             "assets": [{
                                 "name": github_asset_name("zed", OS, ARCH).unwrap(),
                                 "browser_download_url": format!("https://test.example/{download_path}"),
+                                "digest": format!("sha256:{:x}", Sha256::digest(b"<fake-zed-update>")),
                             }],
                         });
                         Ok(Response::new(release.to_string().into()))
@@ -1669,6 +1761,7 @@ mod tests {
 
         let body = vec![0u8; 20_000];
         let content_length = body.len();
+        let digest = format!("{:x}", Sha256::digest(&body));
 
         let client = FakeHttpClient::create(move |_req| {
             let body = body.clone();
@@ -1689,7 +1782,7 @@ mod tests {
         let release = ReleaseAsset {
             version: "1.0.0".to_string(),
             url: "https://test.example/download".to_string(),
-            digest: None,
+            digest: Some(digest),
         };
 
         let reported = Rc::new(std::cell::RefCell::new(Vec::<f32>::new()));
@@ -1739,6 +1832,7 @@ mod tests {
 
         let body = vec![0u8; 20_000];
         let content_length = body.len();
+        let digest = format!("{:x}", Sha256::digest(&body));
 
         let client = FakeHttpClient::create(move |_req| {
             let body = body.clone();
@@ -1750,7 +1844,7 @@ mod tests {
         let release = ReleaseAsset {
             version: "1.0.0".to_string(),
             url: "https://test.example/download".to_string(),
-            digest: None,
+            digest: Some(digest),
         };
 
         let reported = Rc::new(std::cell::RefCell::new(Vec::<Option<f32>>::new()));
