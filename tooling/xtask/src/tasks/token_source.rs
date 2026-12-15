@@ -47,6 +47,38 @@ mod tests {
     }
 
     #[test]
+    fn extensions_identify_sources_for_required_tokens() -> anyhow::Result<()> {
+        let contents = std::fs::read_to_string("assets/design-tokens/moon-extensions.json")?;
+        let source: serde_json_lenient::Value = serde_json_lenient::from_str(&contents)?;
+        let tokens = source["tokens"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing extension tokens"))?;
+        for name in [
+            "scrim-default",
+            "scrim-eclipse",
+            "border-width",
+            "focus-glow-blur",
+            "rim-alpha",
+            "easing-drift",
+            "accent-human-pressed",
+            "accent-agent-pressed",
+            "nocturne-translucent",
+        ] {
+            let token = tokens
+                .iter()
+                .find(|token| token["name"] == name)
+                .ok_or_else(|| anyhow::anyhow!("missing {name}"))?;
+            assert!(
+                token["source"]
+                    .as_str()
+                    .is_some_and(|source| !source.is_empty()),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn canonical_color_tokens_are_preserved() -> anyhow::Result<()> {
         let source: Source = serde_json_lenient::from_str(include_str!(
             "../../../../assets/design-tokens/tokens.json"
