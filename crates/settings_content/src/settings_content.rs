@@ -4,6 +4,7 @@ mod extension;
 mod fallible_options;
 mod language;
 pub mod merge_from;
+mod moon_v1;
 mod project;
 mod serde_helper;
 mod settings_namespace;
@@ -19,6 +20,7 @@ pub use extension::*;
 pub use fallible_options::*;
 pub use language::*;
 pub use merge_from::MergeFrom as MergeFromTrait;
+pub use moon_v1::*;
 pub use project::*;
 use serde::de::DeserializeOwned;
 pub use serde_helper::{

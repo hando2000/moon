@@ -431,3 +431,47 @@ impl JsonSchema for SettingsNamespaces {
         })
     }
 }
+
+#[cfg(test)]
+mod moon_v1_tests {
+    #[test]
+    fn default_file_contains_moon_settings() {
+        let defaults: serde_json::Value =
+            serde_json_lenient::from_str(include_str!("../../../assets/settings/default.json"))
+                .expect("default settings parse");
+        let expected = serde_json::json!({
+            "agent_review": {"retention_days": 7, "max_storage_mb": 500, "non_git_shadow_limit_mb": 200, "format_on_save_pending": "skip"},
+            "notifications": {"toast_limit": 3, "system_when_inactive": true},
+            "sound": {"policy": "agent_only", "long_run_seconds": 20},
+            "ui_language": "system"
+        });
+        let mut object = serde_json::Map::new();
+        for key in expected.as_object().expect("object").keys() {
+            object.insert(key.clone(), defaults[key].clone());
+        }
+        let namespaces =
+            super::SettingsNamespaces::take_from_object(&mut object).expect("settings parse");
+        assert_eq!(
+            serde_json::to_value(namespaces).expect("settings serialize"),
+            expected
+        );
+        assert_eq!(defaults["use_system_prompts"], false);
+        let agent = &defaults["agent_chat"];
+        for (key, value) in serde_json::json!({"default_mode":"edit", "max_concurrent_sessions":4, "when_session_limit_reached":"queue", "approval_reminder_minutes":10, "show_advanced_permission_modes":false, "default_agent":null}).as_object().expect("object") {
+            assert_eq!(&agent[key], value, "{key}");
+        }
+    }
+
+    #[test]
+    fn moon_namespaces_round_trip() {
+        let input = serde_json::json!({
+            "agent_review": {"retention_days": 7, "max_storage_mb": 500, "non_git_shadow_limit_mb": 200, "format_on_save_pending": "skip"},
+            "notifications": {"toast_limit": 3, "system_when_inactive": true},
+            "sound": {"policy": "agent_only", "long_run_seconds": 20},
+            "ui_language": "system"
+        });
+        let mut object = input.as_object().unwrap().clone();
+        let namespaces = super::SettingsNamespaces::take_from_object(&mut object).unwrap();
+        assert_eq!(serde_json::to_value(namespaces).unwrap(), input);
+    }
+}

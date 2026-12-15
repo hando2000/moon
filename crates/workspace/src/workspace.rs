@@ -10266,6 +10266,9 @@ pub fn quit_warning(cx: &App) -> Option<String> {
 pub enum AgentActivity {
     Working,
     NeedsInput,
+    ToReview(u32),
+    Error,
+    SignIn,
 }
 
 pub struct AgentActivityChanges;

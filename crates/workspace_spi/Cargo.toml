@@ -14,8 +14,11 @@ doctest = false
 
 [features]
 default = []
+test-support = []
 
 [dependencies]
+moon_actions.workspace = true
+smallvec.workspace = true
 agent_spi.workspace = true
 anyhow.workspace = true
 collections.workspace = true
@@ -30,6 +33,7 @@ workspace.workspace = true
 moon_kernel.workspace = true
 
 [dev-dependencies]
+settings.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 workspace = { workspace = true, features = ["test-support"] }
 moon_kernel = { workspace = true, features = ["test-support"] }

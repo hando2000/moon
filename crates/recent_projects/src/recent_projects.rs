@@ -193,7 +193,9 @@ pub async fn delete_recent_project(workspace_id: WorkspaceId, db: &WorkspaceDb) 
 fn activity_color(activity: AgentActivity) -> Color {
     match activity {
         AgentActivity::Working => Color::Accent,
-        AgentActivity::NeedsInput => Color::Warning,
+        AgentActivity::ToReview(_) => Color::Accent,
+        AgentActivity::NeedsInput | AgentActivity::SignIn => Color::Warning,
+        AgentActivity::Error => Color::Error,
     }
 }
 
@@ -201,6 +203,9 @@ fn activity_label(activity: AgentActivity) -> SharedString {
     match activity {
         AgentActivity::Working => ui_text::text!("Agent working"),
         AgentActivity::NeedsInput => ui_text::text!("Agent needs you"),
+        AgentActivity::ToReview(_) => ui_text::text!("Changes to review"),
+        AgentActivity::Error => ui_text::text!("Agent error"),
+        AgentActivity::SignIn => ui_text::text!("Sign in required"),
     }
 }
 

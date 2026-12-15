@@ -174,6 +174,9 @@ fn render_project_tab(
         tooltip_lines.push(match activity {
             AgentActivity::Working => ui_text::text!("Agent working").to_string(),
             AgentActivity::NeedsInput => ui_text::text!("Agent needs you").to_string(),
+            AgentActivity::ToReview(_) => ui_text::text!("Changes to review").to_string(),
+            AgentActivity::Error => ui_text::text!("Agent error").to_string(),
+            AgentActivity::SignIn => ui_text::text!("Sign in required").to_string(),
         });
     }
     let tooltip: SharedString = tooltip_lines.join("\n").into();
@@ -189,7 +192,9 @@ fn render_project_tab(
                 .when_some(activity, |this, activity| {
                     this.child(Indicator::dot().color(match activity {
                         AgentActivity::Working => Color::Accent,
-                        AgentActivity::NeedsInput => Color::Warning,
+                        AgentActivity::ToReview(_) => Color::Accent,
+                        AgentActivity::NeedsInput | AgentActivity::SignIn => Color::Warning,
+                        AgentActivity::Error => Color::Error,
                     }))
                 }),
         )

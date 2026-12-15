@@ -215,7 +215,7 @@
   "when_closing_with_no_tabs": "keep_window_open",
   "accessible_mode": false,
   "use_system_path_prompts": true,
-  "use_system_prompts": true,
+  "use_system_prompts": false,
   "command_aliases": {},
   "on_last_window_closed": "platform_default",
   "resize_all_panels_in_dock": [
@@ -585,6 +585,11 @@
     }
   },
   "agent_chat": {
+    "default_mode": "edit",
+    "max_concurrent_sessions": 4,
+    "when_session_limit_reached": "queue",
+    "approval_reminder_minutes": 10,
+    "show_advanced_permission_modes": false,
     "enabled": true,
     "dock": "left",
     "chat_panel_dock": "right",
@@ -601,22 +606,28 @@
     "auto_compact_limit": 200000,
     "default_effort": "last_used",
     "default_permission": {
+      "antigravity": "auto",
       "claude_code": "auto",
       "codex": "auto",
-      "opencode": "auto",
-      "antigravity": "auto"
+      "opencode": "auto"
     },
     "agents": {
+      "antigravity": true,
       "claude_code": true,
       "codex": true,
-      "opencode": true,
-      "antigravity": true
+      "opencode": true
     },
     "while_working": "queue",
     "confirm_quit_while_working": true,
     "prevent_idle_sleep": true,
     "claude_in_chrome": true,
     "commit_message": {}
+  },
+  "agent_review": {
+    "retention_days": 7,
+    "max_storage_mb": 500,
+    "non_git_shadow_limit_mb": 200,
+    "format_on_save_pending": "skip"
   },
   "call_hierarchy": {
     "modal_max_width": "medium"
@@ -656,5 +667,14 @@
     "commit_title_max_length": 0,
     "entry_primary_click_action": "project_diff",
     "history_style": "detailed"
-  }
+  },
+  "notifications": {
+    "toast_limit": 3,
+    "system_when_inactive": true
+  },
+  "sound": {
+    "policy": "agent_only",
+    "long_run_seconds": 20
+  },
+  "ui_language": "system"
 }

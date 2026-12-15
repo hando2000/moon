@@ -3158,6 +3158,9 @@ async fn test_action_namespaces(cx: &mut gpui::TestAppContext) {
             "worktree_picker",
             "moon",
             "moon_actions",
+            "agent",
+            "agent_review",
+            "moon_bar",
         ];
         assert_eq!(
             all_namespaces,

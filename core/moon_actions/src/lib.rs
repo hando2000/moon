@@ -257,6 +257,9 @@ pub mod workspace {
             /// Opens the selected file with the system's default application.
             #[action(deprecated_aliases = ["project_panel::OpenWithSystem"])]
             OpenWithSystem,
+            ToggleNotificationCenter,
+            ToggleNightMode,
+            OpenHome,
         ]
     );
 }
@@ -764,4 +767,135 @@ pub mod git_panel {
             ToggleFocus,
         ]
     );
+}
+
+#[cfg(test)]
+mod moon_v1_contract_tests {
+    use super::{agent, agent_review, moon_bar, workspace};
+
+    #[test]
+    fn actions_and_modes_are_available() {
+        let _ = agent_review::OpenReview { session_id: None };
+        let _ = agent::FocusToolRow {
+            session_id: String::new(),
+            tool_use_id: String::new(),
+        };
+        let _ = moon_bar::Toggle {
+            mode: Some(moon_bar::MoonBarMode::Commands),
+        };
+        assert_eq!(moon_bar::MoonBarMode::Commands.prefix(), Some(">"));
+        let _ = workspace::ToggleNotificationCenter;
+    }
+}
+
+pub mod agent_review {
+    use gpui::{Action, actions};
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+    actions!(
+        agent_review,
+        [
+            AcceptHunk,
+            RejectHunk,
+            AcceptAll,
+            RejectAll,
+            NextHunk,
+            PrevHunk,
+            NextFile,
+            PrevFile,
+            UndoDecision,
+            EditHunk,
+            CommentHunk,
+            SendFeedback
+        ]
+    );
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = agent_review)]
+    pub struct OpenReview {
+        pub session_id: Option<String>,
+    }
+}
+
+pub mod agent {
+    pub use agent_spi::AgentMode;
+    use gpui::{Action, actions};
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+    actions!(
+        agent,
+        [
+            InlineAsk,
+            SendToOrbit,
+            NewSession,
+            NextSession,
+            PrevSession,
+            OpenModelPicker,
+            ToggleOrbit,
+            StopAgent,
+            AllowOnce,
+            AllowAlways,
+            Deny
+        ]
+    );
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = agent)]
+    pub struct FocusToolRow {
+        pub session_id: String,
+        pub tool_use_id: String,
+    }
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = agent)]
+    pub struct SetMode(pub AgentMode);
+}
+
+pub mod moon_bar {
+    use gpui::{Action, SharedString};
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, JsonSchema)]
+    #[non_exhaustive]
+    pub enum MoonBarMode {
+        Files,
+        Commands,
+        FileSymbols,
+        WorkspaceSymbols,
+        Text,
+        Line,
+        Ask,
+        Picker(SharedString),
+    }
+    impl MoonBarMode {
+        pub fn prefix(&self) -> Option<&'static str> {
+            match self {
+                Self::Files | Self::Picker(_) => None,
+                Self::Commands => Some(">"),
+                Self::FileSymbols => Some("@"),
+                Self::WorkspaceSymbols => Some("#"),
+                Self::Text => Some("%"),
+                Self::Line => Some(":"),
+                Self::Ask => Some("/"),
+            }
+        }
+    }
+    #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = moon_bar)]
+    pub struct Toggle {
+        pub mode: Option<MoonBarMode>,
+    }
+}
+
+pub mod context {
+    pub const AGENT_HUNK: &str = "agent_hunk";
+    pub const REVIEW_TAB: &str = "ReviewTab";
+    pub const CONFLICT: &str = "conflict";
+    pub const TOOL_ROW: &str = "ToolRow";
+    pub const APPROVAL: &str = "approval";
+    pub const TOAST: &str = "Toast";
+    pub const NOTIFICATION_CENTER: &str = "NotificationCenter";
+    pub const ECLIPSE_DIALOG: &str = "EclipseDialog";
+    pub const INLINE_ASK: &str = "InlineAsk";
+    pub const ORBIT_COMPOSER: &str = "OrbitComposer";
+    pub const MOON_BAR: &str = "MoonBar";
+    pub const HOME: &str = "Home";
+    pub const ONBOARDING: &str = "Onboarding";
 }
