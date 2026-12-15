@@ -4,26 +4,26 @@ Bản sao các mục ADR từ `moon-program/architecture/02a-system-design-revie
 
 ### 1.11 ADR
 
-**ADR-01 · Agent ghi file thật, Moon review sau** (đã chốt, Q1)
+**ADR-01 · Agent ghi file thật, Moon review sau** (đã chốt, Q1) — **Accepted** 2026-12-15 (sau spike G02, xem `spikes/agent_changes/DESIGN.md`)
 - Bối cảnh: design muốn hunk hiện ngay trong buffer (AC-03.3) và agent chạy được `cargo test` trên thay đổi của mình.
 - Phương án: (a) ghi file thật + baseline; (b) overlay/worktree tạm, Accept mới đổ vào; (c) git stash/commit checkpoint.
 - Chọn (a). (b) làm CLI không thấy thay đổi của chính nó khi chạy lệnh, phải sửa hành vi từng CLI. (c) động vào git state của người dùng (stash, ref), dễ xung đột với thao tác git của người và vi phạm BR-14.
 - Hệ quả: cần baseline đáng tin (ADR-02), cần commit guard (§1.8), Reject phải ghi đè file thật.
 
-**ADR-02 · Baseline nhiều lớp với cổng trước khi ghi**
+**ADR-02 · Baseline nhiều lớp với cổng trước khi ghi** — **Accepted** 2026-12-15 (sau spike G02, xem `spikes/agent_changes/DESIGN.md`)
 - Phương án: (a) chỉ watcher FSEvents (đến sau khi ghi, mất nội dung cũ); (b) cổng quyền ghi + shadow đầu turn + git index; (c) APFS clonefile cả worktree mỗi turn.
 - Chọn (b), giữ (c) làm dự phòng cho thư mục không phải git sau khi đo. (a) không dựng được B cho file dirty chưa mở.
 - Rủi ro: CLI đổi flag/mode → test adapter bằng transcript ghi sẵn (G07, G25); thêm một round-trip mỗi lần ghi đầu file (ước lượng < 20 ms, **[suy đoán]**, đo trong G15).
 
-**ADR-03 · Trạng thái suy ra từ (B, A, C) + nhật ký quyết định**
+**ADR-03 · Trạng thái suy ra từ (B, A, C) + nhật ký quyết định** — **Accepted** 2026-12-15 (sau spike G02, xem `spikes/agent_changes/DESIGN.md`)
 - Phương án: (a) bản ghi hunk tường minh cập nhật theo sự kiện; (b) suy ra từ văn bản (kiểu `action_log` của Zed).
 - Chọn (b): tự đúng khi người undo buffer, khi app crash giữa chừng, khi file đổi ngoài Moon. Chi phí: tính diff lại (dùng `BufferDiff` background, debounce 30 ms).
 
-**ADR-04 · SQLite (sqlez) + blob content-addressed**
+**ADR-04 · SQLite (sqlez) + blob content-addressed** — **Accepted** 2026-12-15 (sau spike G02, xem `spikes/agent_changes/DESIGN.md`)
 - Phương án: (a) JSON một file mỗi phiên; (b) SQLite + blob; (c) git object store riêng.
 - Chọn (b): giao dịch, truy vấn `pending_count` nhanh cho rail/Home, đã có `db` trong repo. (c) thêm phụ thuộc libgit2 vào đường nóng, không cần.
 
-**ADR-05 · Tách host core và plugin reversible**
+**ADR-05 · Tách host core và plugin reversible** — **Accepted** 2026-12-15 (sau spike G02, xem `spikes/agent_changes/DESIGN.md`)
 - Phương án: (a) tất cả trong `agent_chat`; (b) một plugin `plugin_agent_review` chứa cả core; (c) core host `agent_changes` + plugin `plugin_agent_review`.
 - Chọn (c). (a) làm `agent_chat` (34k dòng) phình thêm và mọi gói review tranh cùng vùng sửa. (b) làm `agent_chat`, `project_panel`, `git_ui`, adapter không dùng được tracker (R4, R5). Với (c), mọi plugin dùng `agent_changes` (host) qua service key, plugin review chỉ là UI + service provider.
 

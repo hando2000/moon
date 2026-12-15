@@ -1,0 +1,5 @@
+{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"t","turn":{"id":"u1"}}}
+{"jsonrpc":"2.0","id":7,"method":"item/fileChange/requestApproval","params":{"threadId":"t","turnId":"u1","itemId":"f1","changes":[{"path":"/w/src/lib.rs","kind":"update"},{"path":"/w/README.md","kind":"update"}]}}
+{"fake":"write","path":"/w/src/lib.rs","content":"// unsaved note\nfn a() { 1 }\nfn b() {}\n"}
+{"fake":"write","path":"/w/README.md","content":"# Moon\nUpdated by Codex.\n"}
+{"fake":"turn_end"}
