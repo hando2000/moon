@@ -113,6 +113,9 @@ fn baseline_survives_a_crash_right_after_the_agent_writes() {
         .any(|entry| std::fs::read(entry.path()).is_ok_and(|blob| blob == BEFORE));
     assert!(survived, "B must be on disk after the crash");
     assert_eq!(std::fs::read(directory.join("lib.rs")).expect("file"), AFTER);
+    // No decision was open, so recovery has nothing to do.
+    let ledger = Ledger::open(directory.join("ledger")).expect("ledger");
+    assert_eq!(ledger.recover().expect("recover"), []);
 }
 
 #[test]
@@ -137,6 +140,7 @@ fn crash_after_the_write_completes_the_decision() {
     let ledger = Ledger::open(directory.join("ledger")).expect("ledger");
     assert_eq!(ledger.recover().expect("recover"), [Recovery::Completed { id: 1 }]);
     assert_eq!(std::fs::read(directory.join("lib.rs")).expect("file"), AFTER);
+    assert_eq!(ledger.recover().expect("recover again"), []);
 }
 
 #[test]
@@ -303,6 +307,10 @@ fn review_follows_the_file_after_a_crash_inside_a_decision() {
             _ => after,
         };
         assert_eq!(review.hunks(), expected.hunks(), "{point}");
+        assert_eq!(ledger.recover().expect("recover again"), [], "{point}");
+        let again = ledger.load_review("lib").expect("load again");
+        assert_eq!(again.current(), review.current(), "{point}");
+        assert_eq!(again.origins(), review.origins(), "{point}");
     }
 }
 

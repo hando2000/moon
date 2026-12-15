@@ -9,8 +9,14 @@ CARGO_TARGET_DIR=…/moon-wt/_target/spike cargo test   # trong spikes/agent_cha
 ## Kết luận và giới hạn
 
 Spike chứng minh được:
-- Mô hình (B, A, C) + nguồn gốc từng dòng: với mọi chuỗi thao tác proptest sinh ra (agent ghi cả file hoặc sửa một phần dòng, người sửa, Accept, Reject, Undo), Reject không làm giảm số dòng do người gõ, và I2–I4 đúng.
-- Ledger: kill tiến trình con ở 6 điểm (sau chụp baseline, trước ghi file, sau ghi file, sau đổi chỗ đè lên sửa của người, trước `applied`, người sửa sau crash) thì recover cho file và review khớp nhau, chữ người còn nguyên, chạy recover lại không đổi gì.
+- Mô hình (B, A, C) + nguồn gốc từng dòng: trong các chuỗi thao tác proptest sinh ra (agent ghi cả file hoặc sửa một phần dòng, người chèn hoặc thay dòng bằng chữ duy nhất `human-N`, Accept, Reject, Undo), (a) Reject không làm giảm số dòng có nguồn gốc Human, (b) mọi dòng người gõ mà agent chưa ghi đè vẫn còn trong C hoặc trong ảnh "trước" của một quyết định đã ghi, (c) I2–I4 đúng. Đây là bản yếu hơn I1 ở 02a §1.12: proptest không chạy undo để chứng minh ảnh đó khôi phục được, không theo dõi dòng người mà chính agent đã thay, và chỉ dùng chữ duy nhất (dòng trùng chữ, dòng trắng có test ví dụ riêng trong `tests/findings.rs`).
+- Ledger, kill tiến trình con thật ở 5 điểm. Mỗi nhóm test kiểm đúng những điều sau:
+  - Sau chụp baseline và lần ghi của agent: blob B còn trên đĩa, file là bản agent, recover không có gì để làm.
+  - Giữa `applying` và lần ghi file (quyết định thô, `apply`): recover `Cancelled`, file giữ nguyên, recover lần hai rỗng.
+  - Sau lần ghi file (quyết định thô): recover `Completed`, file là `after`, recover lần hai rỗng.
+  - Trong `decide` có review, ở ba điểm (trước ghi, sau ghi, trước `applied`): recover đúng kết quả, review đã nạp có C trùng với file và hunk đúng như mong đợi, recover lần hai rỗng, review nạp lại không đổi.
+  - Ngay sau khi đổi chỗ đè lên một sửa của người: recover `Conflict`, file và review có lại chữ của người, Reject các hunk còn Pending vẫn giữ chữ đó, recover lần hai rỗng, không còn file tạm.
+  - Ngoài ra (không phải điểm kill riêng): người sửa file sau crash thì recover `Conflict`, file giữ chữ của người, và review coi chữ đó là của người.
 - Baseline: lấy đúng B cho các fixture tổng hợp theo dạng frame của Claude và Codex. File không lấy được B đáng tin thì `Unavailable` và Reject bị từ chối.
 
 Spike chưa chứng minh, G15 phải chứng minh:
@@ -26,7 +32,7 @@ Spike chưa chứng minh, G15 phải chứng minh:
 - Accept: B ← C trên vùng. Reject: C ← B trên vùng. Resolve: `KeepMine` (B ← C) hoặc `RestoreBaseline` (C ← B), chỉ dùng cho hunk `Conflicted`.
 - Undo: mỗi quyết định lưu ảnh (B, A, C) trước và sau. Undo chỉ chạy khi trạng thái hiện tại đúng bằng ảnh "sau", để không đè lên sửa đổi đến sau quyết định.
 
-Bất biến 02a §1.12 được kiểm bằng proptest (`tests/invariants.rs`, 512 ca mỗi test): I1 không mất chữ người gõ, I2 Reject hết thì C == B gốc, I3 Accept hết thì B == C, I4 undo ∘ quyết định = đồng nhất. I5 được kiểm ở ledger (`tests/ledger.rs`). Phạm vi của bằng chứng xem mục "Kết luận và giới hạn".
+Bất biến 02a §1.12 được kiểm bằng proptest (`tests/invariants.rs`, 512 ca mỗi test): một bản yếu của I1 (xem "Kết luận và giới hạn"), I2 Reject hết thì C == B gốc, I3 Accept hết thì B == C, I4 undo ∘ quyết định = đồng nhất. I5 được kiểm ở ledger (`tests/ledger.rs`) cho các điểm crash liệt kê ở đầu file.
 
 ## Baseline từ transcript (`src/baseline.rs`, `src/transcript.rs`)
 
