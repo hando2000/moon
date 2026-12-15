@@ -234,7 +234,9 @@ fn main() {
     #[cfg(unix)]
     util::prevent_root_execution();
 
-    let args = Args::parse();
+    let (arguments, removed_legacy_profile) =
+        args::remove_legacy_profile_arguments(std::env::args_os());
+    let args = Args::parse_from(arguments);
 
     // `moon --askpass` Makes zed operate in nc/netcat mode for use with askpass
     #[cfg(not(target_os = "windows"))]
@@ -313,6 +315,9 @@ fn main() {
             eprintln!("Could not open log file: {}... Defaulting to stdout", err);
             zlog::init_output_stdout();
         };
+    }
+    if removed_legacy_profile {
+        log::warn!("ignoring obsolete --profile argument");
     }
     ztracing::init();
 

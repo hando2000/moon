@@ -2711,29 +2711,35 @@ mod tests {
     }
 
     #[test]
-    fn built_in_features_reflect_active_profile() {
-        let minimal = built_in_profile_summary(Some(("minimal", &[])));
-        assert_eq!(minimal.features.len(), 8);
-        assert!(minimal.features[0].enabled); // Editor and languages
-        assert!(minimal.features[1].enabled); // Search
-        assert!(minimal.features[2..].iter().all(|feature| !feature.enabled));
-
-        let standard = built_in_profile_summary(None);
-        assert!(standard.features[..7].iter().all(|feature| feature.enabled));
-        assert!(!standard.features[7].enabled); // Plugin inspector off in Standard
-
-        let creator = built_in_profile_summary(Some((
-            "creator",
+    fn built_in_features_reflect_default_profile() {
+        let default = built_in_profile_summary(Some((
+            "default",
             &[
+                "agents",
+                "terminal",
                 "git",
                 "debugger",
-                "terminal",
-                "agents",
+                "code-navigation",
                 "previews",
+                "extensions",
+            ],
+        )));
+        assert!(default.features[..7].iter().all(|feature| feature.enabled));
+        assert!(!default.features[7].enabled);
+        let debug = built_in_profile_summary(Some((
+            "default",
+            &[
+                "agents",
+                "terminal",
+                "git",
+                "debugger",
+                "code-navigation",
+                "previews",
+                "extensions",
                 "kernel-inspector",
             ],
         )));
-        assert!(creator.features.iter().all(|feature| feature.enabled));
+        assert!(debug.features.iter().all(|feature| feature.enabled));
     }
 
     #[test]

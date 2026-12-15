@@ -84,6 +84,36 @@ pub(crate) struct Args {
     pub(crate) printenv: bool,
 }
 
+pub(crate) fn remove_legacy_profile_arguments(
+    arguments: impl IntoIterator<Item = impl Into<std::ffi::OsString>>,
+) -> (Vec<std::ffi::OsString>, bool) {
+    let mut arguments = arguments.into_iter().map(Into::into);
+    let mut filtered = Vec::new();
+    let mut removed = false;
+    if let Some(program) = arguments.next() {
+        filtered.push(program);
+    }
+    while let Some(argument) = arguments.next() {
+        if argument == "--" {
+            filtered.push(argument);
+            filtered.extend(arguments);
+            break;
+        }
+        if argument == "--profile" {
+            removed = true;
+            arguments.next();
+        } else if argument
+            .to_str()
+            .is_some_and(|value| value.starts_with("--profile="))
+        {
+            removed = true;
+        } else {
+            filtered.push(argument);
+        }
+    }
+    (filtered, removed)
+}
+
 pub(crate) fn open_request_from_args(args: &Args) -> RawOpenRequest {
     let urls = args
         .paths_or_urls

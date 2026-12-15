@@ -79,9 +79,7 @@ impl SettingsRuntimeProfile {
 
     fn render(&self) -> impl IntoElement {
         let profile = match self.id {
-            "minimal" => ui_text::text!("Minimal"),
-            "standard" => ui_text::text!("Standard"),
-            "creator" => ui_text::text!("Creator"),
+            "default" => ui_text::text!("Default"),
             id => SharedString::new_static(id),
         };
         let features = [
@@ -113,11 +111,9 @@ impl SettingsRuntimeProfile {
                 profile = profile
             )))
             .child(
-                Label::new(ui_text::text!(
-                    "Restart Moon with a different profile to change built-in features."
-                ))
-                .size(LabelSize::Small)
-                .color(Color::Muted),
+                Label::new(ui_text::text!("Built-in features are enabled by default."))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
             )
             .when(!enabled.is_empty(), |container| {
                 container.child(
