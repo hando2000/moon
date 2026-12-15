@@ -7277,6 +7277,7 @@ dependencies = [
  "plugin_agent_antigravity",
  "plugin_agent_claude",
  "plugin_agent_codex",
+ "plugin_agent_fake",
  "plugin_agent_native_dsh",
  "plugin_agent_opencode",
  "plugin_extension_agents",
@@ -7375,6 +7376,18 @@ dependencies = [
  "gpui",
  "parking_lot",
  "thiserror 2.0.17",
+]
+
+[[package]]
+name = "moon_metrics"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "paths",
+ "serde_json",
+ "tempfile",
+ "ztracing",
 ]
 
 [[package]]
@@ -9362,6 +9375,18 @@ dependencies = [
  "tracing",
  "ui_text",
  "uuid",
+]
+
+[[package]]
+name = "plugin_agent_fake"
+version = "0.1.0"
+dependencies = [
+ "agent_spi",
+ "async-trait",
+ "futures",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

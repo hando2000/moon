@@ -1,0 +1,26 @@
+[package]
+name = "plugin_agent_fake"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lib]
+path = "src/plugin_agent_fake.rs"
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+agent_spi.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[package.metadata.moon]
+ring = "plugin"

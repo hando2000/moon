@@ -12,6 +12,10 @@ workspace = true
 path = "src/agent_chat.rs"
 doctest = false
 
+[features]
+test-support = []
+egress-test = []
+
 [dependencies]
 agent_chat_settings_content.workspace = true
 agent_harness.workspace = true

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "agents/plugin_agent_fake",
+    "crates/moon_metrics",
     "crates/moon_credentials",
     "crates/moon_notify",
     "crates/activity_indicator",
