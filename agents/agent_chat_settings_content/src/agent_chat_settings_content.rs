@@ -9,6 +9,18 @@ use settings::{ContextTokens, DockSide, MergeFrom, with_fallible_options};
 #[with_fallible_options]
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
 pub struct AgentChatSettingsContent {
+    /// Default mode for new agent sessions.
+    pub default_mode: Option<AgentSessionMode>,
+    /// Maximum number of concurrent agent sessions.
+    pub max_concurrent_sessions: Option<u8>,
+    /// What happens when the session limit is reached.
+    pub when_session_limit_reached: Option<SessionLimitBehavior>,
+    /// Minutes before reminding the user about a pending approval; null disables reminders.
+    pub approval_reminder_minutes: Option<u32>,
+    /// Show advanced permission modes.
+    pub show_advanced_permission_modes: Option<bool>,
+    /// Default agent identifier, or null to select the first ready agent.
+    pub default_agent: Option<String>,
     /// Show agent chats in Moon. When off, the agent panel, its commands and all agent work are
     /// hidden, and running agents stop.
     ///
@@ -96,6 +108,21 @@ pub struct AgentChatSettingsContent {
     /// Agent settings written before they moved into `agents`, read for agents that declare them.
     #[serde(flatten)]
     pub earlier_agent_options: AgentOptions,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSessionMode {
+    Ask,
+    Edit,
+    Agent,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLimitBehavior {
+    Queue,
+    Block,
 }
 
 #[with_fallible_options]
@@ -592,5 +619,20 @@ mod tests {
         let content = parse(r#"{ "commit_message": { "agent": "claude_code" } }"#);
         let agent = content.commit_message.unwrap().agent.unwrap();
         assert_eq!(agent.agent(), Some("claude_code"));
+    }
+}
+
+#[cfg(test)]
+mod moon_v1_tests {
+    use super::*;
+
+    #[test]
+    fn moon_agent_settings_round_trip() {
+        let input = serde_json::json!({"default_mode":"edit", "max_concurrent_sessions":4, "when_session_limit_reached":"queue", "approval_reminder_minutes":10, "show_advanced_permission_modes":false, "default_agent":null});
+        let settings: AgentChatSettingsContent = serde_json::from_value(input.clone()).unwrap();
+        let output = serde_json::to_value(settings).unwrap();
+        for (key, value) in input.as_object().unwrap() {
+            assert_eq!(&output[key], value);
+        }
     }
 }

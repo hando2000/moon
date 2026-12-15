@@ -9,6 +9,7 @@ license = "GPL-3.0-or-later"
 workspace = true
 
 [dependencies]
+agent_spi.workspace = true
 gpui.workspace = true
 schemars.workspace = true
 serde.workspace = true

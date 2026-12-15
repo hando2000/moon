@@ -1865,6 +1865,17 @@
       ],
       "description": "Settings for agent chats."
     },
+    "agent_review": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AgentReviewSettingsContent"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Agent review settings."
+    },
     "call_hierarchy": {
       "anyOf": [
         {
@@ -1916,6 +1927,39 @@
         }
       ],
       "description": "Settings for the native agent."
+    },
+    "notifications": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NotificationSettingsContent"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Notification settings."
+    },
+    "sound": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SoundSettingsContent"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Sound settings."
+    },
+    "ui_language": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/UiLanguage"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Application language."
     },
     "dev": {
       "anyOf": [
@@ -9813,6 +9857,61 @@
     "AgentChatSettingsContent": {
       "type": "object",
       "properties": {
+        "default_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentSessionMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Default mode for new agent sessions."
+        },
+        "max_concurrent_sessions": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255,
+          "description": "Maximum number of concurrent agent sessions."
+        },
+        "when_session_limit_reached": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionLimitBehavior"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What happens when the session limit is reached."
+        },
+        "approval_reminder_minutes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Minutes before reminding the user about a pending approval; null disables reminders."
+        },
+        "show_advanced_permission_modes": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Show advanced permission modes."
+        },
+        "default_agent": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Default agent identifier, or null to select the first ready agent."
+        },
         "enabled": {
           "type": [
             "boolean",
@@ -10002,6 +10101,21 @@
       "additionalProperties": true,
       "description": "Settings for agent chats."
     },
+    "AgentSessionMode": {
+      "type": "string",
+      "enum": [
+        "ask",
+        "edit",
+        "agent"
+      ]
+    },
+    "SessionLimitBehavior": {
+      "type": "string",
+      "enum": [
+        "queue",
+        "block"
+      ]
+    },
     "AgentChatSendKey": {
       "oneOf": [
         {
@@ -10145,6 +10259,57 @@
     "AgentChatAgentKey": {
       "type": "string",
       "description": "An agent's settings key, such as `claude_code`, or \"automatic\"."
+    },
+    "AgentReviewSettingsContent": {
+      "type": "object",
+      "properties": {
+        "retention_days": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Days to retain review data."
+        },
+        "max_storage_mb": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Maximum storage for review data in megabytes."
+        },
+        "non_git_shadow_limit_mb": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Maximum non-Git shadow storage in megabytes."
+        },
+        "format_on_save_pending": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FormatOnSavePending"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Formatting policy while agent edits await review."
+        }
+      },
+      "additionalProperties": false
+    },
+    "FormatOnSavePending": {
+      "type": "string",
+      "enum": [
+        "skip",
+        "format_as_human_edit"
+      ]
     },
     "CallHierarchySettingsContent": {
       "type": "object",
@@ -10614,6 +10779,71 @@
       "enum": [
         "react",
         "programmatic"
+      ]
+    },
+    "NotificationSettingsContent": {
+      "type": "object",
+      "properties": {
+        "toast_limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255,
+          "description": "Maximum number of visible toasts."
+        },
+        "system_when_inactive": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Send system notifications when the application is inactive."
+        }
+      },
+      "additionalProperties": false
+    },
+    "SoundSettingsContent": {
+      "type": "object",
+      "properties": {
+        "policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SoundPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Events for which sounds are played."
+        },
+        "long_run_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Duration in seconds before an agent run is considered long."
+        }
+      },
+      "additionalProperties": false
+    },
+    "SoundPolicy": {
+      "type": "string",
+      "enum": [
+        "off",
+        "agent_only",
+        "all"
+      ]
+    },
+    "UiLanguage": {
+      "type": "string",
+      "enum": [
+        "system",
+        "en",
+        "vi"
       ]
     },
     "SettingsContent": {
@@ -12483,6 +12713,17 @@
           ],
           "description": "Settings for agent chats."
         },
+        "agent_review": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentReviewSettingsContent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Agent review settings."
+        },
         "call_hierarchy": {
           "anyOf": [
             {
@@ -12534,6 +12775,39 @@
             }
           ],
           "description": "Settings for the native agent."
+        },
+        "notifications": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NotificationSettingsContent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Notification settings."
+        },
+        "sound": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SoundSettingsContent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Sound settings."
+        },
+        "ui_language": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UiLanguage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Application language."
         }
       },
       "description": "The settings for a particular language.",

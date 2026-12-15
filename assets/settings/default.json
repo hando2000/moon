@@ -98,8 +98,18 @@
     // workspace when the centered layout is used.
     "right_padding": 0.2,
   },
+  "agent_review": { "retention_days": 7, "max_storage_mb": 500, "non_git_shadow_limit_mb": 200, "format_on_save_pending": "skip" },
+  "notifications": { "toast_limit": 3, "system_when_inactive": true },
+  "sound": { "policy": "agent_only", "long_run_seconds": 20 },
+  "ui_language": "system",
   // Agent chat settings
   "agent_chat": {
+    "default_mode": "edit",
+    "max_concurrent_sessions": 4,
+    "when_session_limit_reached": "queue",
+    "approval_reminder_minutes": 10,
+    "show_advanced_permission_modes": false,
+    "default_agent": null,
     // When off, Moon hides the agent panel and its commands, and stops running agents.
     "enabled": true,
     // Where to dock the agent panel: "left" or "right".
@@ -317,7 +327,7 @@
   // prompts.
   // When set to false, Moon will use its built-in prompts. Note that on Linux,
   // this option is ignored and Moon will always use the built-in prompts.
-  "use_system_prompts": true,
+  "use_system_prompts": false,
   // Whether the cursor blinks in the editor.
   "cursor_blink": true,
   // Cursor shape for the default editor.

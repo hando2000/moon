@@ -7343,6 +7343,7 @@ dependencies = [
 name = "moon_actions"
 version = "0.1.0"
 dependencies = [
+ "agent_spi",
  "gpui",
  "schemars",
  "serde",
@@ -15970,8 +15971,11 @@ dependencies = [
  "gpui",
  "language",
  "log",
+ "moon_actions",
  "moon_kernel",
  "project",
+ "settings",
+ "smallvec",
  "ui",
  "util",
  "workspace",

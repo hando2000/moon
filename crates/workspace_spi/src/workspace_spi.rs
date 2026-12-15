@@ -23,8 +23,8 @@ use futures::{
     future::{LocalBoxFuture, Shared},
 };
 use gpui::{
-    App, AppContext as _, AsyncWindowContext, Context, Entity, EntityId, Global, SharedString,
-    Task, TaskExt as _, WeakEntity, Window, WindowHandle,
+    App, AppContext as _, AsyncWindowContext, BorrowAppContext as _, Context, Entity, EntityId,
+    Global, SharedString, Task, TaskExt as _, WeakEntity, Window, WindowHandle,
 };
 use language::LanguageRegistry;
 use moon_kernel::{
@@ -953,5 +953,478 @@ mod tests {
         });
 
         assert!(cx.update(|cx| text_generation_service(cx)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod v1_contract_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn registrations_and_scoped_notices_are_removed(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut scope = EffectScope::default();
+            register_edge_rail(
+                &mut scope,
+                cx,
+                EdgeRailSpec {
+                    id: "rail".into(),
+                    side: EdgeSide::Left,
+                    width: gpui::px(44.0),
+                    order: 0,
+                    build: Rc::new(|_, _| panic!("rail is not rendered in this test")),
+                },
+            );
+            register_toast_anchor(&mut scope, cx, |_, _| None);
+            register_commit_guard(&mut scope, cx, |_, _| None);
+            register_format_guard(&mut scope, cx, |_, _| FormatDecision::Allow);
+            register_moon_bar_provider(
+                &mut scope,
+                cx,
+                Rc::new(fakes::FakeMoonBarProvider {
+                    mode: MoonBarMode::Files,
+                    placeholder: "Files".into(),
+                }),
+            );
+            post_notice_scoped(
+                &mut scope,
+                cx,
+                Notice {
+                    source: NoticeSource::Moon,
+                    kind: NoticeKind::Info,
+                    title: "Notice".into(),
+                    body: None,
+                    actions: Default::default(),
+                    dedupe_key: None,
+                    target: None,
+                    created_at: std::time::Instant::now(),
+                },
+            );
+            assert_eq!(edge_rails(cx).len(), 1);
+            assert_eq!(toast_anchors(cx).len(), 1);
+            assert_eq!(moon_bar_providers(cx).len(), 1);
+            assert_eq!(with_notices(cx, |notices| notices.len()), Some(1));
+            assert!(commit_guards(&[], cx).is_none());
+            scope.dispose(cx);
+            assert!(edge_rails(cx).is_empty());
+            assert!(toast_anchors(cx).is_empty());
+            assert!(moon_bar_providers(cx).is_empty());
+            assert_eq!(with_notices(cx, |notices| notices.len()), Some(0));
+            let registry = cx.global::<V1Registry>().0.borrow();
+            assert!(registry.commit.is_empty());
+            assert!(registry.format.is_empty());
+        });
+    }
+
+    #[test]
+    fn recording_hub_tracks_posts_and_retractions() {
+        let mut hub = fakes::RecordingNotificationHub::default();
+        let notice = |title| Notice {
+            source: NoticeSource::Moon,
+            kind: NoticeKind::Info,
+            title,
+            body: None,
+            actions: Default::default(),
+            dedupe_key: None,
+            target: None,
+            created_at: std::time::Instant::now(),
+        };
+        let first = hub.post(notice("first".into()));
+        let second = hub.post(notice("second".into()));
+        assert_ne!(first, second);
+        hub.retract(first);
+        assert_eq!(hub.notices().len(), 1);
+        assert_eq!(hub.notices()[&second].title.as_ref(), "second");
+    }
+
+    #[gpui::test]
+    fn providers_are_removed_with_their_scope(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut scope = EffectScope::default();
+            let path = project::ProjectPath {
+                worktree_id: settings::WorktreeId::from_usize(1),
+                path: util::rel_path::RelPath::empty_arc(),
+            };
+            register_file_marker_provider(&mut scope, cx, |_, _| Some(FileMarker::AgentConflicted));
+            assert_eq!(
+                file_markers(&path, cx).as_slice(),
+                &[FileMarker::AgentConflicted]
+            );
+            notify_file_markers_changed(vec![path.clone()], cx);
+            assert_eq!(file_marker_changes(cx).read(cx).0, vec![path.clone()]);
+            scope.dispose(cx);
+            assert!(file_markers(&path, cx).is_empty());
+        });
+    }
+}
+
+pub use moon_actions::moon_bar::MoonBarMode;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FileMarker {
+    AgentUnreviewed { count: u32 },
+    AgentConflicted,
+}
+
+pub struct GuardBlock {
+    pub title: SharedString,
+    pub detail: SharedString,
+    pub primary: Box<dyn gpui::Action>,
+}
+#[non_exhaustive]
+pub enum FormatDecision {
+    Allow,
+    Skip { reason: SharedString },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EdgeSide {
+    Left,
+    Right,
+}
+pub struct EdgeRailSpec {
+    pub id: SharedString,
+    pub side: EdgeSide,
+    pub width: gpui::Pixels,
+    pub order: i32,
+    pub build: Rc<dyn Fn(&mut Window, &mut App) -> gpui::AnyView>,
+}
+
+pub struct MoonBarQuery {
+    pub text: SharedString,
+    pub selection: Option<EditorSelectionRef>,
+    pub active_path: Option<project::ProjectPath>,
+}
+pub struct EditorSelectionRef {
+    pub path: project::ProjectPath,
+    pub range: std::ops::Range<usize>,
+}
+#[non_exhaustive]
+pub enum MoonBarTrailing {
+    Text(SharedString),
+    Marker(FileMarker),
+}
+#[non_exhaustive]
+pub struct MoonBarItem {
+    pub id: SharedString,
+    pub icon: Option<ui::IconName>,
+    pub label: SharedString,
+    pub label_highlights: Vec<std::ops::Range<usize>>,
+    pub detail: Option<SharedString>,
+    pub trailing: Option<MoonBarTrailing>,
+    pub group: Option<SharedString>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConfirmKind {
+    Primary,
+    Secondary,
+}
+pub trait MoonBarProvider: 'static {
+    fn mode(&self) -> MoonBarMode;
+    fn placeholder(&self) -> SharedString;
+    fn query(
+        &self,
+        query: MoonBarQuery,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Vec<MoonBarItem>>;
+    fn confirm(&self, item: &MoonBarItem, kind: ConfirmKind, window: &mut Window, cx: &mut App);
+    fn render_preview(
+        &self,
+        _item: &MoonBarItem,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<gpui::AnyElement> {
+        None
+    }
+}
+
+type MarkerProvider = Rc<dyn Fn(&project::ProjectPath, &App) -> Option<FileMarker>>;
+type CommitGuard = Rc<dyn Fn(&[project::ProjectPath], &App) -> Option<GuardBlock>>;
+type FormatGuard = Rc<dyn Fn(&project::ProjectPath, &App) -> FormatDecision>;
+type ToastAnchor = Rc<dyn Fn(&Window, &App) -> Option<gpui::Bounds<gpui::Pixels>>>;
+#[derive(Default)]
+struct V1Entries {
+    next: usize,
+    markers: BTreeMap<usize, MarkerProvider>,
+    commit: BTreeMap<usize, CommitGuard>,
+    format: BTreeMap<usize, FormatGuard>,
+    rails: BTreeMap<usize, Rc<EdgeRailSpec>>,
+    anchors: BTreeMap<usize, ToastAnchor>,
+    providers: BTreeMap<usize, Rc<dyn MoonBarProvider>>,
+}
+struct V1Registry(Rc<RefCell<V1Entries>>);
+impl Global for V1Registry {}
+fn v1_registry(cx: &mut App) -> Rc<RefCell<V1Entries>> {
+    if let Some(registry) = cx.try_global::<V1Registry>() {
+        return registry.0.clone();
+    }
+    let entries = Rc::new(RefCell::new(V1Entries::default()));
+    cx.set_global(V1Registry(entries.clone()));
+    entries
+}
+macro_rules! register_v1 {
+    ($effects:expr, $cx:expr, $field:ident, $value:expr) => {{
+        let registry = v1_registry($cx);
+        let id = {
+            let mut entries = registry.borrow_mut();
+            let id = entries.next;
+            entries.next += 1;
+            entries.$field.insert(id, $value);
+            id
+        };
+        $effects.effect(move |_| {
+            registry.borrow_mut().$field.remove(&id);
+        });
+    }};
+}
+pub fn register_edge_rail(effects: &mut EffectScope, cx: &mut App, spec: EdgeRailSpec) {
+    register_v1!(effects, cx, rails, Rc::new(spec));
+}
+pub fn edge_rails(cx: &App) -> Vec<Rc<EdgeRailSpec>> {
+    cx.try_global::<V1Registry>()
+        .map(|r| r.0.borrow().rails.values().cloned().collect())
+        .unwrap_or_default()
+}
+pub fn register_toast_anchor(
+    effects: &mut EffectScope,
+    cx: &mut App,
+    anchor: impl Fn(&Window, &App) -> Option<gpui::Bounds<gpui::Pixels>> + 'static,
+) {
+    register_v1!(effects, cx, anchors, Rc::new(anchor));
+}
+pub fn toast_anchors(cx: &App) -> Vec<ToastAnchor> {
+    cx.try_global::<V1Registry>()
+        .map(|r| r.0.borrow().anchors.values().cloned().collect())
+        .unwrap_or_default()
+}
+pub fn register_file_marker_provider(
+    effects: &mut EffectScope,
+    cx: &mut App,
+    provider: impl Fn(&project::ProjectPath, &App) -> Option<FileMarker> + 'static,
+) {
+    register_v1!(effects, cx, markers, Rc::new(provider));
+}
+pub fn file_markers(path: &project::ProjectPath, cx: &App) -> smallvec::SmallVec<[FileMarker; 2]> {
+    let providers: Vec<_> = cx
+        .try_global::<V1Registry>()
+        .map(|r| r.0.borrow().markers.values().cloned().collect())
+        .unwrap_or_default();
+    providers
+        .into_iter()
+        .filter_map(|provider| provider(path, cx))
+        .collect()
+}
+pub fn register_commit_guard(
+    effects: &mut EffectScope,
+    cx: &mut App,
+    guard: impl Fn(&[project::ProjectPath], &App) -> Option<GuardBlock> + 'static,
+) {
+    register_v1!(effects, cx, commit, Rc::new(guard));
+}
+pub fn commit_guards(paths: &[project::ProjectPath], cx: &App) -> Option<GuardBlock> {
+    let guards: Vec<_> = cx
+        .try_global::<V1Registry>()
+        .map(|r| r.0.borrow().commit.values().cloned().collect())
+        .unwrap_or_default();
+    guards.into_iter().find_map(|guard| guard(paths, cx))
+}
+pub fn register_format_guard(
+    effects: &mut EffectScope,
+    cx: &mut App,
+    guard: impl Fn(&project::ProjectPath, &App) -> FormatDecision + 'static,
+) {
+    register_v1!(effects, cx, format, Rc::new(guard));
+}
+pub fn format_guards(path: &project::ProjectPath, cx: &App) -> FormatDecision {
+    let guards: Vec<_> = cx
+        .try_global::<V1Registry>()
+        .map(|r| r.0.borrow().format.values().cloned().collect())
+        .unwrap_or_default();
+    guards
+        .into_iter()
+        .map(|guard| guard(path, cx))
+        .find(|decision| matches!(decision, FormatDecision::Skip { .. }))
+        .unwrap_or(FormatDecision::Allow)
+}
+pub fn register_moon_bar_provider(
+    effects: &mut EffectScope,
+    cx: &mut App,
+    provider: Rc<dyn MoonBarProvider>,
+) {
+    register_v1!(effects, cx, providers, provider);
+}
+pub fn moon_bar_providers(cx: &App) -> Vec<Rc<dyn MoonBarProvider>> {
+    cx.try_global::<V1Registry>()
+        .map(|r| r.0.borrow().providers.values().cloned().collect())
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NoticeId(u64);
+#[non_exhaustive]
+pub enum NoticeSource {
+    Moon,
+    Provider {
+        id: SharedString,
+        display: SharedString,
+        icon: ui::IconName,
+    },
+    Lsp {
+        name: SharedString,
+    },
+    Update,
+    Git,
+}
+#[non_exhaustive]
+pub enum NoticeKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+    AgentDone,
+    AgentNeedsYou,
+    AgentError,
+    Progress { fraction: Option<f32> },
+}
+#[non_exhaustive]
+pub enum NoticeActionStyle {
+    PrimaryHuman,
+    Secondary,
+    Ghost,
+    DangerGhost,
+}
+pub struct NoticeAction {
+    pub label: SharedString,
+    pub action: Box<dyn gpui::Action>,
+    pub style: NoticeActionStyle,
+    pub keybinding_context: Option<&'static str>,
+}
+#[non_exhaustive]
+pub enum NoticeTarget {
+    Session {
+        session_id: String,
+        tool_use_id: Option<String>,
+    },
+}
+pub struct Notice {
+    pub source: NoticeSource,
+    pub kind: NoticeKind,
+    pub title: SharedString,
+    pub body: Option<SharedString>,
+    pub actions: smallvec::SmallVec<[NoticeAction; 2]>,
+    pub dedupe_key: Option<SharedString>,
+    pub target: Option<NoticeTarget>,
+    pub created_at: std::time::Instant,
+}
+#[derive(Default)]
+struct NoticeRegistry {
+    next: u64,
+    notices: BTreeMap<NoticeId, Notice>,
+}
+impl Global for NoticeRegistry {}
+pub fn post_notice(cx: &mut App, notice: Notice) -> NoticeId {
+    if cx.try_global::<NoticeRegistry>().is_none() {
+        cx.set_global(NoticeRegistry::default());
+    }
+    cx.update_global::<NoticeRegistry, _>(|registry, _| {
+        let id = NoticeId(registry.next);
+        registry.next += 1;
+        registry.notices.insert(id, notice);
+        id
+    })
+}
+pub fn retract_notice(cx: &mut App, id: NoticeId) {
+    if cx.try_global::<NoticeRegistry>().is_some() {
+        cx.update_global::<NoticeRegistry, _>(|registry, _| {
+            registry.notices.remove(&id);
+        });
+    }
+}
+pub fn post_notice_scoped(effects: &mut EffectScope, cx: &mut App, notice: Notice) -> NoticeId {
+    let id = post_notice(cx, notice);
+    effects.effect(move |cx| retract_notice(cx, id));
+    id
+}
+
+pub struct FileMarkerChanges(pub Vec<project::ProjectPath>);
+struct FileMarkerChangeRegistry(Entity<FileMarkerChanges>);
+impl Global for FileMarkerChangeRegistry {}
+pub fn file_marker_changes(cx: &mut App) -> Entity<FileMarkerChanges> {
+    if let Some(registry) = cx.try_global::<FileMarkerChangeRegistry>() {
+        return registry.0.clone();
+    }
+    let changes = cx.new(|_| FileMarkerChanges(Vec::new()));
+    cx.set_global(FileMarkerChangeRegistry(changes.clone()));
+    changes
+}
+pub fn notify_file_markers_changed(paths: Vec<project::ProjectPath>, cx: &mut App) {
+    file_marker_changes(cx).update(cx, |changes, cx| {
+        changes.0 = paths;
+        cx.notify();
+    });
+}
+
+pub fn with_notices<R>(cx: &App, read: impl FnOnce(&BTreeMap<NoticeId, Notice>) -> R) -> Option<R> {
+    cx.try_global::<NoticeRegistry>()
+        .map(|registry| read(&registry.notices))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod fakes {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct RecordingNotificationHub {
+        notices: BTreeMap<NoticeId, Notice>,
+        next: u64,
+    }
+
+    impl RecordingNotificationHub {
+        pub fn post(&mut self, notice: Notice) -> NoticeId {
+            let id = NoticeId(self.next);
+            self.next += 1;
+            self.notices.insert(id, notice);
+            id
+        }
+
+        pub fn retract(&mut self, id: NoticeId) {
+            self.notices.remove(&id);
+        }
+
+        pub fn notices(&self) -> &BTreeMap<NoticeId, Notice> {
+            &self.notices
+        }
+    }
+
+    pub struct FakeMoonBarProvider {
+        pub mode: MoonBarMode,
+        pub placeholder: SharedString,
+    }
+    impl MoonBarProvider for FakeMoonBarProvider {
+        fn mode(&self) -> MoonBarMode {
+            self.mode.clone()
+        }
+        fn placeholder(&self) -> SharedString {
+            self.placeholder.clone()
+        }
+        fn query(
+            &self,
+            _query: MoonBarQuery,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Task<Vec<MoonBarItem>> {
+            Task::ready(Vec::new())
+        }
+        fn confirm(
+            &self,
+            _item: &MoonBarItem,
+            _kind: ConfirmKind,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) {
+        }
     }
 }
