@@ -578,9 +578,6 @@ pub(crate) fn start_feature_groups(
         runtime_profile.kernel_profile().id,
         runtime_profile.kernel_profile().feature_tags,
     ));
-    cx.set_global(workspace::welcome::WelcomeProfileSwitcher(
-        crate::moon::runtime_profiles::switch_runtime_profile,
-    ));
     cx.set_global(welcome);
 }
 
@@ -716,52 +713,22 @@ mod tests {
     }
 
     #[test]
-    fn profile_flag_wins_over_the_environment_and_defaults_to_standard() {
+    fn removed_profile_flag_is_rejected() {
+        assert!(Args::try_parse_from(["moon", "--profile", "minimal"]).is_err());
         assert_eq!(
-            runtime_profile_from(None, None),
-            Ok(DesktopProfile::Standard)
+            Args::try_parse_from(["moon", "notes.md"])
+                .unwrap()
+                .paths_or_urls,
+            ["notes.md"]
         );
-        assert_eq!(
-            runtime_profile_from(None, Some("creator".into())),
-            Ok(DesktopProfile::Creator)
-        );
-        assert_eq!(
-            runtime_profile_from(Some(DesktopProfile::Minimal), Some("creator".into())),
-            Ok(DesktopProfile::Minimal)
-        );
-        assert_eq!(
-            runtime_profile_from(None, Some("  ".into())),
-            Ok(DesktopProfile::Standard)
-        );
-        assert!(
-            runtime_profile_from(None, Some("fast".into()))
-                .is_err_and(|error| error.starts_with("MOON_PROFILE: unknown profile"))
-        );
-    }
-
-    #[test]
-    fn profile_flag_parses_on_the_command_line() {
-        let args = Args::try_parse_from(["moon", "--profile", "minimal", "notes.md"]).unwrap();
-        assert_eq!(args.profile, Some(DesktopProfile::Minimal));
-        assert_eq!(args.paths_or_urls, ["notes.md"]);
-        assert_eq!(Args::try_parse_from(["moon"]).unwrap().profile, None);
-        for rejected in ["headless-server", "agent-focus", "bogus"] {
-            assert!(
-                Args::try_parse_from(["moon", "--profile", rejected]).is_err(),
-                "{rejected} is not a desktop profile"
-            );
-        }
     }
 
     #[gpui::test]
     fn each_profile_activates_its_feature_groups_after_the_bootstrap_stages(
         cx: &mut TestAppContext,
     ) {
-        for profile in [
-            DesktopProfile::Standard,
-            DesktopProfile::Minimal,
-            DesktopProfile::Creator,
-        ] {
+        {
+            let profile = DesktopProfile;
             let registry = PluginRegistry::new();
             let stages = bootstrap_stage_manifests();
             let last_stage = stages.len() - 1;

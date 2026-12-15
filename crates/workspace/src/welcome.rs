@@ -38,8 +38,6 @@ pub struct WelcomeAgents(pub fn(&App) -> AnyElement);
 impl Global for WelcomeAgents {}
 pub struct WelcomeProfile(pub &'static str, pub &'static [&'static str]);
 impl Global for WelcomeProfile {}
-pub struct WelcomeProfileSwitcher(pub fn(&str, &mut Window, &mut App));
-impl Global for WelcomeProfileSwitcher {}
 
 #[derive(PartialEq, Clone, Debug, Deserialize, Serialize, JsonSchema, Action)]
 #[action(namespace = welcome)]
@@ -617,13 +615,6 @@ impl Render for WelcomePage {
             .collect::<Vec<_>>();
 
         let colors = cx.theme().colors();
-        let focus_ring = BoxShadow {
-            color: colors.border_focused,
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(0.),
-            spread_radius: px(2.),
-            inset: false,
-        };
         let card = || {
             v_flex()
                 .min_w_0()
@@ -646,9 +637,6 @@ impl Render for WelcomePage {
                 .on_click(move |_, window, cx| focus.dispatch_action(&*action, window, cx))
         };
         let wide = window.viewport_size().width >= px(880.);
-        let profile = cx
-            .try_global::<WelcomeProfile>()
-            .map_or("standard", |profile| profile.0);
 
         let left = card()
             .when(wide, |el| el.flex_1())
@@ -785,113 +773,6 @@ impl Render for WelcomePage {
                     .child(Label::new(subtitle).color(Color::Muted)),
             );
 
-        let (profile_display_name, profile_description) = match profile {
-            "minimal" => (
-                "Minimal",
-                ui_text::text!(
-                    "Starts faster with the editor, file finder, and search only. Changing profile restarts Moon."
-                ),
-            ),
-            "creator" => (
-                "Creator",
-                ui_text::text!(
-                    "Everything Moon offers, plus the plugin kernel inspector. Changing profile restarts Moon."
-                ),
-            ),
-            _ => (
-                "Standard",
-                ui_text::text!(
-                    "Everything Moon offers. Minimal starts faster with the editor and search only. Changing profile restarts Moon."
-                ),
-            ),
-        };
-
-        let profiles = [
-            ("standard", "Standard"),
-            ("minimal", "Minimal"),
-            ("creator", "Creator"),
-        ];
-        let profile_row = h_flex()
-            .gap_1()
-            .p_1()
-            .flex_wrap()
-            .rounded_lg()
-            .border_1()
-            .border_color(colors.border_variant)
-            .bg(colors.elevated_surface_background)
-            .children(profiles.into_iter().enumerate().map(|(index, (id, name))| {
-                let active = profile == id;
-                let segment_focus_ring = focus_ring.clone();
-                div()
-                    .id(("welcome-profile", index))
-                    .tab_index(16 + index as isize)
-                    .rounded_md()
-                    .px_3()
-                    .py_1()
-                    .border_1()
-                    .cursor_pointer()
-                    .border_color(if active {
-                        colors.border_selected
-                    } else {
-                        colors.border_transparent
-                    })
-                    .bg(if active {
-                        colors.element_selected
-                    } else {
-                        colors.element_background
-                    })
-                    .when(!active, |el| {
-                        el.hover(|style| {
-                            style
-                                .bg(colors.element_hover)
-                                .border_color(colors.border_variant)
-                        })
-                    })
-                    .focus_visible(move |style| style.shadow(vec![segment_focus_ring]))
-                    .on_click(move |_, window, cx| {
-                        if let Some(switcher) = cx.try_global::<WelcomeProfileSwitcher>() {
-                            let switch = switcher.0;
-                            switch(id, window, cx);
-                        }
-                    })
-                    .child(
-                        Label::new(if active {
-                            format!("✓ {name}")
-                        } else {
-                            name.to_string()
-                        })
-                        .size(LabelSize::Small)
-                        .when(active, |label| label.weight(FontWeight::MEDIUM)),
-                    )
-            }));
-
-        let profile_card = card().w_full().child(
-            h_flex()
-                .flex_wrap()
-                .justify_between()
-                .items_center()
-                .gap_3()
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .gap_0p5()
-                        .child(
-                            Label::new(ui_text::text!(
-                                "Profile: {name}",
-                                name = profile_display_name
-                            ))
-                            .weight(FontWeight::SEMIBOLD),
-                        )
-                        .child(
-                            Label::new(profile_description)
-                                .color(Color::Muted)
-                                .size(LabelSize::Small),
-                        ),
-                )
-                .child(profile_row),
-        );
-
         let shortcut_hint = |shortcut: &'static str, description: &'static str| {
             h_flex()
                 .gap_1p5()
@@ -989,7 +870,6 @@ impl Render for WelcomePage {
                             .child(left)
                             .child(right),
                     )
-                    .child(profile_card)
                     .child(footer),
             )
     }

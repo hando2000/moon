@@ -263,7 +263,7 @@ fn main() {
         return;
     }
 
-    let mut restart_arguments = if let Some(directory) = args.user_data_dir.as_deref() {
+    let restart_arguments = if let Some(directory) = args.user_data_dir.as_deref() {
         let directory = match paths::set_custom_data_dir(directory) {
             Ok(directory) => directory,
             Err(error) => {
@@ -279,21 +279,12 @@ fn main() {
         Vec::new()
     };
 
-    let runtime_profile = match moon::runtime_profiles::resolve_runtime_profile(
-        args.profile,
-        std::env::var("MOON_PROFILE").ok(),
-        moon::runtime_profiles::read_persisted_runtime_profile(),
-    ) {
-        Ok(profile) => profile,
-        Err(error) => {
-            eprintln!("{error}");
-            process::exit(2);
-        }
-    };
-    restart_arguments.push(std::ffi::OsString::from("--profile"));
-    restart_arguments.push(std::ffi::OsString::from(
-        runtime_profile.kernel_profile().id,
-    ));
+    if let Err(error) =
+        moon::runtime_profiles::remove_legacy_profile(&paths::config_dir().join("runtime_profile"))
+    {
+        log::warn!("failed to remove obsolete runtime profile preference: {error}");
+    }
+    let runtime_profile = DesktopProfile;
 
     #[cfg(target_os = "windows")]
     match util::get_zed_cli_path() {
