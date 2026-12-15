@@ -51,6 +51,49 @@ impl Ledger {
         self.append(&json!({ "id": id, "state": "applied" }))
     }
 
+    /// Apply a review decision: the file and the review state move together (review G02-2,
+    /// item 2). The log entry names both review snapshots, so recovery can put the review back in
+    /// step with whatever the file holds after a crash.
+    pub fn decide(
+        &self,
+        id: u64,
+        name: &str,
+        path: &Path,
+        before: &FileReview,
+        after: &FileReview,
+    ) -> Result<()> {
+        let review_after = self.begin_decision(id, name, path, before, after)?;
+        write_atomically(path, after.current().as_bytes())?;
+        self.append(&json!({ "id": id, "state": "applied" }))?;
+        self.point_review(name, &review_after)
+    }
+
+    /// The first phase of `decide`. Public so the crash test can stop between the phases.
+    pub fn begin_decision(
+        &self,
+        id: u64,
+        name: &str,
+        path: &Path,
+        before: &FileReview,
+        after: &FileReview,
+    ) -> Result<String> {
+        let review_before = self.review_blob(before)?;
+        let review_after = self.review_blob(after)?;
+        let file_before = self.store_blob(before.current().as_bytes())?;
+        let file_after = self.store_blob(after.current().as_bytes())?;
+        self.append(&json!({
+            "id": id,
+            "state": "applying",
+            "path": path.to_string_lossy(),
+            "before": file_before,
+            "after": file_after,
+            "review": name,
+            "review_before": review_before,
+            "review_after": review_after,
+        }))?;
+        Ok(review_after)
+    }
+
     /// The first phase alone. Public so the crash test can stop between the phases.
     pub fn begin(&self, id: u64, path: &Path, before: &[u8], after: &[u8]) -> Result<()> {
         let before = self.store_blob(before)?;
@@ -108,15 +151,54 @@ impl Ledger {
             } else {
                 (Recovery::Conflict { id }, "conflict")
             };
+            if let Some(name) = entry["review"].as_str() {
+                self.recover_review(name, &entry, &outcome, &on_disk)?;
+            }
             self.append(&json!({ "id": id, "state": state }))?;
             outcomes.push(outcome);
         }
         Ok(outcomes)
     }
 
+    fn recover_review(
+        &self,
+        name: &str,
+        entry: &Value,
+        outcome: &Recovery,
+        on_disk: &[u8],
+    ) -> Result<()> {
+        let key = |field: &str| -> Result<String> {
+            Ok(entry[field]
+                .as_str()
+                .with_context(|| format!("log entry without {field}"))?
+                .to_owned())
+        };
+        match outcome {
+            Recovery::Completed { .. } => self.point_review(name, &key("review_after")?),
+            Recovery::Cancelled { .. } => self.point_review(name, &key("review_before")?),
+            // Someone changed the file after the crash: start from the state before the decision
+            // and treat the file's content as their edit, so nothing they typed is lost.
+            Recovery::Conflict { .. } => {
+                let mut review = self.parse_review(&self.blob(&key("review_before")?)?)?;
+                review.human_edit(String::from_utf8_lossy(on_disk).into_owned());
+                self.save_review(name, &review)
+            }
+        }
+    }
+
     /// Persist a file's review state: B, A and C as blobs plus the origin of every line of C.
     /// This is what restarting Moon needs to recompute the same hunks (I5).
     pub fn save_review(&self, name: &str, review: &FileReview) -> Result<()> {
+        let key = self.review_blob(review)?;
+        self.point_review(name, &key)
+    }
+
+    fn point_review(&self, name: &str, key: &str) -> Result<()> {
+        fs::create_dir_all(self.root.join("reviews"))?;
+        write_atomically(&self.root.join("reviews").join(name), key.as_bytes())
+    }
+
+    fn review_blob(&self, review: &FileReview) -> Result<String> {
         let record = json!({
             "baseline": self.store_blob(review.baseline().as_bytes())?,
             "agent": self.store_blob(review.agent().as_bytes())?,
@@ -128,17 +210,17 @@ impl Ledger {
                 Origin::OtherSession => 'O',
             }).collect::<String>(),
         });
-        fs::create_dir_all(self.root.join("reviews"))?;
-        write_atomically(
-            &self.root.join("reviews").join(format!("{name}.json")),
-            record.to_string().as_bytes(),
-        )
+        self.store_blob(record.to_string().as_bytes())
     }
 
     pub fn load_review(&self, name: &str) -> Result<FileReview> {
-        let record: Value = serde_json::from_slice(&fs::read(
-            self.root.join("reviews").join(format!("{name}.json")),
-        )?)?;
+        let key = fs::read_to_string(self.root.join("reviews").join(name))
+            .with_context(|| format!("no saved review {name}"))?;
+        self.parse_review(&self.blob(key.trim())?)
+    }
+
+    fn parse_review(&self, record: &[u8]) -> Result<FileReview> {
+        let record: Value = serde_json::from_slice(record)?;
         let text = |key: &str| -> Result<String> {
             let blob = record[key].as_str().with_context(|| format!("review without {key}"))?;
             Ok(String::from_utf8(self.blob(blob)?)?)

@@ -77,6 +77,15 @@ Chi phí `capture_baseline` (đọc file, ghi blob, fsync, rename, fsync thư m�
 
 Mục 5 (ADR chuyển Accepted) chờ Han ở cổng A, không tự đổi. Undo không qua được restart trong spike (lịch sử quyết định không được lưu); G15 cần lưu cả lịch sử này nếu muốn ⌘Z sau khi mở lại.
 
+## Sửa theo review G02-2 (Codex)
+
+| Mục | Lỗi | Cách sửa | Test |
+|---|---|---|---|
+| 1 | Agent sửa một phần dòng người gõ (thêm `!`): diff theo dòng gán cả dòng cho Agent, hunk thành Pending, Reject xoá chữ người | Dòng mang `Origin::Human` mà bị agent hoặc phiên khác sửa thì vẫn giữ `Human`. Muốn lấy bản agent thì dùng `Resolution::TakeAgent` | `agent_editing_part_of_a_person_line_does_not_take_it_over`; proptest thêm bước agent sửa một phần dòng và kiểm Reject không giảm số dòng Human |
+| 2 | Snapshot review không gắn với giao dịch quyết định, crash giữa chừng làm review lệch file | `Ledger::decide` ghi trong cùng một dòng log `applying` cả hai snapshot review (trước, sau). Recover trỏ review về snapshot khớp với file; file bị sửa sau crash thì lấy snapshot trước và coi nội dung file là sửa của người | `review_follows_the_file_after_a_crash_inside_a_decision` (kill trước và sau khi ghi file), `person_edit_after_a_crash_inside_a_decision_is_kept_as_theirs` |
+
+Hệ quả của mục 1: diff theo dòng vẫn đủ cho đúng đắn, nhưng làm conflict nhiều hơn khi agent sửa dòng người. G15 có thể dùng diff theo ký tự (như `action_log`) để giảm conflict; đó là tối ưu, không phải điều kiện an toàn.
+
 ## Phát hiện cần đưa vào G06/G15
 
 1. **Phải giữ cổng L1 cho Codex.** Ở mode auto, Codex chỉ gửi `item/started` (`fileChange`) mà không chờ. Lúc đó file đã hoặc sắp bị ghi, nên B chỉ đáng tin nếu có shadow hoặc git index. Đề xuất cho G25: luồng mặc định chạy Codex với approval cho file change, rồi broker tự trả `accept` sau khi `capture_baseline` xong (đúng Q3 "luồng mặc định không dùng mode tự ghi của CLI").

@@ -332,7 +332,20 @@ impl FileReview {
                     (old_index..old_index + len)
                         .map(|line| self.origins.get(line).copied().unwrap_or(changed)),
                 ),
-                other => origins.extend(std::iter::repeat_n(changed, other.new_range().len())),
+                other => {
+                    // A line a person typed stays theirs when someone else edits part of it
+                    // (review G02-2, item 1): diff works on whole lines, so the agent adding one
+                    // character would otherwise claim the person's words.
+                    let touched_human = other.old_range().any(|line| {
+                        self.origins.get(line).copied() == Some(Origin::Human)
+                    });
+                    let origin = if touched_human && matches!(changed, Origin::Agent | Origin::OtherSession) {
+                        Origin::Human
+                    } else {
+                        changed
+                    };
+                    origins.extend(std::iter::repeat_n(origin, other.new_range().len()));
+                }
             }
         }
         self.origins = origins;

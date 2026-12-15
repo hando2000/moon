@@ -81,3 +81,15 @@ fn many_agent_writes_never_turn_a_person_line_into_the_agent_s() {
     }
     assert!(review.current().contains("mine\n"));
 }
+
+/// Review G02-2, item 1: the agent edits part of a line the person typed.
+#[test]
+fn agent_editing_part_of_a_person_line_does_not_take_it_over() {
+    let mut review = FileReview::new("base\n");
+    review.agent_write("agent\n");
+    review.human_edit("agent HUMAN\n");
+    review.agent_write("agent HUMAN!\n");
+    assert_eq!(review.hunks()[0].status, HunkStatus::Conflicted);
+    assert!(review.reject(0).is_err());
+    assert!(review.current().contains("HUMAN"));
+}

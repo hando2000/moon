@@ -49,6 +49,17 @@ fn crash_child() {
                 ledger.save_review("lib", &review).expect("save");
             }
         }
+        "decision_before_write" | "decision_after_write" => {
+            let (before, after) = pending_and_rejected();
+            std::fs::write(&file, before.current()).expect("agent wrote the file");
+            ledger.save_review("lib", &before).expect("save");
+            ledger
+                .begin_decision(7, "lib", &file, &before, &after)
+                .expect("begin");
+            if point == "decision_after_write" {
+                std::fs::write(&file, after.current()).expect("write");
+            }
+        }
         other => panic!("unknown crash point {other}"),
     }
     std::process::abort();
@@ -237,4 +248,50 @@ fn torn_last_log_line_is_dropped_and_logging_continues() {
     assert_eq!(ledger.recover().expect("recover"), [Recovery::Cancelled { id: 1 }]);
     let log = std::fs::read_to_string(&log).expect("log");
     assert!(log.lines().all(|line| serde_json::from_str::<serde_json::Value>(line).is_ok()));
+}
+
+fn pending_and_rejected() -> (FileReview, FileReview) {
+    let mut before = FileReview::new("fn a() {}\nfn b() {}\n");
+    before.agent_write("fn a() { 1 }\nfn b() {}\n");
+    let mut after = before.clone();
+    after.reject(0).expect("pending hunk rejects");
+    (before, after)
+}
+
+/// Review G02-2, item 2: a crash inside a decision leaves the file and the saved review in step.
+#[test]
+fn review_follows_the_file_after_a_crash_inside_a_decision() {
+    for (point, expected_outcome) in [
+        ("decision_before_write", Recovery::Cancelled { id: 7 }),
+        ("decision_after_write", Recovery::Completed { id: 7 }),
+    ] {
+        let directory = scratch(point);
+        crash_at(point, &directory);
+        let ledger = Ledger::open(directory.join("ledger")).expect("ledger");
+        assert_eq!(ledger.recover().expect("recover"), [expected_outcome.clone()]);
+
+        let on_disk = std::fs::read_to_string(directory.join("lib.rs")).expect("file");
+        let review = ledger.load_review("lib").expect("load");
+        assert_eq!(review.current(), on_disk, "{point}");
+        let (before, after) = pending_and_rejected();
+        let expected = match expected_outcome {
+            Recovery::Cancelled { .. } => before,
+            _ => after,
+        };
+        assert_eq!(review.hunks(), expected.hunks(), "{point}");
+    }
+}
+
+#[test]
+fn person_edit_after_a_crash_inside_a_decision_is_kept_as_theirs() {
+    let directory = scratch("decision-conflict");
+    crash_at("decision_before_write", &directory);
+    std::fs::write(directory.join("lib.rs"), "fn a() { 1 } // mine\nfn b() {}\n").expect("edit");
+
+    let ledger = Ledger::open(directory.join("ledger")).expect("ledger");
+    assert_eq!(ledger.recover().expect("recover"), [Recovery::Conflict { id: 7 }]);
+    let mut review = ledger.load_review("lib").expect("load");
+    assert_eq!(review.current(), "fn a() { 1 } // mine\nfn b() {}\n");
+    assert_eq!(review.hunks()[0].status, HunkStatus::Conflicted);
+    assert!(review.reject(0).is_err());
 }
