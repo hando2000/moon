@@ -1593,3 +1593,63 @@ async fn native_chat_switches_sandbox_between_turns_without_restarting(cx: &mut 
         assert!(!transcript.contains("private-marker"), "{transcript}");
     });
 }
+
+#[gpui::test]
+async fn existing_session_refuses_turn_after_project_is_restricted(cx: &mut TestAppContext) {
+    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    cx.update(|cx| trusted_worktrees::init(Default::default(), cx));
+    let fs = project::FakeFs::new(cx.executor());
+    fs.insert_tree(
+        std::path::Path::new("/restricted"),
+        serde_json::json!({"AGENTS.md": "rules"}),
+    )
+    .await;
+    let project = project::Project::test(fs, [std::path::Path::new("/restricted")], cx).await;
+    let worktrees = project.read_with(cx, |project, _| project.worktree_store());
+    let worktree_id = worktrees.read_with(cx, |worktrees, cx| {
+        worktrees
+            .visible_worktrees(cx)
+            .next()
+            .expect("worktree")
+            .read(cx)
+            .id()
+    });
+    let trusted = cx.update(|cx| TrustedWorktrees::try_get_global(cx).expect("trust store"));
+    trusted.update(cx, |trusted, cx| {
+        trusted.trust(
+            &worktrees,
+            collections::HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
+            cx,
+        );
+    });
+    let session = store.update(cx, |store, cx| {
+        let session = store.create_session(
+            plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+            "/restricted".into(),
+            cx,
+        );
+        session.update(cx, |session, _| session.bind_native_project(&project));
+        session
+    });
+    trusted.update(cx, |trusted, cx| {
+        trusted.restrict(
+            worktrees.downgrade(),
+            collections::HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
+            cx,
+        );
+    });
+    session.update(cx, |session, cx| session.send_message("must not run", cx));
+    assert_eq!(session.read_with(cx, |session, _| session.runs_started), 0);
+    trusted.update(cx, |trusted, cx| {
+        trusted.trust(
+            &worktrees,
+            collections::HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
+            cx,
+        );
+    });
+    session.update(cx, |session, cx| session.send_message("allowed", cx));
+    assert_eq!(session.read_with(cx, |session, _| session.runs_started), 1);
+}

@@ -1159,8 +1159,10 @@ impl ChatView {
             )
         };
         if undelivered {
-            self.session
-                .update(cx, |session, cx| session.retry_undelivered(user_index, cx));
+            self.session.update(cx, |session, cx| {
+                session.bind_native_project(&self.project);
+                session.retry_undelivered(user_index, cx);
+            });
         } else {
             self.session.update(cx, |session, cx| {
                 session.bind_native_project(&self.project);

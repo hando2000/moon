@@ -213,6 +213,11 @@ impl NativeLoopCore {
         environment: Arc<SessionEnvironment>,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        if !controls.trusted {
+            return Err(HarnessError::Protocol(
+                "Agents are paused in Restricted mode".into(),
+            ));
+        }
         let mut tools = self.tools.clone();
         if !environment.tools.is_empty() {
             let registered = Arc::make_mut(&mut tools);

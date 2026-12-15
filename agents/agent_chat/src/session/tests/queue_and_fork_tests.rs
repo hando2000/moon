@@ -856,7 +856,7 @@ async fn forks_copy_history_and_send_it_with_their_first_message(cx: &mut TestAp
 
 #[gpui::test]
 async fn forks_continue_a_copy_of_the_agents_own_session(cx: &mut TestAppContext) {
-    let (_directory, fork) = forked_from_finished_parent(cx).await;
+    let (_directory, _store, fork) = forked_from_finished_parent(cx).await;
     fork.update(cx, |fork, cx| fork.send_message("scenario:fork", cx));
     run_until(cx, |cx| {
         fork.read_with(cx, |session, _| !session.is_working())
@@ -909,7 +909,7 @@ async fn a_fork_drops_the_native_copy_once_its_parent_moves_on(cx: &mut TestAppC
 
 #[gpui::test]
 async fn a_failed_native_fork_falls_back_to_sending_the_history(cx: &mut TestAppContext) {
-    let (_directory, fork) = forked_from_finished_parent(cx).await;
+    let (_directory, _store, fork) = forked_from_finished_parent(cx).await;
     fork.update(cx, |fork, cx| {
         fork.send_message("scenario:fork-fallback", cx)
     });

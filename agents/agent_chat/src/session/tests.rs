@@ -78,8 +78,19 @@ pub(crate) fn new_store_with_storage(
             cx.set_global(settings);
         }
     });
+    cx.update(|cx| project::trusted_worktrees::init(Default::default(), cx));
+    let executor = cx.foreground_executor.clone();
+    let project = executor.block_test(project::Project::test(
+        project::FakeFs::new(cx.executor()),
+        [],
+        cx,
+    ));
     let languages = Arc::new(LanguageRegistry::test(cx.background_executor.clone()));
-    cx.new(|cx| AgentStore::with_storage(directory.into(), storage, languages, cx))
+    cx.new(|cx| {
+        let mut store = AgentStore::with_storage(directory.into(), storage, languages, cx);
+        store.test_project = Some(project);
+        store
+    })
 }
 pub(crate) fn run_until(
     cx: &mut TestAppContext,
@@ -271,7 +282,7 @@ pub(super) fn saved_queue(session: &Entity<AgentSession>, cx: &mut TestAppContex
 }
 pub(super) async fn forked_from_finished_parent(
     cx: &mut TestAppContext,
-) -> (tempfile::TempDir, Entity<AgentSession>) {
+) -> (tempfile::TempDir, Entity<AgentStore>, Entity<AgentSession>) {
     let directory = tempfile::tempdir().expect("temporary directory");
     let store = new_store(directory.path(), cx);
     let parent = store.update(cx, |store, cx| {
@@ -294,7 +305,7 @@ pub(super) async fn forked_from_finished_parent(
         assert_eq!(fork.metadata().fork_source.as_deref(), Some("sess-1"));
         assert!(fork.metadata().fork_context.is_some());
     });
-    (directory, fork)
+    (directory, store, fork)
 }
 pub(super) fn session_id(session: &Entity<AgentSession>, cx: &mut TestAppContext) -> String {
     session.read_with(cx, |session, _| session.metadata().id.clone())

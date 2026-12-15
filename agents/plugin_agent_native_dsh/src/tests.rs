@@ -103,6 +103,37 @@ fn request(permission: PermissionMode) -> RunRequest {
 }
 
 #[gpui::test]
+async fn restricted_turn_does_not_contact_provider() {
+    let provider = Arc::new(ScriptedModel {
+        requests: Mutex::new(Vec::new()),
+    });
+    let agent = NativeReactLoop::new(provider.clone(), Vec::<Arc<dyn AgentTool>>::new())
+        .expect("native agent");
+    let (_, steering) = tokio::sync::mpsc::channel(1);
+    let (_, permission) = tokio::sync::watch::channel(PermissionMode::Ask);
+    let controls = RunControls {
+        request_input: Box::new(|_| tokio::sync::oneshot::channel().1),
+        steering,
+        interrupt: CancellationToken::new(),
+        permission,
+        mode: agent_spi::fixed_agent_mode(Default::default()),
+        permission_gate: None,
+        session_id: Default::default(),
+        trusted: false,
+    };
+    let result = agent
+        .execute_run(
+            AgentProfileId::new_static("native-test"),
+            request(PermissionMode::Ask),
+            Arc::new(SessionEnvironment::default()),
+            controls,
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(provider.requests.lock().expect("requests").is_empty());
+}
+
+#[gpui::test]
 async fn model_receives_tool_results_and_read_only_never_edits() {
     verify_permission_gate().await.expect("permission gate");
 }

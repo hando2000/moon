@@ -186,6 +186,8 @@ pub(crate) fn quit_warning(cx: &App) -> Option<String> {
 }
 
 pub struct AgentStore {
+    #[cfg(test)]
+    pub(super) test_project: Option<Entity<project::Project>>,
     pub(super) registry: Arc<agent_spi::AgentRegistry>,
     pub(super) directory: Arc<Path>,
     pub(super) storage: Arc<dyn SessionStorageBackend>,
@@ -271,6 +273,8 @@ impl AgentStore {
     ) -> Self {
         agent_spi::ensure_agent_registry(cx);
         let mut store = Self {
+            #[cfg(test)]
+            test_project: None,
             registry: agent_spi::agent_registry(cx),
             directory,
             storage,
@@ -970,6 +974,10 @@ impl AgentStore {
     }
 
     fn track(&mut self, session: Entity<AgentSession>, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if let Some(project) = &self.test_project {
+            session.update(cx, |session, _| session.bind_native_project(project));
+        }
         let id = session.read(cx).metadata.id.clone();
         let mut listed = session.read(cx).listed_state();
         cx.observe(&session, move |this, session, cx| {

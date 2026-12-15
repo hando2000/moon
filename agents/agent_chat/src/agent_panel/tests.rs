@@ -250,3 +250,94 @@ fn row_height_tracks_visible_lines() {
     assert_eq!(row_height(false, false), 29.);
     assert_eq!(row_height(false, true), 45.);
 }
+
+#[gpui::test]
+async fn restricted_project_does_not_create_agent_session(cx: &mut gpui::TestAppContext) {
+    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+
+    cx.update(|cx| {
+        workspace::AppState::test(cx);
+        editor::init(cx);
+        trusted_worktrees::init(Default::default(), cx);
+    });
+    let fs = project::FakeFs::new(cx.executor());
+    fs.insert_tree(
+        std::path::Path::new("/restricted"),
+        serde_json::json!({ "AGENTS.md": "rules" }),
+    )
+    .await;
+    let project = Project::test(fs, ["/restricted".as_ref()], cx).await;
+    let worktrees = project.read_with(cx, |project, _| project.worktree_store());
+    let worktree_id = worktrees.read_with(cx, |store, cx| {
+        store
+            .visible_worktrees(cx)
+            .next()
+            .expect("worktree")
+            .read(cx)
+            .id()
+    });
+    let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+    });
+    let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+    workspace.update_in(cx, |workspace, window, cx| {
+        let store = store_for(workspace, cx);
+        let count = store.read(cx).sessions_metadata().count();
+        assert!(
+            create_session(
+                workspace,
+                plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+                window,
+                cx
+            )
+            .is_none()
+        );
+        assert_eq!(store.read(cx).sessions_metadata().count(), count);
+    });
+    let (panel, store, session_id) = workspace.update_in(cx, |workspace, window, cx| {
+        let store = store_for(workspace, cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(
+                plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+                "/restricted".into(),
+                cx,
+            )
+        });
+        let session_id = session.read(cx).metadata().id.clone();
+        let workspace = cx.entity();
+        let panel = cx
+            .new(|cx| AgentPanel::new(store.clone(), project.clone(), workspace, window, cx));
+        (panel, store, session_id)
+    });
+    let count = store.read_with(cx, |store, _| store.sessions_metadata().count());
+    panel.update_in(cx, |panel, window, cx| {
+        panel.fork(session_id.into(), window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        store.read_with(cx, |store, _| store.sessions_metadata().count()),
+        count
+    );
+    cx.update(|_, cx| {
+        TrustedWorktrees::try_get_global(cx)
+            .expect("trust store")
+            .update(cx, |store, cx| {
+                store.trust(
+                    &worktrees,
+                    HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
+                    cx,
+                );
+            });
+    });
+    workspace.update_in(cx, |workspace, window, cx| {
+        assert!(
+            create_session(
+                workspace,
+                plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+                window,
+                cx
+            )
+            .is_some()
+        );
+    });
+}

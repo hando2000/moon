@@ -2,13 +2,12 @@ use std::sync::Arc;
 
 use fs::Fs;
 use gpui::{Action, App, FontWeight, IntoElement};
-use project::project_settings::ProjectSettings;
 use settings::{BaseKeymap, Settings, update_settings_file};
 use theme::{Appearance, SystemAppearance, ThemeRegistry};
 use theme_settings::{ThemeAppearanceMode, ThemeName, ThemeSelection, ThemeSettings};
 use ui::{
-    StatefulInteractiveElement, SwitchField, TintColor, ToggleButtonGroup, ToggleButtonGroupSize,
-    ToggleButtonSimple, ToggleButtonWithIcon, Tooltip, prelude::*,
+    StatefulInteractiveElement, TintColor, ToggleButtonGroup, ToggleButtonGroupSize,
+    ToggleButtonSimple, ToggleButtonWithIcon, prelude::*,
 };
 
 use crate::{
@@ -302,47 +301,6 @@ fn render_base_keymap_section(tab_index: &mut isize, cx: &mut App) -> impl IntoE
     }
 }
 
-fn render_worktree_auto_trust_switch(tab_index: &mut isize, cx: &mut App) -> impl IntoElement {
-    let toggle_state = if ProjectSettings::get_global(cx).session.trust_all_worktrees {
-        ui::ToggleState::Selected
-    } else {
-        ui::ToggleState::Unselected
-    };
-
-    let tooltip_description = ui_text::text!(
-        "Moon can only allow services like language servers, project settings, and MCP servers to run after you mark a new project as trusted."
-    );
-
-    SwitchField::new(
-        "onboarding-auto-trust-worktrees",
-        Some(ui_text::text!("Trust All Projects By Default")),
-        Some(ui_text::text!(
-            "Automatically mark all new projects as trusted to unlock all Moon's features"
-        )),
-        toggle_state,
-        {
-            let fs = <dyn Fs>::global(cx);
-            move |&selection, _, cx| {
-                let trust = match selection {
-                    ToggleState::Selected => true,
-                    ToggleState::Unselected => false,
-                    ToggleState::Indeterminate => {
-                        return;
-                    }
-                };
-                update_settings_file(fs.clone(), cx, move |setting, _| {
-                    setting.session.get_or_insert_default().trust_all_worktrees = Some(trust);
-                });
-            }
-        },
-    )
-    .tab_index({
-        *tab_index += 1;
-        *tab_index - 1
-    })
-    .tooltip(Tooltip::text(tooltip_description))
-}
-
 fn render_setting_import_button(
     tab_index: isize,
     label: SharedString,
@@ -469,5 +427,5 @@ pub(crate) fn render_basics_page(cx: &mut App) -> impl IntoElement {
     #[cfg(target_os = "macos")]
     let page = page.child(onboarding_card(cx).child(render_install_cli_section(&mut tab_index)));
 
-    page.child(onboarding_card(cx).child(render_worktree_auto_trust_switch(&mut tab_index, cx)))
+    page
 }
