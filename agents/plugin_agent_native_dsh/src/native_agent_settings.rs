@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use agent_spi::{AGENT_REGISTRY_SERVICE, AgentProfileId, AgentTool};
 use anyhow::{Context as _, Result};
 use gpui::{App, SharedString};
-use moon_credentials::{CredentialKey, CredentialStore, KeychainStore};
+use moon_credentials::{CredentialKey, CredentialStore};
 use moon_kernel::{Plugin, PluginContext, PluginId, PluginManifest, PluginRegistry};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -124,13 +124,13 @@ impl NativeAgentConfig {
         }))
     }
 
-    fn current(cx: &App, environment: &Environment) -> Option<Self> {
+    fn current(cx: &App, environment: &Environment, store: &dyn CredentialStore) -> Option<Self> {
         let content = cx.try_global::<SettingsStore>().and_then(|store| {
             store
                 .merged_settings()
                 .namespace::<NativeAgentSettingsContent>()
         });
-        match Self::resolve(content, |name| environment(name), &KeychainStore) {
+        match Self::resolve(content, |name| environment(name), store) {
             Ok(config) => config,
             Err(error) => {
                 log::error!("failed to read DeepSeek credential: {error:#}");
@@ -151,6 +151,7 @@ pub(crate) fn process_environment() -> Environment {
 /// reactivating it applies changed settings.
 pub(crate) struct ConfiguredNativeAgentPlugin {
     pub(crate) environment: Environment,
+    pub(crate) credential_store: Arc<dyn CredentialStore>,
 }
 
 impl ConfiguredNativeAgentPlugin {
@@ -185,8 +186,9 @@ impl Plugin for ConfiguredNativeAgentPlugin {
     }
 
     fn activate(&self, context: &mut PluginContext<'_>, cx: &mut App) -> Result<()> {
-        let config = NativeAgentConfig::current(cx, &self.environment)
-            .context("the native agent's provider has no API key")?;
+        let config =
+            NativeAgentConfig::current(cx, &self.environment, self.credential_store.as_ref())
+                .context("the native agent's provider has no API key")?;
         Self::build(&config, cx)?.activate(context, cx)
     }
 }
@@ -195,6 +197,7 @@ impl Plugin for ConfiguredNativeAgentPlugin {
 /// an API key, and restarts it whenever the configuration it was built from changes.
 pub(crate) struct NativeAgentSettingsPlugin {
     pub(crate) environment: Environment,
+    pub(crate) credential_store: Arc<dyn CredentialStore>,
 }
 
 impl Plugin for NativeAgentSettingsPlugin {
@@ -208,11 +211,26 @@ impl Plugin for NativeAgentSettingsPlugin {
     fn activate(&self, context: &mut PluginContext<'_>, cx: &mut App) -> Result<()> {
         let kernel = PluginRegistry::global(cx);
         let applied = Rc::new(RefCell::new(None::<NativeAgentConfig>));
-        sync_native_agent(&kernel, &applied, &self.environment, cx);
+        sync_native_agent(
+            &kernel,
+            &applied,
+            &self.environment,
+            self.credential_store.as_ref(),
+            cx,
+        );
         let subscription = cx.observe_global::<SettingsStore>({
             let applied = applied.clone();
             let environment = self.environment.clone();
-            move |cx| sync_native_agent(&kernel, &applied, &environment, cx)
+            let credential_store = self.credential_store.clone();
+            move |cx| {
+                sync_native_agent(
+                    &kernel,
+                    &applied,
+                    &environment,
+                    credential_store.as_ref(),
+                    cx,
+                )
+            }
         });
         context.effects().retain_subscription(subscription);
         context.effects().effect(move |cx| {
@@ -231,9 +249,10 @@ fn sync_native_agent(
     kernel: &PluginRegistry,
     applied: &Rc<RefCell<Option<NativeAgentConfig>>>,
     environment: &Environment,
+    credential_store: &dyn CredentialStore,
     cx: &mut App,
 ) {
-    let config = NativeAgentConfig::current(cx, environment);
+    let config = NativeAgentConfig::current(cx, environment, credential_store);
     if *applied.borrow() == config {
         return;
     }
@@ -408,14 +427,19 @@ mod tests {
             agent_spi::ensure_agent_registry(cx);
             let environment: Environment =
                 Arc::new(|name| (name == DEEPSEEK_API_KEY_VAR).then(|| "test-key".to_string()));
+            let credential_store = Arc::new(moon_credentials::MemoryStore::default());
             let kernel = moon_kernel::init(cx);
             kernel
                 .register(ConfiguredNativeAgentPlugin {
                     environment: environment.clone(),
+                    credential_store: credential_store.clone(),
                 })
                 .unwrap();
             kernel
-                .register(NativeAgentSettingsPlugin { environment })
+                .register(NativeAgentSettingsPlugin {
+                    environment,
+                    credential_store,
+                })
                 .unwrap();
             kernel
                 .activate_plugin(&NATIVE_AGENT_SETTINGS_PLUGIN_ID, cx)
