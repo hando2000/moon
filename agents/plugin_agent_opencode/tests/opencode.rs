@@ -295,6 +295,10 @@ fn controls_answering(
         steering,
         interrupt: token.clone(),
         permission: tokio::sync::watch::channel(agent_harness::PermissionMode::Ask).1,
+        mode: tokio::sync::watch::channel(Default::default()).1,
+        permission_gate: None,
+        session_id: Default::default(),
+        trusted: true,
     };
     (controls, steer_tx, token, asked)
 }

@@ -238,9 +238,17 @@ mod agent_sandbox;
 mod agent_tool;
 #[cfg(any(test, feature = "test-support"))]
 pub mod contracts;
+#[cfg(any(test, feature = "test-support"))]
+pub mod contract_tests;
+#[cfg(any(test, feature = "test-support"))]
+mod fakes;
 mod contributions;
 mod model_provider;
+mod permission;
 mod protocol;
+mod provider_status;
+mod session_directory;
+mod session_phase;
 mod session_storage;
 
 pub use agent_loop::*;
@@ -248,9 +256,15 @@ pub use agent_sandbox::*;
 pub use agent_tool::*;
 #[cfg(any(test, feature = "test-support"))]
 pub use contracts::*;
+#[cfg(any(test, feature = "test-support"))]
+pub use fakes::*;
 pub use contributions::*;
 pub use model_provider::*;
+pub use permission::*;
 pub use protocol::*;
+pub use provider_status::*;
+pub use session_directory::*;
+pub use session_phase::*;
 pub use session_storage::*;
 
 #[derive(Default)]
@@ -817,6 +831,10 @@ mod tests {
             steering: steer_rx,
             interrupt: CancellationToken::new(),
             permission: perm_rx,
+            mode: crate::fixed_agent_mode(Default::default()),
+            permission_gate: None,
+            session_id: Default::default(),
+            trusted: true,
         };
         let request = RunRequest {
             prompt: "base".into(),

@@ -132,6 +132,10 @@ async fn verify_permission_gate() -> Result<()> {
             steering,
             interrupt: CancellationToken::new(),
             permission: permissions,
+            mode: agent_spi::fixed_agent_mode(Default::default()),
+            permission_gate: None,
+            session_id: Default::default(),
+            trusted: true,
         };
 
         let events = agent
@@ -300,6 +304,10 @@ async fn verify_sandbox_switch() -> Result<()> {
         steering,
         interrupt: CancellationToken::new(),
         permission,
+        mode: agent_spi::fixed_agent_mode(Default::default()),
+        permission_gate: None,
+        session_id: Default::default(),
+        trusted: true,
     };
     let mut request = request(PermissionMode::ReadOnly);
     request.cwd = directory.path().to_string_lossy().into_owned();
@@ -491,6 +499,10 @@ async fn run_programs(
         steering,
         interrupt: CancellationToken::new(),
         permission: permissions,
+        mode: agent_spi::fixed_agent_mode(Default::default()),
+        permission_gate: None,
+        session_id: Default::default(),
+        trusted: true,
     };
     Ok(agent
         .execute_run(

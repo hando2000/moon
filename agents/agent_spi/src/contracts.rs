@@ -41,6 +41,10 @@ fn test_run_controls() -> RunControls {
         steering: steer_rx,
         interrupt: CancellationToken::new(),
         permission: perm_rx,
+        mode: crate::fixed_agent_mode(Default::default()),
+        permission_gate: None,
+        session_id: Default::default(),
+        trusted: true,
     }
 }
 

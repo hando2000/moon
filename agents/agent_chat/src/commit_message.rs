@@ -139,6 +139,10 @@ async fn run_once(
         steering,
         interrupt,
         permission: permission_changes,
+        mode: agent_spi::fixed_agent_mode(Default::default()),
+        permission_gate: None,
+        session_id: Default::default(),
+        trusted: true,
     };
     let mut events = harness.run(request, controls).await?;
     let mut current = String::new();

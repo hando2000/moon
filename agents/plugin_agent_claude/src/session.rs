@@ -189,6 +189,7 @@ pub(super) async fn run_session(session: Session) {
         mut steering,
         interrupt,
         mut permission,
+        ..
     } = controls;
     let request_input = Arc::new(request_input);
     let launched_bypass = skip_prompts;
