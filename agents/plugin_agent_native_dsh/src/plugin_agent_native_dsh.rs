@@ -24,6 +24,7 @@ pub use native_agent_settings::{
 mod deepseek;
 mod native_agent_settings;
 mod profile;
+mod probe;
 mod programmatic;
 mod sandbox;
 use async_trait::async_trait;

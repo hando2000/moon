@@ -1,6 +1,8 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use agent_spi::{AGENT_REGISTRY_SERVICE, AgentProfileId, AgentTool};
+use agent_spi::{
+    AGENT_REGISTRY_SERVICE, AgentProfileId, AgentRegistry, AgentTool, ProviderProbe,
+};
 use anyhow::{Context as _, Result};
 use gpui::{App, SharedString};
 use moon_credentials::{CredentialKey, CredentialStore};
@@ -19,6 +21,8 @@ const DEEPSEEK_API_KEY_VAR: &str = "MOON_NATIVE_DEEPSEEK_API_KEY";
 const DEEPSEEK_MODEL_VAR: &str = "MOON_NATIVE_DEEPSEEK_MODEL";
 const DEEPSEEK_LOOP_VAR: &str = "MOON_NATIVE_DEEPSEEK_LOOP";
 const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-flash";
+const NATIVE_PROFILE_ID: AgentProfileId = AgentProfileId::new_static("dsh-native");
+const NATIVE_DISPLAY_NAME: SharedString = SharedString::new_static("DeepSeek");
 
 pub(crate) const NATIVE_AGENT_SETTINGS_PLUGIN_ID: PluginId =
     PluginId::new_static("moon.agent.native.settings");
@@ -155,7 +159,11 @@ pub(crate) struct ConfiguredNativeAgentPlugin {
 }
 
 impl ConfiguredNativeAgentPlugin {
-    fn build(config: &NativeAgentConfig, cx: &App) -> Result<NativeAgentPlugin> {
+    fn build(
+        config: &NativeAgentConfig,
+        probe: Arc<dyn ProviderProbe>,
+        cx: &App,
+    ) -> Result<NativeAgentPlugin> {
         let provider = match config.provider {
             NativeAgentProvider::Deepseek => Arc::new(DeepSeekProvider::new(
                 cx.http_client(),
@@ -164,9 +172,9 @@ impl ConfiguredNativeAgentPlugin {
             )?),
         };
         let tools = [Arc::new(ReadSandboxFile) as Arc<dyn AgentTool>];
-        let profile_id = AgentProfileId::new_static("dsh-native");
-        let display_name = SharedString::new_static("DeepSeek");
-        Ok(match config.tool_loop {
+        let profile_id = NATIVE_PROFILE_ID;
+        let display_name = NATIVE_DISPLAY_NAME;
+        let plugin = match config.tool_loop {
             NativeAgentToolLoop::React => {
                 let native_loop = NativeReactLoop::new(provider.clone(), tools)?;
                 NativeAgentPlugin::new(profile_id, display_name, provider, Arc::new(native_loop))
@@ -175,7 +183,8 @@ impl ConfiguredNativeAgentPlugin {
                 let native_loop = ProgrammaticToolLoop::new(provider.clone(), tools)?;
                 NativeAgentPlugin::new(profile_id, display_name, provider, Arc::new(native_loop))
             }
-        })
+        };
+        Ok(plugin.with_probe(probe))
     }
 }
 
@@ -189,12 +198,17 @@ impl Plugin for ConfiguredNativeAgentPlugin {
         let config =
             NativeAgentConfig::current(cx, &self.environment, self.credential_store.as_ref())
                 .context("the native agent's provider has no API key")?;
-        Self::build(&config, cx)?.activate(context, cx)
+        let probe: Arc<dyn ProviderProbe> = Arc::new(crate::probe::CredentialProviderProbe {
+            store: self.credential_store.clone(),
+            environment: self.environment.clone(),
+        });
+        Self::build(&config, probe, cx)?.activate(context, cx)
     }
 }
 
 /// Keeps the native agent in step with its settings: it starts the agent when the provider has
-/// an API key, and restarts it whenever the configuration it was built from changes.
+/// an API key, exposes an unconfigured descriptor with a `NeedsKey` probe when no key exists,
+/// and restarts the live agent whenever the configuration it was built from changes.
 pub(crate) struct NativeAgentSettingsPlugin {
     pub(crate) environment: Environment,
     pub(crate) credential_store: Arc<dyn CredentialStore>,
@@ -206,26 +220,42 @@ impl Plugin for NativeAgentSettingsPlugin {
             NATIVE_AGENT_SETTINGS_PLUGIN_ID,
             SharedString::new_static("Native agent settings"),
         )
+        .requires_shared(&AGENT_REGISTRY_SERVICE)
     }
 
     fn activate(&self, context: &mut PluginContext<'_>, cx: &mut App) -> Result<()> {
         let kernel = PluginRegistry::global(cx);
+        let registry = context.shared(&AGENT_REGISTRY_SERVICE)?;
         let applied = Rc::new(RefCell::new(None::<NativeAgentConfig>));
+        let placeholder_installed = Rc::new(RefCell::new(false));
+        let probe: Arc<dyn ProviderProbe> = Arc::new(crate::probe::CredentialProviderProbe {
+            store: self.credential_store.clone(),
+            environment: self.environment.clone(),
+        });
         sync_native_agent(
             &kernel,
+            &registry,
             &applied,
+            &placeholder_installed,
+            &probe,
             &self.environment,
             self.credential_store.as_ref(),
             cx,
         );
         let subscription = cx.observe_global::<SettingsStore>({
+            let registry = registry.clone();
             let applied = applied.clone();
+            let placeholder_installed = placeholder_installed.clone();
+            let probe = probe.clone();
             let environment = self.environment.clone();
             let credential_store = self.credential_store.clone();
             move |cx| {
                 sync_native_agent(
                     &kernel,
+                    &registry,
                     &applied,
+                    &placeholder_installed,
+                    &probe,
                     &environment,
                     credential_store.as_ref(),
                     cx,
@@ -240,20 +270,46 @@ impl Plugin for NativeAgentSettingsPlugin {
                     log::error!("failed to stop the native agent: {error}");
                 }
             }
+            if placeholder_installed.replace(false) {
+                registry.remove(&NATIVE_PROFILE_ID);
+                agent_spi::notify_agent_registry_changed(cx);
+            }
         });
         Ok(())
     }
 }
 
+fn install_unconfigured_placeholder(
+    registry: &Arc<AgentRegistry>,
+    placeholder_installed: &Rc<RefCell<bool>>,
+    probe: &Arc<dyn ProviderProbe>,
+    cx: &mut App,
+) {
+    registry.insert(crate::profile::unconfigured_descriptor(
+        NATIVE_PROFILE_ID,
+        NATIVE_DISPLAY_NAME,
+        probe.clone(),
+    ));
+    *placeholder_installed.borrow_mut() = true;
+    agent_spi::notify_agent_registry_changed(cx);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sync_native_agent(
     kernel: &PluginRegistry,
+    registry: &Arc<AgentRegistry>,
     applied: &Rc<RefCell<Option<NativeAgentConfig>>>,
+    placeholder_installed: &Rc<RefCell<bool>>,
+    probe: &Arc<dyn ProviderProbe>,
     environment: &Environment,
     credential_store: &dyn CredentialStore,
     cx: &mut App,
 ) {
     let config = NativeAgentConfig::current(cx, environment, credential_store);
-    if *applied.borrow() == config {
+    if config.is_some() && *applied.borrow() == config {
+        return;
+    }
+    if config.is_none() && applied.borrow().is_none() && *placeholder_installed.borrow() {
         return;
     }
     if kernel.is_active(&NATIVE_AGENT_PLUGIN_ID)
@@ -264,18 +320,24 @@ fn sync_native_agent(
     }
     *applied.borrow_mut() = None;
     if config.is_none() {
+        install_unconfigured_placeholder(registry, placeholder_installed, probe, cx);
         return;
     }
     match kernel.activate_plugin(&NATIVE_AGENT_PLUGIN_ID, cx) {
-        Ok(_) => *applied.borrow_mut() = config,
-        Err(error) => log::error!("failed to start the native agent: {error}"),
+        Ok(_) => {
+            *applied.borrow_mut() = config;
+            *placeholder_installed.borrow_mut() = false;
+        }
+        Err(error) => {
+            log::error!("failed to start the native agent: {error}");
+            install_unconfigured_placeholder(registry, placeholder_installed, probe, cx);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(debug_assertions)]
     use gpui::BorrowAppContext as _;
 
     fn environment(variables: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -416,6 +478,165 @@ mod tests {
         let harness = (descriptor.harness_factory)();
         let loop_factory = descriptor.loop_factory?;
         Some(loop_factory(harness).loop_id().to_string())
+    }
+
+    #[gpui::test]
+    fn test_missing_key_exposes_provider_probe(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            agent_spi::ensure_agent_registry(cx);
+            let credential_store = Arc::new(moon_credentials::MemoryStore::default());
+            let kernel = moon_kernel::init(cx);
+            kernel
+                .register(NativeAgentSettingsPlugin {
+                    environment: Arc::new(|_| None),
+                    credential_store: credential_store.clone(),
+                })
+                .expect("register settings plugin");
+            kernel
+                .activate_plugin(&NATIVE_AGENT_SETTINGS_PLUGIN_ID, cx)
+                .expect("activate settings plugin");
+            let descriptor = agent_spi::agent_registry(cx)
+                .get(&AgentProfileId::new_static("dsh-native"))
+                .expect("unconfigured native descriptor should be registered");
+            assert!(descriptor.loop_factory.is_none());
+            assert!(!(descriptor.harness_factory)().installed());
+            let probe = descriptor.probe.expect("native provider probe should exist");
+            assert_eq!(
+                futures::executor::block_on(probe.probe(agent_spi::CancellationToken::new())),
+                agent_spi::ProviderAvailability::NeedsKey
+            );
+
+            credential_store
+                .write(
+                    &CredentialKey {
+                        service: "moon.provider",
+                        account: "deepseek",
+                    },
+                    b"sk-deepseek-key",
+                )
+                .expect("save key");
+            assert!(
+                futures::executor::block_on(probe.probe(agent_spi::CancellationToken::new()))
+                    .is_ready()
+            );
+
+            kernel
+                .deactivate_plugin(&NATIVE_AGENT_SETTINGS_PLUGIN_ID, cx)
+                .expect("deactivate settings plugin");
+            assert!(
+                agent_spi::agent_registry(cx)
+                    .get(&AgentProfileId::new_static("dsh-native"))
+                    .is_none(),
+                "stopping settings plugin should remove the placeholder descriptor"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_native_agent_transitions_between_missing_key_and_configured(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let credential_store = Arc::new(moon_credentials::MemoryStore::default());
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            agent_spi::ensure_agent_registry(cx);
+            let environment: Environment = Arc::new(|_| None);
+            let kernel = moon_kernel::init(cx);
+            kernel
+                .register(ConfiguredNativeAgentPlugin {
+                    environment: environment.clone(),
+                    credential_store: credential_store.clone(),
+                })
+                .expect("register native plugin");
+            kernel
+                .register(NativeAgentSettingsPlugin {
+                    environment,
+                    credential_store: credential_store.clone(),
+                })
+                .expect("register settings plugin");
+            kernel
+                .activate_plugin(&NATIVE_AGENT_SETTINGS_PLUGIN_ID, cx)
+                .expect("activate settings plugin");
+
+            let descriptor = agent_spi::agent_registry(cx)
+                .get(&NATIVE_PROFILE_ID)
+                .expect("placeholder descriptor registered");
+            assert!(!(descriptor.harness_factory)().installed());
+            assert!(descriptor.loop_factory.is_none());
+            let probe = descriptor.probe.expect("placeholder has probe");
+            assert_eq!(
+                futures::executor::block_on(probe.probe(agent_spi::CancellationToken::new())),
+                agent_spi::ProviderAvailability::NeedsKey
+            );
+        });
+
+        credential_store
+            .write(
+                &CredentialKey {
+                    service: "moon.provider",
+                    account: "deepseek",
+                },
+                b"sk-live",
+            )
+            .expect("write key");
+        cx.update(|cx| {
+            cx.update_global(|store: &mut SettingsStore, cx| {
+                store.update_user_settings(cx, |settings| {
+                    *settings.namespace_mut::<NativeAgentSettingsContent>() =
+                        NativeAgentSettingsContent::default();
+                });
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let descriptor = agent_spi::agent_registry(cx)
+                .get(&NATIVE_PROFILE_ID)
+                .expect("configured descriptor registered");
+            assert!((descriptor.harness_factory)().installed());
+            assert!(descriptor.loop_factory.is_some());
+            let probe = descriptor.probe.expect("configured descriptor has probe");
+            assert!(
+                futures::executor::block_on(probe.probe(agent_spi::CancellationToken::new()))
+                    .is_ready()
+            );
+        });
+
+        credential_store
+            .delete(&CredentialKey {
+                service: "moon.provider",
+                account: "deepseek",
+            })
+            .expect("delete key");
+        cx.update(|cx| {
+            cx.update_global(|store: &mut SettingsStore, cx| {
+                store.update_user_settings(cx, |settings| {
+                    *settings.namespace_mut::<NativeAgentSettingsContent>() =
+                        NativeAgentSettingsContent::default();
+                });
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let descriptor = agent_spi::agent_registry(cx)
+                .get(&NATIVE_PROFILE_ID)
+                .expect("placeholder restored after key deletion");
+            assert!(!(descriptor.harness_factory)().installed());
+            assert!(descriptor.loop_factory.is_none());
+            let probe = descriptor.probe.expect("restored placeholder has probe");
+            assert_eq!(
+                futures::executor::block_on(probe.probe(agent_spi::CancellationToken::new())),
+                agent_spi::ProviderAvailability::NeedsKey
+            );
+            PluginRegistry::global(cx)
+                .deactivate_plugin(&NATIVE_AGENT_SETTINGS_PLUGIN_ID, cx)
+                .expect("deactivate settings plugin");
+            assert!(agent_spi::agent_registry(cx).get(&NATIVE_PROFILE_ID).is_none());
+        });
     }
 
     #[gpui::test]

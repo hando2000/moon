@@ -56,6 +56,11 @@ const fn bind_with(
 const OPEN_REVIEW_ARGUMENTS: &str = r#"{ "session_id": null }"#;
 
 const EXPECTED: &[Expected] = &[
+    bind("Editor", "alt-]", "agent::NextGhostSuggestion"),
+    bind("Editor", "alt-[", "agent::PrevGhostSuggestion"),
+    bind("Editor", "alt-cmd-/", "agent::ReadGhostSuggestion"),
+    bind("OrbitComposer", "cmd-enter", "agent::SendAndInterrupt"),
+    bind("EclipseDialog", "cmd-backspace", "menu::SecondaryConfirm"),
     Expected {
         context: None,
         keystrokes: "alt-cmd-t",
@@ -190,18 +195,7 @@ const DISABLED: &[(&str, &str, &str)] = &[(
     "a conflicted hunk is resolved, never accepted blindly (AC-05.4)",
 )];
 
-/// Keys from 07 §2 whose action is not part of interface v1 yet (BLK-G13-1). They stay free in
-/// their context so the binding can land without displacing anything.
-const RESERVED: &[(&str, &str, &str)] = &[
-    ("Editor", "alt-]", "next ghost suggestion"),
-    ("Editor", "alt-[", "previous ghost suggestion"),
-    ("Editor", "alt-cmd-/", "read the ghost suggestion aloud"),
-    (
-        "EclipseDialog",
-        "cmd-backspace",
-        "confirm a destructive dialog",
-    ),
-];
+const RESERVED: &[(&str, &str, &str)] = &[];
 
 /// Every action of 03 §5.3 must be reachable: by a binding, or from the Moon Bar `>` mode.
 const V1_ACTIONS: &[&str] = &[
@@ -975,6 +969,22 @@ mod tests {
                     && error.contains("agent::NewSession")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn extra_agent_and_dialog_bindings_are_required() {
+        for action in [
+            "agent::NextGhostSuggestion",
+            "agent::PrevGhostSuggestion",
+            "agent::ReadGhostSuggestion",
+            "agent::SendAndInterrupt",
+            "menu::SecondaryConfirm",
+        ] {
+            assert!(
+                EXPECTED.iter().any(|binding| binding.action == action),
+                "missing {action}"
+            );
+        }
     }
 
     #[test]

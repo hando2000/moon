@@ -73,7 +73,7 @@ impl AgentProfilePlugin {
 
     /// Registers the plugin with the kernel, unless it already is, and activates it.
     pub fn start(self, cx: &mut App) -> Result<(), KernelError> {
-        agent_spi::ensure_agent_registry(cx);
+        crate::probe::ensure_provider_status(cx)?;
         let kernel = moon_kernel::init(cx);
         let plugin_id = self.plugin_id.clone();
         let profile_id = self.descriptor.id.clone();

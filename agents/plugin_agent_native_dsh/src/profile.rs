@@ -3,8 +3,8 @@ use std::sync::Arc;
 use agent_spi::{
     AGENT_REGISTRY_SERVICE, AgentEvent, AgentLoop, AgentProfileId, Harness, HarnessDescriptor,
     HarnessError, Model, ModelCatalog, ModelProvider, PermissionChoice, PermissionMode,
-    ReasoningLevel, RunControls, RunRequest, SessionEnvironment, SteeringMode,
-    register_agent_profile_in,
+    ProviderProbe, ReasoningLevel, RunControls, RunRequest, SessionEnvironment, SteeringMode,
+    provider_priority, register_agent_profile_in,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -36,6 +36,8 @@ impl NativeAgentPlugin {
             new_session: new_session.clone(),
         });
         let descriptor = HarnessDescriptor::new(profile_id, display_name, move || harness.clone())
+            .with_probe(Arc::new(crate::probe::ConfiguredProviderProbe))
+            .with_priority(provider_priority::DEEPSEEK)
             .with_brand_rgb(0x908EA1)
             .with_permission_choices(
                 [
@@ -55,6 +57,76 @@ impl NativeAgentPlugin {
             )
             .with_loop_factory(move |_| new_session());
         Self { descriptor }
+    }
+
+    pub(crate) fn with_probe(mut self, probe: Arc<dyn ProviderProbe>) -> Self {
+        self.descriptor = self.descriptor.with_probe(probe);
+        self
+    }
+}
+
+pub(crate) fn unconfigured_descriptor(
+    profile_id: AgentProfileId,
+    display_name: SharedString,
+    probe: Arc<dyn ProviderProbe>,
+) -> HarnessDescriptor {
+    let harness = Arc::new(UnconfiguredNativeHarness {
+        profile_id: profile_id.clone(),
+        display_name: display_name.clone(),
+    });
+    HarnessDescriptor::new(profile_id, display_name, move || harness.clone())
+        .with_probe(probe)
+        .with_priority(provider_priority::DEEPSEEK)
+        .with_brand_rgb(0x908EA1)
+}
+
+struct UnconfiguredNativeHarness {
+    profile_id: AgentProfileId,
+    display_name: SharedString,
+}
+
+#[async_trait]
+impl Harness for UnconfiguredNativeHarness {
+    fn id(&self) -> AgentProfileId {
+        self.profile_id.clone()
+    }
+
+    fn display_name(&self) -> &str {
+        self.display_name.as_str()
+    }
+
+    fn supports_steering(&self) -> bool {
+        false
+    }
+
+    fn steering_mode(&self) -> SteeringMode {
+        SteeringMode::TurnBoundary
+    }
+
+    fn reasoning_levels(&self) -> &[ReasoningLevel] {
+        &[]
+    }
+
+    fn installed(&self) -> bool {
+        false
+    }
+
+    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+        Err(HarnessError::Protocol(format!(
+            "{} requires an API key in Keychain.",
+            self.display_name
+        )))
+    }
+
+    async fn run(
+        &self,
+        _request: RunRequest,
+        _controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        Err(HarnessError::Protocol(format!(
+            "{} requires an API key in Keychain.",
+            self.display_name
+        )))
     }
 }
 

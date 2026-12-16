@@ -17,6 +17,7 @@ test-support = []
 egress-test = []
 
 [dependencies]
+agent_changes.workspace = true
 agent_chat_settings_content.workspace = true
 agent_harness.workspace = true
 agent_spi.workspace = true
@@ -71,6 +72,7 @@ language = { workspace = true, features = ["test-support"] }
 plugin_agent_antigravity.workspace = true
 plugin_agent_claude.workspace = true
 plugin_agent_codex.workspace = true
+plugin_agent_fake = { path = "../plugin_agent_fake" }
 plugin_agent_native_dsh.workspace = true
 plugin_agent_opencode.workspace = true
 project = { workspace = true, features = ["test-support"] }

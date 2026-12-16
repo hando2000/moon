@@ -1,4 +1,20 @@
 [
+  {
+    "context": "Editor",
+    "bindings": {
+      "alt-]": "agent::NextGhostSuggestion",
+      "alt-[": "agent::PrevGhostSuggestion",
+      "alt-cmd-/": "agent::ReadGhostSuggestion"
+    }
+  },
+  {
+    "context": "OrbitComposer",
+    "bindings": { "cmd-enter": "agent::SendAndInterrupt" }
+  },
+  {
+    "context": "EclipseDialog",
+    "bindings": { "cmd-backspace": "menu::SecondaryConfirm" }
+  },
   // Standard macOS bindings
   {
     "use_key_equivalents": true,
