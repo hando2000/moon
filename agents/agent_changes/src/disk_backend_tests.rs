@@ -12,7 +12,7 @@ use util::rel_path::RelPath;
 use crate::{
     AgentChangeTracker, BaselineSource, ConflictSource, HunkFilter, HunkStatus, Resolution,
     SessionKey, TurnEnd,
-    disk_backend::{DiskBackend, PathResolver},
+    disk_backend::{DiskBackend, PathResolver, WriteHooks, replace_if_unchanged, write_files},
     ledger::Ledger,
 };
 
@@ -508,4 +508,181 @@ async fn the_review_survives_a_restart(cx: &mut TestAppContext) {
     }
     assert_eq!(harness.read("a.txt").as_deref(), Some("a\nb\nc\n"));
     assert_eq!(harness.read("b.txt").as_deref(), Some("x\ny\nz\n"));
+}
+
+fn person_writes(path: &Path, text: &'static str) -> Option<Box<dyn Fn(&Path) + Send + Sync>> {
+    let target = path.to_path_buf();
+    Some(Box::new(move |path: &Path| {
+        if path == target {
+            fs::write(path, text).expect("person write");
+        }
+    }))
+}
+
+fn leftovers(root: &Path) -> Vec<String> {
+    fs::read_dir(root)
+        .expect("read directory")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("moon-decision"))
+        .collect()
+}
+
+#[test]
+fn a_person_s_write_right_before_the_swap_survives() {
+    let (_directory, root) = plain_directory(&[("a.txt", "agent\n")]);
+    let path = root.join("a.txt");
+    let hooks = WriteHooks {
+        before_swap: person_writes(&path, "person\n"),
+        after_file: None,
+    };
+    let result = replace_if_unchanged(&path, Some("agent\n"), Some("baseline\n"), &hooks);
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(&path).expect("read"), "person\n");
+    assert!(leftovers(&root).is_empty(), "{:?}", leftovers(&root));
+}
+
+#[test]
+fn a_person_s_write_right_before_a_delete_survives() {
+    let (_directory, root) = plain_directory(&[("new.rs", "agent\n")]);
+    let path = root.join("new.rs");
+    let hooks = WriteHooks {
+        before_swap: person_writes(&path, "person\n"),
+        after_file: None,
+    };
+    assert!(replace_if_unchanged(&path, Some("agent\n"), None, &hooks).is_err());
+    assert_eq!(fs::read_to_string(&path).expect("read"), "person\n");
+    assert!(leftovers(&root).is_empty(), "{:?}", leftovers(&root));
+}
+
+#[test]
+fn a_person_s_file_created_right_before_ours_survives() {
+    let (_directory, root) = plain_directory(&[]);
+    let path = root.join("new.rs");
+    let hooks = WriteHooks {
+        before_swap: person_writes(&path, "person\n"),
+        after_file: None,
+    };
+    assert!(replace_if_unchanged(&path, None, Some("baseline\n"), &hooks).is_err());
+    assert_eq!(fs::read_to_string(&path).expect("read"), "person\n");
+    assert!(leftovers(&root).is_empty(), "{:?}", leftovers(&root));
+}
+
+#[test]
+fn a_failed_decision_puts_back_only_files_still_holding_its_text() {
+    let (_directory, root) = plain_directory(&[
+        ("a.txt", "agent a\n"),
+        ("b.txt", "agent b\n"),
+        ("c.txt", "person changed c\n"),
+    ]);
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    let c = root.join("c.txt");
+    let writes = vec![
+        (
+            a.clone(),
+            "agent a\n".to_owned(),
+            Some("baseline a\n".to_owned()),
+        ),
+        (
+            b.clone(),
+            "agent b\n".to_owned(),
+            Some("baseline b\n".to_owned()),
+        ),
+        (
+            c.clone(),
+            "agent c\n".to_owned(),
+            Some("baseline c\n".to_owned()),
+        ),
+    ];
+    // a.txt is edited by the person after the decision wrote it; c.txt fails, so the decision
+    // is rolled back. a.txt must keep the person's text; b.txt goes back to the agent's.
+    let hooks = WriteHooks {
+        before_swap: None,
+        after_file: person_writes(&a, "person a\n"),
+    };
+    let result = futures::executor::block_on(write_files(writes, &hooks));
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(&a).expect("read a"), "person a\n");
+    assert_eq!(fs::read_to_string(&b).expect("read b"), "agent b\n");
+    assert_eq!(
+        fs::read_to_string(&c).expect("read c"),
+        "person changed c\n"
+    );
+    assert!(leftovers(&root).is_empty(), "{:?}", leftovers(&root));
+}
+
+#[gpui::test]
+async fn reject_never_overwrites_a_person_s_concurrent_edit(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "a\nB\nc\n", cx)
+        .await;
+    let path = harness.path("a.txt");
+    harness.backend.write_hooks.replace(Arc::new(WriteHooks {
+        before_swap: person_writes(&path, "a\nB\nc\nperson\n"),
+        after_file: None,
+    }));
+
+    assert!(harness.reject_all(&claude, cx).await.is_err());
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nB\nc\nperson\n"));
+    let hunks = harness.hunks(HunkFilter::Session(claude.clone()), cx);
+    assert_eq!(hunks.len(), 1);
+    assert!(leftovers(&harness.root).is_empty());
+}
+
+#[gpui::test]
+async fn a_decision_that_cannot_be_saved_fails_and_changes_nothing(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\n"), ("b.txt", "x\ny\nz\n")]);
+    let mut harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "a\nB\nc\n", cx)
+        .await;
+    harness
+        .agent_writes(&claude, "b.txt", "x\nY\nz\n", cx)
+        .await;
+    let ids = |harness: &Harness, cx: &mut TestAppContext| {
+        let mut ids: Vec<_> = harness
+            .hunks(HunkFilter::Project, cx)
+            .iter()
+            .map(|hunk| hunk.id)
+            .collect();
+        ids.sort_by_key(|id| id.0);
+        ids
+    };
+    let before = ids(&harness, cx);
+    assert_eq!(before.len(), 2);
+
+    harness
+        .backend
+        .saver
+        .fail_saves
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(harness.reject_all(&claude, cx).await.is_err());
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nB\nc\n"));
+    assert_eq!(harness.read("b.txt").as_deref(), Some("x\nY\nz\n"));
+    let accepted = harness.tracker.update(cx, |tracker, cx| {
+        let epoch = tracker.open_review_epoch(claude.clone(), cx);
+        tracker.accept(epoch, &before, cx)
+    });
+    assert!(accepted.is_err());
+    assert_eq!(ids(&harness, cx), before);
+
+    harness.restart(cx).await;
+    assert_eq!(ids(&harness, cx), before);
+    harness
+        .reject_all(&claude, cx)
+        .await
+        .expect("reject after restart");
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nb\nc\n"));
+    assert_eq!(harness.read("b.txt").as_deref(), Some("x\ny\nz\n"));
+    harness.restart(cx).await;
+    assert!(harness.hunks(HunkFilter::Project, cx).is_empty());
 }

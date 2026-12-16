@@ -84,10 +84,134 @@ struct State {
     next_turn: u64,
     next_epoch: u64,
     next_decision: u64,
+    next_save: u64,
+}
+
+impl State {
+    /// Save the files to the ledger now, so a decision can report a failed save to its caller.
+    /// Blocks on the ledger's sync; decisions are rare and must not claim success unsaved.
+    fn save_now<'a>(
+        &mut self,
+        saver: &Saver,
+        paths: impl IntoIterator<Item = &'a PathBuf>,
+    ) -> Result<()> {
+        for path in paths {
+            let generation = self.next_save;
+            self.next_save += 1;
+            if let Some(file) = self.files.get(path) {
+                saver.save(generation, path, &file.layers)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Move the files to the decision's result, save them, and record the decision (or mark the
+    /// undone one), all or nothing: when the save fails, nothing changes and the error returns.
+    fn commit(
+        &mut self,
+        saver: &Saver,
+        epoch: Option<ReviewEpoch>,
+        files: &[(PathBuf, FileDecision)],
+        undo_of: Option<DecisionId>,
+    ) -> Result<DecisionId> {
+        for (path, decision) in files {
+            let unchanged = self
+                .files
+                .get(path)
+                .is_some_and(|file| file.layers == decision.before);
+            ensure!(
+                unchanged,
+                "{} changed while the decision was being written",
+                path.display()
+            );
+        }
+        ensure!(
+            undo_of.is_some() || epoch.is_some(),
+            "a decision needs an epoch"
+        );
+        for (path, decision) in files {
+            if let Some(file) = self.files.get_mut(path) {
+                file.layers = decision.after.clone();
+            }
+        }
+        if let Err(error) = self.save_now(saver, files.iter().map(|(path, _)| path)) {
+            for (path, decision) in files {
+                if let Some(file) = self.files.get_mut(path) {
+                    file.layers = decision.before.clone();
+                }
+            }
+            // The ledger may hold some files of the failed save; bring them back in step.
+            self.save_now(saver, files.iter().map(|(path, _)| path))
+                .context("restoring the review ledger after a failed save")
+                .log_err();
+            return Err(error);
+        }
+        Ok(match (undo_of, epoch) {
+            (Some(id), _) => {
+                if let Some(decision) = self.decisions.get_mut(&id) {
+                    decision.undone = true;
+                }
+                id
+            }
+            (None, Some(epoch)) => {
+                let id = DecisionId(self.next_decision);
+                self.next_decision += 1;
+                self.decisions.insert(
+                    id,
+                    Decision {
+                        epoch,
+                        files: files.to_vec(),
+                        undone: false,
+                    },
+                );
+                self.decision_order.push(id);
+                id
+            }
+            (None, None) => bail!("a decision needs an epoch"),
+        })
+    }
+
+    fn queue_save(&mut self, writes: &mpsc::UnboundedSender<LedgerWrite>, path: &Path) {
+        let generation = self.next_save;
+        self.next_save += 1;
+        if let Some(file) = self.files.get(path) {
+            writes
+                .unbounded_send(LedgerWrite::SaveFile(
+                    generation,
+                    path.to_path_buf(),
+                    file.layers.clone(),
+                ))
+                .log_err();
+        }
+    }
+}
+
+/// Saves files to the ledger, newest generation wins: a save queued for an agent write never
+/// lands over a later save that a decision made directly.
+pub(crate) struct Saver {
+    ledger: Arc<Ledger>,
+    applied: parking_lot::Mutex<HashMap<PathBuf, u64>>,
+    /// Makes every save fail, so tests can check a decision is undone when it cannot be saved.
+    pub(crate) fail_saves: std::sync::atomic::AtomicBool,
+}
+
+impl Saver {
+    fn save(&self, generation: u64, path: &Path, layers: &FileLayers) -> Result<()> {
+        let mut applied = self.applied.lock();
+        if applied.get(path).is_some_and(|saved| *saved >= generation) {
+            return Ok(());
+        }
+        if self.fail_saves.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("saving {} to the review ledger failed", path.display());
+        }
+        self.ledger.save_file(path, layers)?;
+        applied.insert(path.to_path_buf(), generation);
+        Ok(())
+    }
 }
 
 enum LedgerWrite {
-    SaveFile(PathBuf, FileLayers),
+    SaveFile(u64, PathBuf, FileLayers),
     EndTurn {
         turn: u64,
         session: String,
@@ -107,12 +231,15 @@ pub struct Restored {
 /// the git index (02a §1.4), review state in the [`Ledger`], decisions written to disk.
 pub struct DiskBackend {
     ledger: Arc<Ledger>,
+    pub(crate) saver: Arc<Saver>,
     resolver: Rc<dyn PathResolver>,
     state: Rc<RefCell<State>>,
     writes: mpsc::UnboundedSender<LedgerWrite>,
     /// The latest recorded agent write. Each one waits for the one before, so two writes to a
     /// file are never applied out of order.
     last_agent_write: RefCell<Option<Shared<Task<()>>>>,
+    /// Lets tests write a file while a decision is being written to it.
+    pub(crate) write_hooks: RefCell<Arc<WriteHooks>>,
     _writer: Task<()>,
 }
 
@@ -185,16 +312,24 @@ impl DiskBackend {
                 .insert(file.abs_path, TrackedFile { layers, info });
         }
 
+        let saver = Arc::new(Saver {
+            ledger: ledger.clone(),
+            applied: parking_lot::Mutex::new(HashMap::default()),
+            fail_saves: std::sync::atomic::AtomicBool::new(false),
+        });
         let (writes, mut queue) = mpsc::unbounded();
         let writer = cx.background_spawn({
             let ledger = ledger.clone();
+            let saver = saver.clone();
             async move {
                 // One writer, in order: a later save of a file must never land before an
                 // earlier one.
                 while let Some(write) = queue.next().await {
                     match write {
-                        LedgerWrite::SaveFile(path, layers) => {
-                            ledger.save_file(&path, &layers).log_err();
+                        LedgerWrite::SaveFile(generation, path, layers) => {
+                            // Agent writes have no caller to report to. The next decision on the
+                            // file saves its whole state again, so a failure here heals then.
+                            saver.save(generation, &path, &layers).log_err();
                         }
                         LedgerWrite::EndTurn {
                             turn,
@@ -214,10 +349,12 @@ impl DiskBackend {
         });
         let backend = Self {
             ledger,
+            saver,
             resolver,
             state: Rc::new(RefCell::new(state)),
             writes,
             last_agent_write: RefCell::new(None),
+            write_hooks: RefCell::new(Arc::new(WriteHooks::default())),
             _writer: writer,
         };
         let paths: Vec<PathBuf> = backend.state.borrow().files.keys().cloned().collect();
@@ -305,15 +442,7 @@ impl DiskBackend {
     }
 
     fn save(&self, path: &Path) {
-        let state = self.state.borrow();
-        if let Some(file) = state.files.get(path) {
-            self.writes
-                .unbounded_send(LedgerWrite::SaveFile(
-                    path.to_path_buf(),
-                    file.layers.clone(),
-                ))
-                .log_err();
-        }
+        self.state.borrow_mut().queue_save(&self.writes, path);
     }
 
     fn emit_changed(&self, paths: Vec<PathBuf>, cx: &mut Context<AgentChangeTracker>) {
@@ -451,62 +580,27 @@ impl DiskBackend {
                 .collect()
         };
         let state = self.state.clone();
-        let writes_queue = self.writes.clone();
+        let saver = self.saver.clone();
         let resolver = self.resolver.clone();
+        let hooks = self.write_hooks.borrow().clone();
         cx.spawn(async move |this, cx| {
-            cx.background_spawn(write_files(writes)).await?;
-            let id = {
-                let mut state = state.borrow_mut();
-                for (path, decision) in &files {
-                    let unchanged = state
-                        .files
-                        .get(path)
-                        .is_some_and(|file| file.layers == decision.before);
-                    ensure!(
-                        unchanged,
-                        "{} changed while the decision was being written",
-                        path.display()
-                    );
+            let written = cx
+                .background_spawn(async move { write_files(writes, &hooks).await })
+                .await?;
+            let committed = state.borrow_mut().commit(&saver, epoch, &files, undo_of);
+            let id = match committed {
+                Ok(id) => id,
+                Err(error) => {
+                    // The decision is not recorded, so its text must not stay on disk either.
+                    let reverse = reverse_writes(written);
+                    cx.background_spawn(async move {
+                        write_files(reverse, &WriteHooks::default()).await
+                    })
+                    .await
+                    .context("undoing the disk writes of a decision that could not be saved")
+                    .log_err();
+                    return Err(error);
                 }
-                for (path, decision) in &files {
-                    if let Some(file) = state.files.get_mut(path) {
-                        file.layers = decision.after.clone();
-                    }
-                }
-                let id = match (undo_of, epoch) {
-                    (Some(id), _) => {
-                        if let Some(decision) = state.decisions.get_mut(&id) {
-                            decision.undone = true;
-                        }
-                        id
-                    }
-                    (None, Some(epoch)) => {
-                        let id = DecisionId(state.next_decision);
-                        state.next_decision += 1;
-                        state.decisions.insert(
-                            id,
-                            Decision {
-                                epoch,
-                                files: files.clone(),
-                                undone: false,
-                            },
-                        );
-                        state.decision_order.push(id);
-                        id
-                    }
-                    (None, None) => return Err(anyhow!("a decision needs an epoch")),
-                };
-                for (path, _) in &files {
-                    if let Some(file) = state.files.get(path) {
-                        writes_queue
-                            .unbounded_send(LedgerWrite::SaveFile(
-                                path.clone(),
-                                file.layers.clone(),
-                            ))
-                            .log_err();
-                    }
-                }
-                id
             };
             this.update(cx, |_, cx| {
                 let paths = files
@@ -884,9 +978,7 @@ impl ChangeTrackerBackend for DiskBackend {
                     (None, None) => bail!("session has no layer for {}", path.display()),
                 };
                 file.layers.agent_write(layer, written);
-                writes
-                    .unbounded_send(LedgerWrite::SaveFile(path.clone(), file.layers.clone()))
-                    .log_err();
+                state.queue_save(&writes, &path);
             }
             this.update(cx, |_, cx| {
                 if let Some(project_path) = resolver.project_path(&path, cx) {
@@ -999,29 +1091,10 @@ impl ChangeTrackerBackend for DiskBackend {
             layers.accept(layer, indices)
         })?;
         // Accept never changes a file's text, so it needs no disk write and completes now.
-        let id = {
-            let mut state = self.state.borrow_mut();
-            for (path, decision) in &files {
-                if let Some(file) = state.files.get_mut(path) {
-                    file.layers = decision.after.clone();
-                }
-            }
-            let id = DecisionId(state.next_decision);
-            state.next_decision += 1;
-            state.decisions.insert(
-                id,
-                Decision {
-                    epoch,
-                    files: files.clone(),
-                    undone: false,
-                },
-            );
-            state.decision_order.push(id);
-            id
-        };
-        for (path, _) in &files {
-            self.save(path);
-        }
+        let id = self
+            .state
+            .borrow_mut()
+            .commit(&self.saver, Some(epoch), &files, None)?;
         cx.emit(ChangeEvent::DecisionApplied { id });
         self.emit_changed(files.into_iter().map(|(path, _)| path).collect(), cx);
         Ok(id)
@@ -1132,46 +1205,347 @@ fn hunk_ids(review: &crate::review::FileReview, layer: LayerId) -> Vec<HunkId> {
         .collect()
 }
 
-async fn write_files(writes: Vec<(PathBuf, String, Option<String>)>) -> Result<()> {
-    let mut done: Vec<(PathBuf, String)> = Vec::new();
+/// Points where tests interleave another writer with a decision's disk writes.
+#[derive(Default)]
+pub(crate) struct WriteHooks {
+    /// After the new text is ready next to the file, right before it takes the file's place.
+    pub before_swap: Option<Box<dyn Fn(&Path) + Send + Sync>>,
+    /// After each file of a decision is written.
+    pub after_file: Option<Box<dyn Fn(&Path) + Send + Sync>>,
+}
+
+/// Write each file only if it still holds `expected` (`None` content deletes it). On a failure,
+/// put back the files this call already wrote, but only those still holding what it wrote: a
+/// person's newer edit is never rolled back.
+pub(crate) async fn write_files(
+    writes: Vec<(PathBuf, String, Option<String>)>,
+    hooks: &WriteHooks,
+) -> Result<Vec<Written>> {
+    let mut done: Vec<Written> = Vec::new();
     for (path, expected, content) in writes {
-        let result = (|| {
-            let on_disk = read_text(&path)?.unwrap_or_default();
-            ensure!(
-                on_disk == expected,
-                "{} changed on disk since the tracker last read it",
-                path.display()
-            );
-            match &content {
-                Some(content) => write_preserving_permissions(&path, content.as_bytes()),
-                None => std::fs::remove_file(&path)
-                    .with_context(|| format!("deleting {}", path.display())),
-            }
-        })();
-        if let Err(error) = result {
-            // Put back what this decision already wrote, so no file is left half decided.
-            for (written, original) in done.into_iter().rev() {
-                write_preserving_permissions(&written, original.as_bytes()).log_err();
+        let existed = std::fs::symlink_metadata(&path).is_ok();
+        if let Err(error) = replace_if_unchanged(&path, Some(&expected), content.as_deref(), hooks)
+        {
+            let reverse = reverse_writes(done);
+            for (written, wrote, original) in reverse {
+                replace_if_unchanged(
+                    &written,
+                    Some(&wrote),
+                    original.as_deref(),
+                    &WriteHooks::default(),
+                )
+                .with_context(|| format!("putting back {}", written.display()))
+                .log_err();
             }
             return Err(error);
         }
-        done.push((path, expected));
+        if let Some(after_file) = &hooks.after_file {
+            after_file(&path);
+        }
+        done.push(Written {
+            path,
+            original: expected,
+            content,
+            existed,
+        });
     }
+    Ok(done)
+}
+
+/// One file a decision wrote.
+pub(crate) struct Written {
+    path: PathBuf,
+    original: String,
+    /// `None` when the decision deleted the file.
+    content: Option<String>,
+    existed: bool,
+}
+
+/// The writes that put files back as they were, newest first, each only applied while the file
+/// still holds what the decision wrote.
+fn reverse_writes(written: Vec<Written>) -> Vec<(PathBuf, String, Option<String>)> {
+    written
+        .into_iter()
+        .rev()
+        .map(|written| {
+            (
+                written.path,
+                written.content.unwrap_or_default(),
+                written.existed.then_some(written.original),
+            )
+        })
+        .collect()
+}
+
+/// Replace `path` with `content` (or delete it when `None`) only while it holds `expected`; an
+/// empty `expected` also matches a missing file. The check happens after an atomic exchange, not
+/// before a rename, so a write that lands in between is swapped back instead of overwritten.
+pub(crate) fn replace_if_unchanged(
+    path: &Path,
+    expected: Option<&str>,
+    content: Option<&str>,
+    hooks: &WriteHooks,
+) -> Result<()> {
+    let expected = expected.unwrap_or_default();
+    let exists = std::fs::symlink_metadata(path).is_ok();
+    let changed = || {
+        anyhow!(
+            "{} changed on disk since the tracker last read it",
+            path.display()
+        )
+    };
+    match (exists, content) {
+        (false, None) => {
+            ensure!(expected.is_empty(), changed());
+            Ok(())
+        }
+        (false, Some(content)) => {
+            ensure!(expected.is_empty(), changed());
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let temporary = write_temporary(path, content.as_bytes(), None)?;
+            if let Some(before_swap) = &hooks.before_swap {
+                before_swap(path);
+            }
+            match rename_no_replace(&temporary, path) {
+                Ok(()) => sync_parent(path),
+                Err(error) => {
+                    remove_temporary(&temporary);
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        Err(changed())
+                    } else {
+                        Err(error).with_context(|| format!("creating {}", path.display()))
+                    }
+                }
+            }
+        }
+        (true, None) => {
+            // Move the file aside, look at what was moved, and move it back if it is not ours to
+            // delete.
+            let aside = temporary_path(path)?;
+            if let Some(before_swap) = &hooks.before_swap {
+                before_swap(path);
+            }
+            std::fs::rename(path, &aside)
+                .with_context(|| format!("moving {} aside", path.display()))?;
+            let moved = read_text(&aside)?.unwrap_or_default();
+            if moved == expected {
+                std::fs::remove_file(&aside)?;
+                return sync_parent(path);
+            }
+            if let Err(error) = rename_no_replace(&aside, path) {
+                bail!(
+                    "{} changed before it could be deleted, and was recreated since; the changed \
+                     text is kept at {} ({error})",
+                    path.display(),
+                    aside.display()
+                );
+            }
+            Err(changed())
+        }
+        (true, Some(content)) => {
+            let permissions = std::fs::metadata(path)?.permissions();
+            let temporary = write_temporary(path, content.as_bytes(), Some(permissions))?;
+            if let Some(before_swap) = &hooks.before_swap {
+                before_swap(path);
+            }
+            match exchange(&temporary, path) {
+                Ok(()) => {}
+                Err(error) if exchange_unsupported(&error) => {
+                    // No atomic exchange on this platform or file system: check as late as
+                    // possible. A write between this check and the rename can still be lost.
+                    if read_text(path)?.unwrap_or_default() != expected {
+                        remove_temporary(&temporary);
+                        return Err(changed());
+                    }
+                    std::fs::rename(&temporary, path)
+                        .with_context(|| format!("replacing {}", path.display()))?;
+                    return sync_parent(path);
+                }
+                Err(error) => {
+                    remove_temporary(&temporary);
+                    return Err(error).with_context(|| format!("replacing {}", path.display()));
+                }
+            }
+            let replaced = read_text(&temporary)?.unwrap_or_default();
+            if replaced == expected {
+                remove_temporary(&temporary);
+                return sync_parent(path);
+            }
+            // Someone wrote the file before the exchange: give their text back.
+            exchange(&temporary, path)
+                .with_context(|| format!("putting back {}", path.display()))?;
+            let pushed_aside = read_text(&temporary)?.unwrap_or_default();
+            if pushed_aside == content {
+                remove_temporary(&temporary);
+            } else {
+                // A second write landed on our text in the instant before it was swapped back.
+                // Both of their versions survive: the newest here, the older in the file.
+                log::error!(
+                    "{} was written twice while a decision was applied; the newer text is kept at {}",
+                    path.display(),
+                    temporary.display()
+                );
+            }
+            sync_parent(path)?;
+            Err(changed())
+        }
+    }
+}
+
+static TEMPORARY_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn temporary_path(path: &Path) -> Result<PathBuf> {
+    let parent = path.parent().context("path has no parent directory")?;
+    let name = path
+        .file_name()
+        .context("path has no file name")?
+        .to_string_lossy();
+    Ok(parent.join(format!(
+        ".{name}.moon-decision-{}-{}",
+        std::process::id(),
+        TEMPORARY_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )))
+}
+
+fn write_temporary(
+    path: &Path,
+    content: &[u8],
+    permissions: Option<std::fs::Permissions>,
+) -> Result<PathBuf> {
+    use std::io::Write as _;
+    loop {
+        let temporary = temporary_path(path)?;
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("creating a temporary file for {}", path.display()));
+            }
+        };
+        let written = file
+            .write_all(content)
+            .and_then(|()| match &permissions {
+                Some(permissions) => file.set_permissions(permissions.clone()),
+                None => Ok(()),
+            })
+            .and_then(|()| file.sync_all());
+        if let Err(error) = written {
+            remove_temporary(&temporary);
+            return Err(error.into());
+        }
+        return Ok(temporary);
+    }
+}
+
+fn remove_temporary(temporary: &Path) {
+    if let Err(error) = std::fs::remove_file(temporary) {
+        log::warn!("could not remove {}: {error}", temporary.display());
+    }
+}
+
+fn sync_parent(path: &Path) -> Result<()> {
+    let parent = path.parent().context("path has no parent directory")?;
+    std::fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
-fn write_preserving_permissions(path: &Path, content: &[u8]) -> Result<()> {
-    let permissions = std::fs::metadata(path)
-        .ok()
-        .map(|metadata| metadata.permissions());
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+fn exchange_unsupported(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::Unsupported
+        || matches!(error.raw_os_error(), Some(code) if code == libc::EINVAL || code == libc::ENOTSUP)
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+fn path_c_string(path: &Path) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
+}
+
+/// Atomically swap two paths.
+fn exchange(first: &Path, second: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let (first, second) = (path_c_string(first)?, path_c_string(second)?);
+        // SAFETY: both pointers are valid NUL-terminated paths for the duration of the call.
+        let result =
+            unsafe { libc::renamex_np(first.as_ptr(), second.as_ptr(), libc::RENAME_SWAP) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
-    crate::ledger::write_atomically(path, content)?;
-    if let Some(permissions) = permissions {
-        std::fs::set_permissions(path, permissions)?;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let (first, second) = (path_c_string(first)?, path_c_string(second)?);
+        // SAFETY: both pointers are valid NUL-terminated paths for the duration of the call.
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                first.as_ptr(),
+                libc::AT_FDCWD,
+                second.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
-    Ok(())
+    #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+    {
+        let _ = (first, second);
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
+/// Rename `from` to `to`, failing with `AlreadyExists` instead of replacing an existing `to`.
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let (from_c, to_c) = (path_c_string(from)?, path_c_string(to)?);
+        // SAFETY: both pointers are valid NUL-terminated paths for the duration of the call.
+        if unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_EXCL) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if !exchange_unsupported(&error) {
+            return Err(error);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let (from_c, to_c) = (path_c_string(from)?, path_c_string(to)?);
+        // SAFETY: both pointers are valid NUL-terminated paths for the duration of the call.
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from_c.as_ptr(),
+                libc::AT_FDCWD,
+                to_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if !exchange_unsupported(&error) {
+            return Err(error);
+        }
+    }
+    // A hard link fails when `to` exists, which makes the create exclusive without renameat2.
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)
 }
 
 fn read_text(path: &Path) -> Result<Option<String>> {
