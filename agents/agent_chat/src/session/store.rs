@@ -357,7 +357,7 @@ impl AgentStore {
         }
     }
 
-    fn working_count(&self, cx: &App) -> usize {
+    pub(super) fn working_count(&self, cx: &App) -> usize {
         self.live
             .values()
             .filter(|session| {

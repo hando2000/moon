@@ -55,26 +55,61 @@ CRATE_EXCEPTIONS = {
 }
 
 
+# User-visible trees. `apps/cli` and `extensions/README.md` stay named here so a
+# scan that drops either of them fails the path test, even though `extensions`
+# also covers the README.
+SCAN_ROOTS = [
+    'assets/settings',
+    'assets/keymaps',
+    'assets/themes',
+    'apps/desktop/src',
+    'apps/desktop/resources',
+    'apps/cli',
+    'extensions/README.md',
+    'extensions',
+    'script/bundle-mac',
+    'crates',
+]
+
+# Upstream author attribution on the bundled grammars. A new zed.dev URL in an
+# extension manifest is still rejected.
+EXTENSION_AUTHOR_LINES = {
+    ('extensions/proto/extension.toml', 'authors = ["Zed Industries <support@zed.dev>"]'),
+    ('extensions/glsl/extension.toml', 'authors = ["Mikayla Maki <mikayla@zed.dev>"]'),
+}
+
+
 def visible_trace(path, line):
     if 'zed.dev' not in line.lower():
         return False
+    stripped = line.strip()
     # Existing test fixtures, upstream documentation and technical endpoints are
     # tracked by exact line, so a new visible URL is still rejected.
-    if path.startswith('crates/') and (path, line.strip()) in CRATE_EXCEPTIONS:
+    if path.startswith('crates/') and (path, stripped) in CRATE_EXCEPTIONS:
         return False
     # Theme schema identifies the upstream format; server_url is an internal endpoint.
     if path.startswith('assets/themes/') and '"$schema"' in line:
         return False
     if path == 'assets/settings/default.json' and '"server_url"' in line:
         return False
+    if path.startswith('extensions/') and path.endswith('.toml') and (path, stripped) in EXTENSION_AUTHOR_LINES:
+        return False
     return True
 
 
+def scanned_paths():
+    raw = subprocess.check_output(['git', 'ls-files', *SCAN_ROOTS], text=True).splitlines()
+    unique = []
+    seen = set()
+    for path in raw:
+        if path not in seen:
+            seen.add(path)
+            unique.append(path)
+    return unique
+
+
 def main():
-    paths = subprocess.check_output(
-        ['git', 'ls-files', 'assets/settings', 'assets/keymaps', 'assets/themes',
-         'apps/desktop/src', 'apps/desktop/resources', 'apps/cli', 'extensions/README.md', 'script/bundle-mac', 'crates'], text=True
-    ).splitlines()
+    paths = scanned_paths()
     found = False
     for path in paths:
         if path.startswith('crates/') and not path.endswith('.rs'):

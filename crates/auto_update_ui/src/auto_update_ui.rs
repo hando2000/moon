@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use agent_spi::SessionPhase;
 use auto_update::{AutoUpdater, release_notes_url};
 use gpui::{
     App, DismissEvent, EventEmitter, FocusHandle, Focusable, TaskExt, Window, actions, prelude::*,
@@ -17,33 +16,33 @@ use workspace::{
     },
 };
 
-fn working_session_count<'a>(phases: impl Iterator<Item = &'a SessionPhase>) -> usize {
-    phases
-        .filter(|phase| matches!(phase, SessionPhase::Working))
-        .count()
+fn working_session_count(cx: &App) -> usize {
+    agent_spi::session_directory(cx)
+        .map(|directory| directory.read(cx).0.working_session_count(cx))
+        .unwrap_or(0)
 }
 
-fn restart_message(count: usize) -> Option<String> {
+fn restart_message(count: usize) -> Option<SharedString> {
     match count {
         0 => None,
-        1 => {
-            Some("1 agent session is working and will stop. Restart to install the update?".into())
-        }
-        count => Some(format!(
-            "{count} agent sessions are working and will stop. Restart to install the update?"
+        1 => Some(ui_text::text!(
+            "{count} agent session is working and will stop. Restart to install the update?",
+            count = count
+        )),
+        count => Some(ui_text::text!(
+            "{count} agent sessions are working and will stop. Restart to install the update?",
+            count = count
         )),
     }
 }
 
 pub fn restart_to_update(window: &mut Window, cx: &mut App) {
-    let count = agent_spi::session_directory(cx)
-        .map(|directory| {
-            let sessions = directory.read(cx).0.sessions(cx);
-            working_session_count(sessions.iter().map(|session| &session.phase))
-        })
-        .unwrap_or(0);
+    let count = working_session_count(cx);
     let Some(message) = restart_message(count) else {
-        workspace::reload(cx);
+        // The count uses the quit guard's `is_working` predicate, so skipping
+        // that guard here does not hide a session this dialog would have named.
+        // File-save prompts and every other quit guard still run.
+        workspace::reload_after_agent_confirmation(cx);
         return;
     };
     let answer = window.prompt(
@@ -51,8 +50,8 @@ pub fn restart_to_update(window: &mut Window, cx: &mut App) {
         &message,
         None,
         &[
-            gpui::PromptButton::new("Restart"),
-            gpui::PromptButton::cancel("Cancel"),
+            gpui::PromptButton::new(ui_text::text!("Restart")),
+            gpui::PromptButton::cancel(ui_text::text!("Cancel")),
         ],
         cx,
     );
@@ -277,19 +276,138 @@ mod restart_tests {
         );
     }
 
-    #[test]
-    fn counts_only_working_sessions() {
-        assert_eq!(
-            working_session_count(
-                [
-                    SessionPhase::Ready,
-                    SessionPhase::Working,
-                    SessionPhase::Working
-                ]
-                .iter()
-            ),
-            2
+    fn init_restart_test(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+    }
+
+    fn install_working_sessions(count: usize, cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let registry = moon_kernel::init(cx);
+            let plugin_id = moon_kernel::PluginId::new_static("test.auto_update.sessions");
+            registry
+                .register(moon_kernel::LegacyInitPlugin::new(
+                    moon_kernel::PluginManifest::new(plugin_id.clone(), "Sessions".into())
+                        .provides_foreground(&agent_spi::AGENT_SESSION_DIRECTORY),
+                    move |plugin_context, cx| {
+                        let fake =
+                            agent_spi::FakeSessionDirectory::with_working_sessions(count);
+                        let directory = cx.new(|_| agent_spi::SessionDirectory(fake));
+                        plugin_context
+                            .provide_foreground(&agent_spi::AGENT_SESSION_DIRECTORY, directory)?;
+                        Ok(())
+                    },
+                ))
+                .expect("register session directory");
+            registry
+                .activate_plugin(&plugin_id, cx)
+                .expect("activate session directory");
+        });
+    }
+
+    async fn open_update_window(
+        working_sessions: usize,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui::Entity<workspace::MultiWorkspace>,
+        &mut gpui::VisualTestContext,
+    ) {
+        init_restart_test(cx);
+        install_working_sessions(working_sessions, cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = project::Project::test(fs, [], cx).await;
+        cx.add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx))
+    }
+
+    #[gpui::test]
+    async fn zero_working_sessions_reload_without_the_agent_guard(cx: &mut gpui::TestAppContext) {
+        let (_workspace, cx) = open_update_window(0, cx).await;
+        let _agent_guard = cx.update(|_window, cx| {
+            workspace::register_agent_quit_guard(cx, |_| {
+                Some("An agent is still working.".to_string())
+            })
+        });
+        let mut restart = cx.expect_restart();
+        cx.update(|window, cx| restart_to_update(window, cx));
+        cx.run_until_parked();
+        assert!(
+            !cx.has_pending_prompt(),
+            "zero sessions must not ask, pending {:?}",
+            cx.pending_prompt()
         );
-        assert_eq!(working_session_count([SessionPhase::Ready].iter()), 0);
+        assert!(
+            matches!(restart.try_recv(), Ok(Some(_))),
+            "reload did not run"
+        );
+    }
+
+    #[gpui::test]
+    async fn working_sessions_restart_once_and_keep_other_guards(cx: &mut gpui::TestAppContext) {
+        let (_workspace, cx) = open_update_window(2, cx).await;
+        let _agent_guard = cx.update(|_window, cx| {
+            workspace::register_agent_quit_guard(cx, |_| {
+                Some("An agent is still working.".to_string())
+            })
+        });
+        let _other_guard = cx.update(|_window, cx| {
+            workspace::register_quit_guard(cx, |_| Some("Build running".to_string()))
+        });
+        let mut restart = cx.expect_restart();
+        cx.update(|window, cx| restart_to_update(window, cx));
+        assert_eq!(
+            cx.pending_prompt().map(|(message, _)| message),
+            Some(
+                "2 agent sessions are working and will stop. Restart to install the update?"
+                    .to_string()
+            )
+        );
+        cx.simulate_prompt_answer("Restart");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.pending_prompt().map(|(message, _)| message),
+            Some("Build running".to_string()),
+            "the agent guard must not ask again"
+        );
+        cx.simulate_prompt_answer("Close Moon");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "no third prompt");
+        assert!(
+            matches!(restart.try_recv(), Ok(Some(_))),
+            "reload did not run"
+        );
+    }
+
+    #[gpui::test]
+    async fn working_sessions_cancel_does_not_reload(cx: &mut gpui::TestAppContext) {
+        let (_workspace, cx) = open_update_window(1, cx).await;
+        let _agent_guard = cx.update(|_window, cx| {
+            workspace::register_agent_quit_guard(cx, |_| {
+                Some("An agent is still working.".to_string())
+            })
+        });
+        let mut restart = cx.expect_restart();
+        cx.update(|window, cx| restart_to_update(window, cx));
+        assert_eq!(
+            cx.pending_prompt().map(|(message, _)| message),
+            Some(
+                "1 agent session is working and will stop. Restart to install the update?"
+                    .to_string()
+            )
+        );
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(
+            !cx.has_pending_prompt(),
+            "cancel must not fall through to the quit guard, pending {:?}",
+            cx.pending_prompt()
+        );
+        assert!(
+            matches!(restart.try_recv(), Ok(None)),
+            "cancel must not reload"
+        );
     }
 }

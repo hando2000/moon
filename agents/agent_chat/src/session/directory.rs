@@ -313,6 +313,12 @@ impl AgentSessionDirectory for ChatSessionDirectory {
             .collect()
     }
 
+    fn working_session_count(&self, cx: &App) -> usize {
+        self.existing_store(cx)
+            .map(|store| store.read(cx).working_count(cx))
+            .unwrap_or(0)
+    }
+
     fn send_message(&self, session: &SessionHandle, text: String, cx: &mut App) {
         let Some(store) = self.existing_store(cx) else {
             return;

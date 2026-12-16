@@ -395,6 +395,61 @@ async fn withdrawn_questions_leave_the_picker(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn directory_counts_sessions_the_quit_guard_would_stop(cx: &mut TestAppContext) {
+    use agent_spi::SessionPhase;
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    let warming = store.update(cx, |store, cx| {
+        store.create_session(
+            plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+            directory.path().join("warming"),
+            cx,
+        )
+    });
+    let waiting = store.update(cx, |store, cx| {
+        store.create_session(
+            plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+            directory.path().join("waiting"),
+            cx,
+        )
+    });
+    let _idle = store.update(cx, |store, cx| {
+        store.create_session(
+            plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+            directory.path().join("idle"),
+            cx,
+        )
+    });
+    warming.update(cx, |session, _| {
+        session.working = true;
+        session.phase = SessionPhase::WarmingUp;
+    });
+    waiting.update(cx, |session, _| {
+        session.working = true;
+        session.phase = SessionPhase::WaitingInput;
+    });
+
+    let session_directory =
+        cx.update(|cx| crate::session::session_directory_for_store(store.clone(), None, cx));
+    let (quit_guard_count, directory_count, phase_working) =
+        session_directory.read_with(cx, |session_directory, cx| {
+            let quit_guard_count = store.read(cx).working_count(cx);
+            let directory_count = session_directory.0.working_session_count(cx);
+            let phase_working = session_directory
+                .0
+                .sessions(cx)
+                .iter()
+                .filter(|session| session.phase == SessionPhase::Working)
+                .count();
+            (quit_guard_count, directory_count, phase_working)
+        });
+    assert_eq!(quit_guard_count, 2);
+    assert_eq!(directory_count, 2);
+    assert_eq!(phase_working, 0);
+}
+
+#[gpui::test]
 async fn agent_activity_is_reported_per_project(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().expect("temporary directory");
     let store = new_store(directory.path(), cx);
