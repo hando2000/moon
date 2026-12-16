@@ -7,7 +7,7 @@ use std::{env, str::FromStr, sync::LazyLock};
 use gpui::{App, Global};
 use semver::Version;
 
-const ZED_DOCS_URL: &str = "https://zed.dev/docs";
+const MOON_DOCS_URL: &str = "https://github.com/handonn2000/moon";
 
 /// stable | dev
 pub static RELEASE_CHANNEL_NAME: LazyLock<String> = LazyLock::new(|| {
@@ -163,8 +163,7 @@ pub fn init_test(app_version: Version, release_channel: ReleaseChannel, cx: &mut
     cx.set_global(GlobalReleaseChannel(release_channel))
 }
 
-/// Returns the Zed docs URL for the current release channel for the given
-/// `slug`.
+/// Returns the Moon documentation URL for the current release channel.
 pub fn docs_url(slug: &str, cx: &App) -> String {
     ReleaseChannel::try_global(cx)
         .unwrap_or(*RELEASE_CHANNEL)
@@ -217,14 +216,9 @@ impl ReleaseChannel {
         }
     }
 
-    /// Returns the Zed docs URL for this [`ReleaseChannel`] for the given
-    /// `slug`.
-    pub fn docs_url(&self, slug: &str) -> String {
-        if slug.is_empty() {
-            ZED_DOCS_URL.to_string()
-        } else {
-            format!("{ZED_DOCS_URL}/{slug}")
-        }
+    /// Returns the Moon documentation URL for this [`ReleaseChannel`].
+    pub fn docs_url(&self, _slug: &str) -> String {
+        MOON_DOCS_URL.to_string()
     }
 }
 
@@ -252,12 +246,12 @@ mod tests {
     fn test_docs_url_for_release_channel() {
         assert_eq!(
             ReleaseChannel::Dev.docs_url("settings"),
-            "https://zed.dev/docs/settings"
+            "https://github.com/handonn2000/moon"
         );
         assert_eq!(
             ReleaseChannel::Stable.docs_url("settings"),
-            "https://zed.dev/docs/settings"
+            "https://github.com/handonn2000/moon"
         );
-        assert_eq!(ReleaseChannel::Stable.docs_url(""), "https://zed.dev/docs");
+        assert_eq!(ReleaseChannel::Stable.docs_url(""), "https://github.com/handonn2000/moon");
     }
 }

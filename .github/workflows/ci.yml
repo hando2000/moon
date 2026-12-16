@@ -27,6 +27,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Check visible Zed links
+        run: python3 script/ci/no_zed_traces.py
       - name: Test change detection
         run: python3 -m unittest discover -s script/ci -p 'test_*.py'
       - id: changes
