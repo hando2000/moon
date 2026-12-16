@@ -872,7 +872,7 @@ fn append_through_open_descriptor(
 
 #[test]
 fn text_written_through_an_old_descriptor_after_the_swap_is_kept() {
-    let (directory, root) = plain_directory(&[("a.txt", "agent\n")]);
+    let (_directory, root) = plain_directory(&[("a.txt", "agent\n")]);
     let path = root.join("a.txt");
     let hooks = WriteHooks {
         after_read: append_through_open_descriptor(&path, "HUMAN\n"),
@@ -889,7 +889,10 @@ fn text_written_through_an_old_descriptor_after_the_swap_is_kept() {
     .expect("the displaced file is kept");
     assert_eq!(fs::read_to_string(&path).expect("read"), "baseline\n");
     assert_eq!(kept.read, "agent\n");
-    assert!(kept.path.starts_with(directory.path().join("kept")));
+    assert!(
+        kept.path
+            .starts_with(root.parent().expect("project has a parent").join("kept"))
+    );
     assert_eq!(
         fs::read_to_string(&kept.path).expect("kept"),
         "agent\nHUMAN\n"
