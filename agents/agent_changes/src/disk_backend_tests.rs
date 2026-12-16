@@ -15,7 +15,8 @@ use crate::{
     disk_backend::{
         DiskBackend, Keeper, PathResolver, WriteHooks, replace_if_unchanged, write_files,
     },
-    ledger::Ledger,
+    layers::{FileDecision, FileLayers},
+    ledger::{Ledger, StoredSession},
 };
 
 struct Resolver {
@@ -41,7 +42,7 @@ struct Harness {
     ledger_root: PathBuf,
     backend: Rc<DiskBackend>,
     tracker: Entity<AgentChangeTracker>,
-    _directory: tempfile::TempDir,
+    _directory: Option<tempfile::TempDir>,
 }
 
 fn session(name: &str) -> SessionKey {
@@ -106,7 +107,19 @@ impl Harness {
             ledger_root,
             backend,
             tracker,
-            _directory: directory,
+            _directory: Some(directory),
+        }
+    }
+
+    /// Open a ledger the caller owns, so a child process and the test that killed it share it.
+    fn at(root: PathBuf, ledger_root: PathBuf, cx: &mut TestAppContext) -> Self {
+        let (backend, tracker) = Self::open(&ledger_root, &root, cx);
+        Self {
+            root,
+            ledger_root,
+            backend,
+            tracker,
+            _directory: None,
         }
     }
 
@@ -1143,4 +1156,602 @@ async fn a_kept_file_whose_directory_cannot_be_synced_is_reported_and_undo_still
         .update(cx, |tracker, cx| tracker.undo_last(epoch, cx));
     task.await.expect("undo").expect("a decision to undo");
     assert_eq!(harness.read("a.txt").as_deref(), Some("a\nB\nc\n"));
+}
+
+#[gpui::test]
+async fn rejecting_one_hunk_leaves_the_other_pending(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "A\nb\nC\n", cx)
+        .await;
+    let ids: Vec<_> = harness
+        .hunks(HunkFilter::Project, cx)
+        .iter()
+        .map(|hunk| hunk.id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+
+    let task = harness.tracker.update(cx, |tracker, cx| {
+        let epoch = tracker.open_review_epoch(claude.clone(), cx);
+        tracker.reject(epoch, &ids[..1], cx)
+    });
+    task.await.expect("reject one hunk");
+
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nb\nC\n"));
+    let left = harness.hunks(HunkFilter::Project, cx);
+    assert_eq!(left.len(), 1);
+    assert!(matches!(left[0].status, HunkStatus::Pending));
+}
+
+/// AC-05.3 at the tracker: Accept all is one decision, and undo of that epoch puts every hunk
+/// back to pending. The Harvest bar itself is the editor (G23).
+#[gpui::test]
+async fn undo_of_accept_all_restores_every_hunk_to_pending(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\n"), ("b.txt", "x\ny\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness.agent_writes(&claude, "a.txt", "A\nb\n", cx).await;
+    harness.agent_writes(&claude, "b.txt", "X\ny\n", cx).await;
+    let ids: Vec<_> = harness
+        .hunks(HunkFilter::Project, cx)
+        .iter()
+        .map(|hunk| hunk.id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+
+    let (epoch, other, decision) = harness.tracker.update(cx, |tracker, cx| {
+        let epoch = tracker.open_review_epoch(claude.clone(), cx);
+        let other = tracker.open_review_epoch(claude.clone(), cx);
+        let decision = tracker.accept(epoch, &ids, cx).expect("accept all");
+        (epoch, other, decision)
+    });
+    assert_eq!(harness.hunks(HunkFilter::Project, cx).len(), 0);
+    assert_eq!(
+        harness
+            .tracker
+            .update(cx, |tracker, cx| tracker.undo_last(other, cx))
+            .await
+            .expect("other epoch"),
+        None
+    );
+
+    let undone = harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.undo_last(epoch, cx))
+        .await
+        .expect("undo");
+    assert_eq!(undone, Some(decision));
+    let hunks = harness.hunks(HunkFilter::Project, cx);
+    assert_eq!(hunks.len(), 2);
+    assert!(
+        hunks
+            .iter()
+            .all(|hunk| matches!(hunk.status, HunkStatus::Pending))
+    );
+    assert_eq!(harness.read("a.txt").as_deref(), Some("A\nb\n"));
+    assert_eq!(harness.read("b.txt").as_deref(), Some("X\ny\n"));
+}
+
+const BEFORE: &str = "before\n";
+const AGENT: &str = "agent\n";
+
+fn child_crash_root() -> Option<PathBuf> {
+    std::env::var("MOON_G22_CRASH_ROOT").ok().map(PathBuf::from)
+}
+
+fn child_harness(cx: &mut TestAppContext) -> Harness {
+    let root = child_crash_root().expect("crash root");
+    let project = root.join("project");
+    fs::create_dir_all(&project).expect("project directory");
+    let project = project.canonicalize().expect("canonical project");
+    fs::write(
+        root.join("project-path"),
+        project.to_str().expect("utf-8 project path"),
+    )
+    .expect("path");
+    fs::write(project.join("a.txt"), BEFORE).expect("file");
+    Harness::at(project, root.join("ledger"), cx)
+}
+
+fn project_of(root: &Path) -> PathBuf {
+    PathBuf::from(fs::read_to_string(root.join("project-path")).expect("project path"))
+}
+
+#[gpui::test]
+async fn child_reject(cx: &mut TestAppContext) {
+    if std::env::var("MOON_G22_CRASH_POINT").ok().as_deref() != Some("reject") {
+        return;
+    }
+    if child_crash_root().is_none() {
+        return;
+    }
+    cx.executor().allow_parking();
+    let harness = child_harness(cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness.agent_writes(&claude, "a.txt", AGENT, cx).await;
+    let _ = harness.reject_all(&claude, cx).await;
+}
+
+#[gpui::test]
+async fn child_undo(cx: &mut TestAppContext) {
+    if std::env::var("MOON_G22_CRASH_POINT").ok().as_deref() != Some("undo") {
+        return;
+    }
+    if child_crash_root().is_none() {
+        return;
+    }
+    cx.executor().allow_parking();
+    let harness = child_harness(cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness.agent_writes(&claude, "a.txt", AGENT, cx).await;
+    let ids: Vec<_> = harness
+        .hunks(HunkFilter::Project, cx)
+        .iter()
+        .map(|hunk| hunk.id)
+        .collect();
+    let epoch = harness.tracker.update(cx, |tracker, cx| {
+        tracker.open_review_epoch(claude.clone(), cx)
+    });
+    harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.reject(epoch, &ids, cx))
+        .await
+        .expect("reject");
+    let _ = harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.undo_last(epoch, cx))
+        .await;
+}
+
+#[test]
+fn child_baseline() {
+    if std::env::var("MOON_G22_CRASH_POINT").ok().as_deref() != Some("baseline") {
+        return;
+    }
+    let Some(root) = child_crash_root() else {
+        return;
+    };
+    let project = root.join("project");
+    fs::create_dir_all(&project).expect("project directory");
+    let project = project.canonicalize().expect("canonical project");
+    fs::write(
+        root.join("project-path"),
+        project.to_str().expect("utf-8 project path"),
+    )
+    .expect("path");
+    let file = project.join("a.txt");
+    fs::write(&file, BEFORE).expect("file");
+    let ledger = Ledger::open(root.join("ledger")).expect("ledger");
+    ledger
+        .record_session(&crate::ledger::StoredSession {
+            id: "test/claude".into(),
+            provider: "test".into(),
+            label: "claude".into(),
+            started_at: 1,
+            ended_at: None,
+            end_status: None,
+        })
+        .expect("session");
+    ledger
+        .add_layer(
+            "test/claude",
+            &file,
+            Some(BEFORE.as_bytes()),
+            BaselineSource::PreWrite,
+            false,
+        )
+        .expect("layer");
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the parent has to spawn a child and then SIGKILL it"
+)]
+fn kill_child(point: &str, root: &Path) {
+    let test_name = format!("disk_backend_tests::child_{point}");
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", &test_name, "--test-threads=1"])
+        .env("MOON_G22_CRASH_POINT", point)
+        .env("MOON_G22_CRASH_ROOT", root)
+        .stdout(std::fs::File::create(root.join("stdout")).expect("stdout"))
+        .stderr(std::fs::File::create(root.join("stderr")).expect("stderr"))
+        .spawn()
+        .expect("spawn child");
+    let ready = root.join("ready");
+    let started = std::time::Instant::now();
+    while !ready.exists() {
+        if started.elapsed() > std::time::Duration::from_secs(90) {
+            let _ = child.kill();
+            panic!(
+                "child did not reach {point}\n{}",
+                std::fs::read_to_string(root.join("stderr")).unwrap_or_default()
+            );
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => panic!(
+                "child exited {status} before {point}\n{}",
+                std::fs::read_to_string(root.join("stderr")).unwrap_or_default()
+            ),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(error) => panic!("waiting for the child: {error}"),
+        }
+    }
+    child.kill().expect("SIGKILL");
+    let status = child.wait().expect("wait for child");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+    }
+}
+
+async fn restore_to_before(harness: &Harness, name: &str, before: &str, cx: &mut TestAppContext) {
+    for _ in 0..8 {
+        if harness.read(name).as_deref() == Some(before) {
+            return;
+        }
+        let hunks = harness.hunks(HunkFilter::Project, cx);
+        let pending: Vec<_> = hunks
+            .iter()
+            .filter(|hunk| matches!(hunk.status, HunkStatus::Pending))
+            .map(|hunk| hunk.id)
+            .collect();
+        if !pending.is_empty() {
+            let owner = hunks[0].session.clone();
+            let task = harness.tracker.update(cx, |tracker, cx| {
+                let epoch = tracker.open_review_epoch(owner, cx);
+                tracker.reject(epoch, &pending, cx)
+            });
+            task.await.expect("reject after restart");
+            continue;
+        }
+        if let Some(hunk) = hunks
+            .iter()
+            .find(|hunk| matches!(hunk.status, HunkStatus::Conflicted { .. }))
+        {
+            let owner = hunk.session.clone();
+            let id = hunk.id;
+            let task = harness.tracker.update(cx, |tracker, cx| {
+                let epoch = tracker.open_review_epoch(owner, cx);
+                tracker.resolve(epoch, id, Resolution::RestoreBaseline, cx)
+            });
+            task.await.expect("restore baseline after restart");
+            continue;
+        }
+        break;
+    }
+    assert_eq!(harness.read(name).as_deref(), Some(before));
+}
+
+fn reopen_killed(root: &Path, cx: &mut TestAppContext) -> Harness {
+    Harness::at(project_of(root), root.join("ledger"), cx)
+}
+
+#[gpui::test]
+async fn kill_during_baseline_write_leaves_the_file_restorable(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("temporary directory");
+    kill_child("baseline", directory.path());
+    let project = project_of(directory.path());
+    // The gate never returned, but the file can still be replaced. The baseline has to survive
+    // that so the old text can be put back.
+    fs::write(project.join("a.txt"), AGENT).expect("agent write");
+    let harness = reopen_killed(directory.path(), cx);
+    restore_to_before(&harness, "a.txt", BEFORE, cx).await;
+}
+
+#[gpui::test]
+async fn kill_during_reject_leaves_the_file_restorable(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("temporary directory");
+    kill_child("reject", directory.path());
+    let harness = reopen_killed(directory.path(), cx);
+    restore_to_before(&harness, "a.txt", BEFORE, cx).await;
+}
+
+#[gpui::test]
+async fn kill_during_undo_leaves_the_file_restorable(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("temporary directory");
+    kill_child("undo", directory.path());
+    let harness = reopen_killed(directory.path(), cx);
+    restore_to_before(&harness, "a.txt", BEFORE, cx).await;
+}
+
+struct PreparedFile {
+    path: PathBuf,
+    layer: crate::review::LayerId,
+    agent: FileLayers,
+}
+
+/// Two files the agent rewrote, saved and on disk as the agent's text.
+fn prepare_two_agent_files(root: &Path, ledger_root: &Path) -> (Ledger, Vec<PreparedFile>) {
+    let ledger = Ledger::open(ledger_root).expect("open ledger");
+    ledger
+        .record_session(&StoredSession {
+            id: "test/claude".into(),
+            provider: "test".into(),
+            label: "claude".into(),
+            started_at: 1,
+            ended_at: None,
+            end_status: None,
+        })
+        .expect("session");
+    let mut prepared = Vec::new();
+    for name in ["a.txt", "b.txt"] {
+        let path = root.join(name);
+        let layer = ledger
+            .add_layer(
+                "test/claude",
+                &path,
+                Some(BEFORE.as_bytes()),
+                BaselineSource::PreWrite,
+                false,
+            )
+            .expect("layer");
+        let mut agent = FileLayers::new(BEFORE);
+        agent.agent_write(layer, AGENT);
+        ledger.save_file(&path, &agent).expect("save");
+        fs::write(&path, AGENT).expect("agent text");
+        prepared.push(PreparedFile { path, layer, agent });
+    }
+    (ledger, prepared)
+}
+
+fn baselines_are_pre_agent(harness: &Harness) {
+    let snapshot = harness.backend.ledger.load().expect("load");
+    assert_eq!(snapshot.files.len(), 2);
+    for file in &snapshot.files {
+        let layer = file
+            .layers
+            .layers()
+            .first()
+            .unwrap_or_else(|| panic!("{} has no layer", file.abs_path.display()));
+        assert_eq!(
+            layer.review.baseline(),
+            BEFORE,
+            "{}",
+            file.abs_path.display()
+        );
+    }
+}
+
+/// Undo of a reject on two files, killed after only the first file was written back to the
+/// agent's text. Reopening must keep the pre-agent baseline, and Reject must put both files
+/// back to it.
+#[gpui::test]
+async fn an_undo_cut_between_two_files_keeps_the_baseline_rejectable(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = plain_directory(&[("a.txt", BEFORE), ("b.txt", BEFORE)]);
+    let ledger_root = directory.path().join("ledger");
+    {
+        let (ledger, prepared) = prepare_two_agent_files(&root, &ledger_root);
+        let mut decisions = Vec::new();
+        for file in &prepared {
+            let mut rejected = file.agent.clone();
+            rejected.reject(file.layer, &[0]).expect("reject");
+            fs::write(&file.path, BEFORE).expect("rejected text");
+            ledger
+                .save_file(&file.path, &rejected)
+                .expect("save reject");
+            decisions.push((
+                file.path.clone(),
+                FileDecision {
+                    before: rejected,
+                    after: file.agent.clone(),
+                },
+            ));
+        }
+        ledger
+            .begin_applying(7, "undo", &decisions)
+            .expect("begin undo");
+        fs::write(&prepared[0].path, AGENT).expect("first file undone");
+    }
+
+    let harness = Harness::at(root, ledger_root, cx);
+    harness.backend.flushed().await;
+    assert_eq!(harness.read("a.txt").as_deref(), Some(AGENT));
+    assert_eq!(harness.read("b.txt").as_deref(), Some(AGENT));
+    baselines_are_pre_agent(&harness);
+
+    let pending: Vec<_> = harness
+        .hunks(HunkFilter::Project, cx)
+        .into_iter()
+        .filter(|hunk| matches!(hunk.status, HunkStatus::Pending))
+        .map(|hunk| hunk.id)
+        .collect();
+    assert_eq!(pending.len(), 2);
+    let task = harness.tracker.update(cx, |tracker, cx| {
+        let epoch = tracker.open_review_epoch(session("claude"), cx);
+        tracker.reject(epoch, &pending, cx)
+    });
+    task.await.expect("reject");
+    assert_eq!(harness.read("a.txt").as_deref(), Some(BEFORE));
+    assert_eq!(harness.read("b.txt").as_deref(), Some(BEFORE));
+    baselines_are_pre_agent(&harness);
+}
+
+/// Reject of two files, killed after only the first file was restored. After reload both files
+/// are at the baseline, or both are still pending and rejectable: one file must not lose its
+/// hunk while the other still shows the agent's text.
+#[gpui::test]
+async fn a_reject_cut_between_two_files_finishes_or_stays_rejectable(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = plain_directory(&[("a.txt", BEFORE), ("b.txt", BEFORE)]);
+    let ledger_root = directory.path().join("ledger");
+    {
+        let (ledger, prepared) = prepare_two_agent_files(&root, &ledger_root);
+        let mut decisions = Vec::new();
+        for file in &prepared {
+            let mut rejected = file.agent.clone();
+            let decision = rejected.reject(file.layer, &[0]).expect("reject");
+            decisions.push((file.path.clone(), decision));
+        }
+        ledger
+            .begin_applying(7, "reject", &decisions)
+            .expect("begin reject");
+        fs::write(&prepared[0].path, BEFORE).expect("first file rejected");
+    }
+
+    let harness = Harness::at(root, ledger_root, cx);
+    harness.backend.flushed().await;
+    let a = harness.read("a.txt");
+    let b = harness.read("b.txt");
+    let pending = harness
+        .hunks(HunkFilter::Project, cx)
+        .into_iter()
+        .filter(|hunk| matches!(hunk.status, HunkStatus::Pending))
+        .count();
+    let both_at_baseline = a.as_deref() == Some(BEFORE) && b.as_deref() == Some(BEFORE);
+    let both_pending = a.as_deref() == Some(AGENT) && b.as_deref() == Some(AGENT) && pending == 2;
+    assert!(
+        both_at_baseline || both_pending,
+        "one file lost its hunk while the other still had the agent's text: a={a:?} b={b:?} pending={pending}"
+    );
+    baselines_are_pre_agent(&harness);
+    if both_pending {
+        let ids: Vec<_> = harness
+            .hunks(HunkFilter::Project, cx)
+            .into_iter()
+            .map(|hunk| hunk.id)
+            .collect();
+        let task = harness.tracker.update(cx, |tracker, cx| {
+            let epoch = tracker.open_review_epoch(session("claude"), cx);
+            tracker.reject(epoch, &ids, cx)
+        });
+        task.await.expect("reject");
+        assert_eq!(harness.read("a.txt").as_deref(), Some(BEFORE));
+        assert_eq!(harness.read("b.txt").as_deref(), Some(BEFORE));
+    }
+}
+
+/// `a.txt` already existed. `new.rs` did not: the agent created it, so its baseline is empty.
+fn prepare_existing_and_created(
+    root: &Path,
+    ledger_root: &Path,
+) -> (Ledger, PreparedFile, PreparedFile) {
+    let ledger = Ledger::open(ledger_root).expect("open ledger");
+    ledger
+        .record_session(&StoredSession {
+            id: "test/claude".into(),
+            provider: "test".into(),
+            label: "claude".into(),
+            started_at: 1,
+            ended_at: None,
+            end_status: None,
+        })
+        .expect("session");
+    let existing = {
+        let path = root.join("a.txt");
+        let layer = ledger
+            .add_layer(
+                "test/claude",
+                &path,
+                Some(BEFORE.as_bytes()),
+                BaselineSource::PreWrite,
+                false,
+            )
+            .expect("layer");
+        let mut agent = FileLayers::new(BEFORE);
+        agent.agent_write(layer, AGENT);
+        ledger.save_file(&path, &agent).expect("save");
+        fs::write(&path, AGENT).expect("agent text");
+        PreparedFile { path, layer, agent }
+    };
+    let created = {
+        let path = root.join("new.rs");
+        let layer = ledger
+            .add_layer(
+                "test/claude",
+                &path,
+                Some(b""),
+                BaselineSource::PreWrite,
+                true,
+            )
+            .expect("layer");
+        let mut agent = FileLayers::new("");
+        agent.agent_write(layer, AGENT);
+        ledger.save_file(&path, &agent).expect("save");
+        fs::write(&path, AGENT).expect("agent text");
+        PreparedFile { path, layer, agent }
+    };
+    (ledger, existing, created)
+}
+
+/// Reject of an existing file and a file the agent created, killed after only the existing file
+/// was restored. Reopening must delete the created file, not leave it empty.
+#[gpui::test]
+async fn a_reject_cut_before_a_created_file_removes_it(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = plain_directory(&[("a.txt", BEFORE)]);
+    let ledger_root = directory.path().join("ledger");
+    {
+        let (ledger, existing, created) = prepare_existing_and_created(&root, &ledger_root);
+        let mut decisions = Vec::new();
+        for file in [&existing, &created] {
+            let mut rejected = file.agent.clone();
+            let decision = rejected.reject(file.layer, &[0]).expect("reject");
+            decisions.push((file.path.clone(), decision));
+        }
+        ledger
+            .begin_applying(7, "reject", &decisions)
+            .expect("begin reject");
+        fs::write(&existing.path, BEFORE).expect("first file rejected");
+    }
+
+    let harness = Harness::at(root, ledger_root, cx);
+    harness.backend.flushed().await;
+    assert_eq!(harness.read("a.txt").as_deref(), Some(BEFORE));
+    assert_eq!(harness.read("new.rs"), None);
+}
+
+/// Undo of a reject that deleted a created file, killed after that file was restored, while
+/// another file matches neither side. Putting the undo back must delete the created file again.
+#[gpui::test]
+async fn an_undo_cut_with_an_unmatched_file_removes_the_created_file(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = plain_directory(&[("a.txt", BEFORE)]);
+    let ledger_root = directory.path().join("ledger");
+    {
+        let (ledger, existing, created) = prepare_existing_and_created(&root, &ledger_root);
+        let mut decisions = Vec::new();
+        for file in [&existing, &created] {
+            let mut rejected = file.agent.clone();
+            rejected.reject(file.layer, &[0]).expect("reject");
+            ledger
+                .save_file(&file.path, &rejected)
+                .expect("save reject");
+            decisions.push((
+                file.path.clone(),
+                FileDecision {
+                    before: rejected,
+                    after: file.agent.clone(),
+                },
+            ));
+        }
+        fs::write(&existing.path, BEFORE).expect("rejected text");
+        fs::remove_file(&created.path).expect("reject deleted the created file");
+        ledger
+            .begin_applying(7, "undo", &decisions)
+            .expect("begin undo");
+        fs::write(&created.path, AGENT).expect("created file restored");
+        fs::write(&existing.path, "other\n").expect("matches neither side");
+    }
+
+    let harness = Harness::at(root, ledger_root, cx);
+    harness.backend.flushed().await;
+    assert_eq!(harness.read("new.rs"), None);
+    assert_eq!(harness.read("a.txt").as_deref(), Some("other\n"));
 }
