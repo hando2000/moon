@@ -9709,6 +9709,7 @@ dependencies = [
  "moon_actions",
  "moon_kernel",
  "project",
+ "serde_json",
  "text",
  "theme",
  "ui",

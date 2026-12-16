@@ -57,7 +57,9 @@ impl MoonBar {
     ) -> Self {
         let mode = mode.unwrap_or(MoonBarMode::Files);
         let editor = cx.new(|cx| editor::Editor::single_line(window, cx));
-        let placeholder = placeholder_for(&mode, window, cx);
+        // `new` runs inside the workspace update that opens the bar. The Files
+        // placeholder reads that workspace, so keep the first text local.
+        let placeholder = plain_placeholder(&mode);
         editor.update(cx, |editor, cx| {
             editor.set_placeholder_text(&placeholder, window, cx);
         });
@@ -71,10 +73,13 @@ impl MoonBar {
             },
         );
         let initial = mode.prefix().unwrap_or("").to_string();
+        // `set_text("")` is not an edit when the buffer is already empty, so
+        // opening Files never emits BufferEdited. Schedule after the text is set.
         cx.defer_in(window, move |this, window, cx| {
             this.editor.update(cx, |editor, cx| {
                 editor.set_text(initial, window, cx);
             });
+            this.schedule_query(window, cx);
         });
         Self {
             editor,
@@ -94,6 +99,10 @@ impl MoonBar {
         self.editor.update(cx, |editor, cx| {
             editor.set_text(text, window, cx);
         });
+        // Same empty-edit gap as open: switching back to Files while the
+        // buffer is already "" does not emit BufferEdited. Defer so the query
+        // does not read the workspace that is still handling Toggle.
+        cx.defer_in(window, |this, window, cx| this.schedule_query(window, cx));
     }
 
     fn schedule_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -172,6 +181,10 @@ impl MoonBar {
         else {
             return;
         };
+        // Suggestion rows explain the next step. Enter should leave the bar open.
+        if item_id.starts_with("note:") {
+            return;
+        }
         if let Some(action) = confirmation_action(&item_id) {
             cx.emit(DismissEvent);
             window.dispatch_action(action.boxed_clone(), cx);
@@ -241,9 +254,9 @@ impl MoonBar {
 
 const ROW_LIMIT: usize = 50;
 
-fn placeholder_for(mode: &MoonBarMode, window: &Window, cx: &App) -> String {
+fn plain_placeholder(mode: &MoonBarMode) -> String {
     match mode {
-        MoonBarMode::Files => files_placeholder(window, cx),
+        MoonBarMode::Files => "Search files".to_string(),
         MoonBarMode::Commands => "Run a command".to_string(),
         MoonBarMode::Ask => "Ask an agent — ↩ edit here, ⌘↩ send to Orbit".to_string(),
         MoonBarMode::FileSymbols => "Search symbols in this file".to_string(),
@@ -252,6 +265,13 @@ fn placeholder_for(mode: &MoonBarMode, window: &Window, cx: &App) -> String {
         MoonBarMode::Line => "Go to line".to_string(),
         MoonBarMode::Picker(name) => format!("Pick {name}"),
         _ => "Search".to_string(),
+    }
+}
+
+fn placeholder_for(mode: &MoonBarMode, window: &Window, cx: &App) -> String {
+    match mode {
+        MoonBarMode::Files => files_placeholder(window, cx),
+        _ => plain_placeholder(mode),
     }
 }
 
@@ -355,6 +375,15 @@ impl Render for MoonBar {
 }
 
 impl MoonBar {
+    #[cfg(test)]
+    pub(crate) fn row_labels(&self) -> Vec<String> {
+        self.shown
+            .items()
+            .iter()
+            .map(|item| item.label.to_string())
+            .collect()
+    }
+
     fn render_rows(&self, count: usize, query: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
         if count == 0 {
             let message = if self.pending.is_some() {
@@ -408,5 +437,189 @@ impl MoonBar {
             );
         }
         rows.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+    use gpui::{App, Task, TestAppContext, Window};
+    use moon_actions::moon_bar::MoonBarMode;
+    use serde_json::json;
+    use util::path;
+    use workspace_spi::{ConfirmKind, MoonBarItem, MoonBarProvider, MoonBarQuery};
+
+    use super::*;
+
+    fn init_workspace(cx: &mut TestAppContext) -> Arc<workspace::AppState> {
+        cx.update(|cx| {
+            let state = workspace::AppState::test(cx);
+            editor::init(cx);
+            crate::init(cx);
+            state
+        })
+    }
+
+    fn open_mode(
+        workspace: &gpui::Entity<workspace::Workspace>,
+        mode: MoonBarMode,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        workspace.update_in(cx, |workspace, window, cx| {
+            handle_toggle(
+                &moon_actions::moon_bar::Toggle { mode: Some(mode) },
+                workspace,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    fn bar_labels(
+        workspace: &gpui::Entity<workspace::Workspace>,
+        cx: &gpui::VisualTestContext,
+    ) -> Vec<String> {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<MoonBar>(cx)
+                .expect("moon bar is open")
+                .read(cx)
+                .row_labels()
+        })
+    }
+
+    struct ScriptedFiles {
+        labels: Rc<RefCell<Vec<String>>>,
+        queries: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl MoonBarProvider for ScriptedFiles {
+        fn mode(&self) -> MoonBarMode {
+            MoonBarMode::Files
+        }
+
+        fn placeholder(&self) -> gpui::SharedString {
+            "files".into()
+        }
+
+        fn query(
+            &self,
+            _query: MoonBarQuery,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Task<Vec<MoonBarItem>> {
+            self.queries.set(self.queries.get() + 1);
+            let items = self
+                .labels
+                .borrow()
+                .iter()
+                .map(|label| MoonBarItem::new(format!("file:{label}"), label.clone()))
+                .collect();
+            Task::ready(items)
+        }
+
+        fn confirm(
+            &self,
+            _item: &MoonBarItem,
+            _kind: ConfirmKind,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) {
+        }
+    }
+
+    #[gpui::test]
+    async fn opening_files_lists_project_files_before_typing(cx: &mut TestAppContext) {
+        let app_state = init_workspace(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/root"), json!({ "notes.md": "hello" }))
+            .await;
+        let project = project::Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+        let (multi, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project, window, cx)
+        });
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        open_mode(&workspace, MoonBarMode::Files, cx);
+        let labels = bar_labels(&workspace, cx);
+        assert!(
+            !labels.is_empty(),
+            "opening Files before typing showed no rows"
+        );
+        assert_ne!(labels[0], "No results");
+        assert!(
+            labels.iter().any(|label| label.contains("notes.md")),
+            "{labels:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn set_mode_files_queries_when_the_text_is_already_empty(cx: &mut TestAppContext) {
+        let app_state = init_workspace(cx);
+        let labels = Rc::new(RefCell::new(vec!["first".to_string()]));
+        let queries = Rc::new(std::cell::Cell::new(0usize));
+        let mut scope = cx.update({
+            let labels = labels.clone();
+            let queries = queries.clone();
+            |cx| {
+                let mut scope = moon_kernel::EffectScope::default();
+                workspace_spi::register_moon_bar_provider(
+                    &mut scope,
+                    cx,
+                    Rc::new(ScriptedFiles { labels, queries }),
+                );
+                scope
+            }
+        });
+        let project = project::Project::test(app_state.fs.clone(), [], cx).await;
+        let (multi, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project, window, cx)
+        });
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        open_mode(&workspace, MoonBarMode::Files, cx);
+        assert_eq!(queries.get(), 1);
+        assert_eq!(bar_labels(&workspace, cx), vec!["first".to_string()]);
+
+        labels.borrow_mut().clear();
+        labels.borrow_mut().push("second".into());
+        let bar = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<MoonBar>(cx).expect("moon bar")
+        });
+        bar.update_in(cx, |bar, window, cx| {
+            bar.set_mode(MoonBarMode::Files, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(queries.get(), 2, "set_mode(Files) on empty text did not query");
+        assert_eq!(bar_labels(&workspace, cx), vec!["second".to_string()]);
+        cx.cx.update(|app_cx| scope.dispose(app_cx));
+    }
+
+    #[gpui::test]
+    async fn enter_on_a_note_row_leaves_the_bar_open(cx: &mut TestAppContext) {
+        let app_state = init_workspace(cx);
+        let project = project::Project::test(app_state.fs.clone(), [], cx).await;
+        let (multi, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project, window, cx)
+        });
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        open_mode(&workspace, MoonBarMode::FileSymbols, cx);
+        assert_eq!(
+            bar_labels(&workspace, cx),
+            vec!["Open a file to search its symbols".to_string()]
+        );
+        let bar = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<MoonBar>(cx).expect("moon bar")
+        });
+        bar.update_in(cx, |bar, window, cx| {
+            bar.confirm_primary(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+        let still_open = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<MoonBar>(cx).is_some()
+        });
+        assert!(still_open, "Enter on a suggestion row closed the bar");
     }
 }

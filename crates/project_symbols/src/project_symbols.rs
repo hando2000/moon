@@ -11,6 +11,7 @@ use settings::Settings;
 use std::{
     cell::{Cell, RefCell},
     cmp::Reverse,
+    collections::HashMap,
     rc::Rc,
     sync::{
         Arc,
@@ -356,18 +357,64 @@ impl PickerDelegate for ProjectSymbolsDelegate {
     }
 }
 
+const EMPTY_SYMBOL_LIMIT: usize = 50;
+
 struct WorkspaceSymbolsProvider {
     generation: Rc<Cell<u64>>,
-    symbols: Rc<RefCell<Vec<Symbol>>>,
+    next_id: Rc<Cell<u64>>,
+    /// Ids are only inserted. A later query must not reuse an earlier row's id,
+    /// or Enter on the row still on screen opens the newer symbol.
+    symbols: Rc<RefCell<HashMap<gpui::SharedString, Symbol>>>,
 }
 
 impl Default for WorkspaceSymbolsProvider {
     fn default() -> Self {
         Self {
             generation: Rc::new(Cell::new(0)),
-            symbols: Rc::new(RefCell::new(Vec::new())),
+            next_id: Rc::new(Cell::new(0)),
+            symbols: Rc::new(RefCell::new(HashMap::new())),
         }
     }
+}
+
+/// Yields before walking `items`, then keeps at most `limit`.
+///
+/// An empty workspace-symbol query used to map every symbol on the foreground
+/// frame. The walk happens in the spawned task, after this future has yielded.
+async fn cap_after_yield<T, I>(
+    items: I,
+    limit: usize,
+    executor: gpui::BackgroundExecutor,
+) -> Vec<T>
+where
+    I: IntoIterator<Item = T> + Send + 'static,
+    I::IntoIter: Send,
+    T: Send + 'static,
+{
+    executor
+        .spawn(async move { items.into_iter().take(limit).collect() })
+        .await
+}
+
+fn store_symbols(
+    rows: impl IntoIterator<Item = (Symbol, Vec<std::ops::Range<usize>>)>,
+    next_id: &Cell<u64>,
+    stored: &RefCell<HashMap<gpui::SharedString, Symbol>>,
+) -> Vec<workspace_spi::MoonBarItem> {
+    let mut stored = stored.borrow_mut();
+    rows.into_iter()
+        .map(|(symbol, highlights)| {
+            let id_number = next_id.get();
+            next_id.set(id_number.saturating_add(1));
+            let id = gpui::SharedString::from(format!("ws:{id_number}"));
+            let label = symbol.label.filter_text().to_string();
+            let detail = symbol_detail(&symbol);
+            stored.insert(id.clone(), symbol);
+            workspace_spi::MoonBarItem::new(id, label)
+                .with_highlights(highlights)
+                .with_detail(detail)
+        })
+        .collect()
 }
 
 impl workspace_spi::MoonBarProvider for WorkspaceSymbolsProvider {
@@ -397,6 +444,7 @@ impl workspace_spi::MoonBarProvider for WorkspaceSymbolsProvider {
         let symbols_task = project.update(cx, |project, cx| project.symbols(&query_text, cx));
         let executor = cx.background_executor().clone();
         let generation = self.generation.clone();
+        let next_id = self.next_id.clone();
         let symbols_slot = self.symbols.clone();
         let ticket = generation.get().saturating_add(1);
         generation.set(ticket);
@@ -416,6 +464,17 @@ impl workspace_spi::MoonBarProvider for WorkspaceSymbolsProvider {
             if generation.get() != ticket {
                 return Vec::new();
             }
+            if query_filter.is_empty() {
+                let symbols = cap_after_yield(symbols, EMPTY_SYMBOL_LIMIT, executor).await;
+                if generation.get() != ticket {
+                    return Vec::new();
+                }
+                return store_symbols(
+                    symbols.into_iter().map(|symbol| (symbol, Vec::new())),
+                    &next_id,
+                    &symbols_slot,
+                );
+            }
             let candidates: Vec<_> = symbols
                 .iter()
                 .enumerate()
@@ -434,25 +493,13 @@ impl workspace_spi::MoonBarProvider for WorkspaceSymbolsProvider {
             if generation.get() != ticket {
                 return Vec::new();
             }
-            let mut ordered = Vec::new();
-            let mut items = Vec::new();
-            for matched in matches {
-                let Some(symbol) = symbols.get(matched.candidate_id) else {
-                    continue;
-                };
+            let rows = matches.into_iter().filter_map(|matched| {
+                let symbol = symbols.get(matched.candidate_id)?.clone();
                 let label = symbol.label.filter_text().to_string();
                 let highlights = highlight_ranges(&label, &matched.positions);
-                let detail = symbol_detail(symbol);
-                let id = format!("ws:{}", ordered.len());
-                items.push(
-                    workspace_spi::MoonBarItem::new(id, label)
-                        .with_highlights(highlights)
-                        .with_detail(detail),
-                );
-                ordered.push(symbol.clone());
-            }
-            *symbols_slot.borrow_mut() = ordered;
-            items
+                Some((symbol, highlights))
+            });
+            store_symbols(rows, &next_id, &symbols_slot)
         })
     }
 
@@ -466,14 +513,7 @@ impl workspace_spi::MoonBarProvider for WorkspaceSymbolsProvider {
         if item.id.starts_with("note:") {
             return;
         }
-        let Some(index) = item
-            .id
-            .strip_prefix("ws:")
-            .and_then(|index| index.parse::<usize>().ok())
-        else {
-            return;
-        };
-        let Some(symbol) = self.symbols.borrow().get(index).cloned() else {
+        let Some(symbol) = self.symbols.borrow().get(&item.id).cloned() else {
             return;
         };
         let Some(workspace) = Workspace::for_window(window, cx) else {
@@ -549,8 +589,13 @@ fn symbol_detail(symbol: &Symbol) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        future::Future,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
     use futures::StreamExt;
-    use gpui::{TestAppContext, VisualContext};
+    use gpui::{TestAppContext, VisualContext, VisualTestContext};
     use language::{FakeLspAdapter, Language, LanguageConfig, LanguageMatcher};
     use lsp::OneOf;
     use project::FakeFs;
@@ -832,6 +877,288 @@ mod tests {
             provider.mode() == workspace_spi::MoonBarMode::WorkspaceSymbols
         });
         assert!(registered);
+    }
+
+    struct PullCounter {
+        remaining: usize,
+        pulled: Arc<AtomicUsize>,
+    }
+
+    impl Iterator for PullCounter {
+        type Item = u32;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.remaining == 0 {
+                return None;
+            }
+            self.remaining -= 1;
+            Some(self.pulled.fetch_add(1, Ordering::SeqCst) as u32)
+        }
+    }
+
+    #[gpui::test]
+    async fn empty_symbol_query_yields_before_walking_every_symbol(cx: &mut TestAppContext) {
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let executor = cx.executor();
+        let future = cap_after_yield(
+            PullCounter {
+                remaining: 80,
+                pulled: pulled.clone(),
+            },
+            EMPTY_SYMBOL_LIMIT,
+            executor,
+        );
+        let mut future = std::pin::pin!(future);
+        let waker = std::task::Waker::noop();
+        let mut task_cx = std::task::Context::from_waker(&waker);
+        let polled = future.as_mut().poll(&mut task_cx);
+        assert!(
+            polled.is_pending(),
+            "empty query must yield before the list is built"
+        );
+        let walked = pulled.load(Ordering::SeqCst);
+        assert!(
+            walked <= EMPTY_SYMBOL_LIMIT,
+            "walked {walked} symbols before yielding"
+        );
+    }
+
+    #[gpui::test]
+    async fn empty_symbol_query_keeps_fifty_symbols(cx: &mut TestAppContext) {
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let executor = cx.executor();
+        let items = executor
+            .clone()
+            .spawn(cap_after_yield(
+                PullCounter {
+                    remaining: 80,
+                    pulled: pulled.clone(),
+                },
+                EMPTY_SYMBOL_LIMIT,
+                executor,
+            ))
+            .await;
+        assert_eq!(items.len(), EMPTY_SYMBOL_LIMIT);
+        assert_eq!(pulled.load(Ordering::SeqCst), EMPTY_SYMBOL_LIMIT);
+    }
+
+    struct LiveRustProject {
+        project: Entity<Project>,
+        _keep_server: (
+            Entity<language::Buffer>,
+            project::lsp_store::OpenLspBufferHandle,
+        ),
+    }
+
+    async fn rust_project(
+        cx: &mut TestAppContext,
+        root: &Path,
+        file: &Path,
+        tree: serde_json::Value,
+        symbols_for: impl Fn(String) -> Vec<lsp::SymbolInformation> + Send + 'static,
+    ) -> LiveRustProject {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(root, tree).await;
+        let project = Project::test(fs, [root], cx).await;
+        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+        language_registry.add(Arc::new(Language::new(
+            LanguageConfig {
+                name: "Rust".into(),
+                matcher: (LanguageMatcher {
+                    path_suffixes: vec!["rs".to_string()],
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+            None,
+        )));
+        let mut fake_servers = language_registry.register_fake_lsp(
+            "Rust",
+            FakeLspAdapter {
+                capabilities: lsp::ServerCapabilities {
+                    workspace_symbol_provider: Some(OneOf::Left(true)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let keep_server = project
+            .update(cx, |project, cx| project.open_local_buffer_with_lsp(file, cx))
+            .await
+            .expect("open rust buffer");
+        let fake_server = fake_servers.next().await.expect("language server");
+        fake_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(
+            move |params: lsp::WorkspaceSymbolParams, _cx| {
+                let symbols = symbols_for(params.query);
+                async move { Ok(Some(lsp::WorkspaceSymbolResponse::Flat(symbols))) }
+            },
+        );
+        LiveRustProject {
+            project,
+            _keep_server: keep_server,
+        }
+    }
+
+    fn workspace_symbols_provider(cx: &gpui::App) -> Rc<dyn workspace_spi::MoonBarProvider> {
+        workspace_spi::moon_bar_providers(cx)
+            .into_iter()
+            .rev()
+            .find(|provider| provider.mode() == workspace_spi::MoonBarMode::WorkspaceSymbols)
+            .expect("workspace symbols provider")
+    }
+
+    async fn query_symbols(
+        provider: &Rc<dyn workspace_spi::MoonBarProvider>,
+        text: &str,
+        cx: &mut VisualTestContext,
+    ) -> Vec<workspace_spi::MoonBarItem> {
+        let provider = provider.clone();
+        let text = text.to_string();
+        cx.update(move |window, cx| {
+            provider.query(
+                workspace_spi::MoonBarQuery {
+                    text: text.into(),
+                    selection: None,
+                    active_path: None,
+                },
+                window,
+                cx,
+            )
+        })
+        .await
+    }
+
+    fn active_title(workspace: &Entity<Workspace>, cx: &VisualTestContext) -> String {
+        cx.read(|cx| {
+            workspace
+                .read(cx)
+                .active_item_as::<Editor>(cx)
+                .map(|editor| editor.read(cx).title(cx).to_string())
+                .unwrap_or_default()
+        })
+    }
+
+    #[gpui::test]
+    async fn empty_workspace_symbol_query_returns_fifty_rows(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(super::init);
+        let root = Path::new(path!("/cap"));
+        let file = Path::new(path!("/cap/test.rs"));
+        let live = rust_project(cx, root, file, json!({ "test.rs": "" }), |_| {
+            (0..80)
+                .map(|index| symbol(&format!("sym{index}"), path!("/cap/test.rs")))
+                .collect()
+        })
+        .await;
+        let (_multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(live.project.clone(), window, cx));
+        let provider = cx.read(workspace_symbols_provider);
+        let items = query_symbols(&provider, "", cx).await;
+        assert_eq!(items.len(), EMPTY_SYMBOL_LIMIT);
+        assert!(items.iter().all(|item| item.id.starts_with("ws:")));
+    }
+
+    #[gpui::test]
+    async fn confirm_on_the_first_workspace_opens_its_own_symbol(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(super::init);
+        let project_a = rust_project(
+            cx,
+            Path::new(path!("/proj-a")),
+            Path::new(path!("/proj-a/alpha.rs")),
+            json!({ "alpha.rs": "fn alpha() {}\n" }),
+            |query| {
+                if query == "alpha" {
+                    vec![symbol("alpha", path!("/proj-a/alpha.rs"))]
+                } else {
+                    Vec::new()
+                }
+            },
+        )
+        .await;
+        let project_b = rust_project(
+            cx,
+            Path::new(path!("/proj-b")),
+            Path::new(path!("/proj-b/beta.rs")),
+            json!({ "beta.rs": "fn beta() {}\n" }),
+            |query| {
+                if query == "beta" {
+                    vec![symbol("beta", path!("/proj-b/beta.rs"))]
+                } else {
+                    Vec::new()
+                }
+            },
+        )
+        .await;
+
+        let (multi_a, cx) = cx.add_window_view(|window, cx| {
+            MultiWorkspace::test_new(project_a.project.clone(), window, cx)
+        });
+        let workspace_a = multi_a.read_with(cx, |multi, _| multi.workspace().clone());
+        let handle_a = cx.window_handle();
+        let (_multi_b, cx) = cx.add_window_view(|window, cx| {
+            MultiWorkspace::test_new(project_b.project.clone(), window, cx)
+        });
+        let provider = cx.read(workspace_symbols_provider);
+        let mut cx_a = VisualTestContext::from_window(handle_a, cx);
+
+        let items_a = query_symbols(&provider, "alpha", &mut cx_a).await;
+        let items_b = query_symbols(&provider, "beta", cx).await;
+        assert_eq!(items_a.len(), 1, "alpha query");
+        assert_eq!(items_b.len(), 1, "beta query");
+        assert_ne!(items_a[0].id, items_b[0].id);
+
+        cx_a.update(|window, cx| {
+            provider.confirm(
+                &items_a[0],
+                workspace_spi::ConfirmKind::Primary,
+                window,
+                cx,
+            );
+        });
+        cx_a.run_until_parked();
+        assert_eq!(active_title(&workspace_a, &cx_a), "alpha.rs");
+    }
+
+    #[gpui::test]
+    async fn confirm_uses_the_row_still_on_screen_after_a_later_query(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(super::init);
+        let live = rust_project(
+            cx,
+            Path::new(path!("/proj")),
+            Path::new(path!("/proj/one.rs")),
+            json!({
+                "one.rs": "fn one() {}\n",
+                "two.rs": "fn two() {}\n",
+            }),
+            |query| match query.as_str() {
+                "one" => vec![symbol("one", path!("/proj/one.rs"))],
+                "two" => vec![symbol("two", path!("/proj/two.rs"))],
+                _ => Vec::new(),
+            },
+        )
+        .await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(live.project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let provider = cx.read(workspace_symbols_provider);
+        let shown = query_symbols(&provider, "one", cx).await;
+        let later = query_symbols(&provider, "two", cx).await;
+        assert_eq!(shown.len(), 1);
+        assert_eq!(later.len(), 1);
+        assert_ne!(shown[0].id, later[0].id);
+
+        cx.update(|window, cx| {
+            provider.confirm(&shown[0], workspace_spi::ConfirmKind::Primary, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            active_title(&workspace, cx),
+            "one.rs",
+            "confirm followed the later query's symbol"
+        );
     }
 
     fn symbol(name: &str, path: impl AsRef<Path>) -> lsp::SymbolInformation {

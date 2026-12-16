@@ -28,8 +28,12 @@ workspace.workspace = true
 workspace_spi.workspace = true
 
 [dev-dependencies]
+editor = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 moon_kernel.workspace = true
+project = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
+workspace = { workspace = true, features = ["test-support"] }
 
 [package.metadata.moon]
 ring = "plugin"
