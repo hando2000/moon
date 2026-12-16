@@ -1,10 +1,15 @@
+use std::time::Duration;
+
 use crate::{
     AgentChatSettings,
     agent_panel::open_chat,
     session::{AgentStore, StoreEvent},
 };
-use gpui::{App, AppContext as _, Entity, Global, SystemNotification, TaskExt as _, WindowHandle};
-use settings::Settings as _;
+use gpui::{
+    App, AppContext as _, Entity, Global, SharedString, SystemNotification, TaskExt as _,
+    WindowHandle,
+};
+use settings::{Settings as _, SettingsStore};
 use util::ResultExt as _;
 use workspace::{MultiWorkspace, Workspace};
 
@@ -25,7 +30,147 @@ impl Sound {
     }
 }
 
+struct AudioPolicy {
+    mode: moon_audio::SoundPolicy,
+    long_run_seconds: u32,
+}
+
+fn audio_policy(cx: &App) -> AudioPolicy {
+    cx.try_global::<SettingsStore>()
+        .map(|store| audio_policy_from_content(store.merged_settings()))
+        .unwrap_or(AudioPolicy {
+            mode: moon_audio::SoundPolicy::AgentOnly,
+            long_run_seconds: 20,
+        })
+}
+
+fn audio_policy_from_content(content: &settings::SettingsContent) -> AudioPolicy {
+    if let Some(sound) = content.namespace::<settings::SoundSettingsContent>() {
+        let mode = match sound
+            .policy
+            .clone()
+            .unwrap_or(settings::SoundPolicy::AgentOnly)
+        {
+            settings::SoundPolicy::Off => moon_audio::SoundPolicy::Off,
+            settings::SoundPolicy::AgentOnly => moon_audio::SoundPolicy::AgentOnly,
+            settings::SoundPolicy::All => moon_audio::SoundPolicy::All,
+        };
+        return AudioPolicy {
+            mode,
+            long_run_seconds: sound.long_run_seconds.unwrap_or(20),
+        };
+    }
+    let legacy = content.namespace::<crate::agent_chat_settings::AgentChatSettingsContent>();
+    let all_off = legacy.is_some_and(|legacy| {
+        legacy.sound_when_done == Some(false)
+            && legacy.sound_when_needs_input == Some(false)
+            && legacy.sound_on_error == Some(false)
+    });
+    AudioPolicy {
+        mode: if all_off {
+            moon_audio::SoundPolicy::Off
+        } else {
+            moon_audio::SoundPolicy::AgentOnly
+        },
+        long_run_seconds: 20,
+    }
+}
+
+fn audible(
+    kind: moon_notify::NoticeKind,
+    context: &moon_notify::RouteContext,
+    cx: &App,
+) -> Option<Sound> {
+    let base = match kind {
+        moon_notify::NoticeKind::AgentNeedsYou => Sound::Input,
+        moon_notify::NoticeKind::AgentDone => Sound::Done,
+        moon_notify::NoticeKind::AgentError => Sound::Error,
+        _ => return None,
+    };
+    let policy = audio_policy(cx);
+    match policy.mode {
+        moon_audio::SoundPolicy::Off => None,
+        moon_audio::SoundPolicy::All => Some(base),
+        moon_audio::SoundPolicy::AgentOnly => {
+            let threshold = Duration::from_secs(u64::from(policy.long_run_seconds));
+            if !context.app_focused
+                || context
+                    .run_duration
+                    .is_some_and(|duration| duration > threshold)
+            {
+                Some(base)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn show_system_channel(
+    channels: &[moon_notify::Channel],
+    context: &moon_notify::RouteContext,
+    cx: &App,
+) -> bool {
+    if !channels.contains(&moon_notify::Channel::System) {
+        return false;
+    }
+    let system_allowed = cx
+        .try_global::<SettingsStore>()
+        .and_then(|store| {
+            store
+                .merged_settings()
+                .namespace::<settings::NotificationSettingsContent>()
+                .and_then(|settings| settings.system_when_inactive)
+        })
+        .unwrap_or(true);
+    if !system_allowed {
+        return false;
+    }
+    if AgentChatSettings::get_global(cx).notify_only_in_background && context.app_focused {
+        return false;
+    }
+    true
+}
+
+fn reminder_delay(cx: &App) -> Option<Duration> {
+    if user_disabled_reminder(cx) {
+        return None;
+    }
+    let minutes = AgentChatSettings::get_global(cx)
+        .approval_reminder_minutes
+        .unwrap_or(10);
+    Some(Duration::from_secs(u64::from(minutes) * 60))
+}
+
+fn user_disabled_reminder(cx: &App) -> bool {
+    let Some(text) = cx
+        .try_global::<SettingsStore>()
+        .and_then(|store| store.user_settings_text())
+    else {
+        return false;
+    };
+    let Ok(value) = settings::parse_json_with_comments::<serde_json::Value>(text) else {
+        return false;
+    };
+    value
+        .get("agent_chat")
+        .and_then(|agent_chat| agent_chat.get("approval_reminder_minutes"))
+        .is_some_and(serde_json::Value::is_null)
+}
+
+#[cfg(test)]
+thread_local! {
+    static PLAYED: std::cell::RefCell<Vec<Sound>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn take_played() -> Vec<Sound> {
+    PLAYED.with(|played| std::mem::take(&mut *played.borrow_mut()))
+}
+
 fn play(sound: Sound, cx: &mut App) {
+    #[cfg(test)]
+    PLAYED.with(|played| played.borrow_mut().push(sound));
     let Some(bytes) = cx.asset_source().load(sound.asset()).log_err().flatten() else {
         return;
     };
@@ -92,7 +237,7 @@ async fn run_player(path: &std::path::Path) -> anyhow::Result<()> {
     anyhow::bail!("no audio player found")
 }
 
-fn approval_tag(session: &str, tool_use_id: &str) -> String {
+pub(crate) fn approval_tag(session: &str, tool_use_id: &str) -> String {
     format!(
         "moon-approval:{}",
         serde_json::json!([session, tool_use_id])
@@ -125,9 +270,12 @@ pub fn approval_requested(
     }
     let reminders = cx.global::<ApprovalState>().0.clone();
     show_approval(&key, &provider_name, cx);
+    let Some(delay) = reminder_delay(cx) else {
+        return;
+    };
     reminders.update(cx, |reminders, cx| {
         let reminder_key = key.clone();
-        reminders.requested(key, cx, move |cx| {
+        reminders.requested(key, delay, cx, move |cx| {
             if cx.active_window().is_none() {
                 show_approval(&reminder_key, &provider_name, cx);
             }
@@ -137,6 +285,7 @@ pub fn approval_requested(
 
 pub fn approval_resolved(session: agent_spi::SessionHandle, tool_use_id: String, cx: &mut App) {
     let key = approval_tag(&session.0, &tool_use_id);
+    cx.dismiss_system_notification(&key);
     if let Some(state) = cx.try_global::<ApprovalState>() {
         let reminders = state.0.clone();
         reminders.update(cx, |reminders, _| reminders.resolved(&key));
@@ -197,7 +346,10 @@ fn show_approval(key: &str, provider_name: &str, cx: &mut App) {
     };
     let context = route_context(&session_id, cx);
     let route = moon_notify::DefaultChannelRouter.route(&notice, &context);
-    if route.channels.contains(&moon_notify::Channel::System) {
+    if audible(notice.kind, &context, cx).is_some() {
+        play(Sound::Input, cx);
+    }
+    if show_system_channel(route.channels.as_slice(), &context, cx) {
         cx.show_system_notification(SystemNotification {
             tag: key.to_owned().into(),
             title: notice.title.clone(),
@@ -207,6 +359,45 @@ fn show_approval(key: &str, provider_name: &str, cx: &mut App) {
     }
     let hub = moon_notify::ensure_global_hub(cx);
     hub.update(cx, |hub, cx| {
+        hub.post(notice, context, cx);
+    });
+}
+
+fn present_agent_notice(
+    id: &str,
+    title: SharedString,
+    body: SharedString,
+    kind: moon_notify::NoticeKind,
+    context: moon_notify::RouteContext,
+    cx: &mut App,
+) {
+    use moon_notify::ChannelRouter as _;
+    let notice = moon_notify::Notice {
+        source: moon_notify::NoticeSource::Moon,
+        kind,
+        title: title.clone(),
+        body: Some(body.clone()),
+        actions: Default::default(),
+        dedupe_key: None,
+        target: Some(moon_notify::NoticeTarget::Session {
+            session_id: id.into(),
+            tool_use_id: None,
+        }),
+        created_at: std::time::Instant::now(),
+    };
+    let route = moon_notify::DefaultChannelRouter.route(&notice, &context);
+    if let Some(sound) = audible(kind, &context, cx) {
+        play(sound, cx);
+    }
+    if show_system_channel(route.channels.as_slice(), &context, cx) {
+        cx.show_system_notification(SystemNotification {
+            tag: id.to_owned().into(),
+            title,
+            body,
+            actions: Vec::new(),
+        });
+    }
+    moon_notify::ensure_global_hub(cx).update(cx, |hub, cx| {
         hub.post(notice, context, cx);
     });
 }
@@ -286,66 +477,28 @@ pub(crate) fn watch(store: &Entity<AgentStore>, cx: &mut App) {
         if metadata.side_chat {
             return;
         }
-        let settings = AgentChatSettings::get_global(cx).clone();
-        if !settings.enabled {
+        if !AgentChatSettings::get_global(cx).enabled {
             return;
         }
-        let moon_active = cx.active_window().is_some();
-        if settings.notify_only_in_background && moon_active {
-            return;
-        }
-        let play_sound = match sound {
-            Sound::Done => settings.sound_when_done,
-            Sound::Input => settings.sound_when_needs_input,
-            Sound::Error => settings.sound_on_error,
-        };
         let mut context = route_context(&id, cx);
         context.run_duration = store
             .read(cx)
             .loaded_session(&id)
             .and_then(|session| session.read(cx).last_run_started())
             .map(|started| started.elapsed());
-        if play_sound
-            && (!context.app_focused
-                || context
-                    .run_duration
-                    .is_some_and(|duration| duration > std::time::Duration::from_secs(20)))
-        {
-            play(sound, cx);
-        }
-        if settings.notifications {
-            use moon_notify::ChannelRouter as _;
-            let title = crate::session::display_title(&metadata.title);
-            let notice = moon_notify::Notice {
-                source: moon_notify::NoticeSource::Moon,
-                kind: match sound {
-                    Sound::Done => moon_notify::NoticeKind::AgentDone,
-                    Sound::Input => moon_notify::NoticeKind::AgentNeedsYou,
-                    Sound::Error => moon_notify::NoticeKind::AgentError,
-                },
-                title: title.clone(),
-                body: Some(status.clone()),
-                actions: Default::default(),
-                dedupe_key: None,
-                target: Some(moon_notify::NoticeTarget::Session {
-                    session_id: id.clone().into(),
-                    tool_use_id: None,
-                }),
-                created_at: std::time::Instant::now(),
-            };
-            let route = moon_notify::DefaultChannelRouter.route(&notice, &context);
-            if route.channels.contains(&moon_notify::Channel::System) {
-                cx.show_system_notification(SystemNotification {
-                    tag: id.into(),
-                    title,
-                    body: status,
-                    actions: Vec::new(),
-                });
-            }
-            moon_notify::ensure_global_hub(cx).update(cx, |hub, cx| {
-                hub.post(notice, context, cx);
-            });
-        }
+        let kind = match sound {
+            Sound::Done => moon_notify::NoticeKind::AgentDone,
+            Sound::Input => moon_notify::NoticeKind::AgentNeedsYou,
+            Sound::Error => moon_notify::NoticeKind::AgentError,
+        };
+        present_agent_notice(
+            &id,
+            crate::session::display_title(&metadata.title),
+            status,
+            kind,
+            context,
+            cx,
+        );
     })
     .detach();
 }
@@ -405,11 +558,16 @@ fn open_chat_from_notification(store: &Entity<AgentStore>, chat_id: &str, cx: &m
 
 #[cfg(test)]
 mod approval_tests {
+    use gpui::UpdateGlobal as _;
+
     use super::*;
 
     #[gpui::test]
     fn approval_request_posts_system_notification_when_unfocused(cx: &mut gpui::TestAppContext) {
+        take_played();
         cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
             cx.set_app_identity("com.moon.test", "Moon");
             approval_requested(
                 agent_spi::SessionHandle("session".into()),
@@ -435,6 +593,234 @@ mod approval_tests {
                 cx,
             )
         });
+        assert_eq!(take_played(), vec![Sound::Input]);
+        assert_eq!(
+            cx.dismissed_system_notifications(),
+            vec![SharedString::from(approval_tag("session", "tool"))]
+        );
+    }
+
+    fn install_settings(cx: &mut gpui::TestAppContext) {
+        take_played();
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_app_identity("com.moon.test", "Moon");
+        });
+    }
+
+    #[gpui::test]
+    fn focused_hidden_session_agent_done_toasts_and_long_run_plays_once(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        install_settings(cx);
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            window.activate_window();
+            let mut context = route_context("session", cx);
+            assert!(context.app_focused);
+            assert!(!context.session_visible);
+            context.run_duration = Some(Duration::from_secs(21));
+            present_agent_notice(
+                "session",
+                "Agent".into(),
+                "Run finished".into(),
+                moon_notify::NoticeKind::AgentDone,
+                context,
+                cx,
+            );
+            let hub = moon_notify::try_global_hub(cx).expect("hub");
+            let visible = hub.read(cx).visible_notices();
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].notice.kind, moon_notify::NoticeKind::AgentDone);
+        });
+        assert!(window.shown_system_notifications().is_empty());
+        assert_eq!(take_played(), vec![Sound::Done]);
+    }
+
+    #[gpui::test]
+    fn configured_long_run_suppresses_sound_while_focused(cx: &mut gpui::TestAppContext) {
+        install_settings(cx);
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content
+                        .namespace_mut::<settings::SoundSettingsContent>()
+                        .long_run_seconds = Some(30);
+                });
+            });
+        });
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            window.activate_window();
+            let mut context = route_context("session", cx);
+            assert!(context.app_focused);
+            context.run_duration = Some(Duration::from_secs(21));
+            present_agent_notice(
+                "session",
+                "Agent".into(),
+                "Run finished".into(),
+                moon_notify::NoticeKind::AgentDone,
+                context,
+                cx,
+            );
+        });
+        assert!(take_played().is_empty());
+    }
+
+    #[gpui::test]
+    fn sound_policy_off_does_not_play(cx: &mut gpui::TestAppContext) {
+        install_settings(cx);
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content
+                        .namespace_mut::<settings::SoundSettingsContent>()
+                        .policy = Some(settings::SoundPolicy::Off);
+                });
+            });
+            let context = route_context("session", cx);
+            assert!(!context.app_focused);
+            present_agent_notice(
+                "session",
+                "Agent".into(),
+                "Run finished".into(),
+                moon_notify::NoticeKind::AgentDone,
+                context,
+                cx,
+            );
+        });
+        assert!(take_played().is_empty());
+        assert_eq!(cx.shown_system_notifications().len(), 1);
+    }
+
+    #[gpui::test]
+    fn inactive_agent_skips_system_notification_when_disabled(cx: &mut gpui::TestAppContext) {
+        install_settings(cx);
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content
+                        .namespace_mut::<settings::NotificationSettingsContent>()
+                        .system_when_inactive = Some(false);
+                });
+            });
+            let context = route_context("session", cx);
+            present_agent_notice(
+                "session",
+                "Agent".into(),
+                "Run finished".into(),
+                moon_notify::NoticeKind::AgentDone,
+                context,
+                cx,
+            );
+            let hub = moon_notify::try_global_hub(cx).expect("hub");
+            assert!(hub.read(cx).history().is_empty());
+        });
+        assert!(cx.shown_system_notifications().is_empty());
+    }
+
+    #[gpui::test]
+    async fn null_approval_reminder_does_not_fire(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_app_identity("com.moon.test", "Moon");
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                let result = store.set_user_settings(
+                    r#"{ "agent_chat": { "approval_reminder_minutes": null } }"#,
+                    cx,
+                );
+                assert!(matches!(
+                    result.parse_status,
+                    settings::ParseStatus::Success
+                ));
+            });
+            approval_requested(
+                agent_spi::SessionHandle("session".into()),
+                "Codex".into(),
+                "tool".into(),
+                cx,
+            );
+        });
+        assert_eq!(cx.shown_system_notifications().len(), 1);
+        cx.executor().advance_clock(Duration::from_secs(600));
+        cx.executor().run_until_parked();
+        assert_eq!(cx.shown_system_notifications().len(), 1);
+    }
+
+    #[gpui::test]
+    async fn approval_reminder_fires_once_after_configured_minute(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_app_identity("com.moon.test", "Moon");
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content
+                        .namespace_mut::<crate::agent_chat_settings::AgentChatSettingsContent>()
+                        .approval_reminder_minutes = Some(1);
+                });
+            });
+            approval_requested(
+                agent_spi::SessionHandle("session".into()),
+                "Codex".into(),
+                "tool".into(),
+                cx,
+            );
+        });
+        assert_eq!(cx.shown_system_notifications().len(), 1);
+        cx.executor().advance_clock(Duration::from_secs(59));
+        cx.executor().run_until_parked();
+        assert_eq!(cx.shown_system_notifications().len(), 1);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.executor().run_until_parked();
+        assert_eq!(cx.shown_system_notifications().len(), 2);
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.executor().run_until_parked();
+        assert_eq!(cx.shown_system_notifications().len(), 2);
+    }
+
+    #[gpui::test]
+    async fn resolved_approval_does_not_remind(cx: &mut gpui::TestAppContext) {
+        install_settings(cx);
+        cx.update(|cx| {
+            approval_requested(
+                agent_spi::SessionHandle("session".into()),
+                "Codex".into(),
+                "tool".into(),
+                cx,
+            );
+            approval_resolved(
+                agent_spi::SessionHandle("session".into()),
+                "tool".into(),
+                cx,
+            );
+        });
+        cx.executor().advance_clock(Duration::from_secs(600));
+        cx.executor().run_until_parked();
+        assert_eq!(cx.shown_system_notifications().len(), 1);
+    }
+
+    #[test]
+    fn legacy_sound_keys_infer_policy_when_sound_block_is_absent() {
+        use settings::RootUserSettings as _;
+        let disabled = settings::SettingsContent::parse_json_with_comments(
+            r#"{ "agent_chat": { "sound_when_done": false, "sound_when_needs_input": false, "sound_on_error": false } }"#,
+        )
+        .expect("settings");
+        assert_eq!(
+            audio_policy_from_content(&disabled).mode,
+            moon_audio::SoundPolicy::Off
+        );
+        let partial = settings::SettingsContent::parse_json_with_comments(
+            r#"{ "agent_chat": { "sound_when_done": true } }"#,
+        )
+        .expect("settings");
+        assert_eq!(
+            audio_policy_from_content(&partial).mode,
+            moon_audio::SoundPolicy::AgentOnly
+        );
     }
 
     #[test]

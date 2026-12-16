@@ -420,7 +420,30 @@ impl NotificationHub {
         cx.notify();
     }
 
+    fn route_notice(&self, notice: &Notice, ctx: &RouteContext, cx: &App) -> Route {
+        let mut route = self.router.route(notice, ctx);
+        let system_allowed = cx
+            .try_global::<SettingsStore>()
+            .and_then(|store| {
+                store
+                    .merged_settings()
+                    .namespace::<NotificationSettingsContent>()
+                    .and_then(|settings| settings.system_when_inactive)
+            })
+            .unwrap_or(true);
+        if !system_allowed {
+            route.channels.retain(|channel| *channel != Channel::System);
+        }
+        route
+    }
+
     pub fn post(&mut self, notice: Notice, ctx: RouteContext, cx: &mut Context<Self>) -> NoticeId {
+        let route = self.route_notice(&notice, &ctx, cx);
+        if route.channels.is_empty() {
+            let id = NoticeId(self.next_id);
+            self.next_id += 1;
+            return id;
+        }
         let now = cx.background_executor().now();
         if let Some(key) = &notice.dedupe_key
             && let Some(existing_id) = self
@@ -432,7 +455,6 @@ impl NotificationHub {
                 })
                 .map(|stored| stored.id)
         {
-            let route = self.router.route(&notice, &ctx);
             if let Some(stored) = self
                 .history
                 .iter_mut()
@@ -451,7 +473,6 @@ impl NotificationHub {
             return existing_id;
         }
 
-        let route = self.router.route(&notice, &ctx);
         let id = NoticeId(self.next_id);
         self.next_id += 1;
 
@@ -703,7 +724,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use gpui::AppContext;
+    use gpui::{AppContext, UpdateGlobal as _};
     use icons::IconName;
     use smallvec::smallvec;
 
@@ -722,6 +743,49 @@ mod tests {
             target: None,
             created_at: Instant::now(),
         }
+    }
+
+    #[gpui::test]
+    fn inactive_update_is_not_added_to_history(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let hub = cx.new(|_| NotificationHub::new(Box::new(DefaultChannelRouter)));
+            hub.update(cx, |hub, cx| {
+                let notice = Notice {
+                    source: NoticeSource::Update,
+                    ..make_notice(NoticeKind::Info)
+                };
+                let context = RouteContext {
+                    app_focused: false,
+                    ..RouteContext::default()
+                };
+                hub.post(notice, context, cx);
+                assert!(hub.history().is_empty());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn inactive_agent_is_omitted_when_system_notifications_are_off(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content
+                        .namespace_mut::<settings::NotificationSettingsContent>()
+                        .system_when_inactive = Some(false);
+                });
+            });
+            let hub = cx.new(|_| NotificationHub::new(Box::new(DefaultChannelRouter)));
+            hub.update(cx, |hub, cx| {
+                let context = RouteContext {
+                    app_focused: false,
+                    ..RouteContext::default()
+                };
+                hub.post(make_notice(NoticeKind::AgentDone), context, cx);
+                assert!(hub.history().is_empty());
+            });
+        });
     }
 
     #[gpui::test]

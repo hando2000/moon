@@ -338,11 +338,9 @@ impl AgentSessionDirectory for ChatSessionDirectory {
     }
 
     fn focus(&self, target: SessionTarget, window: &mut Window, cx: &mut App) {
-        let handle = match target {
-            SessionTarget::Session(handle)
-            | SessionTarget::ToolRow {
-                session: handle, ..
-            } => handle,
+        let (handle, tool_use_id) = match target {
+            SessionTarget::Session(handle) => (handle, None),
+            SessionTarget::ToolRow { session, tool_use_id } => (session, Some(tool_use_id)),
             _ => return,
         };
         let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() else {
@@ -361,6 +359,9 @@ impl AgentSessionDirectory for ChatSessionDirectory {
                 workspace.update(cx, |workspace, cx| {
                     crate::agent_panel::open_chat(workspace, loaded, window, cx);
                 });
+                if let Some(tool_use_id) = tool_use_id {
+                    window.dispatch_action(Box::new(moon_actions::agent::FocusToolRow { session_id: handle.0.to_string(), tool_use_id }), cx);
+                }
                 return;
             }
             let opening = store.update(cx, |store, cx| store.open_session(handle.0.as_ref(), cx));
@@ -371,6 +372,9 @@ impl AgentSessionDirectory for ChatSessionDirectory {
                         weak_workspace
                             .update_in(cx, |workspace, window, cx| {
                                 crate::agent_panel::open_chat(workspace, loaded, window, cx);
+                                if let Some(tool_use_id) = tool_use_id {
+                                    window.dispatch_action(Box::new(moon_actions::agent::FocusToolRow { session_id: handle.0.to_string(), tool_use_id }), cx);
+                                }
                             })
                             .log_err();
                     }

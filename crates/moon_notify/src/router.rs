@@ -17,6 +17,13 @@ impl ChannelRouter for DefaultChannelRouter {
             } else {
                 smallvec![Channel::Toast]
             }
+        } else if !ctx.app_focused
+            && matches!(
+                notice.source,
+                NoticeSource::Lsp { .. } | NoticeSource::Update
+            )
+        {
+            smallvec![]
         } else if !ctx.app_focused {
             smallvec![Channel::CenterOnly]
         } else {
@@ -59,6 +66,37 @@ impl ChannelRouter for DefaultChannelRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inactive_lsp_and_update_have_no_channels() {
+        for source in [
+            NoticeSource::Lsp {
+                name: "server".into(),
+            },
+            NoticeSource::Update,
+        ] {
+            let notice = Notice {
+                source,
+                kind: NoticeKind::Info,
+                title: "notice".into(),
+                body: None,
+                actions: smallvec![],
+                dedupe_key: None,
+                target: None,
+                created_at: Instant::now(),
+            };
+            let context = RouteContext {
+                app_focused: false,
+                ..RouteContext::default()
+            };
+            assert!(
+                DefaultChannelRouter
+                    .route(&notice, &context)
+                    .channels
+                    .is_empty()
+            );
+        }
+    }
 
     #[test]
     fn agent_sound_depends_on_focus_and_run_duration() {
@@ -177,11 +215,11 @@ mod reminder_tests {
         let reminders = cx.update(|cx| cx.new(|_| ApprovalReminders::default()));
         reminders.update(cx, |reminders, cx| {
             let pending_count = count.clone();
-            reminders.requested("pending".into(), cx, move |_| {
+            reminders.requested("pending".into(), Duration::from_secs(600), cx, move |_| {
                 pending_count.set(pending_count.get() + 1)
             });
             let resolved_count = count.clone();
-            reminders.requested("resolved".into(), cx, move |_| {
+            reminders.requested("resolved".into(), Duration::from_secs(600), cx, move |_| {
                 resolved_count.set(resolved_count.get() + 10)
             });
             reminders.resolved("resolved");
@@ -208,10 +246,11 @@ impl ApprovalReminders {
     pub fn requested(
         &mut self,
         key: String,
+        delay: Duration,
         cx: &mut Context<Self>,
         callback: impl FnOnce(&mut App) + 'static,
     ) {
-        let timer = cx.background_executor().timer(Duration::from_secs(600));
+        let timer = cx.background_executor().timer(delay);
         let task_key = key.clone();
         let task = cx.spawn(async move |this, cx| {
             timer.await;
