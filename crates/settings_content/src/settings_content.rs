@@ -191,11 +191,24 @@ pub enum HideMouseMode {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ReduceMotionMode {
+    /// Follow the system accessibility setting
+    #[default]
+    System,
     /// Always reduce motion
     On,
     /// Never reduce motion
-    #[default]
     Off,
+}
+
+impl ReduceMotionMode {
+    /// Resolve the setting against the system accessibility preference.
+    pub fn enabled(&self, system_reduce_motion: bool) -> bool {
+        match self {
+            Self::System => system_reduce_motion,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
 }
 
 #[with_fallible_options]
@@ -1106,6 +1119,28 @@ impl std::str::FromStr for ContextTokens {
 #[cfg(test)]
 mod tests {
     use super::ContextTokens;
+
+    #[test]
+    fn reduce_motion_defaults_to_system() {
+        assert_eq!(
+            super::ReduceMotionMode::default(),
+            super::ReduceMotionMode::System
+        );
+        assert_eq!(
+            serde_json::to_string(&super::ReduceMotionMode::System)
+                .ok()
+                .as_deref(),
+            Some("\"system\"")
+        );
+    }
+
+    #[test]
+    fn system_reduce_motion_tracks_accessibility_preference() {
+        assert!(!super::ReduceMotionMode::System.enabled(false));
+        assert!(super::ReduceMotionMode::System.enabled(true));
+        assert!(super::ReduceMotionMode::On.enabled(false));
+        assert!(!super::ReduceMotionMode::Off.enabled(true));
+    }
 
     #[test]
     fn context_tokens_read_and_print_as_people_write_them() {

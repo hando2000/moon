@@ -827,9 +827,7 @@ fn ensure_opaque(color: Hsla) -> Hsla {
 
 pub fn moon_colors_refinement(content: &MoonColorsContent) -> MoonColorsRefinement {
     let parse = |color: &Option<settings::ThemeColor>| {
-        color
-            .as_ref()
-            .and_then(|value| try_parse_color(value).ok())
+        color.as_ref().and_then(|value| try_parse_color(value).ok())
     };
     MoonColorsRefinement {
         accent_human: parse(&content.accent_human),

@@ -49,6 +49,8 @@ pub(crate) struct TestPlatform {
     idle_sleep_prevention_delay: Cell<Duration>,
     idle_sleep_prevention_fails: Cell<bool>,
     headless_renderer_factory: Option<Box<dyn Fn() -> Option<Box<dyn PlatformHeadlessRenderer>>>>,
+    accessibility_options: Cell<crate::AccessibilityOptions>,
+    accessibility_callback: RefCell<Option<Box<dyn FnMut()>>>,
     weak: Weak<Self>,
 }
 
@@ -81,6 +83,13 @@ pub(crate) struct TestPrompts {
 }
 
 impl TestPlatform {
+    pub(crate) fn set_accessibility_options(&self, options: crate::AccessibilityOptions) {
+        self.accessibility_options.set(options);
+        if let Some(callback) = self.accessibility_callback.borrow_mut().as_mut() {
+            callback();
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(executor: BackgroundExecutor, foreground_executor: ForegroundExecutor) -> Rc<Self> {
         Self::with_platform(
@@ -125,6 +134,8 @@ impl TestPlatform {
             idle_sleep_prevention_count: Arc::new(AtomicUsize::new(0)),
             idle_sleep_prevention_delay: Cell::new(Duration::ZERO),
             idle_sleep_prevention_fails: Cell::new(false),
+            accessibility_options: Cell::new(crate::AccessibilityOptions::default()),
+            accessibility_callback: RefCell::new(None),
             weak: weak.clone(),
             opened_url: Default::default(),
             system_notifications: Default::default(),
@@ -328,6 +339,14 @@ impl TestPlatform {
 }
 
 impl Platform for TestPlatform {
+    fn accessibility_options(&self) -> crate::AccessibilityOptions {
+        self.accessibility_options.get()
+    }
+
+    fn on_accessibility_change(&self, callback: Box<dyn FnMut()>) {
+        *self.accessibility_callback.borrow_mut() = Some(callback);
+    }
+
     fn background_executor(&self) -> BackgroundExecutor {
         self.background_executor.clone()
     }

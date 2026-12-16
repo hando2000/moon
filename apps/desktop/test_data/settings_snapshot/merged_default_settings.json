@@ -496,7 +496,7 @@
     "ignore_system_version": false
   },
   "proxy": "",
-  "reduce_motion": "off",
+  "reduce_motion": "system",
   "server_url": "https://zed.dev",
   "session": {
     "restore_unsaved_buffers": true,

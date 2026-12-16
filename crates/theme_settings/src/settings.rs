@@ -81,6 +81,8 @@ pub struct ThemeSettings {
     pub buffer_line_height: BufferLineHeight,
     /// The current theme selection.
     pub theme: ThemeSelection,
+    /// Controls whether non-essential motion is reduced.
+    pub reduce_motion: settings::ReduceMotionMode,
     /// Manual overrides for the active theme.
     ///
     /// Note: This setting is still experimental. See [this tracking issue](https://github.com/zed-industries/zed/issues/18078)
@@ -140,6 +142,8 @@ pub enum ThemeSelection {
         light: ThemeName,
         /// The theme to use for dark mode.
         dark: ThemeName,
+        #[serde(default = "default_follow_increase_contrast")]
+        follow_increase_contrast: bool,
     },
 }
 
@@ -147,11 +151,23 @@ impl From<settings::ThemeSelection> for ThemeSelection {
     fn from(selection: settings::ThemeSelection) -> Self {
         match selection {
             settings::ThemeSelection::Static(theme) => ThemeSelection::Static(theme),
-            settings::ThemeSelection::Dynamic { mode, light, dark } => {
-                ThemeSelection::Dynamic { mode, light, dark }
-            }
+            settings::ThemeSelection::Dynamic {
+                mode,
+                light,
+                dark,
+                follow_increase_contrast,
+            } => ThemeSelection::Dynamic {
+                mode,
+                light,
+                dark,
+                follow_increase_contrast,
+            },
         }
     }
+}
+
+fn default_follow_increase_contrast() -> bool {
+    true
 }
 
 impl ThemeSelection {
@@ -159,7 +175,9 @@ impl ThemeSelection {
     pub fn name(&self, system_appearance: Appearance) -> ThemeName {
         match self {
             Self::Static(theme) => theme.clone(),
-            Self::Dynamic { mode, light, dark } => match mode {
+            Self::Dynamic {
+                mode, light, dark, ..
+            } => match mode {
                 ThemeAppearanceMode::Light => light.clone(),
                 ThemeAppearanceMode::Dark => dark.clone(),
                 ThemeAppearanceMode::System => match system_appearance {
@@ -273,7 +291,9 @@ pub fn set_theme(
         settings::ThemeSelection::Static(theme) => {
             *theme = theme_name;
         }
-        settings::ThemeSelection::Dynamic { mode, light, dark } => {
+        settings::ThemeSelection::Dynamic {
+            mode, light, dark, ..
+        } => {
             match theme_appearance {
                 Appearance::Light => *light = theme_name,
                 Appearance::Dark => *dark = theme_name,
@@ -330,6 +350,7 @@ pub fn set_mode(content: &mut SettingsContent, mode: ThemeAppearanceMode) {
                     mode: ThemeAppearanceMode::System,
                     light: ThemeName(settings::DEFAULT_LIGHT_THEME.into()),
                     dark: ThemeName(settings::DEFAULT_DARK_THEME.into()),
+                    follow_increase_contrast: true,
                 };
             }
             settings::ThemeSelection::Dynamic {
@@ -342,6 +363,7 @@ pub fn set_mode(content: &mut SettingsContent, mode: ThemeAppearanceMode) {
             mode,
             light: ThemeName(settings::DEFAULT_LIGHT_THEME.into()),
             dark: ThemeName(settings::DEFAULT_DARK_THEME.into()),
+            follow_increase_contrast: true,
         });
     }
 
@@ -885,6 +907,7 @@ impl settings::Settings for ThemeSettings {
                 .map(|weight| weight.into_gpui())
                 .unwrap_or(FontWeight::SEMIBOLD),
             theme: theme_selection,
+            reduce_motion: settings_content.reduce_motion.unwrap_or_default(),
             experimental_theme_overrides: content.experimental_theme_overrides.clone(),
             theme_overrides: content.theme_overrides.clone(),
             icon_theme: icon_theme_selection,

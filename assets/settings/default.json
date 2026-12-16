@@ -10,6 +10,7 @@
     "mode": "system",
     "light": "Moon Daymoon",
     "dark": "Moon Nocturne",
+    "follow_increase_contrast": true,
   },
   "icon_theme": {
     "mode": "system",
@@ -366,7 +367,7 @@
   //    "on"
   // 2. Never reduce motion:
   //    "off"
-  "reduce_motion": "off",
+  "reduce_motion": "system",
   // Determines whether the focused panel follows the mouse location.
   "focus_follows_mouse": {
     "enabled": false,

@@ -123,6 +123,11 @@ impl AppContext for TestAppContext {
 }
 
 impl TestAppContext {
+    /// Simulates a change to system accessibility preferences.
+    pub fn set_accessibility_options(&self, options: crate::AccessibilityOptions) {
+        self.test_platform.set_accessibility_options(options);
+    }
+
     /// Creates a new `TestAppContext`. Usually you can rely on `#[gpui::test]` to do this for you.
     pub fn build(dispatcher: TestDispatcher, fn_name: Option<&'static str>) -> Self {
         let arc_dispatcher = Arc::new(dispatcher.clone());

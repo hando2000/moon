@@ -340,7 +340,13 @@ pub enum ThemeSelection {
         light: ThemeName,
         /// The theme to use for dark mode.
         dark: ThemeName,
+        #[serde(default = "default_follow_increase_contrast")]
+        follow_increase_contrast: bool,
     },
+}
+
+fn default_follow_increase_contrast() -> bool {
+    true
 }
 
 pub const DEFAULT_LIGHT_THEME: &'static str = "Moon Daymoon";
@@ -352,6 +358,7 @@ impl Default for ThemeSelection {
             mode: ThemeAppearanceMode::default(),
             light: ThemeName(DEFAULT_LIGHT_THEME.into()),
             dark: ThemeName(DEFAULT_DARK_THEME.into()),
+            follow_increase_contrast: true,
         }
     }
 }
@@ -1586,6 +1593,21 @@ mod tests {
     }
 
     #[test]
+    fn theme_selection_follows_increase_contrast_by_default() {
+        let selection: ThemeSelection = serde_json::from_value(json!({
+            "mode": "system", "light": "Light", "dark": "Dark"
+        }))
+        .unwrap();
+        assert!(matches!(
+            selection,
+            ThemeSelection::Dynamic {
+                follow_increase_contrast: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn test_moon_colors_content_deserializes_all_34_keys_and_defaults() {
         let selection = ThemeSelection::default();
         assert_eq!(
@@ -1594,6 +1616,7 @@ mod tests {
                 mode: ThemeAppearanceMode::System,
                 light: ThemeName("Moon Daymoon".into()),
                 dark: ThemeName("Moon Nocturne".into()),
+                follow_increase_contrast: true,
             }
         );
 
@@ -1642,23 +1665,14 @@ mod tests {
         }))
         .unwrap();
 
-        assert_eq!(
-            populated.moon.accent_human.as_deref(),
-            Some("#9fb4ff")
-        );
+        assert_eq!(populated.moon.accent_human.as_deref(), Some("#9fb4ff"));
         assert_eq!(
             populated.moon.accent_agent_pressed.as_deref(),
             Some("#e0a54a")
         );
-        assert_eq!(
-            populated.moon.syntax_predictive.as_deref(),
-            Some("#c4914a")
-        );
+        assert_eq!(populated.moon.syntax_predictive.as_deref(), Some("#c4914a"));
         assert_eq!(populated.moon.border_width, Some(1.5));
         assert_eq!(populated.moon.focus_glow_blur, Some(8.0));
-        assert_eq!(
-            populated.moon.elevation.as_ref().map(Vec::len),
-            Some(3)
-        );
+        assert_eq!(populated.moon.elevation.as_ref().map(Vec::len), Some(3));
     }
 }
