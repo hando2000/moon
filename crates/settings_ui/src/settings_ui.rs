@@ -666,6 +666,7 @@ fn init_renderers(cx: &mut App) {
         .add_dropdown_renderer::<agent_chat_settings_content::AgentChatModelPickerLayout>()
         .add_dropdown_renderer::<agent_chat_settings_content::AgentChatWhileWorking>()
         .add_dropdown_renderer::<agent_chat_settings_content::AgentChatDefaultEffort>()
+        .add_basic_renderer::<agent_chat_settings_content::AgentSessionMode>(render_session_mode)
         .add_basic_renderer::<agent_chat_settings_content::AgentPermissionDefault>(
             render_agent_permission_dropdown,
         )
@@ -5247,6 +5248,43 @@ where
     .into_any_element()
 }
 
+fn render_session_mode(
+    field: SettingField<agent_chat_settings_content::AgentSessionMode>,
+    file: SettingsUiFile,
+    _metadata: Option<&SettingsFieldMetadata>,
+    title: SharedString,
+    description: SharedString,
+    _window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    use agent_chat_settings_content::AgentSessionMode::{Agent, Ask, Edit};
+    let selected = match get_current_value(&SettingsStore::global(cx), &file, &field) {
+        Some(Ask) => 0,
+        Some(Edit) | None => 1,
+        Some(Agent) => 2,
+    };
+    let labels = ["Ask", "Edit", "Agent"]
+        .into_iter()
+        .map(SharedString::from)
+        .collect();
+    EnumVariantDropdown::new_indexed("dropdown", selected, labels, move |index, window, cx| {
+        if index == selected {
+            return;
+        }
+        let Some(mode) = [Ask, Edit, Agent].get(index).cloned() else {
+            return;
+        };
+        update_settings_file(file.clone(), window, cx, move |settings, app| {
+            (field.write)(settings, Some(mode.clone()), app);
+        })
+        .log_err();
+    })
+    .aria_label(title)
+    .aria_description(description)
+    .tab_index(0)
+    .into_any_element()
+}
+
 /// A dropdown of the permission defaults the agent whose setting this is offers.
 fn render_agent_permission_dropdown(
     field: SettingField<agent_chat_settings_content::AgentPermissionDefault>,
@@ -6985,7 +7023,25 @@ mod settings_page_tests {
 
             set_runtime_profile("minimal", &[], cx);
             let minimal = page_data::settings_data(cx);
-            for title in ["Agent Chat", "Debugger", "Terminal", "Version Control"] {
+            for (title, path) in [
+                ("Accessibility", "reduce_motion"),
+                ("Sound", "agent_chat.sound_when_done"),
+                ("Agent Chat", "agent_chat.default_mode"),
+            ] {
+                let matching_pages = baseline
+                    .iter()
+                    .filter(|page| has_path(std::slice::from_ref(*page), path))
+                    .map(|page| page.title)
+                    .collect::<Vec<_>>();
+                assert_eq!(matching_pages, [title]);
+            }
+            for title in [
+                "Agent Chat",
+                "Sound",
+                "Debugger",
+                "Terminal",
+                "Version Control",
+            ] {
                 assert!(baseline.iter().any(|page| page.title == title), "{title}");
                 assert!(!minimal.iter().any(|page| page.title == title), "{title}");
             }
