@@ -1,5 +1,6 @@
 pub mod active_file_name;
 pub mod activity_bar;
+pub mod dialog;
 pub mod dock;
 pub mod edge_rail;
 pub mod history_manager;
@@ -26,6 +27,7 @@ mod status_bar;
 pub mod tasks;
 mod theme_preview;
 mod toast_layer;
+pub mod toast_stack;
 mod toolbar;
 pub mod welcome;
 pub mod workspace_error;
@@ -985,6 +987,8 @@ pub fn init(app_state: Arc<AppState>, cx: &mut App) {
     component::init();
     theme_preview::init(cx);
     toast_layer::init(cx);
+    toast_stack::init(cx);
+    dialog::init(cx);
     history_manager::init(app_state.fs.clone(), cx);
 
     persistence::init_recovery(cx);
@@ -1478,6 +1482,8 @@ pub struct Workspace {
     activity_bar: Entity<ActivityBar>,
     edge_rail_host: edge_rail::EdgeRailHost,
     toast_overlay_host: moon_frame::ToastOverlayHost,
+    notification_center: Option<Entity<toast_stack::NotificationCenter>>,
+    _notification_center_subscription: Option<Subscription>,
     pub(crate) phase_sweep: Option<moon_frame::PhaseSweep>,
     next_phase_sweep_id: u64,
     pub(crate) modal_layer: Entity<ModalLayer>,
@@ -1922,6 +1928,8 @@ impl Workspace {
             activity_bar,
             edge_rail_host: edge_rail::EdgeRailHost::default(),
             toast_overlay_host: moon_frame::ToastOverlayHost::default(),
+            notification_center: None,
+            _notification_center_subscription: None,
             phase_sweep: None,
             next_phase_sweep_id: 0,
             modal_layer,
@@ -6943,6 +6951,11 @@ impl Workspace {
             .on_action(cx.listener(moon_frame::cycle_moon_theme))
             .on_action(cx.listener(moon_frame::set_moon_theme))
             .on_action(cx.listener(moon_frame::toggle_moon_bar))
+            .on_action(cx.listener(
+                |workspace, _: &moon_actions::workspace::ToggleNotificationCenter, window, cx| {
+                    workspace.toggle_notification_center(window, cx);
+                },
+            ))
             .when(!active_item_is_read_only, |this| {
                 this.on_action(cx.listener(|workspace, action: &Save, window, cx| {
                     workspace
@@ -7763,6 +7776,9 @@ impl Workspace {
         parts.push(FocusablePart::toolbar(
             self.status_bar.read(cx).focus_handle(cx),
         ));
+        if let Some(toast_handle) = toast_stack::focusable_toast_handle(window, cx) {
+            parts.push(FocusablePart::landmark(toast_handle.clone(), toast_handle));
+        }
         parts
     }
 
@@ -8070,6 +8086,34 @@ impl Workspace {
         settings::update_settings_file(fs, cx, move |settings, _cx| {
             theme_settings::set_mode(settings, next_mode);
         });
+    }
+
+    pub fn is_notification_center_open(&self) -> bool {
+        self.notification_center.is_some()
+    }
+
+    pub fn notification_center(&self) -> Option<Entity<toast_stack::NotificationCenter>> {
+        self.notification_center.clone()
+    }
+
+    pub fn toggle_notification_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.notification_center.take().is_some() {
+            self._notification_center_subscription = None;
+            cx.notify();
+            return;
+        }
+        let hub = toast_stack::notification_hub(cx);
+        let center = cx.new(|cx| toast_stack::NotificationCenter::new(hub, window, cx));
+        let focus_handle = center.read(cx).focus_handle(cx);
+        let subscription = cx.subscribe(&center, |this, _, _: &gpui::DismissEvent, cx| {
+            this.notification_center = None;
+            this._notification_center_subscription = None;
+            cx.notify();
+        });
+        self.notification_center = Some(center);
+        self._notification_center_subscription = Some(subscription);
+        window.focus(&focus_handle, cx);
+        cx.notify();
     }
 
     pub fn show_worktree_trust_security_modal(
@@ -8577,6 +8621,9 @@ impl Render for Workspace {
         let toast_placement =
             moon_frame::compute_toast_placement(self.bounds, right_rail_width, toast_anchor_bounds);
         let toast_overlay = self.toast_overlay_host.render(toast_placement, window, cx);
+        let notification_center_overlay = self.notification_center.as_ref().map(|center| {
+            toast_stack::render_notification_center_overlay(center, right_rail_width)
+        });
         let phase_sweep_overlay = self
             .phase_sweep
             .as_ref()
@@ -9063,7 +9110,8 @@ impl Render for Workspace {
                                 })
                             }))
                             .children(self.render_notifications(window, cx))
-                            .children(toast_overlay),
+                            .children(toast_overlay)
+                            .children(notification_center_overlay),
                     )
                     .when(self.status_bar_visible(cx), |parent| {
                         parent.child(self.status_bar.clone())

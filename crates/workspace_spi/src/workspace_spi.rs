@@ -388,6 +388,9 @@ pub fn register_core_status_items(cx: &mut App) {
             register_status_item(effects, cx, 20, StatusSide::Left, |_, _, cx| {
                 cx.new(|_| workspace::active_file_name::ActiveFileName::new())
             });
+            register_status_item(effects, cx, 100, StatusSide::Right, |_, _, cx| {
+                cx.new(workspace::toast_stack::NotificationBell::new)
+            });
         },
         cx,
     );
@@ -1009,6 +1012,13 @@ mod v1_contract_tests {
             assert_eq!(workspace::moon_frame::toast_anchors(cx).len(), 1);
             assert_eq!(moon_bar_providers(cx).len(), 1);
             assert_eq!(with_notices(cx, |notices| notices.len()), Some(1));
+            assert_eq!(
+                workspace::toast_stack::notification_hub(cx)
+                    .read(cx)
+                    .history()
+                    .len(),
+                1
+            );
             assert!(commit_guards(&[], cx).is_none());
             scope.dispose(cx);
             assert!(edge_rails(cx).is_empty());
@@ -1020,6 +1030,12 @@ mod v1_contract_tests {
             assert!(workspace::moon_frame::toast_anchors(cx).is_empty());
             assert!(moon_bar_providers(cx).is_empty());
             assert_eq!(with_notices(cx, |notices| notices.len()), Some(0));
+            assert!(
+                workspace::toast_stack::notification_hub(cx)
+                    .read(cx)
+                    .history()
+                    .is_empty()
+            );
             let registry = cx.global::<V1Registry>().0.borrow();
             assert!(registry.commit.is_empty());
             assert!(registry.format.is_empty());
@@ -1372,9 +1388,72 @@ pub struct Notice {
 struct NoticeRegistry {
     next: u64,
     notices: BTreeMap<NoticeId, Notice>,
+    hub_ids: BTreeMap<NoticeId, workspace::toast_stack::moon_notify::NoticeId>,
 }
 impl Global for NoticeRegistry {}
+
+fn to_hub_notice(notice: &Notice) -> workspace::toast_stack::moon_notify::Notice {
+    use workspace::toast_stack::moon_notify as hub;
+    let source = match &notice.source {
+        NoticeSource::Moon => hub::NoticeSource::Moon,
+        NoticeSource::Provider { id, display, icon } => hub::NoticeSource::Provider {
+            id: id.clone(),
+            display: display.clone(),
+            icon: *icon,
+        },
+        NoticeSource::Lsp { name } => hub::NoticeSource::Lsp { name: name.clone() },
+        NoticeSource::Update => hub::NoticeSource::Update,
+        NoticeSource::Git => hub::NoticeSource::Git,
+    };
+    let kind = match notice.kind {
+        NoticeKind::Info => hub::NoticeKind::Info,
+        NoticeKind::Success => hub::NoticeKind::Success,
+        NoticeKind::Warning => hub::NoticeKind::Warning,
+        NoticeKind::Error => hub::NoticeKind::Error,
+        NoticeKind::AgentDone => hub::NoticeKind::AgentDone,
+        NoticeKind::AgentNeedsYou => hub::NoticeKind::AgentNeedsYou,
+        NoticeKind::AgentError => hub::NoticeKind::AgentError,
+        NoticeKind::Progress { fraction } => hub::NoticeKind::Progress { fraction },
+    };
+    let actions = notice
+        .actions
+        .iter()
+        .map(|entry| hub::NoticeAction {
+            label: entry.label.clone(),
+            action: entry.action.boxed_clone(),
+            style: match entry.style {
+                NoticeActionStyle::PrimaryHuman => hub::NoticeActionStyle::PrimaryHuman,
+                NoticeActionStyle::Secondary => hub::NoticeActionStyle::Secondary,
+                NoticeActionStyle::Ghost => hub::NoticeActionStyle::Ghost,
+                NoticeActionStyle::DangerGhost => hub::NoticeActionStyle::DangerGhost,
+            },
+            keybinding_context: entry.keybinding_context,
+        })
+        .collect();
+    let target = notice.target.as_ref().map(|target| match target {
+        NoticeTarget::Session {
+            session_id,
+            tool_use_id,
+        } => hub::NoticeTarget::Session {
+            session_id: SharedString::from(session_id.clone()),
+            tool_use_id: tool_use_id.clone().map(SharedString::from),
+        },
+    });
+    hub::Notice {
+        source,
+        kind,
+        title: notice.title.clone(),
+        body: notice.body.clone(),
+        actions,
+        dedupe_key: notice.dedupe_key.clone(),
+        target,
+        created_at: notice.created_at,
+    }
+}
+
 pub fn post_notice(cx: &mut App, notice: Notice) -> NoticeId {
+    let hub_notice = to_hub_notice(&notice);
+    let hub_id = workspace::toast_stack::post_notice(cx, hub_notice);
     if cx.try_global::<NoticeRegistry>().is_none() {
         cx.set_global(NoticeRegistry::default());
     }
@@ -1382,14 +1461,21 @@ pub fn post_notice(cx: &mut App, notice: Notice) -> NoticeId {
         let id = NoticeId(registry.next);
         registry.next += 1;
         registry.notices.insert(id, notice);
+        registry.hub_ids.insert(id, hub_id);
         id
     })
 }
 pub fn retract_notice(cx: &mut App, id: NoticeId) {
-    if cx.try_global::<NoticeRegistry>().is_some() {
+    let hub_id = if cx.try_global::<NoticeRegistry>().is_some() {
         cx.update_global::<NoticeRegistry, _>(|registry, _| {
             registry.notices.remove(&id);
-        });
+            registry.hub_ids.remove(&id)
+        })
+    } else {
+        None
+    };
+    if let Some(hub_id) = hub_id {
+        workspace::toast_stack::retract_notice(cx, hub_id);
     }
 }
 pub fn post_notice_scoped(effects: &mut EffectScope, cx: &mut App, notice: Notice) -> NoticeId {

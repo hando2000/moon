@@ -22,12 +22,12 @@ fn process_settings(cx: &mut App) {
     if settings.use_system_prompts && cfg!(not(any(target_os = "linux", target_os = "freebsd"))) {
         cx.reset_prompt_builder();
     } else {
-        cx.set_prompt_builder(zed_prompt_renderer);
+        cx.set_prompt_builder(workspace::dialog::moon_prompt_builder);
     }
 }
 
-/// Use this function in conjunction with [App::set_prompt_builder] to force
-/// GPUI to use the internal prompt system.
+/// Legacy Zed prompt builder kept for reference; Moon uses [`workspace::dialog::moon_prompt_builder`].
+#[allow(dead_code)]
 fn zed_prompt_renderer(
     level: PromptLevel,
     message: &str,
