@@ -1105,8 +1105,7 @@ impl ChatView {
                             .into_any_element()
                         }),
                 )
-                .collect()
-        };
+                .collect();
         let answered = !self.answer_labels(question, cx).is_empty();
         let is_last_page = page_index + 1 >= count;
         let header = if question.header == agent_harness::QUESTION_HEADER {
@@ -1258,7 +1257,6 @@ impl ChatView {
                                     })),
                             )
                             .child({
-                                let pending_id = pending_id.clone();
                                 div()
                                     .id("agent-question-next")
                                     .px(px(16.))

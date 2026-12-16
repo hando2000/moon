@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use agent_spi::{CancellationToken, Model, UserInputAnswer};
+use agent_spi::{CancellationToken, Model};
 use futures::TryStreamExt as _;
 use serde_json::{Value, json};
 

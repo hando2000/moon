@@ -1,4 +1,5 @@
 use super::*;
+use futures::StreamExt as _;
 
 #[gpui::test]
 fn unloaded_profile_is_not_reused_for_new_harnesses(cx: &mut TestAppContext) {

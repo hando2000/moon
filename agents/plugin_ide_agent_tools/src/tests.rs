@@ -3,7 +3,7 @@ use std::{path::Path, sync::Mutex, time::Duration};
 use agent_spi::{
     AgentEvent, AgentLoop as _, AgentProfileId, DoneStatus, Model, ModelCompletionRequest,
     ModelFinishReason, ModelMessage, ModelProvider, ModelStreamChunk, ModelToolCall,
-    PermissionMode, RunControls, RunRequest, SessionEnvironment, UserInputAnswer,
+    PermissionMode, RunControls, RunRequest, SessionEnvironment,
 };
 use futures::{
     TryStreamExt as _,

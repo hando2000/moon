@@ -459,7 +459,7 @@ impl TurnWire {
                 interrupt: interrupt.clone(),
                 permission: permission_rx,
                 mode: tokio::sync::watch::channel(AgentMode::Edit).1,
-                permission_gate: gate.clone().map(|gate| gate as Arc<dyn PermissionGate>),
+                permission_gate: gate.map(|gate| gate as Arc<dyn PermissionGate>),
                 session_id: "fixture".into(),
                 trusted: true,
             },
