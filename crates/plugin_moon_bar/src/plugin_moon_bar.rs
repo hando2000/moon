@@ -11,7 +11,8 @@ use workspace_spi::{MoonBarItem, MoonBarProvider, moon_bar_providers};
 pub const ASK_SETUP_ID: &str = "moon-bar.ask.setup";
 pub const ASK_SETUP_LABEL: &str = "No agent ready. Set up agents…";
 
-gpui::actions!(plugin_moon_bar, [TogglePreview]);
+// Shares the user-facing `moon_bar` namespace so keymaps and the action list see one Moon Bar.
+gpui::actions!(moon_bar, [TogglePreview]);
 
 pub fn init(cx: &mut App) {
     workspace_spi::activate_contributions(
