@@ -27,7 +27,6 @@ CRATE_EXCEPTIONS = {
     ('crates/editor/src/hover_links.rs', 'cx.set_state(indoc! {"A cool ˇwebpage is https://zed.dev/releases"});'),
     ('crates/editor/src/hover_links.rs', 'cx.pixel_position(indoc! {"A cool webpage is https://zed.dev/releˇases"});'),
     ('crates/editor/src/hover_links.rs', 'indoc! {"A cool webpage is «https://zed.dev/releasesˇ»"},'),
-    ('crates/extension_api/src/extension_api.rs', '//! The Zed Rust Extension API allows you write extensions for [Zed](https://zed.dev/) in Rust.'),
     ('crates/git/src/repository.rs', '("GIT_AUTHOR_EMAIL".to_string(), "hi@zed.dev".to_string()),'),
     ('crates/git/src/repository.rs', '("GIT_COMMITTER_EMAIL".to_string(), "hi@zed.dev".to_string()),'),
     ('crates/git/src/repository.rs', '.env("GIT_AUTHOR_EMAIL", "test@zed.dev")'),
@@ -43,13 +42,10 @@ CRATE_EXCEPTIONS = {
     ('crates/markdown/src/markdown.rs', 'let source = "~~[struck](https://zed.dev) through~~";'),
     ('crates/markdown/src/markdown.rs', 'let source = "a[f](https://zed.dev)i b";'),
     ('crates/markdown/src/parser.rs', 'parse_markdown_with_options("---\\nurl: https://zed.dev\\n---\\nBody", false, false, true);'),
-    ('crates/multi_buffer/src/multi_buffer.rs', '/// See <https://zed.dev/features#multi-buffers>'),
-    ('crates/project/tests/integration/project_tests.rs', 'assert_eq!(*url, "https://zed.dev/docs/tasks");'),
     ('crates/project/tests/integration/project_tests.rs', '.env("GIT_AUTHOR_EMAIL", "test@zed.dev")'),
     ('crates/project/tests/integration/project_tests.rs', '.env("GIT_COMMITTER_EMAIL", "test@zed.dev");'),
     ('crates/reqwest_client/src/reqwest_client.rs', '.uri("https://api.zed.dev/")'),
     ('crates/reqwest_client/src/reqwest_client.rs', 'stream.write_all(b"HTTP/1.1 302 Found\\r\\nLocation: https://zed.dev/\\r\\nContent-Length: 0\\r\\n\\r\\n").unwrap();'),
-    ('crates/settings/src/keymap_file.rs', '/// documentation](https://zed.dev/docs/key-bindings#contexts) for more details.'),
     ('crates/terminal/src/terminal.rs', 'let terminal = init_terminal_test(cx, b"Visit https://zed.dev/ for more\\r\\n");'),
     ('crates/terminal/src/terminal.rs', 'b"Visit https://zed.dev/ for more\\r\\nThis is another line\\r\\n",'),
     ('crates/terminal/src/terminal.rs', 'const OUTPUT_ZED_DEV: &str = "Visit https://zed.dev/ for more";'),
@@ -77,7 +73,7 @@ def visible_trace(path, line):
 def main():
     paths = subprocess.check_output(
         ['git', 'ls-files', 'assets/settings', 'assets/keymaps', 'assets/themes',
-         'apps/desktop/src', 'apps/desktop/resources', 'script/bundle-mac', 'crates'], text=True
+         'apps/desktop/src', 'apps/desktop/resources', 'apps/cli', 'extensions/README.md', 'script/bundle-mac', 'crates'], text=True
     ).splitlines()
     found = False
     for path in paths:

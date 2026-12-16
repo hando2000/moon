@@ -1097,7 +1097,10 @@ impl AgentSession {
         if let Some(run) = &self.run {
             run.permission.send_replace(permission);
         }
-        if !self.skips_prompts() && self.working && !self.capabilities.applies_permission_limits_mid_turn {
+        if !self.skips_prompts()
+            && self.working
+            && !self.capabilities.applies_permission_limits_mid_turn
+        {
             let notice = ui_text::format(
                 SharedString::new_static(KEEPS_LIMITS_NOTICE),
                 &[("agent", &self.display_name)],
@@ -1357,9 +1360,7 @@ impl AgentSession {
 
     pub(crate) fn fail_run_with_error(&mut self, error: HarnessError, cx: &mut Context<Self>) {
         if self.native_fork_pending() {
-            log::warn!(
-                "native fork failed, sending the conversation as context instead: {error}"
-            );
+            log::warn!("native fork failed, sending the conversation as context instead: {error}");
             self.native_fork_failed = true;
             self.run_ended(cx);
             return;

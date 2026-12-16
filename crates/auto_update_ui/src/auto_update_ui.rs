@@ -23,6 +23,18 @@ fn working_session_count<'a>(phases: impl Iterator<Item = &'a SessionPhase>) -> 
         .count()
 }
 
+fn restart_message(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => {
+            Some("1 agent session is working and will stop. Restart to install the update?".into())
+        }
+        count => Some(format!(
+            "{count} agent sessions are working and will stop. Restart to install the update?"
+        )),
+    }
+}
+
 pub fn restart_to_update(window: &mut Window, cx: &mut App) {
     let count = agent_spi::session_directory(cx)
         .map(|directory| {
@@ -30,13 +42,13 @@ pub fn restart_to_update(window: &mut Window, cx: &mut App) {
             working_session_count(sessions.iter().map(|session| &session.phase))
         })
         .unwrap_or(0);
-    if count == 0 {
+    let Some(message) = restart_message(count) else {
         workspace::reload(cx);
         return;
-    }
+    };
     let answer = window.prompt(
         gpui::PromptLevel::Warning,
-        &format!("{count} agent session(s) are working. Restart to install the update?"),
+        &message,
         None,
         &[
             gpui::PromptButton::new("Restart"),
@@ -46,7 +58,7 @@ pub fn restart_to_update(window: &mut Window, cx: &mut App) {
     );
     cx.spawn(async move |cx| {
         if matches!(answer.await, Ok(0)) {
-            cx.update(workspace::reload);
+            cx.update(workspace::reload_after_agent_confirmation);
         }
     })
     .detach();
@@ -251,6 +263,19 @@ pub fn notify_if_app_was_updated(cx: &mut App) {
 #[cfg(test)]
 mod restart_tests {
     use super::*;
+
+    #[test]
+    fn restart_message_mentions_stopped_sessions() {
+        assert_eq!(restart_message(0), None);
+        assert_eq!(
+            restart_message(1).as_deref(),
+            Some("1 agent session is working and will stop. Restart to install the update?")
+        );
+        assert_eq!(
+            restart_message(2).as_deref(),
+            Some("2 agent sessions are working and will stop. Restart to install the update?")
+        );
+    }
 
     #[test]
     fn counts_only_working_sessions() {
