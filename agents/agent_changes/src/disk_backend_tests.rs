@@ -15,7 +15,8 @@ use crate::{
     disk_backend::{
         DiskBackend, Keeper, PathResolver, WriteHooks, replace_if_unchanged, write_files,
     },
-    ledger::Ledger,
+    layers::{FileDecision, FileLayers},
+    ledger::{Ledger, StoredSession},
 };
 
 struct Resolver {
@@ -1467,4 +1468,171 @@ async fn kill_during_undo_leaves_the_file_restorable(cx: &mut TestAppContext) {
     kill_child("undo", directory.path());
     let harness = reopen_killed(directory.path(), cx);
     restore_to_before(&harness, "a.txt", BEFORE, cx).await;
+}
+
+struct PreparedFile {
+    path: PathBuf,
+    layer: crate::review::LayerId,
+    agent: FileLayers,
+}
+
+/// Two files the agent rewrote, saved and on disk as the agent's text.
+fn prepare_two_agent_files(root: &Path, ledger_root: &Path) -> (Ledger, Vec<PreparedFile>) {
+    let ledger = Ledger::open(ledger_root).expect("open ledger");
+    ledger
+        .record_session(&StoredSession {
+            id: "test/claude".into(),
+            provider: "test".into(),
+            label: "claude".into(),
+            started_at: 1,
+            ended_at: None,
+            end_status: None,
+        })
+        .expect("session");
+    let mut prepared = Vec::new();
+    for name in ["a.txt", "b.txt"] {
+        let path = root.join(name);
+        let layer = ledger
+            .add_layer(
+                "test/claude",
+                &path,
+                Some(BEFORE.as_bytes()),
+                BaselineSource::PreWrite,
+                false,
+            )
+            .expect("layer");
+        let mut agent = FileLayers::new(BEFORE);
+        agent.agent_write(layer, AGENT);
+        ledger.save_file(&path, &agent).expect("save");
+        fs::write(&path, AGENT).expect("agent text");
+        prepared.push(PreparedFile { path, layer, agent });
+    }
+    (ledger, prepared)
+}
+
+fn baselines_are_pre_agent(harness: &Harness) {
+    let snapshot = harness.backend.ledger.load().expect("load");
+    assert_eq!(snapshot.files.len(), 2);
+    for file in &snapshot.files {
+        let layer = file
+            .layers
+            .layers()
+            .first()
+            .unwrap_or_else(|| panic!("{} has no layer", file.abs_path.display()));
+        assert_eq!(
+            layer.review.baseline(),
+            BEFORE,
+            "{}",
+            file.abs_path.display()
+        );
+    }
+}
+
+/// Undo of a reject on two files, killed after only the first file was written back to the
+/// agent's text. Reopening must keep the pre-agent baseline, and Reject must put both files
+/// back to it.
+#[gpui::test]
+async fn an_undo_cut_between_two_files_keeps_the_baseline_rejectable(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = plain_directory(&[("a.txt", BEFORE), ("b.txt", BEFORE)]);
+    let ledger_root = directory.path().join("ledger");
+    {
+        let (ledger, prepared) = prepare_two_agent_files(&root, &ledger_root);
+        let mut decisions = Vec::new();
+        for file in &prepared {
+            let mut rejected = file.agent.clone();
+            rejected.reject(file.layer, &[0]).expect("reject");
+            fs::write(&file.path, BEFORE).expect("rejected text");
+            ledger
+                .save_file(&file.path, &rejected)
+                .expect("save reject");
+            decisions.push((
+                file.path.clone(),
+                FileDecision {
+                    before: rejected,
+                    after: file.agent.clone(),
+                },
+            ));
+        }
+        ledger
+            .begin_applying(7, "undo", &decisions)
+            .expect("begin undo");
+        fs::write(&prepared[0].path, AGENT).expect("first file undone");
+    }
+
+    let harness = Harness::at(root, ledger_root, cx);
+    harness.backend.flushed().await;
+    assert_eq!(harness.read("a.txt").as_deref(), Some(AGENT));
+    assert_eq!(harness.read("b.txt").as_deref(), Some(AGENT));
+    baselines_are_pre_agent(&harness);
+
+    let pending: Vec<_> = harness
+        .hunks(HunkFilter::Project, cx)
+        .into_iter()
+        .filter(|hunk| matches!(hunk.status, HunkStatus::Pending))
+        .map(|hunk| hunk.id)
+        .collect();
+    assert_eq!(pending.len(), 2);
+    let task = harness.tracker.update(cx, |tracker, cx| {
+        let epoch = tracker.open_review_epoch(session("claude"), cx);
+        tracker.reject(epoch, &pending, cx)
+    });
+    task.await.expect("reject");
+    assert_eq!(harness.read("a.txt").as_deref(), Some(BEFORE));
+    assert_eq!(harness.read("b.txt").as_deref(), Some(BEFORE));
+    baselines_are_pre_agent(&harness);
+}
+
+/// Reject of two files, killed after only the first file was restored. After reload both files
+/// are at the baseline, or both are still pending and rejectable: one file must not lose its
+/// hunk while the other still shows the agent's text.
+#[gpui::test]
+async fn a_reject_cut_between_two_files_finishes_or_stays_rejectable(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = plain_directory(&[("a.txt", BEFORE), ("b.txt", BEFORE)]);
+    let ledger_root = directory.path().join("ledger");
+    {
+        let (ledger, prepared) = prepare_two_agent_files(&root, &ledger_root);
+        let mut decisions = Vec::new();
+        for file in &prepared {
+            let mut rejected = file.agent.clone();
+            let decision = rejected.reject(file.layer, &[0]).expect("reject");
+            decisions.push((file.path.clone(), decision));
+        }
+        ledger
+            .begin_applying(7, "reject", &decisions)
+            .expect("begin reject");
+        fs::write(&prepared[0].path, BEFORE).expect("first file rejected");
+    }
+
+    let harness = Harness::at(root, ledger_root, cx);
+    harness.backend.flushed().await;
+    let a = harness.read("a.txt");
+    let b = harness.read("b.txt");
+    let pending = harness
+        .hunks(HunkFilter::Project, cx)
+        .into_iter()
+        .filter(|hunk| matches!(hunk.status, HunkStatus::Pending))
+        .count();
+    let both_at_baseline = a.as_deref() == Some(BEFORE) && b.as_deref() == Some(BEFORE);
+    let both_pending = a.as_deref() == Some(AGENT) && b.as_deref() == Some(AGENT) && pending == 2;
+    assert!(
+        both_at_baseline || both_pending,
+        "one file lost its hunk while the other still had the agent's text: a={a:?} b={b:?} pending={pending}"
+    );
+    baselines_are_pre_agent(&harness);
+    if both_pending {
+        let ids: Vec<_> = harness
+            .hunks(HunkFilter::Project, cx)
+            .into_iter()
+            .map(|hunk| hunk.id)
+            .collect();
+        let task = harness.tracker.update(cx, |tracker, cx| {
+            let epoch = tracker.open_review_epoch(session("claude"), cx);
+            tracker.reject(epoch, &ids, cx)
+        });
+        task.await.expect("reject");
+        assert_eq!(harness.read("a.txt").as_deref(), Some(BEFORE));
+        assert_eq!(harness.read("b.txt").as_deref(), Some(BEFORE));
+    }
 }

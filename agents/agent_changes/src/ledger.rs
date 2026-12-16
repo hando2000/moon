@@ -2,7 +2,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write as _,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -152,6 +152,9 @@ pub struct Ledger {
     /// Tests make a save fail once this many of its files are written, so they can check a
     /// failed save leaves nothing half written.
     pub(crate) fail_after_files: AtomicUsize,
+    /// Tests return from [`Ledger::add_layer`] after the blob and the intent are durable and
+    /// before the `file_layers` row exists.
+    pub(crate) stop_after_intent: AtomicBool,
 }
 
 impl Ledger {
@@ -177,6 +180,7 @@ impl Ledger {
             root,
             connection: Mutex::new(connection),
             fail_after_files: AtomicUsize::new(usize::MAX),
+            stop_after_intent: AtomicBool::new(false),
         })
     }
 
@@ -273,6 +277,9 @@ impl Ledger {
             blob: captured.clone(),
         };
         self.write_intent(&intent)?;
+        if self.stop_after_intent.load(Ordering::Relaxed) {
+            bail!("baseline intent left in place (injected by a test)");
+        }
         crash_point("baseline");
         let id = self.insert_layer(session_id, &path, source, created, captured.as_ref())?;
         self.remove_intent(&intent)?;
@@ -717,6 +724,11 @@ impl Ledger {
         max_blob_bytes: u64,
         trash: &dyn Fn(&Path) -> Result<()>,
     ) -> Result<Collected> {
+        let mut collected = Collected::default();
+        // Before reload. An applying decision, and a baseline that only has an intent file,
+        // name blobs no `file_layers` row points at yet. Sweeping them after `load` is too
+        // late: `load` is what needs those blobs.
+        collected.blobs += self.remove_unreferenced_blobs()?;
         let snapshot = self.load()?;
         let mut reviewed: Vec<&StoredSession> = snapshot
             .sessions
@@ -733,7 +745,6 @@ impl Ledger {
             .collect();
         reviewed.sort_by_key(|session| session.ended_at);
 
-        let mut collected = Collected::default();
         let mut blob_bytes = self.blob_bytes()?;
         for session in reviewed {
             let expired = session
@@ -754,7 +765,7 @@ impl Ledger {
         Ok(collected)
     }
 
-    fn remove_unreferenced_blobs(&self) -> Result<usize> {
+    pub(crate) fn remove_unreferenced_blobs(&self) -> Result<usize> {
         let connection = self.connection.lock();
         connection
             .exec("DELETE FROM files WHERE abs_path NOT IN (SELECT abs_path FROM file_layers)")?(
@@ -766,6 +777,9 @@ impl Ledger {
             "SELECT baseline_blob FROM file_layers",
             "SELECT agent_blob FROM file_layers",
             "SELECT read_blob FROM kept_files",
+            // The before/after snapshots of a decision still in progress. The row is the only
+            // reference until `load` finishes or drops it.
+            "SELECT files_blob FROM decisions WHERE state = 'applying'",
         ] {
             referenced.extend(
                 connection.select::<Option<String>>(query)?()?
@@ -774,6 +788,9 @@ impl Ledger {
             );
         }
         drop(connection);
+        // A baseline blob is durable before its `file_layers` row. The intent written in
+        // between is what keeps the blob until that row exists.
+        referenced.extend(self.intent_blob_keys()?);
         let mut removed = 0;
         for (key, path) in self.blob_files()? {
             if !referenced.contains(&key) {
@@ -887,42 +904,155 @@ impl Ledger {
         Ok(())
     }
 
-    /// Finish or drop decisions a kill left in `applying`. The file text decides: matching the
-    /// intended text commits that review, matching the previous text drops the decision, and
-    /// matching neither leaves the saved review alone so a later edit is not overwritten.
+    /// Finish or drop decisions a kill left in `applying`. Files of one decision are written one
+    /// at a time, so a kill can leave them on different sides (02a §1.6: apply again or cancel,
+    /// and either result has to be idempotent).
+    ///
+    /// Every file on `after` commits that review. Every file on `before` drops it. A mix, where
+    /// each file still matches one side, is finished: the files still on `before` are written to
+    /// `after`. A file that matches neither side is not overwritten. Files already on `after` are
+    /// then put back, so the ledger and the disk stay on `before` and a later open does not treat
+    /// the swapped text as an outside edit.
     fn recover_decisions(&self) -> Result<()> {
         let pending = self.connection.lock().select::<(i64, String)>(
             "SELECT id, files_blob FROM decisions WHERE state = 'applying' ORDER BY id",
         )?()?;
         for (id, blob) in pending {
             let files = decode_decision_files(&self.blob(&BlobKey(blob))?)?;
-            let mut matches_after = true;
-            let mut matches_before = true;
+            let mut sides = Vec::with_capacity(files.len());
             for (path, decision) in &files {
-                if !disk_matches(path, decision.after.current())? {
-                    matches_after = false;
-                }
-                if !disk_matches(path, decision.before.current())? {
-                    matches_before = false;
-                }
+                sides.push((
+                    disk_matches(path, decision.after.current())?,
+                    disk_matches(path, decision.before.current())?,
+                ));
             }
-            if matches_after {
-                let saving: Vec<(&Path, &FileLayers)> = files
-                    .iter()
-                    .map(|(path, decision)| (path.as_path(), &decision.after))
-                    .collect();
-                self.save_files(&saving)?;
-                self.finish_decision(id)?;
-            } else if matches_before {
+            let all_after = sides.iter().all(|(on_after, _)| *on_after);
+            let all_before = sides.iter().all(|(_, on_before)| *on_before);
+            let every_file_matches_a_side = sides
+                .iter()
+                .all(|(on_after, on_before)| *on_after || *on_before);
+            if all_after {
+                self.commit_recovered_decision(id, &files)?;
+            } else if all_before {
                 self.cancel_decision(id)?;
+            } else if every_file_matches_a_side {
+                self.rewrite_decision_files(&files, &sides, true)?;
+                self.commit_recovered_decision(id, &files)?;
             } else {
                 log::warn!(
-                    "decision {id} was in progress when Moon stopped and no file matched either side; the saved review was left as it was"
+                    "decision {id} was in progress when Moon stopped and a file matched neither side; files already swapped were put back and the decision was dropped"
                 );
+                self.rewrite_decision_files(&files, &sides, false)?;
                 self.cancel_decision(id)?;
             }
         }
         Ok(())
+    }
+
+    fn commit_recovered_decision(&self, id: i64, files: &[(PathBuf, FileDecision)]) -> Result<()> {
+        let saving: Vec<(&Path, &FileLayers)> = files
+            .iter()
+            .map(|(path, decision)| (path.as_path(), &decision.after))
+            .collect();
+        self.save_files(&saving)?;
+        self.finish_decision(id)
+    }
+
+    /// `to_after` writes every file still on `before` to the `after` text. Otherwise every file
+    /// sitting only on `after` is written back to `before`. The exchange is the one `write_files`
+    /// uses, so a file that no longer holds the expected text is left alone.
+    fn rewrite_decision_files(
+        &self,
+        files: &[(PathBuf, FileDecision)],
+        sides: &[(bool, bool)],
+        to_after: bool,
+    ) -> Result<()> {
+        let keeper = crate::disk_backend::Keeper::new(self.kept_directory("recover"));
+        let hooks = crate::disk_backend::WriteHooks::default();
+        let mut wrote = Vec::new();
+        for ((path, decision), (on_after, on_before)) in files.iter().zip(sides.iter().copied()) {
+            let (expected, content, needed) = if to_after {
+                (
+                    decision.before.current(),
+                    decision.after.current(),
+                    !on_after,
+                )
+            } else {
+                (
+                    decision.after.current(),
+                    decision.before.current(),
+                    on_after && !on_before,
+                )
+            };
+            if !needed || expected == content {
+                continue;
+            }
+            match crate::disk_backend::replace_if_unchanged(
+                path,
+                Some(expected),
+                Some(content),
+                &hooks,
+                &keeper,
+            ) {
+                Ok(kept) => {
+                    if let Some(kept) = kept
+                        && let Err(error) = self.record_kept_file(
+                            "recover",
+                            path,
+                            &kept.path,
+                            &kept.read,
+                            unix_now(),
+                        )
+                    {
+                        log::error!(
+                            "recording the text displaced from {} failed: {error:#}",
+                            path.display()
+                        );
+                    }
+                    wrote.push((path.clone(), expected.to_owned(), content.to_owned()));
+                }
+                Err(error) => {
+                    for (path, expected, content) in wrote.into_iter().rev() {
+                        let keeper =
+                            crate::disk_backend::Keeper::new(self.kept_directory("recover"));
+                        if let Err(back) = crate::disk_backend::replace_if_unchanged(
+                            &path,
+                            Some(&content),
+                            Some(&expected),
+                            &crate::disk_backend::WriteHooks::default(),
+                            &keeper,
+                        ) {
+                            log::error!("putting back {} failed: {back:#}", path.display());
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Blob keys named by baseline intents that do not yet have a `file_layers` row.
+    fn intent_blob_keys(&self) -> Result<Vec<String>> {
+        let directory = self.root.join("intents");
+        if !directory.exists() {
+            return Ok(Vec::new());
+        }
+        let mut keys = Vec::new();
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let intent = decode_intent(&fs::read(entry.path())?)?;
+            if let Some(blob) = intent.blob {
+                keys.push(blob.0);
+            }
+        }
+        Ok(keys)
     }
 }
 
