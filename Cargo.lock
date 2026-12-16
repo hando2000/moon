@@ -157,9 +157,12 @@ version = "0.1.0"
 dependencies = [
  "agent_spi",
  "anyhow",
+ "collections",
  "gpui",
+ "imara-diff",
  "moon_kernel",
  "project",
+ "proptest",
  "text",
 ]
 

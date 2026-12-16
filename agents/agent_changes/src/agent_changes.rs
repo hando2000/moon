@@ -12,6 +12,10 @@ pub mod contract_tests;
 pub mod in_memory;
 #[cfg(test)]
 mod in_memory_tests;
+pub mod layers;
+pub mod review;
+#[cfg(test)]
+mod review_tests;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct SessionKey {

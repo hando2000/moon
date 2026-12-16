@@ -18,13 +18,16 @@ test-support = []
 [dependencies]
 agent_spi.workspace = true
 anyhow.workspace = true
+collections.workspace = true
 gpui.workspace = true
+imara-diff.workspace = true
 moon_kernel.workspace = true
 project.workspace = true
 text.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+proptest.workspace = true
 
 [package.metadata.moon]
 ring = "host"
