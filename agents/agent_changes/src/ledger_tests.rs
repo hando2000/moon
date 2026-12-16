@@ -419,6 +419,95 @@ proptest! {
 }
 
 #[test]
+fn an_applying_reject_is_finished_when_the_file_already_matches() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let file_path = directory.path().join("a.txt");
+    std::fs::write(&file_path, "before\n").expect("file");
+    let ledger_root = directory.path().join("ledger");
+    {
+        let ledger = Ledger::open(&ledger_root).expect("open ledger");
+        ledger
+            .record_session(&session("claude", 1))
+            .expect("session");
+        let layer = ledger
+            .add_layer(
+                "claude",
+                &file_path,
+                Some(b"before\n"),
+                BaselineSource::PreWrite,
+                false,
+            )
+            .expect("layer");
+        let mut file = FileLayers::new("before\n");
+        file.agent_write(layer, "agent\n");
+        ledger.save_file(&file_path, &file).expect("save");
+        let mut rejected = file.clone();
+        let decision = rejected.reject(layer, &[0]).expect("reject");
+        std::fs::write(&file_path, "before\n").expect("rejected text");
+        ledger
+            .begin_applying(7, "reject", &[(file_path.clone(), decision)])
+            .expect("begin");
+    }
+
+    let snapshot = Ledger::open(&ledger_root)
+        .expect("reopen")
+        .load()
+        .expect("load");
+    let saved = snapshot
+        .files
+        .iter()
+        .find(|file| file.abs_path == file_path)
+        .expect("file");
+    assert_eq!(saved.layers.current(), "before\n");
+}
+
+#[test]
+fn an_applying_reject_is_dropped_when_the_file_was_not_written() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let file_path = directory.path().join("a.txt");
+    std::fs::write(&file_path, "agent\n").expect("file");
+    let ledger_root = directory.path().join("ledger");
+    {
+        let ledger = Ledger::open(&ledger_root).expect("open ledger");
+        ledger
+            .record_session(&session("claude", 1))
+            .expect("session");
+        let layer = ledger
+            .add_layer(
+                "claude",
+                &file_path,
+                Some(b"before\n"),
+                BaselineSource::PreWrite,
+                false,
+            )
+            .expect("layer");
+        let mut file = FileLayers::new("before\n");
+        file.agent_write(layer, "agent\n");
+        ledger.save_file(&file_path, &file).expect("save");
+        let mut rejected = file.clone();
+        let decision = rejected.reject(layer, &[0]).expect("reject");
+        ledger
+            .begin_applying(7, "reject", &[(file_path.clone(), decision)])
+            .expect("begin");
+    }
+
+    let snapshot = Ledger::open(&ledger_root)
+        .expect("reopen")
+        .load()
+        .expect("load");
+    let saved = snapshot
+        .files
+        .iter()
+        .find(|file| file.abs_path == file_path)
+        .expect("file");
+    assert_eq!(saved.layers.current(), "agent\n");
+    assert_eq!(
+        std::fs::read_to_string(&file_path).expect("file"),
+        "agent\n"
+    );
+}
+
+#[test]
 fn a_decision_over_many_files_is_saved_whole_or_not_at_all() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let first = Path::new("/project/a.rs");
@@ -635,4 +724,90 @@ fn expired_kept_files_go_to_the_trash_and_stay_when_it_refuses() {
         std::fs::read_to_string(directory.path().join("Trash").join("second")).expect("trashed"),
         "agent\n"
     );
+}
+
+/// The blob of a decision still `applying` is the only copy of its two snapshots. Garbage
+/// collection has to leave it in place so `load` can finish or drop the decision.
+#[test]
+fn garbage_collection_keeps_an_applying_decision_blob() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let file_path = directory.path().join("a.txt");
+    std::fs::write(&file_path, "agent\n").expect("file");
+    let ledger_root = directory.path().join("ledger");
+    let ledger = Ledger::open(&ledger_root).expect("open ledger");
+    ledger
+        .record_session(&session("claude", 1))
+        .expect("session");
+    let layer = ledger
+        .add_layer(
+            "claude",
+            &file_path,
+            Some(b"before\n"),
+            BaselineSource::PreWrite,
+            false,
+        )
+        .expect("layer");
+    let mut file = FileLayers::new("before\n");
+    file.agent_write(layer, "agent\n");
+    ledger.save_file(&file_path, &file).expect("save");
+    let mut rejected = file.clone();
+    let decision = rejected.reject(layer, &[0]).expect("reject");
+    ledger
+        .begin_applying(7, "reject", &[(file_path, decision)])
+        .expect("begin");
+
+    // The row is still applying: this sweep runs before recovery.
+    ledger
+        .remove_unreferenced_blobs()
+        .expect("sweep while applying");
+    let day = 24 * 60 * 60;
+    ledger
+        .collect_garbage(10 * day, 7 * day, u64::MAX, &trash_into(directory.path()))
+        .expect("collect");
+    ledger.load().expect("load");
+}
+
+/// A baseline blob is stored before its `file_layers` row. The intent file is what refers to
+/// it in that window, so garbage collection must not delete it.
+#[test]
+fn garbage_collection_keeps_a_baseline_blob_named_only_by_an_intent() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    ledger
+        .record_session(&session("claude", 1))
+        .expect("session");
+    let path = Path::new("/project/a.txt");
+    ledger
+        .stop_after_intent
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        ledger
+            .add_layer(
+                "claude",
+                path,
+                Some(b"before\n"),
+                BaselineSource::PreWrite,
+                false,
+            )
+            .is_err()
+    );
+    ledger
+        .stop_after_intent
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+
+    ledger
+        .remove_unreferenced_blobs()
+        .expect("sweep while only the intent names the blob");
+    let day = 24 * 60 * 60;
+    ledger
+        .collect_garbage(10 * day, 7 * day, u64::MAX, &trash_into(directory.path()))
+        .expect("collect");
+    let snapshot = ledger.load().expect("load");
+    let file = snapshot
+        .files
+        .iter()
+        .find(|file| file.abs_path == path)
+        .expect("the intent was replayed");
+    assert_eq!(file.unsaved.len(), 1);
+    assert_eq!(file.unsaved[0].1.as_deref(), Some("before\n"));
 }
