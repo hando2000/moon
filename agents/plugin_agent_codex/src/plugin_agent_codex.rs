@@ -1,6 +1,7 @@
 mod accounts;
 pub mod catalog;
 mod normalize;
+mod probe;
 mod profile;
 mod session;
 mod subagents;

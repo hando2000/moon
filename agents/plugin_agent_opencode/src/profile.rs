@@ -48,8 +48,10 @@ pub(crate) fn descriptor() -> HarnessDescriptor {
     HarnessDescriptor::new(OPENCODE_PROFILE_ID, "OpenCode", || {
         Arc::new(OpencodeHarness::new())
     })
-    .with_priority(2)
+    .with_probe(crate::probe::probe())
+    .with_priority(agent_harness::provider_priority::OPENCODE)
     .with_icon(IconName::AgentOpencode)
+    .with_logo_mono(IconName::AgentOpencode)
     .with_brand_rgb(0xC6A2FF)
     .with_install_command("curl -fsSL https://opencode.ai/install | bash")
     .with_install_hint(
@@ -85,6 +87,7 @@ mod tests {
     #[test]
     fn opencode_keeps_its_identity_and_permissions() {
         let descriptor = descriptor();
+        assert!(descriptor.probe.is_some());
         assert_eq!(descriptor.id.as_str(), "opencode");
         assert_eq!((descriptor.harness_factory)().id(), OPENCODE_PROFILE_ID);
         assert_eq!(

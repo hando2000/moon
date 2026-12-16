@@ -5,13 +5,15 @@ pub use agent_spi::{
     AgentProfileId, AgentProfileSpellings, BackgroundTaskInfo, BackgroundTaskKind,
     CancellationToken, CatalogFailure, CatalogFailureCode, CommitMessageConfig, DoneStatus,
     ExternalSession, Harness, HarnessDescriptor, HarnessError, LIVE_PLAN_TOOL_ID, Model,
-    ModelCatalog, ModelContext, ModelOption, ModelOptionChoice, PermissionChoice, PermissionMode,
-    PlanUsage, ReasoningLevel, RunControls, RunRequest, SUBAGENT_INPUT_KEEP, SUBAGENT_MODEL_KEYS,
-    SandboxLevel, Skill, SkillRef, SlashCommand, SmallModelHint, Steer, SteerMessage, SteeringMode,
-    TodoItem, TodoStatus, ToolCall, ToolDiff, TurnSettings, UsageWindow, UserInputAnswer,
-    UserInputQuestion, agent_placeholder_titles, declare_agent_placeholder_title,
-    declare_agent_profile_spellings, default_permission_description, default_permission_label,
-    standard_permission_choices,
+    ModelCatalog, ModelContext, ModelOption, ModelOptionChoice, PROVIDER_STATUS_SERVICE,
+    PermissionChoice, PermissionMode, PlanUsage, ProviderAvailability, ProviderProbe,
+    ProviderStatusChanges, ProviderStatusSource, ReasoningLevel, RunControls, RunRequest,
+    SUBAGENT_INPUT_KEEP, SUBAGENT_MODEL_KEYS, SandboxLevel, Skill, SkillRef, SlashCommand,
+    SmallModelHint, Steer, SteerMessage, SteeringMode, TodoItem, TodoStatus, ToolCall, ToolDiff,
+    TurnSettings, UsageWindow, UserInputAnswer, UserInputQuestion, agent_placeholder_titles,
+    declare_agent_placeholder_title, declare_agent_profile_spellings,
+    default_permission_description, default_permission_label, provider_priority, provider_status,
+    provider_status_changes, standard_permission_choices,
 };
 use tokio::sync::oneshot;
 
@@ -47,6 +49,7 @@ mod catalog_failure;
 pub mod executable;
 pub mod jsonrpc;
 pub mod model_context;
+pub mod probe;
 pub mod process;
 pub mod profiles;
 #[cfg(test)]
