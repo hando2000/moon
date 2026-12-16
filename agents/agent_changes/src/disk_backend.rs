@@ -66,6 +66,8 @@ struct Capture {
 struct Decision {
     epoch: ReviewEpoch,
     files: Vec<(PathBuf, FileDecision)>,
+    /// The files this decision displaced, kept instead of unlinked.
+    kept: Vec<(PathBuf, Kept)>,
     undone: bool,
 }
 
@@ -127,6 +129,7 @@ impl State {
         saver: &Saver,
         epoch: Option<ReviewEpoch>,
         files: &[(PathBuf, FileDecision)],
+        kept: Vec<(PathBuf, Kept)>,
         undo_of: Option<DecisionId>,
     ) -> Result<DecisionId> {
         for (path, decision) in files {
@@ -175,6 +178,7 @@ impl State {
                     Decision {
                         epoch,
                         files: files.to_vec(),
+                        kept,
                         undone: false,
                     },
                 );
@@ -670,26 +674,49 @@ impl DiskBackend {
                 return Task::ready(Err(error));
             }
         }
+        let session = {
+            let state = self.state.borrow();
+            let epoch = epoch.or_else(|| {
+                undo_of.and_then(|id| state.decisions.get(&id).map(|decision| decision.epoch))
+            });
+            epoch
+                .and_then(|epoch| state.epochs.get(&epoch))
+                .map(session_id)
+                .unwrap_or_default()
+        };
+        let keeper = Arc::new(Keeper::new(self.ledger.kept_directory(&session)));
         let state = self.state.clone();
         let saver = self.saver.clone();
+        let ledger = self.ledger.clone();
         let resolver = self.resolver.clone();
         let hooks = self.write_hooks.borrow().clone();
         cx.spawn(async move |this, cx| {
-            let written = cx
-                .background_spawn(async move { write_files(writes, &hooks).await })
-                .await?;
-            let committed = state.borrow_mut().commit(&saver, epoch, &files, undo_of);
+            let (written, result) = cx
+                .background_spawn({
+                    let keeper = keeper.clone();
+                    async move { write_files(writes, &hooks, &keeper).await }
+                })
+                .await;
+            record_kept_files(&ledger, &session, &written.kept);
+            result?;
+            let committed =
+                state
+                    .borrow_mut()
+                    .commit(&saver, epoch, &files, written.kept.clone(), undo_of);
             let id = match committed {
                 Ok(id) => id,
                 Err(error) => {
                     // The decision is not recorded, so its text must not stay on disk either.
-                    let reverse = reverse_writes(written);
-                    cx.background_spawn(async move {
-                        write_files(reverse, &WriteHooks::default()).await
-                    })
-                    .await
-                    .context("undoing the disk writes of a decision that could not be saved")
-                    .log_err();
+                    let reverse = reverse_writes(written.written);
+                    let (reversed, result) = cx
+                        .background_spawn(async move {
+                            write_files(reverse, &WriteHooks::default(), &keeper).await
+                        })
+                        .await;
+                    record_kept_files(&ledger, &session, &reversed.kept);
+                    result
+                        .context("undoing the disk writes of a decision that could not be saved")
+                        .log_err();
                     return Err(error);
                 }
             };
@@ -725,16 +752,32 @@ impl DiskBackend {
                 path.display()
             );
         }
-        // Swap before and after so `apply` writes the "before" text over the "after" text.
+        // Swap before and after so `apply` writes the "before" text over the "after" text. Where
+        // the kept copy of a displaced file grew after the decision read it, something wrote to
+        // it through an old descriptor: bring that text back as the person's edit.
         Ok(decision
             .files
             .iter()
             .map(|(path, file_decision)| {
+                let mut after = file_decision.before.clone();
+                let grown = decision
+                    .kept
+                    .iter()
+                    .find(|(kept_path, _)| kept_path == path)
+                    .and_then(|(_, kept)| {
+                        read_text(&kept.path)
+                            .log_err()
+                            .flatten()
+                            .filter(|text| *text != kept.read)
+                    });
+                if let Some(text) = grown {
+                    after.human_edit(text);
+                }
                 (
                     path.clone(),
                     FileDecision {
                         before: file_decision.after.clone(),
-                        after: file_decision.before.clone(),
+                        after,
                     },
                 )
             })
@@ -1189,10 +1232,10 @@ impl ChangeTrackerBackend for DiskBackend {
             layers.accept(layer, indices)
         })?;
         // Accept never changes a file's text, so it needs no disk write and completes now.
-        let id = self
-            .state
-            .borrow_mut()
-            .commit(&self.saver, Some(epoch), &files, None)?;
+        let id =
+            self.state
+                .borrow_mut()
+                .commit(&self.saver, Some(epoch), &files, Vec::new(), None)?;
         cx.emit(ChangeEvent::DecisionApplied { id });
         self.emit_changed(files.into_iter().map(|(path, _)| path).collect(), cx);
         Ok(id)
@@ -1308,48 +1351,121 @@ fn hunk_ids(review: &crate::review::FileReview, layer: LayerId) -> Vec<HunkId> {
 pub(crate) struct WriteHooks {
     /// After the new text is ready next to the file, right before it takes the file's place.
     pub before_swap: Option<Box<dyn Fn(&Path) + Send + Sync>>,
+    /// After the text a decision displaced was read and found to match, before it is kept.
+    pub after_read: Option<Box<dyn Fn(&Path) + Send + Sync>>,
     /// After each file of a decision is written.
     pub after_file: Option<Box<dyn Fn(&Path) + Send + Sync>>,
     /// Act as if the file system had no atomic exchange.
     pub no_exchange: bool,
 }
 
+/// Where a decision keeps the files it displaced. A displaced file is never unlinked: a process
+/// that opened it before the swap can still write to it after the tracker read it, and those
+/// writes must survive (review G15-3).
+pub(crate) struct Keeper {
+    directory: PathBuf,
+}
+
+/// A file a decision replaced or deleted, kept with the text the tracker read from it.
+#[derive(Clone, Debug)]
+pub(crate) struct Kept {
+    pub path: PathBuf,
+    pub read: String,
+}
+
+impl Keeper {
+    pub(crate) fn new(directory: PathBuf) -> Self {
+        Self { directory }
+    }
+
+    /// Move the displaced file into the keeper's directory. A rename keeps the file's identity,
+    /// so writes through an open descriptor still land in it. Where the rename cannot happen
+    /// (another volume), the file stays where it is, next to the original.
+    fn keep(&self, aside: &Path, read: String) -> Kept {
+        let moved = (|| {
+            std::fs::create_dir_all(&self.directory)?;
+            let name = aside
+                .file_name()
+                .context("displaced file has no name")?
+                .to_string_lossy()
+                .trim_start_matches('.')
+                .to_owned();
+            let target = self.directory.join(name);
+            std::fs::rename(aside, &target)?;
+            sync_parent(&target)?;
+            anyhow::Ok(target)
+        })();
+        match moved {
+            Ok(path) => Kept { path, read },
+            Err(error) => {
+                log::warn!(
+                    "keeping the displaced {} where it is: {error:#}",
+                    aside.display()
+                );
+                Kept {
+                    path: aside.to_path_buf(),
+                    read,
+                }
+            }
+        }
+    }
+}
+
+/// What [`write_files`] did: the files it wrote and every file it displaced, rollbacks included.
+#[derive(Default)]
+pub(crate) struct Writes {
+    pub written: Vec<Written>,
+    pub kept: Vec<(PathBuf, Kept)>,
+}
+
 /// Write each file only if it still holds `expected` (`None` content deletes it). On a failure,
 /// put back the files this call already wrote, but only those still holding what it wrote: a
-/// person's newer edit is never rolled back.
+/// person's newer edit is never rolled back. The displaced files are reported even on failure.
 pub(crate) async fn write_files(
     writes: Vec<(PathBuf, String, Option<String>)>,
     hooks: &WriteHooks,
-) -> Result<Vec<Written>> {
-    let mut done: Vec<Written> = Vec::new();
+    keeper: &Keeper,
+) -> (Writes, Result<()>) {
+    let mut done = Writes::default();
     for (path, expected, content) in writes {
         let existed = std::fs::symlink_metadata(&path).is_ok();
-        if let Err(error) = replace_if_unchanged(&path, Some(&expected), content.as_deref(), hooks)
-        {
-            let reverse = reverse_writes(done);
-            for (written, wrote, original) in reverse {
-                replace_if_unchanged(
-                    &written,
-                    Some(&wrote),
-                    original.as_deref(),
-                    &WriteHooks::default(),
-                )
-                .with_context(|| format!("putting back {}", written.display()))
-                .log_err();
+        match replace_if_unchanged(&path, Some(&expected), content.as_deref(), hooks, keeper) {
+            Ok(kept) => {
+                if let Some(after_file) = &hooks.after_file {
+                    after_file(&path);
+                }
+                if let Some(kept) = &kept {
+                    done.kept.push((path.clone(), kept.clone()));
+                }
+                done.written.push(Written {
+                    path,
+                    original: expected,
+                    content,
+                    existed,
+                    kept,
+                });
             }
-            return Err(error);
+            Err(error) => {
+                let reverse = reverse_writes(std::mem::take(&mut done.written));
+                for (written, wrote, original) in reverse {
+                    match replace_if_unchanged(
+                        &written,
+                        Some(&wrote),
+                        original.as_deref(),
+                        &WriteHooks::default(),
+                        keeper,
+                    ) {
+                        Ok(kept) => done.kept.extend(kept.map(|kept| (written, kept))),
+                        Err(error) => {
+                            log::error!("putting back {}: {error:#}", written.display())
+                        }
+                    }
+                }
+                return (done, Err(error));
+            }
         }
-        if let Some(after_file) = &hooks.after_file {
-            after_file(&path);
-        }
-        done.push(Written {
-            path,
-            original: expected,
-            content,
-            existed,
-        });
     }
-    Ok(done)
+    (done, Ok(()))
 }
 
 /// One file a decision wrote.
@@ -1359,19 +1475,26 @@ pub(crate) struct Written {
     /// `None` when the decision deleted the file.
     content: Option<String>,
     existed: bool,
+    kept: Option<Kept>,
 }
 
 /// The writes that put files back as they were, newest first, each only applied while the file
-/// still holds what the decision wrote.
+/// still holds what the decision wrote. A file's text comes from its kept copy, which holds
+/// anything written to it through an old descriptor after the decision read it.
 fn reverse_writes(written: Vec<Written>) -> Vec<(PathBuf, String, Option<String>)> {
     written
         .into_iter()
         .rev()
         .map(|written| {
+            let original = written
+                .kept
+                .as_ref()
+                .and_then(|kept| read_text(&kept.path).log_err().flatten())
+                .unwrap_or(written.original);
             (
                 written.path,
                 written.content.unwrap_or_default(),
-                written.existed.then_some(written.original),
+                written.existed.then_some(original),
             )
         })
         .collect()
@@ -1380,13 +1503,15 @@ fn reverse_writes(written: Vec<Written>) -> Vec<(PathBuf, String, Option<String>
 /// Replace `path` with `content` (or delete it when `None`) only while it holds `expected`; an
 /// empty `expected` also matches a missing file. The check happens after an atomic exchange, not
 /// before a rename, so a write that lands in between is swapped back instead of overwritten.
-/// Where the file system has no atomic exchange, replacing fails instead.
+/// Where the file system has no atomic exchange, replacing fails instead. The displaced file is
+/// handed to `keeper`, never unlinked.
 pub(crate) fn replace_if_unchanged(
     path: &Path,
     expected: Option<&str>,
     content: Option<&str>,
     hooks: &WriteHooks,
-) -> Result<()> {
+    keeper: &Keeper,
+) -> Result<Option<Kept>> {
     let expected = expected.unwrap_or_default();
     let exists = std::fs::symlink_metadata(path).is_ok();
     let changed = || {
@@ -1395,10 +1520,15 @@ pub(crate) fn replace_if_unchanged(
             path.display()
         )
     };
+    let after_read = || {
+        if let Some(after_read) = &hooks.after_read {
+            after_read(path);
+        }
+    };
     match (exists, content) {
         (false, None) => {
             ensure!(expected.is_empty(), changed());
-            Ok(())
+            Ok(None)
         }
         (false, Some(content)) => {
             ensure!(expected.is_empty(), changed());
@@ -1410,7 +1540,7 @@ pub(crate) fn replace_if_unchanged(
                 before_swap(path);
             }
             match rename_no_replace(&temporary, path) {
-                Ok(()) => sync_parent(path),
+                Ok(()) => sync_parent(path).map(|()| None),
                 Err(error) => {
                     remove_temporary(&temporary);
                     if error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -1430,10 +1560,12 @@ pub(crate) fn replace_if_unchanged(
             }
             std::fs::rename(path, &aside)
                 .with_context(|| format!("moving {} aside", path.display()))?;
-            let moved = read_text(&aside)?.unwrap_or_default();
-            if moved == expected {
-                std::fs::remove_file(&aside)?;
-                return sync_parent(path);
+            let moved = read_text(&aside).log_err().flatten();
+            if moved.as_deref() == Some(expected) {
+                after_read();
+                let kept = keeper.keep(&aside, expected.to_owned());
+                sync_parent(path)?;
+                return Ok(Some(kept));
             }
             if let Err(error) = rename_no_replace(&aside, path) {
                 bail!(
@@ -1473,17 +1605,21 @@ pub(crate) fn replace_if_unchanged(
                     return Err(error).with_context(|| format!("replacing {}", path.display()));
                 }
             }
-            let replaced = read_text(&temporary)?.unwrap_or_default();
-            if replaced == expected {
-                remove_temporary(&temporary);
-                return sync_parent(path);
+            let replaced = read_text(&temporary).log_err().flatten();
+            if replaced.as_deref() == Some(expected) {
+                after_read();
+                let kept = keeper.keep(&temporary, expected.to_owned());
+                sync_parent(path)?;
+                return Ok(Some(kept));
             }
             // Someone wrote the file before the exchange: give their text back.
             exchange(&temporary, path)
                 .with_context(|| format!("putting back {}", path.display()))?;
-            let pushed_aside = read_text(&temporary)?.unwrap_or_default();
-            if pushed_aside == content {
-                remove_temporary(&temporary);
+            let pushed_aside = read_text(&temporary).log_err().flatten();
+            if pushed_aside.as_deref() == Some(content) {
+                // Our text sat at the path between the two swaps, so something may have opened
+                // it; keep it like any displaced file rather than unlink it.
+                keeper.keep(&temporary, content.to_owned());
             } else {
                 // A second write landed on our text in the instant before it was swapped back.
                 // Both of their versions survive: the newest here, the older in the file.
@@ -1710,5 +1846,15 @@ fn report_save_failure(
             path: project_path,
             error: format!("{error:#}").into(),
         });
+    }
+}
+
+fn record_kept_files(ledger: &Ledger, session: &str, kept: &[(PathBuf, Kept)]) {
+    let now = unix_now();
+    for (path, kept) in kept {
+        ledger
+            .record_kept_file(session, path, &kept.path, &kept.read, now)
+            .with_context(|| format!("recording the kept copy {}", kept.path.display()))
+            .log_err();
     }
 }

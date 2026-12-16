@@ -16,7 +16,8 @@ use crate::{
     review::{FileReview, LayerId, Origin},
 };
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
     CREATE TABLE sessions (
         id TEXT PRIMARY KEY,
         provider TEXT NOT NULL,
@@ -50,7 +51,18 @@ const MIGRATIONS: &[&str] = &[r#"
         removals TEXT,
         UNIQUE(session_id, abs_path)
     ) STRICT;
-    "#];
+    "#,
+    r#"
+    CREATE TABLE kept_files (
+        id INTEGER PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        abs_path TEXT NOT NULL,
+        kept_path TEXT NOT NULL,
+        read_blob TEXT NOT NULL,
+        kept_at INTEGER NOT NULL
+    ) STRICT;
+    "#,
+];
 
 /// A blob's address: the SHA-256 of its uncompressed content, in hex.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -99,6 +111,19 @@ pub struct LedgerSnapshot {
 pub struct Collected {
     pub sessions: Vec<String>,
     pub blobs: usize,
+    pub kept_files: usize,
+}
+
+/// A file a decision displaced from `abs_path`, kept at `kept_path` instead of unlinked, with the
+/// text the tracker read from it. If the kept file holds more than that now, something wrote to
+/// it through a descriptor opened before the swap.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeptFile {
+    pub session_id: String,
+    pub abs_path: PathBuf,
+    pub kept_path: PathBuf,
+    pub read: String,
+    pub kept_at: i64,
 }
 
 /// The durable record behind the tracker (02a §1.6, ADR-04): SQLite for metadata, one
@@ -434,6 +459,113 @@ impl Ledger {
         })
     }
 
+    /// The directory where a session's displaced files are kept.
+    pub fn kept_directory(&self, session_id: &str) -> PathBuf {
+        let name: String = session_id
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || character == '-' {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.root.join("shadows").join(name)
+    }
+
+    pub fn record_kept_file(
+        &self,
+        session_id: &str,
+        abs_path: &Path,
+        kept_path: &Path,
+        read: &str,
+        kept_at: i64,
+    ) -> Result<()> {
+        let read = self.store_blob(read.as_bytes())?;
+        self.connection
+            .lock()
+            .exec_bound::<(&str, &str, &str, &str, i64)>(
+                "INSERT INTO kept_files (session_id, abs_path, kept_path, read_blob, kept_at)
+                 VALUES (?, ?, ?, ?, ?)",
+            )?((
+            session_id,
+            &path_text(abs_path)?,
+            &path_text(kept_path)?,
+            &read.0,
+            kept_at,
+        ))
+    }
+
+    pub fn kept_files(&self) -> Result<Vec<KeptFile>> {
+        let rows = self
+            .connection
+            .lock()
+            .select::<(String, String, String, String, i64)>(
+                "SELECT session_id, abs_path, kept_path, read_blob, kept_at
+                 FROM kept_files ORDER BY id",
+            )?()?;
+        rows.into_iter()
+            .map(|(session_id, abs_path, kept_path, read, kept_at)| {
+                Ok(KeptFile {
+                    session_id,
+                    abs_path: PathBuf::from(abs_path),
+                    kept_path: PathBuf::from(kept_path),
+                    read: String::from_utf8(self.blob(&BlobKey(read))?)?,
+                    kept_at,
+                })
+            })
+            .collect()
+    }
+
+    /// Remove kept files older than `keep_for_seconds` (`agent_review.retention_days`), with
+    /// their records. Files in the shadows directory nobody recorded (a crash between keeping
+    /// and recording) go by their modification time.
+    fn remove_expired_kept_files(&self, now: i64, keep_for_seconds: i64) -> Result<usize> {
+        let expired = self
+            .connection
+            .lock()
+            .select_bound::<(i64, i64), (i64, String)>(
+                "SELECT id, kept_path FROM kept_files WHERE kept_at + ? < ?",
+            )?((keep_for_seconds, now))?;
+        let mut removed = 0;
+        for (id, kept_path) in expired {
+            match fs::remove_file(&kept_path) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    log::warn!("could not remove kept file {kept_path}: {error}");
+                    continue;
+                }
+            }
+            self.connection
+                .lock()
+                .exec_bound::<i64>("DELETE FROM kept_files WHERE id = ?")?(id)?;
+        }
+        let shadows = self.root.join("shadows");
+        let Ok(sessions) = fs::read_dir(&shadows) else {
+            return Ok(removed);
+        };
+        let cutoff = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs((now - keep_for_seconds).max(0) as u64);
+        for session in sessions {
+            let session = session?.path();
+            for entry in fs::read_dir(&session)? {
+                let path = entry?.path();
+                let old = fs::metadata(&path)
+                    .and_then(|metadata| metadata.modified())
+                    .is_ok_and(|modified| modified < cutoff);
+                if old && fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+            if fs::remove_dir(&session).is_err() {
+                // Not empty yet; it goes once its files expire.
+            }
+        }
+        Ok(removed)
+    }
+
     /// Drop sessions that ended more than `keep_for_seconds` before `now` and have nothing left
     /// to review, then the oldest such sessions of any age while the blobs take more than
     /// `max_blob_bytes`, then every blob nothing refers to (Q11). A session with a pending or
@@ -476,6 +608,7 @@ impl Ledger {
             collected.blobs += self.remove_unreferenced_blobs()?;
             blob_bytes = self.blob_bytes()?;
         }
+        collected.kept_files = self.remove_expired_kept_files(now, keep_for_seconds)?;
         collected.blobs += self.remove_unreferenced_blobs()?;
         Ok(collected)
     }
@@ -491,6 +624,7 @@ impl Ledger {
             "SELECT captured_blob FROM file_layers",
             "SELECT baseline_blob FROM file_layers",
             "SELECT agent_blob FROM file_layers",
+            "SELECT read_blob FROM kept_files",
         ] {
             referenced.extend(
                 connection.select::<Option<String>>(query)?()?

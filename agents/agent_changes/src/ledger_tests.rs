@@ -459,3 +459,34 @@ fn a_decision_over_many_files_is_saved_whole_or_not_at_all() {
         assert_eq!(file.layers.layers().len(), 1);
     }
 }
+
+#[test]
+fn kept_files_go_after_the_retention_period() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let day = 24 * 60 * 60;
+    let kept = ledger.kept_directory("test/claude");
+    std::fs::create_dir_all(&kept).expect("kept directory");
+    let old = kept.join("old");
+    let recent = kept.join("recent");
+    std::fs::write(&old, "old\n").expect("old");
+    std::fs::write(&recent, "recent\n").expect("recent");
+    let project = Path::new("/project/a.rs");
+    ledger
+        .record_kept_file("test/claude", project, &old, "old\n", 0)
+        .expect("record old");
+    ledger
+        .record_kept_file("test/claude", project, &recent, "recent\n", 9 * day)
+        .expect("record recent");
+
+    let collected = ledger
+        .collect_garbage(10 * day, 7 * day, u64::MAX)
+        .expect("collect");
+    assert_eq!(collected.kept_files, 1);
+    assert!(!old.exists());
+    assert!(recent.exists());
+    let left = ledger.kept_files().expect("kept files");
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].kept_path, recent);
+    assert_eq!(left[0].read, "recent\n");
+}

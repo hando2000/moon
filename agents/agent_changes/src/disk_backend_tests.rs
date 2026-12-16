@@ -12,7 +12,9 @@ use util::rel_path::RelPath;
 use crate::{
     AgentChangeTracker, BaselineSource, ConflictSource, HunkFilter, HunkStatus, Resolution,
     SessionKey, TurnEnd,
-    disk_backend::{DiskBackend, PathResolver, WriteHooks, replace_if_unchanged, write_files},
+    disk_backend::{
+        DiskBackend, Keeper, PathResolver, WriteHooks, replace_if_unchanged, write_files,
+    },
     ledger::Ledger,
 };
 
@@ -519,6 +521,10 @@ fn person_writes(path: &Path, text: &'static str) -> Option<Box<dyn Fn(&Path) + 
     }))
 }
 
+fn keeper(root: &Path) -> Keeper {
+    Keeper::new(root.parent().expect("project has a parent").join("kept"))
+}
+
 fn leftovers(root: &Path) -> Vec<String> {
     fs::read_dir(root)
         .expect("read directory")
@@ -534,10 +540,17 @@ fn a_person_s_write_right_before_the_swap_survives() {
     let path = root.join("a.txt");
     let hooks = WriteHooks {
         before_swap: person_writes(&path, "person\n"),
+        after_read: None,
         after_file: None,
         no_exchange: false,
     };
-    let result = replace_if_unchanged(&path, Some("agent\n"), Some("baseline\n"), &hooks);
+    let result = replace_if_unchanged(
+        &path,
+        Some("agent\n"),
+        Some("baseline\n"),
+        &hooks,
+        &keeper(&root),
+    );
     assert!(result.is_err());
     assert_eq!(fs::read_to_string(&path).expect("read"), "person\n");
     assert!(leftovers(&root).is_empty(), "{:?}", leftovers(&root));
@@ -549,10 +562,11 @@ fn a_person_s_write_right_before_a_delete_survives() {
     let path = root.join("new.rs");
     let hooks = WriteHooks {
         before_swap: person_writes(&path, "person\n"),
+        after_read: None,
         after_file: None,
         no_exchange: false,
     };
-    assert!(replace_if_unchanged(&path, Some("agent\n"), None, &hooks).is_err());
+    assert!(replace_if_unchanged(&path, Some("agent\n"), None, &hooks, &keeper(&root)).is_err());
     assert_eq!(fs::read_to_string(&path).expect("read"), "person\n");
     assert!(leftovers(&root).is_empty(), "{:?}", leftovers(&root));
 }
@@ -563,10 +577,11 @@ fn a_person_s_file_created_right_before_ours_survives() {
     let path = root.join("new.rs");
     let hooks = WriteHooks {
         before_swap: person_writes(&path, "person\n"),
+        after_read: None,
         after_file: None,
         no_exchange: false,
     };
-    assert!(replace_if_unchanged(&path, None, Some("baseline\n"), &hooks).is_err());
+    assert!(replace_if_unchanged(&path, None, Some("baseline\n"), &hooks, &keeper(&root)).is_err());
     assert_eq!(fs::read_to_string(&path).expect("read"), "person\n");
     assert!(leftovers(&root).is_empty(), "{:?}", leftovers(&root));
 }
@@ -602,10 +617,11 @@ fn a_failed_decision_puts_back_only_files_still_holding_its_text() {
     // is rolled back. a.txt must keep the person's text; b.txt goes back to the agent's.
     let hooks = WriteHooks {
         before_swap: None,
+        after_read: None,
         after_file: person_writes(&a, "person a\n"),
         no_exchange: false,
     };
-    let result = futures::executor::block_on(write_files(writes, &hooks));
+    let (_, result) = futures::executor::block_on(write_files(writes, &hooks, &keeper(&root)));
     assert!(result.is_err());
     assert_eq!(fs::read_to_string(&a).expect("read a"), "person a\n");
     assert_eq!(fs::read_to_string(&b).expect("read b"), "agent b\n");
@@ -629,6 +645,7 @@ async fn reject_never_overwrites_a_person_s_concurrent_edit(cx: &mut TestAppCont
     let path = harness.path("a.txt");
     harness.backend.write_hooks.replace(Arc::new(WriteHooks {
         before_swap: person_writes(&path, "a\nB\nc\nperson\n"),
+        after_read: None,
         after_file: None,
         no_exchange: false,
     }));
@@ -698,11 +715,18 @@ fn without_an_atomic_exchange_a_file_is_never_overwritten() {
     let path = root.join("a.txt");
     let hooks = WriteHooks {
         before_swap: None,
+        after_read: None,
         after_file: None,
         no_exchange: true,
     };
-    let error = replace_if_unchanged(&path, Some("agent\n"), Some("baseline\n"), &hooks)
-        .expect_err("refused");
+    let error = replace_if_unchanged(
+        &path,
+        Some("agent\n"),
+        Some("baseline\n"),
+        &hooks,
+        &keeper(&root),
+    )
+    .expect_err("refused");
     assert!(format!("{error:#}").contains("atomically"), "{error:#}");
     assert_eq!(fs::read_to_string(&path).expect("read"), "agent\n");
     assert!(leftovers(&root).is_empty(), "{:?}", leftovers(&root));
@@ -723,6 +747,7 @@ async fn reject_fails_closed_without_an_atomic_exchange(cx: &mut TestAppContext)
         .await;
     harness.backend.write_hooks.replace(Arc::new(WriteHooks {
         before_swap: None,
+        after_read: None,
         after_file: None,
         no_exchange: true,
     }));
@@ -815,4 +840,162 @@ async fn decisions_resume_once_the_ledger_saves_again(cx: &mut TestAppContext) {
     fail(usize::MAX);
     harness.reject_all(&claude, cx).await.expect("reject");
     assert_eq!(harness.read("a.txt").as_deref(), Some("a\nb\nc\n"));
+}
+
+/// Open the file for appending, as an editor or a tool that keeps it open would, and return a
+/// hook that appends `text` through that descriptor once the decision has read the file.
+fn append_through_open_descriptor(
+    path: &Path,
+    text: &'static str,
+) -> Option<Box<dyn Fn(&Path) + Send + Sync>> {
+    use std::io::Write as _;
+    let file = Arc::new(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open for append"),
+    );
+    let target = path.to_path_buf();
+    Some(Box::new(move |path: &Path| {
+        if path == target {
+            (&*file).write_all(text.as_bytes()).expect("append");
+        }
+    }))
+}
+
+#[test]
+fn text_written_through_an_old_descriptor_after_the_swap_is_kept() {
+    let (directory, root) = plain_directory(&[("a.txt", "agent\n")]);
+    let path = root.join("a.txt");
+    let hooks = WriteHooks {
+        after_read: append_through_open_descriptor(&path, "HUMAN\n"),
+        ..WriteHooks::default()
+    };
+    let kept = replace_if_unchanged(
+        &path,
+        Some("agent\n"),
+        Some("baseline\n"),
+        &hooks,
+        &keeper(&root),
+    )
+    .expect("replace")
+    .expect("the displaced file is kept");
+    assert_eq!(fs::read_to_string(&path).expect("read"), "baseline\n");
+    assert_eq!(kept.read, "agent\n");
+    assert!(kept.path.starts_with(directory.path().join("kept")));
+    assert_eq!(
+        fs::read_to_string(&kept.path).expect("kept"),
+        "agent\nHUMAN\n"
+    );
+    assert!(leftovers(&root).is_empty(), "{:?}", leftovers(&root));
+}
+
+#[test]
+fn text_written_through_an_old_descriptor_after_a_delete_is_kept() {
+    let (_directory, root) = plain_directory(&[("new.rs", "agent\n")]);
+    let path = root.join("new.rs");
+    let hooks = WriteHooks {
+        after_read: append_through_open_descriptor(&path, "HUMAN\n"),
+        ..WriteHooks::default()
+    };
+    let kept = replace_if_unchanged(&path, Some("agent\n"), None, &hooks, &keeper(&root))
+        .expect("delete")
+        .expect("the deleted file is kept");
+    assert!(!path.exists());
+    assert_eq!(
+        fs::read_to_string(&kept.path).expect("kept"),
+        "agent\nHUMAN\n"
+    );
+}
+
+#[test]
+fn a_rollback_brings_back_text_written_through_an_old_descriptor() {
+    let (_directory, root) =
+        plain_directory(&[("a.txt", "agent a\n"), ("b.txt", "person changed b\n")]);
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    let writes = vec![
+        (
+            a.clone(),
+            "agent a\n".to_owned(),
+            Some("baseline a\n".to_owned()),
+        ),
+        (
+            b.clone(),
+            "agent b\n".to_owned(),
+            Some("baseline b\n".to_owned()),
+        ),
+    ];
+    let hooks = WriteHooks {
+        after_read: append_through_open_descriptor(&a, "HUMAN\n"),
+        ..WriteHooks::default()
+    };
+    let (writes, result) = futures::executor::block_on(write_files(writes, &hooks, &keeper(&root)));
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(&a).expect("read a"), "agent a\nHUMAN\n");
+    assert_eq!(
+        fs::read_to_string(&b).expect("read b"),
+        "person changed b\n"
+    );
+    // The displaced agent file and the rolled back baseline are both kept, never unlinked.
+    assert_eq!(writes.kept.len(), 2);
+    assert!(leftovers(&root).is_empty(), "{:?}", leftovers(&root));
+}
+
+#[gpui::test]
+async fn undoing_a_reject_brings_back_text_written_through_an_old_descriptor(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "a\nB\nc\n", cx)
+        .await;
+    let path = harness.path("a.txt");
+    harness.backend.write_hooks.replace(Arc::new(WriteHooks {
+        after_read: append_through_open_descriptor(&path, "HUMAN\n"),
+        ..WriteHooks::default()
+    }));
+
+    let ids: Vec<_> = harness
+        .hunks(HunkFilter::Project, cx)
+        .iter()
+        .map(|hunk| hunk.id)
+        .collect();
+    let epoch = harness.tracker.update(cx, |tracker, cx| {
+        tracker.open_review_epoch(claude.clone(), cx)
+    });
+    let task = harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.reject(epoch, &ids, cx));
+    task.await.expect("reject");
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nb\nc\n"));
+
+    let kept = harness.backend.ledger.kept_files().expect("kept files");
+    let [kept] = kept.as_slice() else {
+        panic!("expected one kept file, got {kept:?}");
+    };
+    assert_eq!(kept.abs_path, path);
+    assert_eq!(kept.read, "a\nB\nc\n");
+    assert_eq!(
+        fs::read_to_string(&kept.kept_path).expect("kept"),
+        "a\nB\nc\nHUMAN\n"
+    );
+
+    harness
+        .backend
+        .write_hooks
+        .replace(Arc::new(WriteHooks::default()));
+    let task = harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.undo_last(epoch, cx));
+    task.await.expect("undo").expect("a decision to undo");
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nB\nc\nHUMAN\n"));
+    assert_eq!(
+        harness.hunks(HunkFilter::Session(claude.clone()), cx).len(),
+        1
+    );
 }
