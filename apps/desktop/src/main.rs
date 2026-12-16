@@ -152,7 +152,7 @@ fn fail_to_open_window_async(e: anyhow::Error, cx: &mut AsyncApp) {
 
 fn fail_to_open_window(e: anyhow::Error, _cx: &mut App) {
     eprintln!(
-        "Moon failed to open a window: {e:?}. See https://zed.dev/docs/linux for troubleshooting steps."
+        "Moon failed to open a window: {e:?}. See https://github.com/handonn2000/moon for troubleshooting steps."
     );
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
@@ -175,7 +175,7 @@ fn fail_to_open_window(e: anyhow::Error, _cx: &mut App) {
                     Notification::new("Moon failed to launch")
                         .body(Some(
                             format!(
-                                "{e:?}. See https://zed.dev/docs/linux for troubleshooting steps."
+                                "{e:?}. See https://github.com/handonn2000/moon for troubleshooting steps."
                             )
                             .as_str(),
                         ))

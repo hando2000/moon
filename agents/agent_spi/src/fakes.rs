@@ -164,6 +164,21 @@ impl FakeSessionDirectory {
     pub fn new() -> Rc<Self> {
         Rc::new(Self::default())
     }
+
+    pub fn with_working_sessions(count: usize) -> Rc<Self> {
+        let directory = Self::default();
+        for index in 0..count {
+            directory.sessions.borrow_mut().push(SessionSummary {
+                handle: SessionHandle(format!("working-{index}").into()),
+                provider: AgentProfileId::from("fake"),
+                title: "working".into(),
+                phase: SessionPhase::Working,
+                pending_review: 0,
+                finished_while_away: false,
+            });
+        }
+        Rc::new(directory)
+    }
 }
 
 impl AgentSessionDirectory for FakeSessionDirectory {

@@ -206,7 +206,10 @@ dependencies = [
  "markdown",
  "menu",
  "mermaid_render",
+ "moon_actions",
+ "moon_audio",
  "moon_kernel",
+ "moon_notify",
  "parking_lot",
  "paths",
  "picker",
@@ -1017,12 +1020,20 @@ dependencies = [
 name = "auto_update_ui"
 version = "0.1.0"
 dependencies = [
+ "agent_spi",
  "anyhow",
  "auto_update",
+ "db",
+ "fs",
  "gpui",
  "moon_actions",
+ "moon_kernel",
+ "project",
  "release_channel",
  "semver",
+ "settings",
+ "theme",
+ "theme_settings",
  "ui",
  "ui_text",
  "workspace",
@@ -7516,6 +7527,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "moon_audio"
+version = "0.1.0"
+dependencies = [
+ "objc2 0.6.3",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "moon_credentials"
 version = "0.1.0"
 dependencies = [
@@ -7560,6 +7580,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "icons",
+ "log",
  "settings",
  "settings_content",
  "smallvec",
@@ -10017,6 +10038,7 @@ dependencies = [
  "tempfile",
  "terminal",
  "text",
+ "theme",
  "toml 0.8.23",
  "tracing",
  "ui_text",
@@ -13242,6 +13264,7 @@ dependencies = [
  "anyhow",
  "arrayvec",
  "auto_update",
+ "auto_update_ui",
  "chrono",
  "db",
  "git_ui_core",

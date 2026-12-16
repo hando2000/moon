@@ -1,4 +1,4 @@
-//! The Zed Rust Extension API allows you write extensions for [Zed](https://zed.dev/) in Rust.
+//! The Zed Rust Extension API allows you write extensions for [Zed](https://github.com/handonn2000/moon) in Rust.
 
 pub mod http_client;
 pub mod process;

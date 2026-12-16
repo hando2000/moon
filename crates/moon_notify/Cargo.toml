@@ -18,6 +18,7 @@ test-support = []
 [dependencies]
 gpui.workspace = true
 icons.workspace = true
+log.workspace = true
 settings.workspace = true
 settings_content.workspace = true
 smallvec.workspace = true

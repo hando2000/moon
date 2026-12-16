@@ -348,7 +348,8 @@ impl ActivityBar {
                     .attach(menu_attach)
                     .trigger(move |is_menu_open, _window, _cx| {
                         let indicator_height = px(20.0).min(button_height);
-                        let indicator_top = ((button_height - indicator_height) * 0.5).max(Pixels::ZERO);
+                        let indicator_top =
+                            ((button_height - indicator_height) * 0.5).max(Pixels::ZERO);
                         h_flex()
                             .id(SharedString::from(format!("activity-bar-entry-{key}")))
                             .relative()
