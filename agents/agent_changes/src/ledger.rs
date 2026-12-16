@@ -2,7 +2,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write as _,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -107,6 +107,9 @@ pub struct Collected {
 pub struct Ledger {
     root: PathBuf,
     connection: Mutex<Connection>,
+    /// Tests make a save fail once this many of its files are written, so they can check a
+    /// failed save leaves nothing half written.
+    pub(crate) fail_after_files: AtomicUsize,
 }
 
 impl Ledger {
@@ -131,6 +134,7 @@ impl Ledger {
         Ok(Self {
             root,
             connection: Mutex::new(connection),
+            fail_after_files: AtomicUsize::new(usize::MAX),
         })
     }
 
@@ -236,52 +240,67 @@ impl Ledger {
     /// Save every layer of a file and its current text in one transaction. Layers the ledger
     /// knows for this path but `layers` no longer holds (collapsed after review) are dropped.
     pub fn save_file(&self, abs_path: &Path, layers: &FileLayers) -> Result<()> {
-        let path = path_text(abs_path)?;
-        let current = self.store_blob(layers.current().as_bytes())?;
-        let mut saved = Vec::with_capacity(layers.layers().len());
-        for (ordinal, layer) in layers.layers().iter().enumerate() {
-            saved.push((
-                ordinal as u64,
-                layer.id,
-                self.store_blob(layer.review.baseline().as_bytes())?,
-                self.store_blob(layer.review.agent().as_bytes())?,
-                encode_origins(layer.review.origins()),
-                encode_removals(layer.review.removals()),
-            ));
+        self.save_files(&[(abs_path, layers)])
+    }
+
+    /// Save several files in one transaction: a decision over many files is in the ledger
+    /// whole or not at all.
+    pub fn save_files(&self, files: &[(&Path, &FileLayers)]) -> Result<()> {
+        let mut prepared = Vec::with_capacity(files.len());
+        for (abs_path, layers) in files {
+            let path = path_text(abs_path)?;
+            let current = self.store_blob(layers.current().as_bytes())?;
+            let mut saved = Vec::with_capacity(layers.layers().len());
+            for (ordinal, layer) in layers.layers().iter().enumerate() {
+                saved.push((
+                    ordinal as u64,
+                    layer.id,
+                    self.store_blob(layer.review.baseline().as_bytes())?,
+                    self.store_blob(layer.review.agent().as_bytes())?,
+                    encode_origins(layer.review.origins()),
+                    encode_removals(layer.review.removals()),
+                ));
+            }
+            prepared.push((path, current, saved));
         }
         let connection = self.connection.lock();
-        connection.with_savepoint("save_file", || {
-            connection.exec_bound::<(&str, &str)>(
-                "INSERT INTO files (abs_path, current_blob) VALUES (?, ?)
-                 ON CONFLICT(abs_path) DO UPDATE SET current_blob = excluded.current_blob",
-            )?((&path, &current.0))?;
-            let known = connection.select_bound::<&str, u64>(
-                "SELECT id FROM file_layers WHERE abs_path = ? AND baseline_blob IS NOT NULL",
-            )?(&path)?;
-            for id in known {
-                if !saved.iter().any(|(_, layer, ..)| layer.0 == id) {
-                    connection.exec_bound::<u64>("DELETE FROM file_layers WHERE id = ?")?(id)?;
+        connection.with_savepoint("save_files", || {
+            for (written, (path, current, saved)) in prepared.iter().enumerate() {
+                if written >= self.fail_after_files.load(Ordering::Relaxed) {
+                    bail!("saving {path} to the review ledger failed (injected by a test)");
                 }
-            }
-            for (ordinal, layer, baseline, agent, origins, removals) in &saved {
-                let updated = connection
-                    .select_row_bound::<(u64, &str, &str, &str, &str, u64, &str), u64>(
-                        "UPDATE file_layers
-                         SET ordinal = ?, baseline_blob = ?, agent_blob = ?, origins = ?,
-                             removals = ?
-                         WHERE id = ? AND abs_path = ?
-                         RETURNING id",
-                    )?((
-                    *ordinal,
-                    &baseline.0,
-                    &agent.0,
-                    origins,
-                    removals,
-                    layer.0,
-                    &path,
-                ))?;
-                if updated.is_none() {
-                    bail!("layer {layer:?} was never added for {path}");
+                connection.exec_bound::<(&str, &str)>(
+                    "INSERT INTO files (abs_path, current_blob) VALUES (?, ?)
+                     ON CONFLICT(abs_path) DO UPDATE SET current_blob = excluded.current_blob",
+                )?((path, &current.0))?;
+                let known = connection.select_bound::<&str, u64>(
+                    "SELECT id FROM file_layers WHERE abs_path = ? AND baseline_blob IS NOT NULL",
+                )?(path)?;
+                for id in known {
+                    if !saved.iter().any(|(_, layer, ..)| layer.0 == id) {
+                        connection.exec_bound::<u64>("DELETE FROM file_layers WHERE id = ?")?(id)?;
+                    }
+                }
+                for (ordinal, layer, baseline, agent, origins, removals) in saved {
+                    let updated = connection
+                        .select_row_bound::<(u64, &str, &str, &str, &str, u64, &str), u64>(
+                            "UPDATE file_layers
+                             SET ordinal = ?, baseline_blob = ?, agent_blob = ?, origins = ?,
+                                 removals = ?
+                             WHERE id = ? AND abs_path = ?
+                             RETURNING id",
+                        )?((
+                        *ordinal,
+                        &baseline.0,
+                        &agent.0,
+                        origins,
+                        removals,
+                        layer.0,
+                        path,
+                    ))?;
+                    if updated.is_none() {
+                        bail!("layer {layer:?} was never added for {path}");
+                    }
                 }
             }
             Ok(())

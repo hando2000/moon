@@ -88,18 +88,33 @@ struct State {
 }
 
 impl State {
-    /// Save the files to the ledger now, so a decision can report a failed save to its caller.
-    /// Blocks on the ledger's sync; decisions are rare and must not claim success unsaved.
-    fn save_now<'a>(
-        &mut self,
-        saver: &Saver,
-        paths: impl IntoIterator<Item = &'a PathBuf>,
-    ) -> Result<()> {
+    /// Save the files to the ledger now, in one transaction, so a decision can report a failed
+    /// save to its caller. Blocks on the ledger's sync; decisions are rare and must not claim
+    /// success unsaved.
+    fn save_now(&mut self, saver: &Saver, paths: &[&PathBuf]) -> Result<()> {
+        let mut saves = Vec::with_capacity(paths.len());
         for path in paths {
             let generation = self.next_save;
             self.next_save += 1;
-            if let Some(file) = self.files.get(path) {
-                saver.save(generation, path, &file.layers)?;
+            if let Some(file) = self.files.get(*path) {
+                saves.push((generation, path.as_path(), &file.layers));
+            }
+        }
+        saver.save(&saves)
+    }
+
+    /// Refuse a decision on a file whose last save failed, unless saving it again works now: the
+    /// ledger must hold the state a decision starts from, or a restart would lose it.
+    fn ensure_saved(&mut self, saver: &Saver, paths: &[&PathBuf]) -> Result<()> {
+        for path in paths {
+            if let Some(failure) = saver.failure(path) {
+                self.save_now(saver, &[path]).with_context(|| {
+                    format!(
+                        "the review of {} could not be saved to the ledger ({failure}); \
+                         decisions on it wait until it can be saved",
+                        path.display()
+                    )
+                })?;
             }
         }
         Ok(())
@@ -129,21 +144,20 @@ impl State {
             undo_of.is_some() || epoch.is_some(),
             "a decision needs an epoch"
         );
+        let paths: Vec<&PathBuf> = files.iter().map(|(path, _)| path).collect();
+        self.ensure_saved(saver, &paths)?;
         for (path, decision) in files {
             if let Some(file) = self.files.get_mut(path) {
                 file.layers = decision.after.clone();
             }
         }
-        if let Err(error) = self.save_now(saver, files.iter().map(|(path, _)| path)) {
+        // One transaction: when it fails, the ledger still holds every file as it was before.
+        if let Err(error) = self.save_now(saver, &paths) {
             for (path, decision) in files {
                 if let Some(file) = self.files.get_mut(path) {
                     file.layers = decision.before.clone();
                 }
             }
-            // The ledger may hold some files of the failed save; bring them back in step.
-            self.save_now(saver, files.iter().map(|(path, _)| path))
-                .context("restoring the review ledger after a failed save")
-                .log_err();
             return Err(error);
         }
         Ok(match (undo_of, epoch) {
@@ -171,47 +185,91 @@ impl State {
         })
     }
 
-    fn queue_save(&mut self, writes: &mpsc::UnboundedSender<LedgerWrite>, path: &Path) {
+    /// Queue a save of the file; the receiver gets its outcome.
+    fn queue_save(
+        &mut self,
+        writes: &mpsc::UnboundedSender<LedgerWrite>,
+        path: &Path,
+    ) -> oneshot::Receiver<Result<()>> {
         let generation = self.next_save;
         self.next_save += 1;
+        let (done, outcome) = oneshot::channel();
         if let Some(file) = self.files.get(path) {
             writes
-                .unbounded_send(LedgerWrite::SaveFile(
+                .unbounded_send(LedgerWrite::SaveFile {
                     generation,
-                    path.to_path_buf(),
-                    file.layers.clone(),
-                ))
+                    path: path.to_path_buf(),
+                    layers: file.layers.clone(),
+                    done,
+                })
                 .log_err();
         }
+        outcome
     }
 }
 
 /// Saves files to the ledger, newest generation wins: a save queued for an agent write never
-/// lands over a later save that a decision made directly.
+/// lands over a later save that a decision made directly. Remembers files whose latest save
+/// failed, so decisions on them are refused until a save works again.
 pub(crate) struct Saver {
     ledger: Arc<Ledger>,
     applied: parking_lot::Mutex<HashMap<PathBuf, u64>>,
-    /// Makes every save fail, so tests can check a decision is undone when it cannot be saved.
-    pub(crate) fail_saves: std::sync::atomic::AtomicBool,
+    failed: parking_lot::Mutex<HashMap<PathBuf, (u64, String)>>,
 }
 
 impl Saver {
-    fn save(&self, generation: u64, path: &Path, layers: &FileLayers) -> Result<()> {
+    fn save(&self, saves: &[(u64, &Path, &FileLayers)]) -> Result<()> {
         let mut applied = self.applied.lock();
-        if applied.get(path).is_some_and(|saved| *saved >= generation) {
+        let newer: Vec<_> = saves
+            .iter()
+            .filter(|(generation, path, _)| {
+                applied.get(*path).is_none_or(|saved| *saved < *generation)
+            })
+            .collect();
+        if newer.is_empty() {
             return Ok(());
         }
-        if self.fail_saves.load(std::sync::atomic::Ordering::Relaxed) {
-            bail!("saving {} to the review ledger failed", path.display());
+        let files: Vec<(&Path, &FileLayers)> = newer
+            .iter()
+            .map(|(_, path, layers)| (*path, *layers))
+            .collect();
+        let mut failed = self.failed.lock();
+        if let Err(error) = self.ledger.save_files(&files) {
+            for (generation, path, _) in &newer {
+                let newest_failure = failed
+                    .get(*path)
+                    .is_none_or(|(failed_generation, _)| failed_generation < generation);
+                if newest_failure {
+                    failed.insert(path.to_path_buf(), (*generation, format!("{error:#}")));
+                }
+            }
+            return Err(error);
         }
-        self.ledger.save_file(path, layers)?;
-        applied.insert(path.to_path_buf(), generation);
+        for (generation, path, _) in newer {
+            applied.insert(path.to_path_buf(), *generation);
+            // An older save failing after this one landed is harmless; a newer failure stays.
+            if failed
+                .get(*path)
+                .is_some_and(|(failed_generation, _)| failed_generation <= generation)
+            {
+                failed.remove(*path);
+            }
+        }
         Ok(())
+    }
+
+    fn failure(&self, path: &Path) -> Option<String> {
+        self.failed.lock().get(path).map(|(_, error)| error.clone())
     }
 }
 
 enum LedgerWrite {
-    SaveFile(u64, PathBuf, FileLayers),
+    SaveFile {
+        generation: u64,
+        path: PathBuf,
+        layers: FileLayers,
+        done: oneshot::Sender<Result<()>>,
+    },
     EndTurn {
         turn: u64,
         session: String,
@@ -230,7 +288,7 @@ pub struct Restored {
 /// The tracker backend over real files: baselines from pre-write gates, turn-start shadows and
 /// the git index (02a §1.4), review state in the [`Ledger`], decisions written to disk.
 pub struct DiskBackend {
-    ledger: Arc<Ledger>,
+    pub(crate) ledger: Arc<Ledger>,
     pub(crate) saver: Arc<Saver>,
     resolver: Rc<dyn PathResolver>,
     state: Rc<RefCell<State>>,
@@ -315,7 +373,7 @@ impl DiskBackend {
         let saver = Arc::new(Saver {
             ledger: ledger.clone(),
             applied: parking_lot::Mutex::new(HashMap::default()),
-            fail_saves: std::sync::atomic::AtomicBool::new(false),
+            failed: parking_lot::Mutex::new(HashMap::default()),
         });
         let (writes, mut queue) = mpsc::unbounded();
         let writer = cx.background_spawn({
@@ -326,10 +384,19 @@ impl DiskBackend {
                 // earlier one.
                 while let Some(write) = queue.next().await {
                     match write {
-                        LedgerWrite::SaveFile(generation, path, layers) => {
-                            // Agent writes have no caller to report to. The next decision on the
-                            // file saves its whole state again, so a failure here heals then.
-                            saver.save(generation, &path, &layers).log_err();
+                        LedgerWrite::SaveFile {
+                            generation,
+                            path,
+                            layers,
+                            done,
+                        } => {
+                            // The saver remembers a failure, which blocks decisions on the file;
+                            // the sender reports it to the person.
+                            let saved = saver.save(&[(generation, &path, &layers)]);
+                            if let Err(error) = &saved {
+                                log::error!("{error:#}");
+                            }
+                            done.send(saved).ok();
                         }
                         LedgerWrite::EndTurn {
                             turn,
@@ -359,7 +426,13 @@ impl DiskBackend {
         };
         let paths: Vec<PathBuf> = backend.state.borrow().files.keys().cloned().collect();
         for path in paths {
-            backend.save(&path);
+            // No tracker listens yet; a failure here still blocks decisions on the file.
+            drop(
+                backend
+                    .state
+                    .borrow_mut()
+                    .queue_save(&backend.writes, &path),
+            );
         }
         Ok(backend)
     }
@@ -436,13 +509,25 @@ impl DiskBackend {
             }
         };
         if changed {
-            self.save(&path);
+            self.save(&path, cx);
             self.emit_changed(vec![path], cx);
         }
     }
 
-    fn save(&self, path: &Path) {
-        self.state.borrow_mut().queue_save(&self.writes, path);
+    /// Save the file in the background and tell the person if that fails.
+    fn save(&self, path: &Path, cx: &mut Context<AgentChangeTracker>) {
+        let outcome = self.state.borrow_mut().queue_save(&self.writes, path);
+        let resolver = self.resolver.clone();
+        let path = path.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(error)) = outcome.await {
+                this.update(cx, |_, cx| {
+                    report_save_failure(resolver.as_ref(), &path, &error, cx)
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach();
     }
 
     fn emit_changed(&self, paths: Vec<PathBuf>, cx: &mut Context<AgentChangeTracker>) {
@@ -579,6 +664,12 @@ impl DiskBackend {
                 })
                 .collect()
         };
+        {
+            let paths: Vec<&PathBuf> = files.iter().map(|(path, _)| path).collect();
+            if let Err(error) = self.state.borrow_mut().ensure_saved(&self.saver, &paths) {
+                return Task::ready(Err(error));
+            }
+        }
         let state = self.state.clone();
         let saver = self.saver.clone();
         let resolver = self.resolver.clone();
@@ -930,7 +1021,7 @@ impl ChangeTrackerBackend for DiskBackend {
                     anyhow::Ok((written, capture))
                 })
                 .await?;
-            {
+            let saved = {
                 let mut state = state.borrow_mut();
                 let file = match state.files.entry(path.clone()) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -978,9 +1069,16 @@ impl ChangeTrackerBackend for DiskBackend {
                     (None, None) => bail!("session has no layer for {}", path.display()),
                 };
                 file.layers.agent_write(layer, written);
-                state.queue_save(&writes, &path);
-            }
+                state.queue_save(&writes, &path)
+            };
+            let save_error = match saved.await {
+                Ok(Err(error)) => Some(error),
+                _ => None,
+            };
             this.update(cx, |_, cx| {
+                if let Some(error) = &save_error {
+                    report_save_failure(resolver.as_ref(), &path, error, cx);
+                }
                 if let Some(project_path) = resolver.project_path(&path, cx) {
                     cx.emit(ChangeEvent::WriteObserved {
                         path: project_path.clone(),
@@ -1212,6 +1310,8 @@ pub(crate) struct WriteHooks {
     pub before_swap: Option<Box<dyn Fn(&Path) + Send + Sync>>,
     /// After each file of a decision is written.
     pub after_file: Option<Box<dyn Fn(&Path) + Send + Sync>>,
+    /// Act as if the file system had no atomic exchange.
+    pub no_exchange: bool,
 }
 
 /// Write each file only if it still holds `expected` (`None` content deletes it). On a failure,
@@ -1280,6 +1380,7 @@ fn reverse_writes(written: Vec<Written>) -> Vec<(PathBuf, String, Option<String>
 /// Replace `path` with `content` (or delete it when `None`) only while it holds `expected`; an
 /// empty `expected` also matches a missing file. The check happens after an atomic exchange, not
 /// before a rename, so a write that lands in between is swapped back instead of overwritten.
+/// Where the file system has no atomic exchange, replacing fails instead.
 pub(crate) fn replace_if_unchanged(
     path: &Path,
     expected: Option<&str>,
@@ -1350,18 +1451,22 @@ pub(crate) fn replace_if_unchanged(
             if let Some(before_swap) = &hooks.before_swap {
                 before_swap(path);
             }
-            match exchange(&temporary, path) {
+            let swapped = if hooks.no_exchange {
+                Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+            } else {
+                exchange(&temporary, path)
+            };
+            match swapped {
                 Ok(()) => {}
                 Err(error) if exchange_unsupported(&error) => {
-                    // No atomic exchange on this platform or file system: check as late as
-                    // possible. A write between this check and the rename can still be lost.
-                    if read_text(path)?.unwrap_or_default() != expected {
-                        remove_temporary(&temporary);
-                        return Err(changed());
-                    }
-                    std::fs::rename(&temporary, path)
-                        .with_context(|| format!("replacing {}", path.display()))?;
-                    return sync_parent(path);
+                    // Without an atomic exchange, a person's write between our check and the
+                    // rename would be lost; refuse instead (review G15-2).
+                    remove_temporary(&temporary);
+                    bail!(
+                        "{} is on a file system that cannot swap files atomically, so Moon will \
+                         not overwrite it: a concurrent edit could be lost ({error})",
+                        path.display()
+                    );
                 }
                 Err(error) => {
                     remove_temporary(&temporary);
@@ -1592,4 +1697,18 @@ fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+fn report_save_failure(
+    resolver: &dyn PathResolver,
+    path: &Path,
+    error: &anyhow::Error,
+    cx: &mut Context<AgentChangeTracker>,
+) {
+    if let Some(project_path) = resolver.project_path(path, cx) {
+        cx.emit(ChangeEvent::SaveFailed {
+            path: project_path,
+            error: format!("{error:#}").into(),
+        });
+    }
 }

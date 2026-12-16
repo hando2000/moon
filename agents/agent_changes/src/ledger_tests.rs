@@ -404,3 +404,58 @@ proptest! {
         prop_assert_eq!(hunks_of(&file.layers), hunks_of(&run.file));
     }
 }
+
+#[test]
+fn a_decision_over_many_files_is_saved_whole_or_not_at_all() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let first = Path::new("/project/a.rs");
+    let second = Path::new("/project/b.rs");
+    let (mut a, mut b) = {
+        let ledger = Ledger::open(directory.path()).expect("open ledger");
+        ledger
+            .record_session(&session("claude", 1))
+            .expect("session");
+        let mut files = Vec::new();
+        for path in [first, second] {
+            let layer = ledger
+                .add_layer(
+                    "claude",
+                    path,
+                    Some(b"a\nb\n"),
+                    BaselineSource::PreWrite,
+                    false,
+                )
+                .expect("layer");
+            let mut file = FileLayers::new("a\nb\n");
+            file.agent_write(layer, "a\nB\n");
+            ledger.save_file(path, &file).expect("save");
+            files.push((layer, file));
+        }
+        let (b, a) = (files.pop().expect("b"), files.pop().expect("a"));
+        (a, b)
+    };
+
+    let ledger = Ledger::open(directory.path()).expect("reopen ledger");
+    a.1.reject(a.0, &[0]).expect("reject a");
+    b.1.reject(b.0, &[0]).expect("reject b");
+    ledger
+        .fail_after_files
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    assert!(ledger.save_files(&[(first, &a.1), (second, &b.1)]).is_err());
+    drop(ledger);
+
+    let snapshot = Ledger::open(directory.path())
+        .expect("reopen after the failed save")
+        .load()
+        .expect("load");
+    assert_eq!(snapshot.files.len(), 2);
+    for file in &snapshot.files {
+        assert_eq!(
+            file.layers.current(),
+            "a\nB\n",
+            "{}",
+            file.abs_path.display()
+        );
+        assert_eq!(file.layers.layers().len(), 1);
+    }
+}

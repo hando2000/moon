@@ -112,6 +112,12 @@ pub enum ChangeEvent {
         pending: usize,
         files: usize,
     },
+    /// The review state of a file could not be saved, so a restart could lose it. Decisions on
+    /// the file are refused until a save works again.
+    SaveFailed {
+        path: ProjectPath,
+        error: SharedString,
+    },
 }
 
 pub trait ChangeTrackerBackend: 'static {

@@ -535,6 +535,7 @@ fn a_person_s_write_right_before_the_swap_survives() {
     let hooks = WriteHooks {
         before_swap: person_writes(&path, "person\n"),
         after_file: None,
+        no_exchange: false,
     };
     let result = replace_if_unchanged(&path, Some("agent\n"), Some("baseline\n"), &hooks);
     assert!(result.is_err());
@@ -549,6 +550,7 @@ fn a_person_s_write_right_before_a_delete_survives() {
     let hooks = WriteHooks {
         before_swap: person_writes(&path, "person\n"),
         after_file: None,
+        no_exchange: false,
     };
     assert!(replace_if_unchanged(&path, Some("agent\n"), None, &hooks).is_err());
     assert_eq!(fs::read_to_string(&path).expect("read"), "person\n");
@@ -562,6 +564,7 @@ fn a_person_s_file_created_right_before_ours_survives() {
     let hooks = WriteHooks {
         before_swap: person_writes(&path, "person\n"),
         after_file: None,
+        no_exchange: false,
     };
     assert!(replace_if_unchanged(&path, None, Some("baseline\n"), &hooks).is_err());
     assert_eq!(fs::read_to_string(&path).expect("read"), "person\n");
@@ -600,6 +603,7 @@ fn a_failed_decision_puts_back_only_files_still_holding_its_text() {
     let hooks = WriteHooks {
         before_swap: None,
         after_file: person_writes(&a, "person a\n"),
+        no_exchange: false,
     };
     let result = futures::executor::block_on(write_files(writes, &hooks));
     assert!(result.is_err());
@@ -626,6 +630,7 @@ async fn reject_never_overwrites_a_person_s_concurrent_edit(cx: &mut TestAppCont
     harness.backend.write_hooks.replace(Arc::new(WriteHooks {
         before_swap: person_writes(&path, "a\nB\nc\nperson\n"),
         after_file: None,
+        no_exchange: false,
     }));
 
     assert!(harness.reject_all(&claude, cx).await.is_err());
@@ -636,7 +641,7 @@ async fn reject_never_overwrites_a_person_s_concurrent_edit(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-async fn a_decision_that_cannot_be_saved_fails_and_changes_nothing(cx: &mut TestAppContext) {
+async fn a_decision_that_fails_after_saving_one_file_changes_nothing(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (directory, root) = repository(&[("a.txt", "a\nb\nc\n"), ("b.txt", "x\ny\nz\n")]);
     let mut harness = Harness::new(directory, root, cx);
@@ -662,9 +667,9 @@ async fn a_decision_that_cannot_be_saved_fails_and_changes_nothing(cx: &mut Test
 
     harness
         .backend
-        .saver
-        .fail_saves
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+        .ledger
+        .fail_after_files
+        .store(1, std::sync::atomic::Ordering::Relaxed);
     assert!(harness.reject_all(&claude, cx).await.is_err());
     assert_eq!(harness.read("a.txt").as_deref(), Some("a\nB\nc\n"));
     assert_eq!(harness.read("b.txt").as_deref(), Some("x\nY\nz\n"));
@@ -685,4 +690,129 @@ async fn a_decision_that_cannot_be_saved_fails_and_changes_nothing(cx: &mut Test
     assert_eq!(harness.read("b.txt").as_deref(), Some("x\ny\nz\n"));
     harness.restart(cx).await;
     assert!(harness.hunks(HunkFilter::Project, cx).is_empty());
+}
+
+#[test]
+fn without_an_atomic_exchange_a_file_is_never_overwritten() {
+    let (_directory, root) = plain_directory(&[("a.txt", "agent\n")]);
+    let path = root.join("a.txt");
+    let hooks = WriteHooks {
+        before_swap: None,
+        after_file: None,
+        no_exchange: true,
+    };
+    let error = replace_if_unchanged(&path, Some("agent\n"), Some("baseline\n"), &hooks)
+        .expect_err("refused");
+    assert!(format!("{error:#}").contains("atomically"), "{error:#}");
+    assert_eq!(fs::read_to_string(&path).expect("read"), "agent\n");
+    assert!(leftovers(&root).is_empty(), "{:?}", leftovers(&root));
+}
+
+#[gpui::test]
+async fn reject_fails_closed_without_an_atomic_exchange(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\n"), ("b.txt", "x\ny\nz\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "a\nB\nc\n", cx)
+        .await;
+    harness
+        .agent_writes(&claude, "b.txt", "x\nY\nz\n", cx)
+        .await;
+    harness.backend.write_hooks.replace(Arc::new(WriteHooks {
+        before_swap: None,
+        after_file: None,
+        no_exchange: true,
+    }));
+
+    assert!(harness.reject_all(&claude, cx).await.is_err());
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nB\nc\n"));
+    assert_eq!(harness.read("b.txt").as_deref(), Some("x\nY\nz\n"));
+    assert_eq!(harness.hunks(HunkFilter::Project, cx).len(), 2);
+}
+
+#[gpui::test]
+async fn a_failed_save_of_an_agent_write_is_reported_and_blocks_decisions(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\n")]);
+    let mut harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    let failures = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let _subscription = cx.update({
+        let failures = failures.clone();
+        |cx| {
+            cx.subscribe(&harness.tracker, move |_, event, _| {
+                if let crate::ChangeEvent::SaveFailed { path, .. } = event {
+                    failures
+                        .borrow_mut()
+                        .push(path.path.as_unix_str().to_owned());
+                }
+            })
+        }
+    });
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "a\nB\nc\n", cx)
+        .await;
+    harness
+        .backend
+        .ledger
+        .fail_after_files
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    harness
+        .agent_writes(&claude, "a.txt", "a\nBB\nc\n", cx)
+        .await;
+    cx.run_until_parked();
+    assert_eq!(failures.borrow().as_slice(), ["a.txt"]);
+
+    let error = harness.reject_all(&claude, cx).await.expect_err("blocked");
+    assert!(
+        format!("{error:#}").contains("could not be saved"),
+        "{error:#}"
+    );
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nBB\nc\n"));
+
+    // A restart reads the ledger as it was before the failed save. The unsaved change sits inside
+    // the agent's hunk, so it shows as a conflict instead of joining the baseline.
+    harness.restart(cx).await;
+    let hunks = harness.hunks(HunkFilter::Session(claude.clone()), cx);
+    assert_eq!(hunks.len(), 1);
+    assert!(matches!(
+        hunks[0].status,
+        HunkStatus::Conflicted {
+            by: ConflictSource::External
+        }
+    ));
+    let task = harness.tracker.update(cx, |tracker, cx| {
+        let epoch = tracker.open_review_epoch(claude.clone(), cx);
+        tracker.resolve(epoch, hunks[0].id, Resolution::RestoreBaseline, cx)
+    });
+    task.await.expect("resolve after restart");
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nb\nc\n"));
+}
+
+#[gpui::test]
+async fn decisions_resume_once_the_ledger_saves_again(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    let fail = |files: usize| {
+        harness
+            .backend
+            .ledger
+            .fail_after_files
+            .store(files, std::sync::atomic::Ordering::Relaxed)
+    };
+    fail(0);
+    harness
+        .agent_writes(&claude, "a.txt", "a\nB\nc\n", cx)
+        .await;
+    assert!(harness.reject_all(&claude, cx).await.is_err());
+    fail(usize::MAX);
+    harness.reject_all(&claude, cx).await.expect("reject");
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nb\nc\n"));
 }
