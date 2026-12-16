@@ -150,6 +150,7 @@ plugin_agent_opencode.workspace = true
 plugin_agent_review.workspace = true
 plugin_extension_agents.workspace = true
 plugin_ide_agent_tools.workspace = true
+plugin_moon_bar.workspace = true
 profiling.workspace = true
 project.workspace = true
 project_debugger.workspace = true
