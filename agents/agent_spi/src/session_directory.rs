@@ -127,6 +127,22 @@ pub trait AgentSessionDirectory: 'static {
         cx: &mut App,
     ) -> Result<SessionHandle, StartRefused>;
     fn sessions(&self, cx: &App) -> Vec<SessionSummary>;
+    /// Sessions a quit would stop.
+    ///
+    /// The live directory counts `AgentSession::is_working`: the flag is set while
+    /// the phase is still `WarmingUp` and can stay set after the phase leaves
+    /// `Working`. This default only sees phase, so it counts `Working` and `WarmingUp`.
+    fn working_session_count(&self, cx: &App) -> usize {
+        self.sessions(cx)
+            .iter()
+            .filter(|session| {
+                matches!(
+                    session.phase,
+                    SessionPhase::Working | SessionPhase::WarmingUp
+                )
+            })
+            .count()
+    }
     fn send_message(&self, session: &SessionHandle, text: String, cx: &mut App);
     fn focus(&self, target: SessionTarget, window: &mut Window, cx: &mut App);
     fn phase(&self, session: &SessionHandle, cx: &App) -> Option<SessionPhase>;

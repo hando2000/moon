@@ -130,9 +130,7 @@ impl ChatSessionDirectory {
             let workspace = multi_workspace.read(cx).workspace().clone();
             return Some(workspace.read(cx).project().clone());
         }
-        self.fallback_project
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
+        self.fallback_project.as_ref().and_then(WeakEntity::upgrade)
     }
 
     fn resolve_store(
@@ -147,19 +145,15 @@ impl ChatSessionDirectory {
         AgentStore::global(languages, cx)
     }
 
-    fn select_provider(
-        requested: Option<&AgentProfileId>,
-        cx: &App,
-    ) -> Option<AgentProfileId> {
+    fn select_provider(requested: Option<&AgentProfileId>, cx: &App) -> Option<AgentProfileId> {
         if let Some(id) = requested {
             return is_provider_ready(id, cx).then(|| id.clone());
         }
         let settings = AgentChatSettings::get_global(cx);
         if let Some(default_name) = settings.default_agent.as_deref() {
-            let candidate = AgentChatSettings::from_setting_agent(&AgentChatAgentKey(
-                default_name.to_string(),
-            ))
-            .unwrap_or_else(|| AgentProfileId::from(default_name.to_owned()));
+            let candidate =
+                AgentChatSettings::from_setting_agent(&AgentChatAgentKey(default_name.to_string()))
+                    .unwrap_or_else(|| AgentProfileId::from(default_name.to_owned()));
             if is_provider_ready(&candidate, cx) {
                 return Some(candidate);
             }
@@ -317,6 +311,12 @@ impl AgentSessionDirectory for ChatSessionDirectory {
                 }
             })
             .collect()
+    }
+
+    fn working_session_count(&self, cx: &App) -> usize {
+        self.existing_store(cx)
+            .map(|store| store.read(cx).working_count(cx))
+            .unwrap_or(0)
     }
 
     fn send_message(&self, session: &SessionHandle, text: String, cx: &mut App) {
