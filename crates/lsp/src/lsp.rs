@@ -732,6 +732,14 @@ impl LanguageServer {
         }
     }
 
+    /// Receiver that completes when the stdout loop ends.
+    ///
+    /// Cloning it does not consume [`Self::exited`]. The sender is dropped, not sent on,
+    /// so every clone observes the close.
+    pub fn exit_receiver(&self) -> async_channel::Receiver<()> {
+        self.exited_rx.clone()
+    }
+
     pub fn code_action_kinds(&self) -> Option<Vec<CodeActionKind>> {
         self.code_action_kinds.clone()
     }
@@ -2036,6 +2044,12 @@ impl FakeLanguageServer {
         self.server.notify::<T>(params).ok();
     }
 
+    /// Close the stdout pipe the client reads, as if the process exited.
+    pub fn close_stdout(&self) {
+        self.server.notification_tx.close();
+        self.server.outbound_tx.close();
+    }
+
     /// See [`LanguageServer::request`].
     pub async fn request<T>(
         &self,
@@ -2193,7 +2207,8 @@ mod tests {
         );
         let exited = server.exited();
         drop(fake);
-        cx.background_executor.advance_clock(SERVER_SHUTDOWN_TIMEOUT);
+        cx.background_executor
+            .advance_clock(SERVER_SHUTDOWN_TIMEOUT);
         exited.await;
     }
 

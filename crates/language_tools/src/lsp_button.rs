@@ -16,8 +16,10 @@ use language::{BinaryStatus, BufferId, ServerHealth};
 use lsp::{LanguageServerId, LanguageServerName, LanguageServerSelector};
 use path::PathStyle;
 use project::{
-    LspStore, LspStoreEvent, Worktree, lsp_store::log_store::GlobalLogStore,
-    project_settings::ProjectSettings, trusted_worktrees::TrustedWorktrees,
+    LspStore, LspStoreEvent, Worktree,
+    lsp_store::{LANGUAGE_SERVER_EXHAUSTED_SUFFIX, log_store::GlobalLogStore},
+    project_settings::ProjectSettings,
+    trusted_worktrees::TrustedWorktrees,
 };
 use settings::{Settings as _, SettingsStore};
 use ui::{
@@ -1406,7 +1408,7 @@ fn crash_banner_message(servers: &LanguageServers) -> Option<String> {
         .binary_statuses
         .values()
         .find_map(|status| match &status.status {
-            BinaryStatus::Failed { error } if error.ends_with(" crashed 3 times") => {
+            BinaryStatus::Failed { error } if error.ends_with(LANGUAGE_SERVER_EXHAUSTED_SUFFIX) => {
                 Some(error.clone())
             }
             _ => None,
@@ -1502,21 +1504,23 @@ impl Render for LspButton {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use project::lsp_store::language_server_exhausted_message;
 
     #[test]
     fn crash_banner_tracks_exhausted_retries() {
         let mut servers = LanguageServers::default();
         assert_eq!(crash_banner_message(&servers), None);
+        let message = language_server_exhausted_message(&server_name("rust-analyzer"));
         servers.update_binary_status(
             BinaryStatus::Failed {
-                error: "rust-analyzer crashed 3 times".into(),
+                error: message.clone(),
             },
             None,
             server_name("rust-analyzer"),
         );
         assert_eq!(
             crash_banner_message(&servers).as_deref(),
-            Some("rust-analyzer crashed 3 times")
+            Some(message.as_str())
         );
         servers.update_binary_status(BinaryStatus::Starting, None, server_name("rust-analyzer"));
         assert_eq!(crash_banner_message(&servers), None);
