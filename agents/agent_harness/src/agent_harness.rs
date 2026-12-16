@@ -46,6 +46,7 @@ pub mod acp;
 pub mod catalog;
 #[cfg(test)]
 mod catalog_failure;
+pub mod error_classify;
 pub mod executable;
 pub mod jsonrpc;
 pub mod model_context;

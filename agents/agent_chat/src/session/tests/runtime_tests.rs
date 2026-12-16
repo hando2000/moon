@@ -1643,6 +1643,7 @@ async fn existing_session_refuses_turn_after_project_is_restricted(cx: &mut Test
     });
     session.update(cx, |session, cx| session.send_message("must not run", cx));
     assert_eq!(session.read_with(cx, |session, _| session.runs_started), 0);
+    assert_eq!(session.read_with(cx, |session, _| session.phase.clone()), agent_spi::SessionPhase::Restricted);
     trusted.update(cx, |trusted, cx| {
         trusted.trust(
             &worktrees,
@@ -1652,4 +1653,155 @@ async fn existing_session_refuses_turn_after_project_is_restricted(cx: &mut Test
     });
     session.update(cx, |session, cx| session.send_message("allowed", cx));
     assert_eq!(session.read_with(cx, |session, _| session.runs_started), 1);
+}
+
+#[gpui::test]
+fn phase_tracks_agent_input_events(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    let session = store.update(cx, |store, cx| {
+        store.create_session(plugin_agent_claude::CLAUDE_CODE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    session.update(cx, |session, _| session.phase = agent_spi::SessionPhase::WarmingUp);
+    feed_events(&session, vec![AgentEvent::SessionStarted {
+        harness: plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+        model: String::new(), tools: Vec::new(), cwd: String::new(),
+        session_id: String::new(), assistant_message_id: String::new(),
+    }], cx);
+    assert_eq!(session.read_with(cx, |session, _| session.phase.clone()), agent_spi::SessionPhase::Working);
+    feed_events(&session, vec![AgentEvent::InputRequested { request_id: "1".into(), questions: Vec::new() }], cx);
+    assert_eq!(session.read_with(cx, |session, _| session.phase.clone()), agent_spi::SessionPhase::WaitingInput);
+    feed_events(&session, vec![AgentEvent::InputResolved { request_id: "1".into() }], cx);
+    assert_eq!(session.read_with(cx, |session, _| session.phase.clone()), agent_spi::SessionPhase::Working);
+}
+
+#[gpui::test]
+fn rate_limit_error_updates_phase(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    let session = store.update(cx, |store, cx| {
+        store.create_session(plugin_agent_claude::CLAUDE_CODE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    session.update(cx, |session, cx| {
+        session.phase = agent_spi::SessionPhase::Working;
+        assert!(session.apply_run_inputs(vec![super::super::active_session::RunInput::Event(Err(
+            agent_harness::HarnessError::Protocol("HTTP 429 rate limit".into()),
+        ))], cx).is_continue());
+    });
+    assert_eq!(session.read_with(cx, |session, _| session.phase.clone()), agent_spi::SessionPhase::RateLimited { until: None });
+}
+
+#[gpui::test]
+fn stopped_turn_returns_phase_to_ready(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    let session = store.update(cx, |store, cx| {
+        store.create_session(plugin_agent_claude::CLAUDE_CODE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    session.update(cx, |session, cx| {
+        session.phase = agent_spi::SessionPhase::Working;
+        session.turn_stopped_in_place(DoneStatus::Interrupted, cx);
+    });
+    assert_eq!(session.read_with(cx, |session, _| session.phase.clone()), agent_spi::SessionPhase::Ready);
+}
+
+#[gpui::test]
+fn stopped_turn_with_pending_question_returns_phase_to_ready(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    let session = store.update(cx, |store, cx| {
+        store.create_session(plugin_agent_claude::CLAUDE_CODE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    session.update(cx, |session, cx| {
+        session.phase = agent_spi::SessionPhase::WaitingInput;
+        session.turn_stopped_in_place(DoneStatus::Interrupted, cx);
+    });
+    assert_eq!(session.read_with(cx, |session, _| session.phase.clone()), agent_spi::SessionPhase::Ready);
+}
+
+#[gpui::test]
+fn stopped_turn_while_starting_returns_phase_to_ready(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    let session = store.update(cx, |store, cx| {
+        store.create_session(plugin_agent_claude::CLAUDE_CODE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    session.update(cx, |session, cx| {
+        session.phase = agent_spi::SessionPhase::WarmingUp;
+        session.turn_stopped_in_place(DoneStatus::Interrupted, cx);
+    });
+    assert_eq!(session.read_with(cx, |session, _| session.phase.clone()), agent_spi::SessionPhase::Ready);
+}
+
+#[gpui::test]
+fn failed_start_does_not_leave_session_warming_up(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    let session = store.update(cx, |store, cx| {
+        store.create_session(plugin_agent_claude::CLAUDE_CODE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    session.update(cx, |session, cx| {
+        session.phase = agent_spi::SessionPhase::WarmingUp;
+        session.fail_run("could not start".into(), cx);
+    });
+    assert_eq!(session.read_with(cx, |session, _| session.phase.clone()), agent_spi::SessionPhase::Ready);
+}
+
+#[gpui::test]
+fn stopped_run_returns_phase_to_ready(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    let session = store.update(cx, |store, cx| {
+        store.create_session(plugin_agent_claude::CLAUDE_CODE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    session.update(cx, |session, cx| {
+        session.phase = agent_spi::SessionPhase::Working;
+        session.user_stopped = true;
+        session.run_ended(cx);
+    });
+    assert_eq!(session.read_with(cx, |session, _| session.phase.clone()), agent_spi::SessionPhase::Ready);
+}
+
+#[gpui::test]
+fn question_callback_updates_phase_until_answered(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    let session = store.update(cx, |store, cx| {
+        store.create_session(plugin_agent_claude::CLAUDE_CODE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    session.update(cx, |session, cx| {
+        session.phase = agent_spi::SessionPhase::Working;
+        let (sender, _receiver) = tokio::sync::oneshot::channel();
+        session.push_question(vec![UserInputQuestion {
+            id: "question".into(), header: "Choice".into(), question: "Pick one".into(),
+            options: vec![], multi_select: false, prefill: None, multiline: false, accepts_typed_answer: true,
+        }], sender, cx);
+        assert_eq!(session.phase, agent_spi::SessionPhase::WaitingInput);
+        let (second_sender, _second_receiver) = tokio::sync::oneshot::channel();
+        session.push_question(vec![UserInputQuestion {
+            id: "second".into(), header: "Choice".into(), question: "Pick another".into(),
+            options: vec![], multi_select: false, prefill: None, multiline: false, accepts_typed_answer: true,
+        }], second_sender, cx);
+        session.answer("second", vec![], cx);
+        assert_eq!(session.phase, agent_spi::SessionPhase::WaitingInput);
+        session.apply_event(AgentEvent::InputResolved { request_id: "other".into() }, cx);
+        assert_eq!(session.phase, agent_spi::SessionPhase::WaitingInput);
+        session.answer("question", vec![], cx);
+        assert_eq!(session.phase, agent_spi::SessionPhase::Working);
+    });
+}
+
+#[gpui::test]
+fn agent_activity_reflects_session_failure_phases(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    let session = store.update(cx, |store, cx| {
+        store.create_session(plugin_agent_claude::CLAUDE_CODE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    session.update(cx, |session, _| {
+        session.phase = agent_spi::SessionPhase::NeedsAuth;
+        assert_eq!(session.agent_activity(), Some(workspace::AgentActivity::SignIn));
+        session.phase = agent_spi::SessionPhase::Crashed { exit_code: None, at: chrono::Utc::now(), output_tail: Vec::new() };
+        assert_eq!(session.agent_activity(), Some(workspace::AgentActivity::Error));
+    });
 }

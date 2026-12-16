@@ -10341,6 +10341,28 @@ pub enum AgentActivity {
     SignIn,
 }
 
+impl AgentActivity {
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::ToReview(left), Self::ToReview(right)) => {
+                Self::ToReview(left.saturating_add(right))
+            }
+            _ if self.priority() >= other.priority() => self,
+            _ => other,
+        }
+    }
+
+    fn priority(self) -> u8 {
+        match self {
+            Self::ToReview(_) => 1,
+            Self::Working => 2,
+            Self::SignIn => 3,
+            Self::Error => 4,
+            Self::NeedsInput => 5,
+        }
+    }
+}
+
 pub struct AgentActivityChanges;
 
 type AgentActivityProvider = Rc<dyn Fn(&[PathBuf], &App) -> Option<AgentActivity>>;
@@ -10406,7 +10428,7 @@ pub fn project_agent_activity(roots: &[PathBuf], cx: &App) -> Option<AgentActivi
     providers
         .into_iter()
         .filter_map(|provider| provider(roots, cx))
-        .max_by_key(|activity| *activity == AgentActivity::NeedsInput)
+        .reduce(AgentActivity::merge)
 }
 
 pub fn agent_activity_changes(cx: &App) -> Option<Entity<AgentActivityChanges>> {

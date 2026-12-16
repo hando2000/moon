@@ -1,5 +1,7 @@
 mod active_session;
+mod directory;
 mod events;
+mod phase;
 pub(crate) mod sqlez_storage;
 pub(crate) mod storage;
 mod store;
@@ -10,6 +12,9 @@ mod transcript;
 
 use std::{path::PathBuf, time::Duration};
 
+pub(crate) use directory::create_session_directory;
+#[cfg(test)]
+pub(crate) use directory::session_directory_for_store;
 pub use active_session::AgentSession;
 #[cfg(test)]
 pub(crate) use active_session::{ActiveRun, RunInput};
