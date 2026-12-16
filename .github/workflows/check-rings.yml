@@ -27,3 +27,7 @@ jobs:
           cache-on-failure: true
       - name: Check plugin rings
         run: cargo xtask check-rings
+      - name: Check the keymap
+        run: cargo xtask check-keymap
+      - name: Test xtask
+        run: cargo test --locked -p xtask
