@@ -26,7 +26,7 @@ agent_chat_settings_content::declare_agent_settings!(AgentSettingsDeclaration {
     profile_id: "grok",
     key: "grok",
     display_name: "Grok",
-    order: 3,
+    order: 4,
     show_description: "Show Grok in the new chat menu and in Continue Saved Chat. At least one agent stays shown.",
     permission_title: "Grok Permission",
     permission_description: "The permission mode new Grok chats start with. You can still change it in each chat.",
@@ -49,7 +49,7 @@ pub(crate) fn descriptor() -> HarnessDescriptor {
         .with_priority(agent_harness::provider_priority::GROK)
         .with_icon(IconName::AgentGrok)
         .with_logo_mono(IconName::AgentGrok)
-        .with_brand_rgb(0xA9BCFF)
+        .with_brand_rgb(0xD4D4D8)
         .with_install_hint(
             "Install the Grok CLI (`grok`) or set `GROK_EXECUTABLE`, then run `grok` to sign in.",
         )

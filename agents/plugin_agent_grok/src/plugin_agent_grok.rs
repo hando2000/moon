@@ -52,7 +52,7 @@ fn install_paths() -> Vec<PathBuf> {
 }
 
 fn config_files(home: &Path) -> Vec<PathBuf> {
-    vec![home.join(".grok")]
+    vec![home.join(".grok").join("auth.json")]
 }
 
 /// Grok puts timestamps and the exit code ahead of a command's real output.
