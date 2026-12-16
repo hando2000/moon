@@ -10025,6 +10025,7 @@ dependencies = [
  "tempfile",
  "terminal",
  "text",
+ "theme",
  "toml 0.8.23",
  "tracing",
  "ui_text",
