@@ -117,9 +117,12 @@ impl Render for StatusBar {
                 }),
             )
             .w_full()
+            .h(crate::moon_frame::STATUS_BAR_HEIGHT)
+            .items_center()
             .justify_between()
             .gap(DynamicSpacing::Base08.rems(cx))
-            .p(DynamicSpacing::Base04.rems(cx))
+            .px(DynamicSpacing::Base06.rems(cx))
+            .text_size(px(11.0))
             .bg(cx.theme().colors().status_bar_background)
             .map(|el| match window.window_decorations() {
                 Decorations::Server => el,

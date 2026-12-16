@@ -495,6 +495,35 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         }
     }
 
+    // Run Workspace Frame visual tests at canonical 1440x900 and 1280x800 sizes (07 §6)
+    println!("\n--- Workspace Frame: 1440x900 & 1280x800 ---");
+    for (test_name, frame_size) in [
+        ("workspace_frame_1440x900", size(px(1440.0), px(900.0))),
+        ("workspace_frame_1280x800", size(px(1280.0), px(800.0))),
+    ] {
+        match run_workspace_frame_visual_test(
+            test_name,
+            frame_size,
+            &project_path,
+            app_state.clone(),
+            &mut cx,
+            update_baseline,
+        ) {
+            Ok(TestResult::Passed) => {
+                println!("✓ {test_name}: PASSED");
+                passed += 1;
+            }
+            Ok(TestResult::BaselineUpdated(_)) => {
+                println!("✓ {test_name}: Baseline updated");
+                updated += 1;
+            }
+            Err(error) => {
+                eprintln!("✗ {test_name}: FAILED - {error}");
+                failed += 1;
+            }
+        }
+    }
+
     // Clean up the main workspace's worktree to stop background scanning tasks
     // This prevents "root path could not be canonicalized" errors when main() drops temp_dir
     workspace_window
@@ -565,6 +594,160 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         println!("\n=== All Visual Tests PASSED ===");
         Ok(())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn run_workspace_frame_visual_test(
+    test_name: &str,
+    window_size: gpui::Size<gpui::Pixels>,
+    project_path: &Path,
+    app_state: Arc<AppState>,
+    cx: &mut VisualTestAppContext,
+    update_baseline: bool,
+) -> Result<TestResult> {
+    cx.update(|cx| {
+        let selected_theme =
+            theme::ThemeRegistry::global(cx).get(theme::MOON_NOCTURNE_THEME)?;
+        let selected_theme = theme_settings::apply_increase_contrast(
+            selected_theme,
+            cx.accessibility_options().increase_contrast,
+        );
+        theme::GlobalTheme::update_theme(cx, selected_theme);
+        cx.refresh_windows();
+        Ok::<_, anyhow::Error>(())
+    })?;
+    cx.run_until_parked();
+
+    let bounds = Bounds {
+        origin: point(px(0.0), px(0.0)),
+        size: window_size,
+    };
+
+    let project = cx.update(|cx| {
+        project::Project::local(
+            app_state.client.clone(),
+            app_state.node_runtime.clone(),
+            app_state.user_store.clone(),
+            app_state.languages.clone(),
+            app_state.fs.clone(),
+            None,
+            project::LocalProjectFlags {
+                init_worktree_trust: false,
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+
+    let frame_window: WindowHandle<Workspace> = cx
+        .update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                |window, cx| {
+                    cx.new(|cx| {
+                        Workspace::new(None, project.clone(), app_state.clone(), window, cx)
+                    })
+                },
+            )
+        })
+        .context("Failed to open workspace frame visual test window")?;
+    cx.run_until_parked();
+
+    let add_worktree_task = frame_window
+        .update(cx, |workspace, _window, cx| {
+            let project = workspace.project().clone();
+            project.update(cx, |project, cx| {
+                project.find_or_create_worktree(project_path, true, cx)
+            })
+        })
+        .context("Failed to start adding worktree for workspace frame visual test")?;
+
+    cx.background_executor.allow_parking();
+    let worktree_result = cx.foreground_executor.block_test(add_worktree_task);
+    cx.background_executor.forbid_parking();
+    worktree_result.context("Failed to add worktree for workspace frame visual test")?;
+    cx.run_until_parked();
+
+    let (weak_workspace, async_window_cx) = frame_window
+        .update(cx, |workspace, window, cx| {
+            (workspace.weak_handle(), window.to_async(cx))
+        })
+        .context("Failed to get workspace handle for workspace frame visual test")?;
+
+    cx.background_executor.allow_parking();
+    let panel = cx
+        .foreground_executor
+        .block_test(ProjectPanel::load(weak_workspace, async_window_cx))
+        .context("Failed to load project panel for workspace frame visual test")?;
+    cx.background_executor.forbid_parking();
+
+    frame_window
+        .update(cx, |workspace, window, cx| {
+            workspace.add_panel(panel, window, cx);
+            workspace.open_panel::<ProjectPanel>(window, cx);
+        })
+        .log_err();
+    cx.run_until_parked();
+
+    let open_file_task = frame_window
+        .update(cx, |workspace, window, cx| {
+            let worktree = workspace.project().read(cx).worktrees(cx).next()?;
+            let worktree_id = worktree.read(cx).id();
+            let rel_path: std::sync::Arc<util::rel_path::RelPath> =
+                util::rel_path::rel_path("src/main.rs").into();
+            let project_path: project::ProjectPath = (worktree_id, rel_path).into();
+            Some(workspace.open_path(project_path, None, true, window, cx))
+        })
+        .log_err()
+        .flatten();
+
+    if let Some(task) = open_file_task {
+        cx.background_executor.allow_parking();
+        let block_result = cx.foreground_executor.block_test(task);
+        cx.background_executor.forbid_parking();
+        if let Ok(item) = block_result {
+            frame_window
+                .update(cx, |workspace, window, cx| {
+                    let pane = workspace.active_pane().clone();
+                    pane.update(cx, |pane, cx| {
+                        if let Some(index) = pane.index_for_item(item.as_ref()) {
+                            pane.activate_item(index, true, true, window, cx);
+                        }
+                    });
+                })
+                .log_err();
+        }
+    }
+    cx.run_until_parked();
+
+    let result = run_visual_test(test_name, frame_window.into(), cx, update_baseline);
+
+    frame_window
+        .update(cx, |workspace, _window, cx| {
+            let project = workspace.project().clone();
+            project.update(cx, |project, cx| {
+                let worktree_ids: Vec<_> =
+                    project.worktrees(cx).map(|wt| wt.read(cx).id()).collect();
+                for id in worktree_ids {
+                    project.remove_worktree(id, cx);
+                }
+            });
+        })
+        .log_err();
+    cx.run_until_parked();
+
+    cx.update_window(frame_window.into(), |_, window, _cx| {
+        window.remove_window();
+    })
+    .log_err();
+    cx.run_until_parked();
+
+    result
 }
 
 #[cfg(target_os = "macos")]

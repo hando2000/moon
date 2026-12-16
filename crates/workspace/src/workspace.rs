@@ -1,9 +1,11 @@
 pub mod active_file_name;
 pub mod activity_bar;
 pub mod dock;
+pub mod edge_rail;
 pub mod history_manager;
 pub mod invalid_item_view;
 pub mod item;
+pub mod markers;
 mod modal_layer;
 pub mod moon_frame;
 mod multi_workspace;
@@ -1474,6 +1476,10 @@ pub struct Workspace {
     last_active_center_pane: Option<WeakEntity<Pane>>,
     status_bar: Entity<StatusBar>,
     activity_bar: Entity<ActivityBar>,
+    edge_rail_host: edge_rail::EdgeRailHost,
+    toast_overlay_host: moon_frame::ToastOverlayHost,
+    pub(crate) phase_sweep: Option<moon_frame::PhaseSweep>,
+    next_phase_sweep_id: u64,
     pub(crate) modal_layer: Entity<ModalLayer>,
     toast_layer: Entity<ToastLayer>,
     titlebar_item: Option<AnyView>,
@@ -1812,7 +1818,14 @@ impl Workspace {
             Self::serialize_items(&this, serializable_items_rx, cx).await
         });
 
+        let edge_rail_changes = edge_rail::ensure_edge_rail_changes(cx);
+        let toast_anchor_changes = moon_frame::ensure_toast_anchor_changes(cx);
+        let toast_overlay_changes = moon_frame::ensure_toast_overlay_changes(cx);
+
         let subscriptions = vec![
+            cx.observe(&edge_rail_changes, |_, _, cx| cx.notify()),
+            cx.observe(&toast_anchor_changes, |_, _, cx| cx.notify()),
+            cx.observe(&toast_overlay_changes, |_, _, cx| cx.notify()),
             cx.observe_window_activation(window, Self::on_window_activation_changed),
             cx.observe_global_in::<SettingsStore>(window, |this, window, cx| {
                 // Settings can only affect the title through these two values,
@@ -1907,6 +1920,10 @@ impl Workspace {
             last_active_center_pane: Some(center_pane.downgrade()),
             status_bar,
             activity_bar,
+            edge_rail_host: edge_rail::EdgeRailHost::default(),
+            toast_overlay_host: moon_frame::ToastOverlayHost::default(),
+            phase_sweep: None,
+            next_phase_sweep_id: 0,
             modal_layer,
             toast_layer,
             titlebar_item: None,
@@ -6219,17 +6236,20 @@ impl Workspace {
         self.update_window_edited(window, cx);
     }
 
-    fn render_notifications(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Div> {
+    fn render_notifications(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         if self.notifications.is_empty() {
             None
         } else {
+            let right_rail_width = edge_rail::total_width_on(edge_rail::EdgeSide::Right, cx);
+            let anchor_bounds = moon_frame::resolve_toast_anchor(window, cx);
+            let placement =
+                moon_frame::compute_toast_placement(self.bounds, right_rail_width, anchor_bounds);
             Some(
                 div()
                     .absolute()
-                    .right_3()
-                    .bottom_3()
-                    .w_112()
-                    .h_full()
+                    .right(placement.right_inset)
+                    .bottom(placement.bottom_inset)
+                    .w(placement.width)
                     .flex()
                     .flex_col()
                     .justify_end()
@@ -6241,6 +6261,26 @@ impl Workspace {
                     ),
             )
         }
+    }
+
+    pub(crate) fn start_phase_sweep(
+        &mut self,
+        from_bg: Hsla,
+        target_theme: &theme::Theme,
+        cx: &mut Context<Self>,
+    ) {
+        self.next_phase_sweep_id = self.next_phase_sweep_id.wrapping_add(1);
+        let id = self.next_phase_sweep_id;
+        let reduce_motion = cx.reduce_motion();
+        self.phase_sweep = Some(moon_frame::PhaseSweep::start(
+            id,
+            from_bg,
+            target_theme,
+            reduce_motion,
+            self.weak_self.clone(),
+            cx,
+        ));
+        cx.notify();
     }
 
     pub fn on_window_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6902,6 +6942,7 @@ impl Workspace {
             .on_action(cx.listener(Self::toggle_theme_mode))
             .on_action(cx.listener(moon_frame::cycle_moon_theme))
             .on_action(cx.listener(moon_frame::set_moon_theme))
+            .on_action(cx.listener(moon_frame::toggle_moon_bar))
             .when(!active_item_is_read_only, |this| {
                 this.on_action(cx.listener(|workspace, action: &Save, window, cx| {
                     workspace
@@ -7480,7 +7521,9 @@ impl Workspace {
 
         let available_width = (self.bounds.size.width
             - self.activity_bar_width_on(settings::ActivityBarPosition::Left, window, cx)
-            - self.activity_bar_width_on(settings::ActivityBarPosition::Right, window, cx))
+            - self.activity_bar_width_on(settings::ActivityBarPosition::Right, window, cx)
+            - edge_rail::total_width_on(edge_rail::EdgeSide::Left, cx)
+            - edge_rail::total_width_on(edge_rail::EdgeSide::Right, cx))
         .max(Pixels::ZERO);
         if available_width == Pixels::ZERO {
             return SideDockLayout::default();
@@ -7506,11 +7549,7 @@ impl Workspace {
                         .and_then(|settings| settings.content.project_panel.as_ref())
                         .is_none_or(|settings| settings.default_width.is_none())
                 {
-                    preferred = if available_width >= px(1450.) {
-                        px(232.)
-                    } else {
-                        px(208.)
-                    };
+                    preferred = moon_frame::SIDEBAR_DEFAULT_WIDTH;
                 }
             }
             let minimum = panel
@@ -7936,11 +7975,13 @@ impl Workspace {
         pointer_x
             - self.bounds.left()
             - self.activity_bar_width_on(settings::ActivityBarPosition::Left, window, cx)
+            - edge_rail::total_width_on(edge_rail::EdgeSide::Left, cx)
     }
 
     fn right_dock_size_at(&self, pointer_x: Pixels, window: &Window, cx: &App) -> Pixels {
         self.bounds.right()
             - self.activity_bar_width_on(settings::ActivityBarPosition::Right, window, cx)
+            - edge_rail::total_width_on(edge_rail::EdgeSide::Right, cx)
             - pointer_x
     }
 
@@ -7991,13 +8032,15 @@ impl Workspace {
     }
 
     fn resize_bottom_dock(&mut self, new_size: Pixels, window: &mut Window, cx: &mut App) {
-        let size = new_size.min(self.bounds.bottom() - RESIZE_HANDLE_SIZE - self.bounds.top());
+        let workspace_height = (self.bounds.bottom() - self.bounds.top()).max(Pixels::ZERO);
+        let size = moon_frame::clamp_bottom_dock_height(new_size, workspace_height);
         self.bottom_dock.update(cx, |bottom_dock, cx| {
             bottom_dock.resize_panel_sizes(Some(size), None, window, cx);
         });
     }
 
     fn toggle_theme_mode(&mut self, _: &ToggleMode, _window: &mut Window, cx: &mut Context<Self>) {
+        let from_bg = cx.theme().colors().background;
         let current_mode = ThemeSettings::get_global(cx).theme.mode();
         let next_mode = match current_mode {
             Some(theme_settings::ThemeAppearanceMode::Light) => {
@@ -8013,6 +8056,15 @@ impl Workspace {
                 }
             }
         };
+
+        let target_theme_name = match next_mode {
+            theme_settings::ThemeAppearanceMode::Light => theme::MOON_DAYMOON_THEME,
+            theme_settings::ThemeAppearanceMode::Dark
+            | theme_settings::ThemeAppearanceMode::System => theme::MOON_NOCTURNE_THEME,
+        };
+        if let Ok(target_theme) = theme::ThemeRegistry::global(cx).get(target_theme_name) {
+            self.start_phase_sweep(from_bg, &target_theme, cx);
+        }
 
         let fs = self.project().read(cx).fs().clone();
         settings::update_settings_file(fs, cx, move |settings, _cx| {
@@ -8514,6 +8566,22 @@ impl Render for Workspace {
             });
         }
 
+        let left_edge_rails =
+            self.edge_rail_host
+                .render_side(edge_rail::EdgeSide::Left, window, cx);
+        let right_edge_rails =
+            self.edge_rail_host
+                .render_side(edge_rail::EdgeSide::Right, window, cx);
+        let right_rail_width = edge_rail::total_width_on(edge_rail::EdgeSide::Right, cx);
+        let toast_anchor_bounds = moon_frame::resolve_toast_anchor(window, cx);
+        let toast_placement =
+            moon_frame::compute_toast_placement(self.bounds, right_rail_width, toast_anchor_bounds);
+        let toast_overlay = self.toast_overlay_host.render(toast_placement, window, cx);
+        let phase_sweep_overlay = self
+            .phase_sweep
+            .as_ref()
+            .and_then(|sweep| sweep.render(window, cx));
+
         let theme = cx.theme().clone();
         let colors = theme.colors();
         let notification_entities = self
@@ -8617,8 +8685,12 @@ impl Render for Workspace {
                                             if bounds_changed {
                                                 cx.notify();
                                                 this.bottom_dock.update(cx, |dock, cx| {
+                                                    let max_bottom_height = (bounds.size.height
+                                                        * moon_frame::BOTTOM_DOCK_MAX_HEIGHT_RATIO)
+                                                        .max(moon_frame::BOTTOM_DOCK_MIN_HEIGHT)
+                                                        .min(bounds.size.height);
                                                     dock.clamp_panel_size(
-                                                        bounds.size.height,
+                                                        max_bottom_height,
                                                         window,
                                                         cx,
                                                     )
@@ -8683,6 +8755,7 @@ impl Render for Workspace {
                                     .w_full()
                                     .min_h_0()
                                     .overflow_hidden()
+                                    .children(left_edge_rails)
                                     .when(
                                         self.activity_bar_side(cx)
                                             == Some(settings::ActivityBarPosition::Left),
@@ -8937,7 +9010,8 @@ impl Render for Workspace {
                                         self.activity_bar_side(cx)
                                             == Some(settings::ActivityBarPosition::Right),
                                         |this| this.child(self.activity_bar.clone()),
-                                    ),
+                                    )
+                                    .children(right_edge_rails),
                             )
                             .children(self.zoomed.as_ref().and_then(|view| {
                                 let zoomed_view = view.upgrade()?;
@@ -8988,13 +9062,15 @@ impl Render for Workspace {
                                     }
                                 })
                             }))
-                            .children(self.render_notifications(window, cx)),
+                            .children(self.render_notifications(window, cx))
+                            .children(toast_overlay),
                     )
                     .when(self.status_bar_visible(cx), |parent| {
                         parent.child(self.status_bar.clone())
                     })
                     .child(self.toast_layer.clone()),
             )
+            .children(phase_sweep_overlay)
     }
 }
 
