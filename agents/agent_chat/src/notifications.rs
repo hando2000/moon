@@ -36,19 +36,45 @@ struct AudioPolicy {
 }
 
 fn audio_policy(cx: &App) -> AudioPolicy {
-    cx.try_global::<SettingsStore>()
-        .map(|store| audio_policy_from_content(store.merged_settings()))
-        .unwrap_or(AudioPolicy {
+    let Some(store) = cx.try_global::<SettingsStore>() else {
+        return AudioPolicy {
             mode: moon_audio::SoundPolicy::AgentOnly,
             long_run_seconds: 20,
-        })
+        };
+    };
+    // default.json always includes sound.policy, so the merged document cannot
+    // tell that default from a choice the user wrote. The raw user file can.
+    audio_policy_from_content(
+        store.merged_settings(),
+        user_declared_sound_policy(store.user_settings_text()),
+    )
 }
 
-fn audio_policy_from_content(content: &settings::SettingsContent) -> AudioPolicy {
-    if let Some(sound) = content.namespace::<settings::SoundSettingsContent>() {
-        let mode = match sound
-            .policy
-            .clone()
+fn user_declared_sound_policy(text: Option<&str>) -> bool {
+    let Some(text) = text else {
+        return false;
+    };
+    let Ok(value) = settings::parse_json_with_comments::<serde_json::Value>(text) else {
+        return false;
+    };
+    value
+        .get("sound")
+        .and_then(|sound| sound.get("policy"))
+        .is_some_and(serde_json::Value::is_string)
+}
+
+fn audio_policy_from_content(
+    content: &settings::SettingsContent,
+    user_declared_policy: bool,
+) -> AudioPolicy {
+    let long_run_seconds = content
+        .namespace::<settings::SoundSettingsContent>()
+        .and_then(|sound| sound.long_run_seconds)
+        .unwrap_or(20);
+    if user_declared_policy {
+        let mode = match content
+            .namespace::<settings::SoundSettingsContent>()
+            .and_then(|sound| sound.policy.clone())
             .unwrap_or(settings::SoundPolicy::AgentOnly)
         {
             settings::SoundPolicy::Off => moon_audio::SoundPolicy::Off,
@@ -57,7 +83,7 @@ fn audio_policy_from_content(content: &settings::SettingsContent) -> AudioPolicy
         };
         return AudioPolicy {
             mode,
-            long_run_seconds: sound.long_run_seconds.unwrap_or(20),
+            long_run_seconds,
         };
     }
     let legacy = content.namespace::<crate::agent_chat_settings::AgentChatSettingsContent>();
@@ -72,7 +98,7 @@ fn audio_policy_from_content(content: &settings::SettingsContent) -> AudioPolicy
         } else {
             moon_audio::SoundPolicy::AgentOnly
         },
-        long_run_seconds: 20,
+        long_run_seconds,
     }
 }
 
@@ -344,7 +370,11 @@ fn show_approval(key: &str, provider_name: &str, cx: &mut App) {
         Some(agent_spi::SessionTarget::ToolRow { session, .. }) => session.0,
         _ => return,
     };
-    let context = route_context(&session_id, cx);
+    let mut context = route_context(&session_id, cx);
+    context.run_duration = AgentStore::try_global(cx)
+        .and_then(|store| store.read(cx).loaded_session(&session_id))
+        .and_then(|session| session.read(cx).last_run_started())
+        .map(|started| started.elapsed());
     let route = moon_notify::DefaultChannelRouter.route(&notice, &context);
     if audible(notice.kind, &context, cx).is_some() {
         play(Sound::Input, cx);
@@ -810,7 +840,7 @@ mod approval_tests {
         )
         .expect("settings");
         assert_eq!(
-            audio_policy_from_content(&disabled).mode,
+            audio_policy_from_content(&disabled, false).mode,
             moon_audio::SoundPolicy::Off
         );
         let partial = settings::SettingsContent::parse_json_with_comments(
@@ -818,9 +848,151 @@ mod approval_tests {
         )
         .expect("settings");
         assert_eq!(
-            audio_policy_from_content(&partial).mode,
+            audio_policy_from_content(&partial, false).mode,
             moon_audio::SoundPolicy::AgentOnly
         );
+        let merged = settings::SettingsContent::parse_json_with_comments(
+            r#"{ "sound": { "policy": "agent_only", "long_run_seconds": 30 }, "agent_chat": { "sound_when_done": false, "sound_when_needs_input": false, "sound_on_error": false } }"#,
+        )
+        .expect("settings");
+        let inferred = audio_policy_from_content(&merged, false);
+        assert_eq!(inferred.mode, moon_audio::SoundPolicy::Off);
+        assert_eq!(inferred.long_run_seconds, 30);
+        assert_eq!(
+            audio_policy_from_content(&merged, true).mode,
+            moon_audio::SoundPolicy::AgentOnly
+        );
+        let explicit_all = settings::SettingsContent::parse_json_with_comments(
+            r#"{ "sound": { "policy": "all" }, "agent_chat": { "sound_when_done": false, "sound_when_needs_input": false, "sound_on_error": false } }"#,
+        )
+        .expect("settings");
+        assert_eq!(
+            audio_policy_from_content(&explicit_all, true).mode,
+            moon_audio::SoundPolicy::All
+        );
+    }
+
+    #[gpui::test]
+    fn legacy_sound_keys_all_false_skip_playback_without_user_policy(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        install_settings(cx);
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                let result = store.set_user_settings(
+                    r#"{ "agent_chat": { "sound_when_done": false, "sound_when_needs_input": false, "sound_on_error": false } }"#,
+                    cx,
+                );
+                assert!(matches!(
+                    result.parse_status,
+                    settings::ParseStatus::Success
+                ));
+            });
+            let context = route_context("session", cx);
+            assert!(!context.app_focused);
+            present_agent_notice(
+                "session",
+                "Agent".into(),
+                "Run finished".into(),
+                moon_notify::NoticeKind::AgentDone,
+                context,
+                cx,
+            );
+        });
+        assert!(take_played().is_empty());
+    }
+
+    #[gpui::test]
+    fn sound_policy_all_plays_when_legacy_keys_are_false(cx: &mut gpui::TestAppContext) {
+        install_settings(cx);
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                let result = store.set_user_settings(
+                    r#"{ "sound": { "policy": "all" }, "agent_chat": { "sound_when_done": false, "sound_when_needs_input": false, "sound_on_error": false } }"#,
+                    cx,
+                );
+                assert!(matches!(
+                    result.parse_status,
+                    settings::ParseStatus::Success
+                ));
+            });
+        });
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            window.activate_window();
+            let mut context = route_context("session", cx);
+            assert!(context.app_focused);
+            context.run_duration = Some(Duration::from_secs(1));
+            present_agent_notice(
+                "session",
+                "Agent".into(),
+                "Run finished".into(),
+                moon_notify::NoticeKind::AgentDone,
+                context,
+                cx,
+            );
+        });
+        assert_eq!(take_played(), vec![Sound::Done]);
+    }
+
+    #[gpui::test]
+    fn focused_approval_plays_input_only_after_configured_long_run(cx: &mut gpui::TestAppContext) {
+        install_settings(cx);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = crate::session::tests::new_store(directory.path(), cx);
+        let (short_id, long_id) = cx.update(|cx| {
+            AgentStore::install_as_global_for_test(store.clone(), cx);
+            let short = store.update(cx, |store, cx| {
+                store.create_session(
+                    plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+                    directory.path().to_path_buf(),
+                    cx,
+                )
+            });
+            short.update(cx, |session, _| {
+                session.set_last_run_started_for_test(Some(std::time::Instant::now()));
+            });
+            let long = store.update(cx, |store, cx| {
+                store.create_session(
+                    plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+                    directory.path().to_path_buf(),
+                    cx,
+                )
+            });
+            long.update(cx, |session, _| {
+                session.set_last_run_started_for_test(Some(
+                    std::time::Instant::now()
+                        .checked_sub(Duration::from_secs(21))
+                        .expect("run start"),
+                ));
+            });
+            (
+                short.read(cx).metadata().id.clone(),
+                long.read(cx).metadata().id.clone(),
+            )
+        });
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            window.activate_window();
+            assert!(route_context(&short_id, cx).app_focused);
+            approval_requested(
+                agent_spi::SessionHandle(short_id.into()),
+                "Codex".into(),
+                "tool-short".into(),
+                cx,
+            );
+            assert!(
+                take_played().is_empty(),
+                "a focused run under the threshold stays quiet"
+            );
+            approval_requested(
+                agent_spi::SessionHandle(long_id.into()),
+                "Codex".into(),
+                "tool-long".into(),
+                cx,
+            );
+            assert_eq!(take_played(), vec![Sound::Input]);
+        });
     }
 
     #[test]

@@ -225,6 +225,11 @@ impl AgentStore {
             .map(|store| store.0.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn install_as_global_for_test(store: Entity<Self>, cx: &mut App) {
+        cx.set_global(GlobalAgentStore(store));
+    }
+
     pub(super) fn pending_review_count(session_id: &str, cx: &App) -> usize {
         agent_changes::agent_changes(cx).map_or(0, |tracker| {
             tracker
