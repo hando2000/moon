@@ -7444,6 +7444,7 @@ dependencies = [
  "plugin_agent_claude",
  "plugin_agent_codex",
  "plugin_agent_fake",
+ "plugin_agent_grok",
  "plugin_agent_native_dsh",
  "plugin_agent_opencode",
  "plugin_extension_agents",
@@ -9596,6 +9597,28 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "plugin_agent_grok"
+version = "0.1.0"
+dependencies = [
+ "agent_changes",
+ "agent_chat_settings_content",
+ "agent_harness",
+ "agent_permissions",
+ "agent_spi",
+ "futures",
+ "gpui",
+ "icons",
+ "moon_kernel",
+ "plugin_agent_fake",
+ "project",
+ "serde_json",
+ "tempfile",
+ "text",
+ "tokio",
+ "util",
 ]
 
 [[package]]
