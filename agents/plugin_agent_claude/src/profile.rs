@@ -58,8 +58,10 @@ pub(crate) fn descriptor() -> HarnessDescriptor {
     HarnessDescriptor::new(CLAUDE_CODE_PROFILE_ID, "Claude Code", || {
         Arc::new(ClaudeHarness::new())
     })
-    .with_priority(0)
+    .with_probe(crate::probe::probe())
+    .with_priority(agent_harness::provider_priority::CLAUDE_CODE)
     .with_icon(IconName::AgentClaude)
+    .with_logo_mono(IconName::AgentClaude)
     .with_brand_rgb(0xD97757)
     .with_install_command("npm install -g @anthropic-ai/claude-code")
     .with_install_hint("Install the Claude Code CLI (`claude`) or set `CLAUDE_CODE_EXECUTABLE`, then sign in.")
@@ -104,6 +106,7 @@ mod tests {
     #[test]
     fn claude_code_keeps_its_identity_and_permissions() {
         let descriptor = descriptor();
+        assert!(descriptor.probe.is_some());
         assert_eq!(descriptor.id, CLAUDE_CODE_PROFILE_ID);
         assert_eq!(descriptor.id.as_str(), "claude-code");
         assert_eq!((descriptor.harness_factory)().id(), CLAUDE_CODE_PROFILE_ID);
