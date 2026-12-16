@@ -1097,17 +1097,7 @@ impl AgentSession {
         if let Some(run) = &self.run {
             run.permission.send_replace(permission);
         }
-        if self.skips_prompts() {
-            let waiting: Vec<String> = self
-                .pending_questions
-                .iter()
-                .filter(|pending| pending.is_tool_permission())
-                .map(|pending| pending.id().to_string())
-                .collect();
-            for id in waiting {
-                self.answer_permission(&id, true, cx);
-            }
-        } else if self.working && !self.capabilities.applies_permission_limits_mid_turn {
+        if !self.skips_prompts() && self.working && !self.capabilities.applies_permission_limits_mid_turn {
             let notice = ui_text::format(
                 SharedString::new_static(KEEPS_LIMITS_NOTICE),
                 &[("agent", &self.display_name)],
@@ -1118,30 +1108,6 @@ impl AgentSession {
 
     pub(super) fn skips_prompts(&self) -> bool {
         self.metadata.settings.permission.skips_prompts()
-    }
-
-    pub fn answer_permission(&mut self, id: &str, allow: bool, cx: &mut Context<Self>) {
-        let Some(pending) = self
-            .pending_questions
-            .iter()
-            .find(|pending| pending.id() == id)
-        else {
-            return;
-        };
-        let label = if allow {
-            agent_harness::PERMISSION_ALLOW
-        } else {
-            agent_harness::PERMISSION_DENY
-        };
-        let answers = pending
-            .questions
-            .iter()
-            .map(|question| UserInputAnswer {
-                question_id: question.id.clone(),
-                labels: vec![label.to_string()],
-            })
-            .collect();
-        self.answer(id, answers, cx);
     }
 
     pub(crate) fn bind_native_project(&mut self, project: &gpui::Entity<project::Project>) {

@@ -567,26 +567,6 @@ impl PendingQuestion {
             .map(|question| question.id.as_str())
             .unwrap_or_default()
     }
-
-    /// A tool permission request from the harness, not an agent question that happens to look like one.
-    pub(super) fn is_tool_permission(&self) -> bool {
-        self.is_permission()
-            && self.questions.iter().all(|question| {
-                question.options
-                    == [
-                        agent_harness::PERMISSION_ALLOW,
-                        agent_harness::PERMISSION_DENY,
-                    ]
-            })
-    }
-
-    pub fn is_permission(&self) -> bool {
-        !self.questions.is_empty()
-            && self
-                .questions
-                .iter()
-                .all(|question| question.header == agent_harness::PERMISSION_HEADER)
-    }
 }
 
 pub(crate) async fn agent_stopped_waiting(

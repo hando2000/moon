@@ -19,7 +19,7 @@ fn chatgpt_app_bundles_are_searched_on_mac_and_linux() {
 }
 
 #[test]
-fn computer_use_app_approval_offers_allow_remember_and_deny() {
+fn computer_use_app_approval_maps_to_mcp_permission_without_persist() {
     let params = json!({
         "threadId": "t",
         "turnId": "u",
@@ -33,35 +33,21 @@ fn computer_use_app_approval_offers_allow_remember_and_deny() {
             "persist": ["session", "always"],
         },
     });
-    let (question, replies) = elicitation_question(&params).expect("a confirmation");
-    assert_eq!(question.header, "Computer Use");
-    assert_eq!(
-        question.question,
-        "Allow Computer Use to use \"Google Chrome\"?"
-    );
-    assert_eq!(
-        question.options,
-        ["Allow", "Allow for this chat", "Always allow", "Deny"]
-    );
-    let reply = |choice: &str| {
-        replies
-            .iter()
-            .find(|(label, _)| label == choice)
-            .map(|(_, reply)| reply.clone())
-    };
-    assert_eq!(
-        reply("Allow"),
-        Some(json!({ "action": "accept", "content": {} }))
-    );
-    assert_eq!(
-        reply("Allow for this chat"),
-        Some(json!({ "action": "accept", "content": {}, "_meta": { "persist": "session" } }))
-    );
-    assert_eq!(
-        reply("Always allow"),
-        Some(json!({ "action": "accept", "content": {}, "_meta": { "persist": "always" } }))
-    );
-    assert_eq!(reply("Deny"), Some(json!({ "action": "decline" })));
+    let request = elicitation_permission_request(
+        &json!(9),
+        &params,
+        "sess-1",
+        std::path::Path::new("/work"),
+    )
+    .expect("a confirmation");
+    assert_eq!(request.request_id, "9");
+    assert_eq!(request.session_id, "sess-1");
+    assert_eq!(request.provider, CODEX_PROFILE_ID);
+    assert!(matches!(
+        request.kind,
+        PermissionKind::Mcp { ref server, ref tool }
+            if server == "Computer Use" && tool == "Allow Computer Use to use \"Google Chrome\"?"
+    ));
 }
 
 #[test]
@@ -71,28 +57,59 @@ fn elicitations_the_chat_cannot_show_are_not_asked() {
         "message": "Pick a project",
         "requestedSchema": { "type": "object", "properties": { "name": { "type": "string" } } },
     });
-    assert!(elicitation_question(&form).is_none());
+    assert!(
+        elicitation_permission_request(&json!(1), &form, "s", std::path::Path::new("/w")).is_none()
+    );
     let link = json!({ "mode": "url", "message": "Sign in", "url": "https://example.com", "elicitationId": "e" });
-    assert!(elicitation_question(&link).is_none());
+    assert!(
+        elicitation_permission_request(&json!(2), &link, "s", std::path::Path::new("/w")).is_none()
+    );
     let plain = json!({ "mode": "form", "message": "Continue?", "requestedSchema": { "type": "object", "properties": {} } });
-    let (question, _) = elicitation_question(&plain).expect("a confirmation");
-    assert_eq!(question.options, ["Allow", "Deny"]);
+    let request =
+        elicitation_permission_request(&json!(3), &plain, "s", std::path::Path::new("/w"))
+            .expect("a confirmation");
+    assert!(matches!(
+        request.kind,
+        PermissionKind::Mcp { ref server, ref tool } if server == "Codex" && tool == "Continue?"
+    ));
 }
 
 #[test]
 fn permission_requests_describe_what_is_asked() {
-    let question = permissions_question(&json!({
-        "permissions": {
-            "network": { "enabled": true },
-            "fileSystem": { "write": ["/tmp/out"] },
-        },
-        "reason": "Needs to download a file",
-    }));
-    assert_eq!(question.header, agent_harness::PERMISSION_HEADER);
-    assert_eq!(
-        question.question,
-        "Codex wants network access and write access to /tmp/out. Allow it?\n\nNeeds to download a file"
+    let combined = permissions_approval_request(
+        &json!(10),
+        &json!({
+            "permissions": {
+                "network": { "enabled": true },
+                "fileSystem": { "write": ["/tmp/out"] },
+            },
+            "reason": "Needs to download a file",
+        }),
+        "sess-1",
+        std::path::Path::new("/work"),
     );
+    assert!(matches!(
+        combined.kind,
+        PermissionKind::Other { ref detail, .. }
+            if detail.contains("network access")
+                && detail.contains("/tmp/out")
+                && detail.contains("Needs to download a file")
+    ));
+
+    let write_only = permissions_approval_request(
+        &json!(11),
+        &json!({
+            "permissions": {
+                "fileSystem": { "write": ["/work/a.rs"] },
+            },
+        }),
+        "sess-1",
+        std::path::Path::new("/work"),
+    );
+    assert!(matches!(
+        write_only.kind,
+        PermissionKind::Edit { ref paths } if paths == &[PathBuf::from("/work/a.rs")]
+    ));
 }
 
 #[test]
@@ -180,28 +197,47 @@ fn model_page_skips_hidden_and_unknown_efforts() {
 }
 
 #[test]
-fn approval_questions_are_allow_or_deny() {
-    let q = approval_question(
+fn approval_requests_map_to_permission_kinds() {
+    let exec = approval_permission_request(
+        &json!(101),
         "item/commandExecution/requestApproval",
         &json!({"itemId": "c1", "command": "rm -rf /tmp/x"}),
+        "sess-1",
+        std::path::Path::new("/work"),
     );
-    assert_eq!(q.header, agent_harness::PERMISSION_HEADER);
-    assert!(q.question.contains("rm -rf /tmp/x"));
-    assert_eq!(q.options, vec!["Allow".to_string(), "Deny".to_string()]);
-    assert!(!q.multi_select);
+    assert_eq!(exec.tool_use_id.as_deref(), Some("c1"));
+    assert!(matches!(
+        exec.kind,
+        PermissionKind::Exec { ref command, argv: None } if command == "rm -rf /tmp/x"
+    ));
 
-    let q = approval_question(
+    let edit = approval_permission_request(
+        &json!(102),
         "item/fileChange/requestApproval",
-        &json!({"changes": [{"path": "/a.rs"}, {"path": "/b.rs"}]}),
+        &json!({"itemId": "f1", "changes": [{"path": "/a.rs"}, {"path": "/b.rs"}]}),
+        "sess-1",
+        std::path::Path::new("/work"),
     );
-    assert_eq!(q.header, agent_harness::PERMISSION_HEADER);
-    assert!(q.question.contains("/a.rs, /b.rs"));
+    assert_eq!(edit.tool_use_id.as_deref(), Some("f1"));
+    assert!(matches!(
+        edit.kind,
+        PermissionKind::Edit { ref paths }
+            if paths == &[PathBuf::from("/a.rs"), PathBuf::from("/b.rs")]
+    ));
 
-    let q = approval_question(
+    let argv_exec = approval_permission_request(
+        &json!(103),
         "item/commandExecution/requestApproval",
         &json!({"command": ["git", "push", "--force"]}),
+        "sess-1",
+        std::path::Path::new("/work"),
     );
-    assert!(q.question.contains("git push --force"));
+    assert!(matches!(
+        argv_exec.kind,
+        PermissionKind::Exec { ref command, ref argv }
+            if command == "git push --force"
+                && argv.as_deref() == Some(&["git".to_string(), "push".to_string(), "--force".to_string()][..])
+    ));
 }
 
 #[test]

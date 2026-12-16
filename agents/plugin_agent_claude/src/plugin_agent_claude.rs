@@ -23,8 +23,10 @@ use tokio::sync::mpsc;
 
 use agent_harness::model_context::{ModelContextExt as _, ModelContextSpec};
 use agent_harness::{
-    AgentEvent, AgentProfileId, DoneStatus, ExternalSession, Model, PermissionMode, ReasoningLevel,
-    RunRequest, SkillRef, SlashCommand, SteeringMode, UserInputAnswer, UserInputQuestion,
+    AgentEvent, AgentMode, AgentProfileId, CancellationToken, DoneStatus, ExternalSession, Model,
+    PermissionGate, PermissionKind, PermissionMode, PermissionRequest, ReasoningLevel, RunRequest,
+    SkillRef, SlashCommand, SteeringMode, UserInputAnswer, UserInputQuestion, decide_permission,
+    url_host,
 };
 
 use agent_harness::process::{Child, ChildStdin, Command, Stdio};
@@ -58,41 +60,97 @@ agent_harness::declare_agent_profile_spellings!(agent_harness::AgentProfileSpell
     stored_as: "claude",
     aliases: &["claude_code"],
 });
-pub use agent_harness::{PERMISSION_ALLOW, PERMISSION_DENY, PERMISSION_HEADER, QUESTION_HEADER};
+pub use agent_harness::QUESTION_HEADER;
 
-fn permission_question(tool_name: &str, input: &Value) -> UserInputQuestion {
+pub(crate) fn permission_request(
+    req: &ControlRequestFrame,
+    session_id: &str,
+    cwd: &std::path::Path,
+) -> PermissionRequest {
+    let tool_name = req.request.tool_name.as_str();
+    let input = &req.request.input;
     let call = normalize::decode_tool_use(tool_name, input);
-    let question = match &call {
-        agent_harness::ToolCall::Exec { command } => {
-            ui_text::text!("Run `{command}`?", command = command)
+    let kind = match call {
+        agent_harness::ToolCall::Exec { command } => PermissionKind::Exec {
+            command,
+            argv: None,
+        },
+        agent_harness::ToolCall::WriteFile { path, .. }
+        | agent_harness::ToolCall::EditFile { path, .. }
+            if !path.is_empty() =>
+        {
+            PermissionKind::Edit {
+                paths: vec![PathBuf::from(path)],
+            }
         }
-        agent_harness::ToolCall::WriteFile { path, .. } => {
-            ui_text::text!("Write {path}?", path = path)
+        agent_harness::ToolCall::ApplyPatch { path: Some(path) } if !path.is_empty() => {
+            PermissionKind::Edit {
+                paths: vec![PathBuf::from(path)],
+            }
         }
-        agent_harness::ToolCall::EditFile { path, .. } => {
-            ui_text::text!("Edit {path}?", path = path)
-        }
-        agent_harness::ToolCall::ReadFile { path } => ui_text::text!("Read {path}?", path = path),
-        agent_harness::ToolCall::WebFetch { url, .. } => ui_text::text!("Fetch {url}?", url = url),
-        agent_harness::ToolCall::WebSearch { query } => {
-            ui_text::text!("Search the web for \"{query}\"?", query = query)
-        }
-        agent_harness::ToolCall::Mcp { server, tool, .. } => {
-            ui_text::text!("Use {server}: {tool}?", server = server, tool = tool)
-        }
-        _ => ui_text::text!("Use {tool}?", tool = tool_name),
+        agent_harness::ToolCall::WebFetch { url, .. } => PermissionKind::Network {
+            host: url_host(&url),
+        },
+        agent_harness::ToolCall::Mcp { server, tool, .. } => PermissionKind::Mcp { server, tool },
+        _ => match tool_name {
+            "MultiEdit" => {
+                let paths = input
+                    .get("file_path")
+                    .and_then(Value::as_str)
+                    .filter(|path| !path.is_empty())
+                    .map(|path| vec![PathBuf::from(path)])
+                    .unwrap_or_default();
+                if paths.is_empty() {
+                    PermissionKind::Other {
+                        title: tool_name.to_owned(),
+                        detail: input.to_string(),
+                    }
+                } else {
+                    PermissionKind::Edit { paths }
+                }
+            }
+            "NotebookEdit" => {
+                let paths = input
+                    .get("notebook_path")
+                    .or_else(|| input.get("file_path"))
+                    .and_then(Value::as_str)
+                    .filter(|path| !path.is_empty())
+                    .map(|path| vec![PathBuf::from(path)])
+                    .unwrap_or_default();
+                if paths.is_empty() {
+                    PermissionKind::Other {
+                        title: tool_name.to_owned(),
+                        detail: input.to_string(),
+                    }
+                } else {
+                    PermissionKind::Edit { paths }
+                }
+            }
+            _ => PermissionKind::Other {
+                title: tool_name.to_owned(),
+                detail: if input.is_null() {
+                    String::new()
+                } else {
+                    input.to_string()
+                },
+            },
+        },
+    };
+    let mut request = PermissionRequest::new(
+        req.request_id.clone(),
+        session_id,
+        CLAUDE_CODE_PROFILE_ID,
+        kind,
+        cwd.to_path_buf(),
+    );
+    if let Some(tool_use_id) = req
+        .request
+        .text("tool_use_id")
+        .or_else(|| req.request.text("toolUseId"))
+    {
+        request = request.with_tool_use_id(tool_use_id);
     }
-    .to_string();
-    UserInputQuestion {
-        id: uuid::Uuid::new_v4().to_string(),
-        header: PERMISSION_HEADER.into(),
-        question,
-        options: vec![PERMISSION_ALLOW.into(), PERMISSION_DENY.into()],
-        multi_select: false,
-        prefill: None,
-        multiline: false,
-        accepts_typed_answer: false,
-    }
+    request
 }
 
 fn resolve_claude_executable() -> Option<PathBuf> {
@@ -843,6 +901,7 @@ impl ClaudeHarness {
         tokio::spawn(run_session(Session {
             normalizer,
             first_prompt_id,
+            cwd: PathBuf::from(&request.cwd),
             skip_prompts: request.permission.skips_prompts(),
             child,
             stdout_lines: BufReader::new(stdout).lines(),

@@ -7,12 +7,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use agent_harness::{
-    AgentEvent, DoneStatus, PermissionMode, ReasoningLevel, RunRequest, SkillRef, ToolCall,
-    UserInputAnswer,
+    AgentEvent, AgentMode, CommandPattern, DoneStatus, PermissionDecision, PermissionGate,
+    PermissionKind, PermissionMode, PermissionRequest, ReasoningLevel, RunRequest, SkillRef,
+    ToolCall, UserInputAnswer,
 };
 use agent_harness::{CancellationToken, Harness, HarnessError, RunControls, Steer, SteerMessage};
-use agent_harness::{PERMISSION_ALLOW, PERMISSION_DENY, PERMISSION_HEADER};
-use plugin_agent_opencode::OpencodeHarness;
+use plugin_agent_opencode::{OPENCODE_PROFILE_ID, OpencodeHarness};
 
 #[derive(Clone)]
 struct FakeOpencode {
@@ -1074,13 +1074,15 @@ async fn dollar_selected_skill_uses_opencode_native_command_with_arguments() {
     drain_to_done(&mut stream).await;
 }
 
-async fn ask_permission(
+async fn ask_permission_with_gate(
     mode: PermissionMode,
     kind: &str,
-    label: Option<&'static str>,
-) -> (Vec<AgentEvent>, Vec<Value>, Vec<String>) {
+    gate: Option<Arc<dyn PermissionGate>>,
+) -> (Vec<AgentEvent>, Vec<Value>) {
     let fake = FakeOpencode::start().await;
-    let (controls, _steer, _token, asked) = controls_answering(label);
+    let (mut controls, _steer, _token, _asked) = controls_answering(None);
+    controls.permission_gate = gate;
+    controls.session_id = "ses_test".into();
     let mut run = request("hi");
     run.permission = mode;
     let mut stream = harness(&fake).run(run, controls).await.unwrap();
@@ -1093,83 +1095,77 @@ async fn ask_permission(
             "id": "per_1", "sessionID": "ses_test", "permission": kind,
             "patterns": ["src/main.rs"], "always": ["*"],
             "metadata": { "filepath": "/tmp/src/main.rs", "command": "make" },
+            "tool": { "callID": "call_1" },
         },
     }));
     let replies = wait_posts(&fake, "/permission/per_1/reply", 1).await;
-    let mut events = Vec::new();
-    if !matches!(
-        (mode, kind),
-        (PermissionMode::FullAccess, _) | (PermissionMode::AcceptEdits, "edit")
-    ) {
-        loop {
-            let event = next_event(&mut stream).await;
-            let resolved = matches!(&event, AgentEvent::InputResolved { .. });
-            events.push(event);
-            if resolved {
-                break;
-            }
-        }
-    }
     idle(&fake, "ses_test");
-    events.extend(drain_to_done(&mut stream).await);
-    let asked = asked.lock().unwrap().clone();
-    (events, replies, asked)
+    let events = drain_to_done(&mut stream).await;
+    (events, replies)
 }
 
 #[tokio::test]
-async fn asking_modes_ask_the_user_and_reply_once_or_reject() {
-    for (mode, kind, question) in [
-        (PermissionMode::Ask, "edit", "Edit /tmp/src/main.rs?"),
-        (PermissionMode::Ask, "bash", "Run `make`?"),
-        (PermissionMode::AcceptEdits, "bash", "Run `make`?"),
-        (PermissionMode::Auto, "edit", "Edit /tmp/src/main.rs?"),
+async fn asking_modes_route_through_permission_gate_and_reply_once_or_reject() {
+    for (mode, kind) in [
+        (PermissionMode::Ask, "edit"),
+        (PermissionMode::Ask, "bash"),
+        (PermissionMode::AcceptEdits, "edit"),
+        (PermissionMode::AcceptEdits, "bash"),
+        (PermissionMode::Auto, "edit"),
     ] {
-        for (label, reply) in [(PERMISSION_ALLOW, "once"), (PERMISSION_DENY, "reject")] {
-            let (events, replies, asked) = ask_permission(mode, kind, Some(label)).await;
-            assert_eq!(
-                replies,
-                vec![json!({ "reply": reply })],
-                "{mode:?} {kind} {label}"
+        for (decision, reply) in [
+            (
+                PermissionDecision::AllowAlways(CommandPattern {
+                    argv_prefix: vec!["make".into()],
+                }),
+                "once",
+            ),
+            (PermissionDecision::Deny { reason: None }, "reject"),
+        ] {
+            let gate = Arc::new(agent_spi::FakePermissionGate::new([decision]));
+            let (events, replies) =
+                ask_permission_with_gate(mode, kind, Some(gate.clone())).await;
+            assert_eq!(replies, vec![json!({ "reply": reply })], "{mode:?} {kind}");
+            let seen = gate.requests();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].0.provider, OPENCODE_PROFILE_ID);
+            assert_eq!(seen[0].0.tool_use_id.as_deref(), Some("call_1"));
+            if kind == "edit" {
+                assert!(matches!(
+                    seen[0].0.kind,
+                    PermissionKind::Edit { ref paths }
+                        if paths == &[std::path::PathBuf::from("/tmp/src/main.rs")]
+                ));
+            } else {
+                assert!(matches!(
+                    seen[0].0.kind,
+                    PermissionKind::Exec { ref command, .. } if command == "make"
+                ));
+            }
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::InputRequested { .. })),
+                "permissions must not emit legacy InputRequested events: {events:?}"
             );
-            assert_eq!(asked, vec![question.to_owned()]);
-            let requested = events.iter().find_map(|event| match event {
-                AgentEvent::InputRequested {
-                    request_id,
-                    questions,
-                } => Some((request_id.clone(), questions.clone())),
-                _ => None,
-            });
-            let (request_id, questions) = requested.expect("InputRequested");
-            assert_eq!(request_id, "per_1");
-            assert_eq!(questions[0].header, PERMISSION_HEADER);
-            assert_eq!(
-                questions[0].options,
-                vec![PERMISSION_ALLOW, PERMISSION_DENY]
-            );
-            assert!(events.iter().any(|event| matches!(
-                event,
-                AgentEvent::InputResolved { request_id } if request_id == "per_1"
-            )));
         }
     }
 }
 
 #[tokio::test]
-async fn any_answer_but_allow_rejects() {
-    let (_, replies, _) = ask_permission(PermissionMode::Ask, "edit", Some("Something else")).await;
+async fn missing_permission_gate_rejects() {
+    let (_, replies) = ask_permission_with_gate(PermissionMode::Ask, "edit", None).await;
     assert_eq!(replies, vec![json!({ "reply": "reject" })]);
 }
 
 #[tokio::test]
 async fn full_access_replies_once_without_asking() {
-    for (mode, kind) in [
-        (PermissionMode::FullAccess, "bash"),
-        (PermissionMode::FullAccess, "edit"),
-        (PermissionMode::AcceptEdits, "edit"),
-    ] {
-        let (events, replies, asked) = ask_permission(mode, kind, None).await;
-        assert_eq!(replies, vec![json!({ "reply": "once" })], "{mode:?} {kind}");
-        assert!(asked.is_empty());
+    for kind in ["bash", "edit"] {
+        let gate = Arc::new(agent_spi::FakePermissionGate::default());
+        let (events, replies) =
+            ask_permission_with_gate(PermissionMode::FullAccess, kind, Some(gate.clone())).await;
+        assert_eq!(replies, vec![json!({ "reply": "once" })], "{kind}");
+        assert!(gate.requests().is_empty());
         assert!(
             !events
                 .iter()
@@ -1310,17 +1306,17 @@ async fn live_opencode_turn() {
 #[ignore = "talks to the installed opencode and a live model provider"]
 async fn live_ask_mode_asks_before_commands_and_subagents() {
     let project = tempfile::tempdir().unwrap();
-    for (prompt, expected) in [
-        (
-            "Use your bash tool to run exactly: echo moon-live . Do nothing else.",
-            "Run `echo moon-live",
-        ),
-        (
-            "Use the task tool to launch a general subagent that runs `echo moon-sub` with its bash tool. Do not run bash yourself.",
-            "Start a general subagent?",
-        ),
+    for prompt in [
+        "Use your bash tool to run exactly: echo moon-live . Do nothing else.",
+        "Use the task tool to launch a general subagent that runs `echo moon-sub` with its bash tool. Do not run bash yourself.",
     ] {
-        let (controls, steer, _token, asked) = controls_answering(Some(PERMISSION_DENY));
+        let gate = Arc::new(agent_spi::FakePermissionGate::new([
+            PermissionDecision::Deny {
+                reason: Some("denied by live test".into()),
+            },
+        ]));
+        let (mut controls, steer, _token, _asked) = controls_answering(None);
+        controls.permission_gate = Some(gate.clone());
         let mut run = request(prompt);
         run.cwd = project.path().to_string_lossy().into_owned();
         run.model = Some(
@@ -1348,9 +1344,207 @@ async fn live_ask_mode_asks_before_commands_and_subagents() {
         .await
         .unwrap();
         assert_eq!(done, DoneStatus::Completed);
-        let first_question = asked.lock().unwrap().first().cloned().unwrap_or_default();
-        assert!(first_question.starts_with(expected), "{first_question}");
+        assert!(!gate.requests().is_empty());
     }
+}
+
+#[gpui::test]
+async fn transcript_replay_builds_pending_hunk_via_permission_gate(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext as _;
+    use std::{
+        path::{Path, PathBuf},
+        rc::Rc,
+    };
+
+    struct Resolver(PathBuf);
+    impl agent_changes::disk_backend::PathResolver for Resolver {
+        fn project_path(&self, abs_path: &Path, _: &gpui::App) -> Option<project::ProjectPath> {
+            let relative = abs_path.strip_prefix(&self.0).ok()?;
+            Some(project::ProjectPath {
+                worktree_id: project::WorktreeId::from_usize(1),
+                path: util::rel_path::RelPath::new(relative, util::paths::PathStyle::local())
+                    .ok()?
+                    .into_arc(),
+            })
+        }
+        fn buffer(&self, _: &Path, _: &gpui::App) -> Option<text::BufferSnapshot> {
+            None
+        }
+    }
+
+    cx.executor().allow_parking();
+    let workspace = tempfile::tempdir().expect("workspace");
+    let data = tempfile::tempdir().expect("data");
+    let file_path = workspace.path().join("a.rs");
+    std::fs::write(&file_path, "line 1\nold line\nline 3\n").expect("seed file");
+    let canonical_root = workspace.path().canonicalize().expect("canonical root");
+    let canonical_file = file_path.canonicalize().expect("canonical file");
+
+    let ledger = Arc::new(
+        agent_changes::ledger::Ledger::open(data.path().join("ledger")).expect("ledger"),
+    );
+    let restored = agent_changes::disk_backend::DiskBackend::load(&ledger).expect("load");
+    let backend = cx
+        .update(|cx| {
+            agent_changes::disk_backend::DiskBackend::new(
+                ledger,
+                restored,
+                Rc::new(Resolver(canonical_root.clone())),
+                cx,
+            )
+        })
+        .expect("backend");
+    let tracker = cx.new(|_| agent_changes::AgentChangeTracker::new(Rc::new(backend)));
+    let session = agent_changes::SessionKey {
+        session_id: "sess-opencode-hunk".into(),
+        provider: OPENCODE_PROFILE_ID,
+        label: "OpenCode".into(),
+    };
+    let worktrees: Vec<Arc<Path>> = vec![canonical_root.clone().into()];
+    tracker
+        .update(cx, |tracker, cx| {
+            tracker.begin_turn(session.clone(), &worktrees, cx)
+        })
+        .await
+        .expect("begin turn");
+
+    let (broker, mut approvals, captures) = agent_permissions::PermissionBroker::with_baseline_bridge();
+    let broker = Arc::new(
+        broker
+            .with_allowlist(&canonical_root, &data.path().join("allowlist.db"))
+            .expect("allowlist"),
+    );
+    let expected_session = session.clone();
+    let _bridge = cx.update(|cx| {
+        agent_permissions::run_baseline_bridge(
+            captures,
+            tracker.clone(),
+            move |request: &PermissionRequest| {
+                (request.session_id == expected_session.session_id.as_ref()
+                    && request.provider == expected_session.provider)
+                    .then(|| expected_session.clone())
+            },
+            cx,
+        )
+    });
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let run_mode = |mode: AgentMode, broker: Arc<dyn PermissionGate>, cwd: String, target: PathBuf| {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        runtime.spawn(async move {
+            let fake = FakeOpencode::start().await;
+            let (mut ctrl, _steer, _token) = controls();
+            ctrl.permission = tokio::sync::watch::channel(PermissionMode::Ask).1;
+            ctrl.mode = tokio::sync::watch::channel(mode).1;
+            ctrl.permission_gate = Some(broker);
+            ctrl.session_id = "sess-opencode-hunk".into();
+            let mut req = request("edit a.rs");
+            req.cwd = cwd;
+            req.permission = PermissionMode::Ask;
+            let mut stream = harness(&fake).run(req, ctrl).await.expect("run");
+            let mut events = vec![next_event(&mut stream).await, next_event(&mut stream).await];
+            assistant_message(&fake, "ses_test", "msg_1");
+            let target_str = target.display().to_string();
+            fake.emit(json!({
+                "type": "permission.asked",
+                "properties": {
+                    "id": "per_edit",
+                    "sessionID": "ses_test",
+                    "permission": "edit",
+                    "patterns": ["a.rs"],
+                    "metadata": { "filepath": target_str },
+                    "tool": { "callID": "oc-edit-1" },
+                },
+            }));
+            let replies = wait_posts(&fake, "/permission/per_edit/reply", 1).await;
+            let allowed = replies == vec![json!({ "reply": "once" })];
+            if allowed {
+                std::fs::write(&target, "line 1\nnew line\nline 3\n").expect("write");
+                fake.emit(json!({
+                    "type": "message.part.updated",
+                    "properties": { "part": {
+                        "id": "oc-edit-1",
+                        "sessionID": "ses_test",
+                        "messageID": "msg_1",
+                        "type": "tool",
+                        "tool": "edit",
+                        "state": {
+                            "status": "completed",
+                            "input": { "filePath": target.display().to_string(), "oldString": "old line", "newString": "new line" },
+                            "output": "ok",
+                        },
+                    }},
+                }));
+            }
+            idle(&fake, "ses_test");
+            events.extend(drain_to_done(&mut stream).await);
+            let _ = tx.send((allowed, events));
+        });
+        rx
+    };
+
+    let (ask_allowed, _) = run_mode(
+        AgentMode::Ask,
+        broker.clone(),
+        canonical_root.display().to_string(),
+        canonical_file.clone(),
+    )
+    .await
+    .expect("ask run");
+    assert!(!ask_allowed);
+    assert_eq!(
+        std::fs::read_to_string(&canonical_file).expect("read"),
+        "line 1\nold line\nline 3\n"
+    );
+
+    let (edit_allowed, edit_events) = run_mode(
+        AgentMode::Edit,
+        broker.clone(),
+        canonical_root.display().to_string(),
+        canonical_file.clone(),
+    )
+    .await
+    .expect("edit run");
+    assert!(edit_allowed);
+    assert!(approvals.try_recv().is_err(), "in-workspace edit auto-allows after baseline");
+
+    let mut transcript = Vec::new();
+    plugin_agent_fake::Transcript::record(&mut transcript, &edit_events).expect("record");
+    let replayed = plugin_agent_fake::Transcript::replay(transcript.as_slice()).expect("replay");
+    let tool_use_id = replayed
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolCall {
+                id,
+                call: ToolCall::EditFile { .. },
+            } => Some(id.clone()),
+            _ => None,
+        })
+        .expect("replayed EditFile tool call");
+    assert_eq!(tool_use_id, "oc-edit-1");
+
+    tracker.update(cx, |tracker, cx| {
+        tracker.record_agent_write(&session, &canonical_file, Some(&tool_use_id), cx);
+    });
+    cx.executor().run_until_parked();
+
+    let hunks = tracker.read_with(cx, |tracker, cx| {
+        tracker.hunks(agent_changes::HunkFilter::Session(session.clone()), cx)
+    });
+    assert_eq!(hunks.len(), 1, "expected 1 pending hunk: {hunks:?}");
+    assert_eq!(hunks[0].status, agent_changes::HunkStatus::Pending);
+    assert_eq!(hunks[0].baseline_source, agent_changes::BaselineSource::PreWrite);
+    assert_eq!(hunks[0].additions, 1);
+    assert_eq!(hunks[0].deletions, 1);
+    assert_eq!(
+        hunks[0].baseline_range,
+        text::Point::new(1, 0)..text::Point::new(2, 0)
+    );
 }
 
 #[tokio::test]

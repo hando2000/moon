@@ -274,8 +274,14 @@ impl AgentTool for IdeTool {
             ToolKind::Read => ToolCall::ReadFile { path },
             ToolKind::Edit => ToolCall::EditFile {
                 path,
-                old_string: None,
-                new_string: None,
+                old_string: input
+                    .get("old_text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                new_string: input
+                    .get("new_text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             },
             _ => ToolCall::Unknown {
                 name: self.kind.name().into(),

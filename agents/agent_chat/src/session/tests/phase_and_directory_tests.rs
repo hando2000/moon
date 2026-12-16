@@ -354,7 +354,16 @@ async fn fake_agent_walks_happy_and_input_edges_and_emits_directory_events(
         .update(cx, |store, cx| store.open_session(handle.0.as_ref(), cx))
         .await
         .expect("open session");
-    session.update(cx, |session, cx| session.answer_permission("q-1", true, cx));
+    session.update(cx, |session, cx| {
+        session.answer(
+            "q-1",
+            vec![agent_harness::UserInputAnswer {
+                question_id: "q-1".into(),
+                labels: vec!["Yes".into()],
+            }],
+            cx,
+        )
+    });
 
     run_until(cx, |cx| {
         cx.read(|cx| session_dir.read(cx).0.phase(&handle, cx)) == Some(SessionPhase::Ready)

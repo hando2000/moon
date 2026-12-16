@@ -1,12 +1,17 @@
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use agent_spi::{
     AgentEvent, AgentLoop, AgentMiddleware, AgentProfileId, AgentTool, DoneStatus, HarnessError,
     LoopCapabilities, MiddlewareDecision, ModelCompletionRequest, ModelFinishReason, ModelMessage,
     ModelProvider, ModelStreamChunk, ModelToolCall, ModelToolDefinition, PendingToolCall,
-    PermissionMode, RunControls, RunRequest, SandboxProvider, SandboxSelection, SessionEnvironment,
-    SteeringMode, StepContext, ToolExecutionContext, ToolPermissionRequirement, TurnEnvelope,
-    TurnSettings, UserInputQuestion,
+    PermissionKind, PermissionMode, PermissionRequest, RunControls, RunRequest, SandboxProvider,
+    SandboxSelection, SessionEnvironment, SteeringMode, StepContext, ToolCall, ToolDiff,
+    ToolExecutionContext, ToolPermissionRequirement, TurnEnvelope, TurnSettings,
+    decision_without_gate,
 };
 use anyhow::{Result, anyhow, bail};
 use gpui::App;
@@ -473,12 +478,17 @@ impl TurnRunner {
                 NativeGuardrails.on_pre_tool_call(&mut pending).await?,
                 MiddlewareDecision::Continue
             );
+        let described = pending.call.clone();
         self.emit(AgentEvent::ToolCall {
             id: call.id.clone(),
             call: pending.call,
         })
         .await?;
-        let result = if guardrail_allows && self.approve(call, requirement).await {
+        let result = if guardrail_allows
+            && self
+                .approve(call, &described, requirement, &context.working_directory)
+                .await
+        {
             tool.execute(call.input.clone(), context).await
         } else {
             Err(anyhow!("Tool permission denied"))
@@ -488,47 +498,163 @@ impl TurnRunner {
             Err(error) => (error.to_string(), true),
         };
         let content = redact_secrets(&redact_command(&content));
+        let diff = (!is_error).then_some(described).and_then(|described| match described {
+            ToolCall::EditFile {
+                path,
+                old_string,
+                new_string: Some(new_text),
+            } if !path.is_empty() => Some(ToolDiff {
+                path,
+                old_text: old_string,
+                new_text,
+            }),
+            ToolCall::WriteFile {
+                path,
+                content: Some(new_text),
+            } if !path.is_empty() => Some(ToolDiff {
+                path,
+                old_text: None,
+                new_text,
+            }),
+            _ => None,
+        });
         self.emit(AgentEvent::ToolResult {
             id: call.id.clone(),
             is_error,
             output: Some(content.clone()),
-            diff: None,
+            diff,
         })
         .await?;
         Ok((content, is_error))
     }
 
-    async fn approve(&self, call: &ModelToolCall, requirement: ToolPermissionRequirement) -> bool {
+    async fn approve(
+        &self,
+        call: &ModelToolCall,
+        described: &ToolCall,
+        requirement: ToolPermissionRequirement,
+        cwd: &Path,
+    ) -> bool {
         let permission = *self.controls.permission.borrow();
         match (permission, requirement) {
-            (_, ToolPermissionRequirement::Read)
-            | (PermissionMode::FullAccess, _)
-            | (PermissionMode::AcceptEdits, ToolPermissionRequirement::Edit) => true,
+            (_, ToolPermissionRequirement::Read) | (PermissionMode::FullAccess, _) => true,
             (PermissionMode::ReadOnly | PermissionMode::DontAsk, _) => false,
             _ => {
-                let answers = (self.controls.request_input)(vec![UserInputQuestion {
-                    id: call.id.clone(),
-                    header: "Tool permission".into(),
-                    question: format!("Allow {}?", call.name),
-                    options: vec!["Allow".into(), "Deny".into()],
-                    multi_select: false,
-                    prefill: None,
-                    multiline: false,
-                    accepts_typed_answer: false,
-                }])
-                .await;
-                let approved = answers.is_ok_and(|answers| {
-                    answers.iter().any(|answer| {
-                        answer.question_id == call.id && answer.labels.as_slice() == ["Allow"]
-                    })
-                });
-                approved
+                let kind = permission_kind(call, described, requirement);
+                let request = PermissionRequest::new(
+                    call.id.clone(),
+                    self.controls.session_id.as_ref(),
+                    self.profile_id.clone(),
+                    kind,
+                    cwd.to_path_buf(),
+                )
+                .with_tool_use_id(call.id.clone());
+                let mode = *self.controls.mode.borrow();
+                let cancel = self.controls.interrupt.clone();
+                let decision = if cancel.is_cancelled() {
+                    agent_spi::PermissionDecision::Cancelled
+                } else if let Some(gate) = &self.controls.permission_gate {
+                    gate.decide(request, mode, cancel).await
+                } else {
+                    decision_without_gate(&request.kind)
+                };
+                decision.allows()
                     && !matches!(
                         *self.controls.permission.borrow(),
                         PermissionMode::ReadOnly | PermissionMode::DontAsk
                     )
             }
         }
+    }
+}
+
+fn permission_kind(
+    call: &ModelToolCall,
+    described: &ToolCall,
+    requirement: ToolPermissionRequirement,
+) -> PermissionKind {
+    match described {
+        ToolCall::EditFile { path, .. } | ToolCall::WriteFile { path, .. } if !path.is_empty() => {
+            PermissionKind::Edit {
+                paths: vec![PathBuf::from(path)],
+            }
+        }
+        ToolCall::ApplyPatch { path: Some(path) } if !path.is_empty() => PermissionKind::Edit {
+            paths: vec![PathBuf::from(path)],
+        },
+        ToolCall::Exec { command } if !command.is_empty() => PermissionKind::Exec {
+            command: command.clone(),
+            argv: None,
+        },
+        ToolCall::WebFetch { url, .. } => PermissionKind::Network {
+            host: extract_host(url),
+        },
+        ToolCall::Mcp { server, tool, .. } => PermissionKind::Mcp {
+            server: server.clone(),
+            tool: tool.clone(),
+        },
+        _ => match requirement {
+            ToolPermissionRequirement::Edit => {
+                let paths: Vec<PathBuf> = ["path", "file_path", "filepath"]
+                    .iter()
+                    .filter_map(|key| call.input.get(*key).and_then(serde_json::Value::as_str))
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+                if paths.is_empty() {
+                    PermissionKind::Other {
+                        title: call.name.clone(),
+                        detail: call.input.to_string(),
+                    }
+                } else {
+                    PermissionKind::Edit { paths }
+                }
+            }
+            ToolPermissionRequirement::Execute => {
+                if let Some(command) = call
+                    .input
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|command| !command.is_empty())
+                {
+                    PermissionKind::Exec {
+                        command: command.to_owned(),
+                        argv: None,
+                    }
+                } else {
+                    PermissionKind::Other {
+                        title: call.name.clone(),
+                        detail: call.input.to_string(),
+                    }
+                }
+            }
+            ToolPermissionRequirement::Read => PermissionKind::Other {
+                title: call.name.clone(),
+                detail: String::new(),
+            },
+        },
+    }
+}
+
+fn extract_host(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(trimmed);
+    let without_user = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if let Some(bracketed) = without_user.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or(without_user)
+    } else {
+        without_user.split(':').next().unwrap_or(without_user)
+    };
+    if host.is_empty() {
+        trimmed.to_owned()
+    } else {
+        host.to_owned()
     }
 }
 

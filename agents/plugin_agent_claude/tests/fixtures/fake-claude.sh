@@ -368,6 +368,28 @@ case "$first" in
   emit '{"type":"result","subtype":"success","result":"done","errors":[],"usage":{"input_tokens":1,"output_tokens":1},"session_id":"sess-commands"}'
   ;;
 
+*scenario:edit-hunk*)
+  target="$PWD/a.rs"
+  emit "{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-fable-5\",\"tools\":[\"Edit\"],\"cwd\":\"$PWD\",\"session_id\":\"sess-hunk\"}"
+  emit "{\"type\":\"control_request\",\"request_id\":\"cr-edit\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Edit\",\"tool_use_id\":\"tu-edit-1\",\"input\":{\"file_path\":\"$target\",\"old_string\":\"old line\",\"new_string\":\"new line\"}}}"
+  read_reply resp_edit || exit 1
+  case "$resp_edit" in
+  *'"updatedPermissions"'*)
+    emit '{"type":"result","subtype":"error_during_execution","errors":["adapter must not forward always permissions"],"usage":{"input_tokens":1,"output_tokens":1},"session_id":"sess-hunk"}'
+    exit 0
+    ;;
+  *'"request_id":"cr-edit"'*'"behavior":"allow"'*)
+    printf 'line 1\nnew line\nline 3\n' > "$target"
+    emit "{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"tu-edit-1\",\"name\":\"Edit\",\"input\":{\"file_path\":\"$target\",\"old_string\":\"old line\",\"new_string\":\"new line\"}}]}}"
+    emit '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"tu-edit-1","content":"ok","is_error":false}]}}'
+    emit '{"type":"result","subtype":"success","result":"edited","errors":[],"usage":{"input_tokens":1,"output_tokens":1},"session_id":"sess-hunk"}'
+    ;;
+  *)
+    emit '{"type":"result","subtype":"error_during_execution","errors":["edit permission denied"],"usage":{"input_tokens":1,"output_tokens":1},"session_id":"sess-hunk"}'
+    ;;
+  esac
+  ;;
+
 *scenario:error*)
   emit '{"type":"system","subtype":"init","model":"claude-fable-5","tools":[],"cwd":"/tmp","session_id":"sess-err"}'
   # Terse assistant-level error code with no content.

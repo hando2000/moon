@@ -139,7 +139,23 @@ async fn model_receives_tool_results_and_read_only_never_edits() {
 }
 
 async fn verify_permission_gate() -> Result<()> {
-    for permission in [PermissionMode::Ask, PermissionMode::ReadOnly] {
+    for (permission, gate, denied) in [
+        (
+            PermissionMode::Ask,
+            Some(Arc::new(agent_spi::FakePermissionGate::new([
+                agent_spi::PermissionDecision::AllowOnce,
+            ])) as Arc<dyn agent_spi::PermissionGate>),
+            false,
+        ),
+        (PermissionMode::Ask, None, true),
+        (
+            PermissionMode::ReadOnly,
+            Some(Arc::new(agent_spi::FakePermissionGate::new([
+                agent_spi::PermissionDecision::AllowOnce,
+            ])) as Arc<dyn agent_spi::PermissionGate>),
+            true,
+        ),
+    ] {
         let provider = Arc::new(ScriptedModel {
             requests: Mutex::new(Vec::new()),
         });
@@ -148,24 +164,13 @@ async fn verify_permission_gate() -> Result<()> {
         let (_steering, steering) = tokio::sync::mpsc::channel(1);
         let (_permissions, permissions) = tokio::sync::watch::channel(permission);
         let controls = RunControls {
-            request_input: Box::new(|questions| {
-                let (sender, receiver) = tokio::sync::oneshot::channel();
-                let answers = questions
-                    .into_iter()
-                    .map(|question| UserInputAnswer {
-                        question_id: question.id,
-                        labels: vec!["Allow".into()],
-                    })
-                    .collect();
-                sender.send(answers).expect("test input receiver");
-                receiver
-            }),
+            request_input: Box::new(|_| panic!("permissions must not use request_input")),
             steering,
             interrupt: CancellationToken::new(),
             permission: permissions,
-            mode: agent_spi::fixed_agent_mode(Default::default()),
-            permission_gate: None,
-            session_id: Default::default(),
+            mode: agent_spi::fixed_agent_mode(agent_spi::AgentMode::Edit),
+            permission_gate: gate,
+            session_id: "sess-native-test".into(),
             trusted: true,
         };
 
@@ -179,7 +184,6 @@ async fn verify_permission_gate() -> Result<()> {
             .await?
             .try_collect::<Vec<_>>()
             .await?;
-        let denied = permission == PermissionMode::ReadOnly;
         let requests = provider.requests.lock().expect("scripted requests");
         assert_eq!(requests.len(), 2);
         assert!(matches!(
@@ -681,5 +685,263 @@ async fn interrupting_a_turn_stops_a_running_program(cx: &gpui::TestAppContext) 
             })
         ),
         "{events:?}"
+    );
+}
+
+#[gpui::test]
+async fn transcript_replay_builds_pending_hunk_via_permission_gate(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext as _;
+    use std::rc::Rc;
+
+    struct Resolver(PathBuf);
+    impl agent_changes::disk_backend::PathResolver for Resolver {
+        fn project_path(&self, abs_path: &Path, _: &gpui::App) -> Option<project::ProjectPath> {
+            let relative = abs_path.strip_prefix(&self.0).ok()?;
+            Some(project::ProjectPath {
+                worktree_id: project::WorktreeId::from_usize(1),
+                path: util::rel_path::RelPath::new(relative, util::paths::PathStyle::local())
+                    .ok()?
+                    .into_arc(),
+            })
+        }
+        fn buffer(&self, _: &Path, _: &gpui::App) -> Option<text::BufferSnapshot> {
+            None
+        }
+    }
+
+    struct DiskEditTool;
+    #[async_trait]
+    impl AgentTool for DiskEditTool {
+        fn definition(&self) -> ModelToolDefinition {
+            ModelToolDefinition {
+                name: "edit_file".into(),
+                description: "Replace text in a file".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        fn required_permission(&self) -> ToolPermissionRequirement {
+            ToolPermissionRequirement::Edit
+        }
+        fn describe(&self, input: &serde_json::Value) -> ToolCall {
+            ToolCall::EditFile {
+                path: input["path"].as_str().unwrap_or_default().into(),
+                old_string: input["old_text"].as_str().map(str::to_owned),
+                new_string: input["new_text"].as_str().map(str::to_owned),
+            }
+        }
+        async fn execute(
+            &self,
+            input: serde_json::Value,
+            context: &ToolExecutionContext,
+        ) -> Result<String> {
+            let path = context.working_directory.join(input["path"].as_str().unwrap_or_default());
+            let old = input["old_text"].as_str().unwrap_or_default();
+            let new = input["new_text"].as_str().unwrap_or_default();
+            let content = std::fs::read_to_string(&path)?;
+            std::fs::write(&path, content.replacen(old, new, 1))?;
+            Ok("edited".into())
+        }
+    }
+
+    struct HunkModel(Mutex<usize>);
+    #[async_trait]
+    impl ModelProvider for HunkModel {
+        fn provider_id(&self) -> &str {
+            "deepseek-test"
+        }
+        async fn list_models(&self, _: bool) -> Result<Vec<Model>> {
+            Ok(Vec::new())
+        }
+        async fn stream_completion(
+            &self,
+            _: ModelCompletionRequest,
+            _: CancellationToken,
+        ) -> Result<BoxStream<'static, Result<ModelStreamChunk>>> {
+            let mut turn = self.0.lock().expect("turn lock");
+            *turn += 1;
+            let chunks = if *turn == 1 {
+                vec![
+                    ModelStreamChunk::ToolCall(ModelToolCall {
+                        id: "native-edit-1".into(),
+                        name: "edit_file".into(),
+                        input: json!({
+                            "path": "a.rs",
+                            "old_text": "old line",
+                            "new_text": "new line",
+                        }),
+                    }),
+                    ModelStreamChunk::Finished(ModelFinishReason::ToolCalls),
+                ]
+            } else {
+                vec![
+                    ModelStreamChunk::TextDelta("done".into()),
+                    ModelStreamChunk::Finished(ModelFinishReason::Stop),
+                ]
+            };
+            Ok(stream::iter(chunks.into_iter().map(Ok)).boxed())
+        }
+    }
+
+    cx.executor().allow_parking();
+    let workspace = tempfile::tempdir().expect("workspace");
+    let data = tempfile::tempdir().expect("data");
+    let file_path = workspace.path().join("a.rs");
+    std::fs::write(&file_path, "line 1\nold line\nline 3\n").expect("seed file");
+    let canonical_root = workspace.path().canonicalize().expect("canonical root");
+    let canonical_file = file_path.canonicalize().expect("canonical file");
+
+    let ledger = Arc::new(
+        agent_changes::ledger::Ledger::open(data.path().join("ledger")).expect("ledger"),
+    );
+    let restored = agent_changes::disk_backend::DiskBackend::load(&ledger).expect("load");
+    let backend = cx
+        .update(|cx| {
+            agent_changes::disk_backend::DiskBackend::new(
+                ledger,
+                restored,
+                Rc::new(Resolver(canonical_root.clone())),
+                cx,
+            )
+        })
+        .expect("backend");
+    let tracker = cx.new(|_| agent_changes::AgentChangeTracker::new(Rc::new(backend)));
+    let profile_id = AgentProfileId::new_static("native-deepseek");
+    let session = agent_changes::SessionKey {
+        session_id: "sess-native-hunk".into(),
+        provider: profile_id.clone(),
+        label: "DeepSeek".into(),
+    };
+    let worktrees: Vec<Arc<Path>> = vec![canonical_root.clone().into()];
+    tracker
+        .update(cx, |tracker, cx| {
+            tracker.begin_turn(session.clone(), &worktrees, cx)
+        })
+        .await
+        .expect("begin turn");
+
+    let (broker, mut approvals, captures) = agent_permissions::PermissionBroker::with_baseline_bridge();
+    let broker = Arc::new(
+        broker
+            .with_allowlist(&canonical_root, &data.path().join("allowlist.db"))
+            .expect("allowlist"),
+    );
+    let expected_session = session.clone();
+    let _bridge = cx.update(|cx| {
+        agent_permissions::run_baseline_bridge(
+            captures,
+            tracker.clone(),
+            move |request: &PermissionRequest| {
+                (request.session_id == expected_session.session_id.as_ref()
+                    && request.provider == expected_session.provider)
+                    .then(|| expected_session.clone())
+            },
+            cx,
+        )
+    });
+
+    // Ask mode denies the edit without modifying disk.
+    let ask_agent = NativeReactLoop::new(
+        Arc::new(HunkModel(Mutex::new(0))),
+        [Arc::new(DiskEditTool) as Arc<dyn AgentTool>],
+    )
+    .expect("native agent");
+    let (_steering, steering) = tokio::sync::mpsc::channel(1);
+    let (_perm, perm_rx) = tokio::sync::watch::channel(PermissionMode::Ask);
+    let mut ask_req = request(PermissionMode::Ask);
+    ask_req.cwd = canonical_root.display().to_string();
+    let ask_events = ask_agent
+        .execute_run(
+            profile_id.clone(),
+            ask_req,
+            Arc::new(SessionEnvironment::default()),
+            RunControls {
+                request_input: Box::new(|_| panic!("permissions must use PermissionGate")),
+                steering,
+                interrupt: CancellationToken::new(),
+                permission: perm_rx,
+                mode: agent_spi::fixed_agent_mode(agent_spi::AgentMode::Ask),
+                permission_gate: Some(broker.clone()),
+                session_id: "sess-native-hunk".into(),
+                trusted: true,
+            },
+        )
+        .await
+        .expect("ask run")
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("ask events");
+    assert!(ask_events.iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolResult { id, is_error: true, .. } if id == "native-edit-1"
+    )));
+    assert_eq!(
+        std::fs::read_to_string(&canonical_file).expect("read"),
+        "line 1\nold line\nline 3\n"
+    );
+
+    // Edit mode captures L1 baseline before allowing, then records the write to build the hunk.
+    let edit_agent = NativeReactLoop::new(
+        Arc::new(HunkModel(Mutex::new(0))),
+        [Arc::new(DiskEditTool) as Arc<dyn AgentTool>],
+    )
+    .expect("native agent");
+    let (_steering, steering) = tokio::sync::mpsc::channel(1);
+    let (_perm, perm_rx) = tokio::sync::watch::channel(PermissionMode::Ask);
+    let mut edit_req = request(PermissionMode::Ask);
+    edit_req.cwd = canonical_root.display().to_string();
+    let edit_events = edit_agent
+        .execute_run(
+            profile_id,
+            edit_req,
+            Arc::new(SessionEnvironment::default()),
+            RunControls {
+                request_input: Box::new(|_| panic!("permissions must use PermissionGate")),
+                steering,
+                interrupt: CancellationToken::new(),
+                permission: perm_rx,
+                mode: agent_spi::fixed_agent_mode(agent_spi::AgentMode::Edit),
+                permission_gate: Some(broker.clone()),
+                session_id: "sess-native-hunk".into(),
+                trusted: true,
+            },
+        )
+        .await
+        .expect("edit run")
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("edit events");
+    assert!(approvals.try_recv().is_err(), "in-workspace edit auto-allows after baseline");
+
+    let mut transcript = Vec::new();
+    plugin_agent_fake::Transcript::record(&mut transcript, &edit_events).expect("record");
+    let replayed = plugin_agent_fake::Transcript::replay(transcript.as_slice()).expect("replay");
+    let tool_use_id = replayed
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolCall {
+                id,
+                call: ToolCall::EditFile { .. },
+            } => Some(id.clone()),
+            _ => None,
+        })
+        .expect("replayed EditFile tool call");
+    assert_eq!(tool_use_id, "native-edit-1");
+
+    tracker.update(cx, |tracker, cx| {
+        tracker.record_agent_write(&session, &canonical_file, Some(&tool_use_id), cx);
+    });
+    cx.executor().run_until_parked();
+
+    let hunks = tracker.read_with(cx, |tracker, cx| {
+        tracker.hunks(agent_changes::HunkFilter::Session(session.clone()), cx)
+    });
+    assert_eq!(hunks.len(), 1, "expected 1 pending hunk: {hunks:?}");
+    assert_eq!(hunks[0].status, agent_changes::HunkStatus::Pending);
+    assert_eq!(hunks[0].baseline_source, agent_changes::BaselineSource::PreWrite);
+    assert_eq!(hunks[0].additions, 1);
+    assert_eq!(hunks[0].deletions, 1);
+    assert_eq!(
+        hunks[0].baseline_range,
+        text::Point::new(1, 0)..text::Point::new(2, 0)
     );
 }

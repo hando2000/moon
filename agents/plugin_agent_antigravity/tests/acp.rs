@@ -1,15 +1,16 @@
 #![cfg(unix)]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
 use tokio::sync::{mpsc, oneshot};
 
 use agent_harness::{
-    AcpAgent, AcpHarness, AgentEvent, CancellationToken, DoneStatus, Harness, PermissionMode,
-    ReasoningLevel, RunControls, RunRequest, Steer, SteerMessage, ToolCall, TurnSettings,
-    UserInputAnswer,
+    AcpAgent, AcpHarness, AgentEvent, AgentMode, CancellationToken, DoneStatus, Harness,
+    PermissionDecision, PermissionGate, PermissionMode, PermissionRequest, ReasoningLevel,
+    RunControls, RunRequest, Steer, SteerMessage, ToolCall, TurnSettings, UserInputAnswer,
 };
 
 fn as_is(text: &str) -> &str {
@@ -89,6 +90,18 @@ fn request(prompt: &str) -> RunRequest {
 fn controls(answer: &'static str) -> (RunControls, mpsc::Sender<Steer>, CancellationToken) {
     let (steer_tx, steer_rx) = mpsc::channel(8);
     let token = CancellationToken::new();
+    let decision = if answer.eq_ignore_ascii_case("Allow") {
+        PermissionDecision::AllowOnce
+    } else {
+        PermissionDecision::Deny {
+            reason: Some("denied by test".into()),
+        }
+    };
+    let gate = Arc::new(agent_spi::FakePermissionGate::new([
+        decision.clone(),
+        decision.clone(),
+        decision,
+    ]));
     let controls = RunControls {
         request_input: Box::new(move |questions| {
             let (tx, rx) = oneshot::channel();
@@ -105,9 +118,9 @@ fn controls(answer: &'static str) -> (RunControls, mpsc::Sender<Steer>, Cancella
         steering: steer_rx,
         interrupt: token.clone(),
         permission: tokio::sync::watch::channel(PermissionMode::Ask).1,
-        mode: tokio::sync::watch::channel(Default::default()).1,
-        permission_gate: None,
-        session_id: Default::default(),
+        mode: tokio::sync::watch::channel(AgentMode::Edit).1,
+        permission_gate: Some(gate),
+        session_id: "sess-acp-test".into(),
         trusted: true,
     };
     (controls, steer_tx, token)
@@ -583,38 +596,29 @@ async fn stopping_a_turn_keeps_the_agent_for_the_next_message() {
 
 #[tokio::test]
 async fn a_stopped_turn_withdraws_its_questions_and_drops_late_output() {
-    let (asked_tx, mut asked) = mpsc::unbounded_channel();
-    let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (broker, mut approvals) = agent_permissions::PermissionBroker::new();
     let (steer, steer_rx) = mpsc::channel(8);
     let run_controls = RunControls {
-        request_input: Box::new({
-            let held = held.clone();
-            move |_| {
-                let (tx, rx) = oneshot::channel();
-                held.lock().unwrap().push(tx);
-                asked_tx.send(()).unwrap();
-                rx
-            }
-        }),
+        request_input: Box::new(|_| panic!("permissions must use PermissionGate")),
         steering: steer_rx,
         interrupt: CancellationToken::new(),
         permission: tokio::sync::watch::channel(PermissionMode::Ask).1,
-        mode: tokio::sync::watch::channel(Default::default()).1,
-        permission_gate: None,
-        session_id: Default::default(),
+        mode: tokio::sync::watch::channel(AgentMode::Edit).1,
+        permission_gate: Some(Arc::new(broker)),
+        session_id: "sess-halt".into(),
         trusted: true,
     };
     let mut stream = harness().run(request("halt"), run_controls).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), asked.recv())
+    let pending = tokio::time::timeout(Duration::from_secs(10), approvals.next())
         .await
         .expect("the agent asks for permission")
-        .unwrap();
+        .expect("pending approval");
     steer.send(stop()).await.unwrap();
     let stopped = collect_until_done(&mut stream).await;
     assert_eq!(done(&stopped), (DoneStatus::Interrupted, None));
     assert_eq!(texts(&stopped), "halting");
     assert_quiet(&mut stream).await;
-    assert!(held.lock().unwrap().iter().all(|answer| answer.is_closed()));
+    assert!(pending.respond(PermissionDecision::AllowOnce).is_err());
 
     steer.send(message("pid", None)).await.unwrap();
     let next = collect_until_done(&mut stream).await;
@@ -624,32 +628,23 @@ async fn a_stopped_turn_withdraws_its_questions_and_drops_late_output() {
 
 #[tokio::test]
 async fn output_trailing_a_stopped_turn_stays_out_of_the_next_reply() {
-    let (asked_tx, mut asked) = mpsc::unbounded_channel();
-    let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (broker, mut approvals) = agent_permissions::PermissionBroker::new();
     let (steer, steer_rx) = mpsc::channel(8);
     let run_controls = RunControls {
-        request_input: Box::new({
-            let held = held.clone();
-            move |_| {
-                let (tx, rx) = oneshot::channel();
-                held.lock().unwrap().push(tx);
-                asked_tx.send(()).unwrap();
-                rx
-            }
-        }),
+        request_input: Box::new(|_| panic!("permissions must use PermissionGate")),
         steering: steer_rx,
         interrupt: CancellationToken::new(),
         permission: tokio::sync::watch::channel(PermissionMode::Ask).1,
-        mode: tokio::sync::watch::channel(Default::default()).1,
-        permission_gate: None,
-        session_id: Default::default(),
+        mode: tokio::sync::watch::channel(AgentMode::Edit).1,
+        permission_gate: Some(Arc::new(broker)),
+        session_id: "sess-halt-2".into(),
         trusted: true,
     };
     let mut stream = harness().run(request("halt"), run_controls).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), asked.recv())
+    let _pending = tokio::time::timeout(Duration::from_secs(10), approvals.next())
         .await
         .expect("the agent asks for permission")
-        .unwrap();
+        .expect("pending approval");
     steer.send(stop()).await.unwrap();
     steer.send(message("pid", None)).await.unwrap();
     let stopped = collect_until_done(&mut stream).await;
@@ -769,5 +764,155 @@ async fn lookups_return_before_the_helper_process_exits() {
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "the lookup waited for the helper to exit"
+    );
+}
+
+#[gpui::test]
+async fn transcript_replay_builds_pending_hunk_via_permission_gate(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext as _;
+    use std::{path::Path, rc::Rc};
+
+    struct Resolver(PathBuf);
+    impl agent_changes::disk_backend::PathResolver for Resolver {
+        fn project_path(&self, abs_path: &Path, _: &gpui::App) -> Option<project::ProjectPath> {
+            let relative = abs_path.strip_prefix(&self.0).ok()?;
+            Some(project::ProjectPath {
+                worktree_id: project::WorktreeId::from_usize(1),
+                path: util::rel_path::RelPath::new(relative, util::paths::PathStyle::local())
+                    .ok()?
+                    .into_arc(),
+            })
+        }
+        fn buffer(&self, _: &Path, _: &gpui::App) -> Option<text::BufferSnapshot> {
+            None
+        }
+    }
+
+    cx.executor().allow_parking();
+    let workspace = tempfile::tempdir().expect("workspace");
+    let data = tempfile::tempdir().expect("data");
+    let file_path = workspace.path().join("a.rs");
+    std::fs::write(&file_path, "line 1\nold line\nline 3\n").expect("seed file");
+    let canonical_root = workspace.path().canonicalize().expect("canonical root");
+    let canonical_file = file_path.canonicalize().expect("canonical file");
+
+    let ledger = Arc::new(
+        agent_changes::ledger::Ledger::open(data.path().join("ledger")).expect("ledger"),
+    );
+    let restored = agent_changes::disk_backend::DiskBackend::load(&ledger).expect("load");
+    let backend = cx
+        .update(|cx| {
+            agent_changes::disk_backend::DiskBackend::new(
+                ledger,
+                restored,
+                Rc::new(Resolver(canonical_root.clone())),
+                cx,
+            )
+        })
+        .expect("backend");
+    let tracker = cx.new(|_| agent_changes::AgentChangeTracker::new(Rc::new(backend)));
+    let session = agent_changes::SessionKey {
+        session_id: "sess-acp-hunk".into(),
+        provider: plugin_agent_antigravity::ANTIGRAVITY_PROFILE_ID,
+        label: "Antigravity".into(),
+    };
+    let worktrees: Vec<Arc<Path>> = vec![canonical_root.clone().into()];
+    tracker
+        .update(cx, |tracker, cx| {
+            tracker.begin_turn(session.clone(), &worktrees, cx)
+        })
+        .await
+        .expect("begin turn");
+
+    let (broker, mut approvals, captures) = agent_permissions::PermissionBroker::with_baseline_bridge();
+    let broker = Arc::new(
+        broker
+            .with_allowlist(&canonical_root, &data.path().join("allowlist.db"))
+            .expect("allowlist"),
+    );
+    let expected_session = session.clone();
+    let _bridge = cx.update(|cx| {
+        agent_permissions::run_baseline_bridge(
+            captures,
+            tracker.clone(),
+            move |request: &PermissionRequest| {
+                (request.session_id == expected_session.session_id.as_ref()
+                    && request.provider == expected_session.provider)
+                    .then(|| expected_session.clone())
+            },
+            cx,
+        )
+    });
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let run_mode = |mode: AgentMode, broker: Arc<dyn PermissionGate>, cwd: String| {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        runtime.spawn(async move {
+            let (mut ctrl, _steer, _token) = controls("Deny");
+            ctrl.permission = tokio::sync::watch::channel(PermissionMode::Ask).1;
+            ctrl.mode = tokio::sync::watch::channel(mode).1;
+            ctrl.permission_gate = Some(broker);
+            ctrl.session_id = "sess-acp-hunk".into();
+            let mut req = request("edit-hunk");
+            req.cwd = cwd;
+            req.permission = PermissionMode::Ask;
+            let mut stream = harness().run(req, ctrl).await.expect("run");
+            let events = collect_until_done(&mut stream).await;
+            let _ = tx.send(events);
+        });
+        rx
+    };
+
+    let ask_events = run_mode(AgentMode::Ask, broker.clone(), canonical_root.display().to_string())
+        .await
+        .expect("ask run");
+    assert_eq!(texts(&ask_events), "denied");
+    assert_eq!(
+        std::fs::read_to_string(&canonical_file).expect("read"),
+        "line 1\nold line\nline 3\n"
+    );
+
+    let edit_events = run_mode(AgentMode::Edit, broker.clone(), canonical_root.display().to_string())
+        .await
+        .expect("edit run");
+    assert_eq!(texts(&edit_events), "edited");
+    assert!(approvals.try_recv().is_err(), "in-workspace edit auto-allows after baseline");
+
+    let mut transcript = Vec::new();
+    plugin_agent_fake::Transcript::record(&mut transcript, &edit_events).expect("record");
+    let replayed = plugin_agent_fake::Transcript::replay(transcript.as_slice()).expect("replay");
+    let tool_use_id = replayed
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolCall {
+                id,
+                call: ToolCall::EditFile { .. },
+            } => Some(id.clone()),
+            _ => None,
+        })
+        .expect("replayed EditFile tool call");
+    assert_eq!(tool_use_id, "acp-edit-1");
+
+    tracker.update(cx, |tracker, cx| {
+        tracker.record_agent_write(&session, &canonical_file, Some(&tool_use_id), cx);
+    });
+    cx.executor().run_until_parked();
+
+    let hunks = tracker.read_with(cx, |tracker, cx| {
+        tracker.hunks(agent_changes::HunkFilter::Session(session.clone()), cx)
+    });
+    assert_eq!(hunks.len(), 1, "expected 1 pending hunk: {hunks:?}");
+    assert_eq!(hunks[0].status, agent_changes::HunkStatus::Pending);
+    assert_eq!(hunks[0].baseline_source, agent_changes::BaselineSource::PreWrite);
+    assert_eq!(hunks[0].additions, 1);
+    assert_eq!(hunks[0].deletions, 1);
+    assert_eq!(
+        hunks[0].baseline_range,
+        text::Point::new(1, 0)..text::Point::new(2, 0)
     );
 }

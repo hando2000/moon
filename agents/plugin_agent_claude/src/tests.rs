@@ -8,7 +8,18 @@ async fn answer_to(
     stdin_rx: &mut mpsc::UnboundedReceiver<StdinMsg>,
 ) -> Value {
     let request: ControlRequestFrame = serde_json::from_value(raw).unwrap();
-    handle_control_request(request, false, request_input, stdin_tx);
+    let (_, mode) = tokio::sync::watch::channel(AgentMode::Edit);
+    handle_control_request(
+        request,
+        false,
+        "sess-test",
+        std::path::Path::new("/workspace"),
+        None,
+        mode,
+        CancellationToken::new(),
+        request_input,
+        stdin_tx,
+    );
     let reply = tokio::time::timeout(std::time::Duration::from_secs(5), stdin_rx.recv());
     match reply.await {
         Ok(Some(StdinMsg::Line(line))) => serde_json::from_str(&line).unwrap(),
@@ -42,7 +53,7 @@ async fn every_control_request_gets_an_answer() {
                 .iter()
                 .map(|question| UserInputAnswer {
                     question_id: question.id.clone(),
-                    labels: vec![PERMISSION_ALLOW.into()],
+                    labels: vec!["Allow".into()],
                 })
                 .collect();
             asked.lock().unwrap().extend(questions);
@@ -104,6 +115,74 @@ async fn every_control_request_gets_an_answer() {
     assert_eq!(asked.len(), 1, "only the plain confirmation is shown");
     assert_eq!(asked[0].header, "claude-in-chrome");
     assert_eq!(asked[0].question, "Allow Claude to use example.com?");
+}
+
+#[test]
+fn permission_request_maps_claude_tools_and_tool_use_id() {
+    let edit_frame: ControlRequestFrame = serde_json::from_value(json!({
+        "request_id": "req-1",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Edit",
+            "tool_use_id": "tu-1",
+            "input": { "file_path": "/work/src/lib.rs", "old_string": "a", "new_string": "b" }
+        }
+    }))
+    .unwrap();
+    let edit_req = permission_request(&edit_frame, "sess-1", std::path::Path::new("/work"));
+    assert_eq!(edit_req.request_id, "req-1");
+    assert_eq!(edit_req.session_id, "sess-1");
+    assert_eq!(edit_req.provider, CLAUDE_CODE_PROFILE_ID);
+    assert_eq!(edit_req.tool_use_id.as_deref(), Some("tu-1"));
+    assert!(matches!(
+        edit_req.kind,
+        PermissionKind::Edit { ref paths } if paths == &[PathBuf::from("/work/src/lib.rs")]
+    ));
+
+    let bash_frame: ControlRequestFrame = serde_json::from_value(json!({
+        "request_id": "req-2",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "input": { "command": "cargo test" }
+        }
+    }))
+    .unwrap();
+    let bash_req = permission_request(&bash_frame, "sess-1", std::path::Path::new("/work"));
+    assert!(matches!(
+        bash_req.kind,
+        PermissionKind::Exec { ref command, argv: None } if command == "cargo test"
+    ));
+
+    let fetch_frame: ControlRequestFrame = serde_json::from_value(json!({
+        "request_id": "req-3",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "WebFetch",
+            "input": { "url": "https://example.com/docs" }
+        }
+    }))
+    .unwrap();
+    let fetch_req = permission_request(&fetch_frame, "sess-1", std::path::Path::new("/work"));
+    assert!(matches!(
+        fetch_req.kind,
+        PermissionKind::Network { ref host } if host == "example.com"
+    ));
+
+    let mcp_frame: ControlRequestFrame = serde_json::from_value(json!({
+        "request_id": "req-4",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "mcp__github__list_issues",
+            "input": {}
+        }
+    }))
+    .unwrap();
+    let mcp_req = permission_request(&mcp_frame, "sess-1", std::path::Path::new("/work"));
+    assert!(matches!(
+        mcp_req.kind,
+        PermissionKind::Mcp { ref server, ref tool } if server == "github" && tool == "list_issues"
+    ));
 }
 
 #[test]

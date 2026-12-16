@@ -359,9 +359,14 @@ pub(super) async fn run_session(session: Session) {
         mut steering,
         interrupt,
         permission: mut permission_changes,
+        mode: agent_mode,
+        permission_gate,
+        session_id: control_session_id,
         ..
     } = controls;
     let request_input = Arc::new(request_input);
+    let session_cwd = PathBuf::from(&request.cwd);
+    let mut turn_cancel = CancellationToken::new();
 
     let mut permission = request.permission.for_choices(PERMISSION_CHOICES);
     let mut permission_open = true;
@@ -608,6 +613,7 @@ pub(super) async fn run_session(session: Session) {
             _ = interrupt.cancelled(), if !interrupt_sent => {
                 interrupt_sent = true;
                 interrupted = true;
+                turn_cancel.cancel();
                 let Some(turn) = router.active.clone() else {
                     break 'main;
                 };
@@ -715,6 +721,8 @@ pub(super) async fn run_session(session: Session) {
                     };
                     stopping_turn = true;
                     stop_ack = Some(ack);
+                    turn_cancel.cancel();
+                    turn_cancel = CancellationToken::new();
                     stop_kill_starts_at = Some(tokio::time::Instant::now() + interrupt_grace);
                     interrupt_turn(&client, &thread_id, turn);
                     escalation = agent_harness::process::escalate_interrupt(&child, interrupt_grace, kill_grace);
@@ -1051,12 +1059,22 @@ pub(super) async fn run_session(session: Session) {
 
                 Some(Incoming::Request { id, method, params }) => {
                     request_tasks.retain(|task| !task.is_finished());
+                    let gate_session_id = if !control_session_id.is_empty() {
+                        control_session_id.as_ref()
+                    } else {
+                        thread_id.as_str()
+                    };
                     request_tasks.extend(handle_server_request(
                         &client,
                         id,
                         &method,
                         &params,
+                        gate_session_id,
+                        &session_cwd,
                         permission.skips_prompts(),
+                        permission_gate.clone(),
+                        agent_mode.clone(),
+                        turn_cancel.clone(),
                         &request_input,
                     ));
                 }

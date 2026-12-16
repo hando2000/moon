@@ -112,6 +112,20 @@ while read -r line; do
         update '{"sessionUpdate":"usage_update","used":900,"size":1000}'
         update '{"sessionUpdate":"session_info_update","title":"List files"}'
         emit '{"jsonrpc":"2.0","id":'$id',"result":{"stopReason":"end_turn","usage":{"inputTokens":12,"outputTokens":3}}}'
+      elif has "$line" '"text":"edit-hunk"'; then
+        target="$PWD/a.rs"
+        update '{"sessionUpdate":"tool_call","toolCallId":"acp-edit-1","name":"edit_file","kind":"edit","status":"pending","title":"Edit a.rs","locations":[{"path":"'"$target"'"}]}'
+        emit '{"jsonrpc":"2.0","id":"p-edit","method":"session/request_permission","params":{"sessionId":"'$sid'","toolCall":{"toolCallId":"acp-edit-1","name":"edit_file","kind":"edit","title":"Edit a.rs","locations":[{"path":"'"$target"'"}]},"options":[{"optionId":"always","name":"Always allow","kind":"allow_always"},{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Deny","kind":"reject_once"}]}}'
+        read -r reply || exit 1
+        if has "$reply" '"optionId":"yes"'; then
+          printf 'line 1\nnew line\nline 3\n' > "$target"
+          update '{"sessionUpdate":"tool_call_update","toolCallId":"acp-edit-1","kind":"edit","status":"completed"}'
+          text 'edited'
+        else
+          update '{"sessionUpdate":"tool_call_update","toolCallId":"acp-edit-1","kind":"edit","status":"failed"}'
+          text 'denied'
+        fi
+        emit '{"jsonrpc":"2.0","id":'$id',"result":{"stopReason":"end_turn"}}'
       elif has "$line" '"text":"steer"'; then
         text 'first'
         read -r second || exit 1

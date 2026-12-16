@@ -420,7 +420,16 @@ impl TurnWire {
             "test"
         };
         let attached = Server::attached(base).unwrap();
-        let run = tokio::spawn(run_session(Session {
+    let gate = answer.map(|allow| {
+        Arc::new(agent_spi::FakePermissionGate::new([if allow {
+            agent_harness::PermissionDecision::AllowOnce
+        } else {
+            agent_harness::PermissionDecision::Deny {
+                reason: Some("denied".into()),
+            }
+        }]))
+    });
+    let run = tokio::spawn(run_session(Session {
             server: Box::pin(async move { Ok(attached) }),
             event_tx,
             controls: RunControls {
@@ -435,15 +444,7 @@ impl TurnWire {
                         questions
                             .into_iter()
                             .map(|question| {
-                                let label = match (
-                                    question.header == agent_harness::PERMISSION_HEADER,
-                                    answer,
-                                ) {
-                                    (true, true) => agent_harness::PERMISSION_ALLOW,
-                                    (true, false) => agent_harness::PERMISSION_DENY,
-                                    (false, true) => "Yes",
-                                    (false, false) => "No",
-                                };
+                                let label = if answer { "Yes" } else { "No" };
                                 UserInputAnswer {
                                     question_id: question.id,
                                     labels: vec![label.into()],
@@ -457,9 +458,9 @@ impl TurnWire {
                 steering,
                 interrupt: interrupt.clone(),
                 permission: permission_rx,
-                mode: tokio::sync::watch::channel(Default::default()).1,
-                permission_gate: None,
-                session_id: Default::default(),
+                mode: tokio::sync::watch::channel(AgentMode::Edit).1,
+                permission_gate: gate.clone().map(|gate| gate as Arc<dyn PermissionGate>),
+                session_id: "fixture".into(),
                 trusted: true,
             },
             permission: request.permission.for_choices(super::PERMISSION_CHOICES),
@@ -2158,7 +2159,8 @@ fn wildcards_match_like_opencode() {
 #[test]
 fn modes_decide_which_asks_moon_answers_itself() {
     assert!(auto_approves(PermissionMode::FullAccess, "bash"));
-    assert!(auto_approves(PermissionMode::AcceptEdits, "edit"));
+    assert!(auto_approves(PermissionMode::FullAccess, "edit"));
+    assert!(!auto_approves(PermissionMode::AcceptEdits, "edit"));
     assert!(!auto_approves(PermissionMode::AcceptEdits, "bash"));
     assert!(!auto_approves(PermissionMode::Ask, "edit"));
     assert!(!auto_approves(PermissionMode::Auto, "edit"));
@@ -2212,45 +2214,70 @@ fn default_model_follows_opencodes_own_choice() {
 }
 
 #[test]
-fn permission_questions_describe_the_request() {
-    let question = permission_question(&json!({
-        "id": "per_1", "sessionID": "ses", "permission": "bash",
-        "patterns": ["rm -rf build"], "metadata": {"command": "rm -rf build"},
-    }));
-    assert_eq!(question.header, agent_harness::PERMISSION_HEADER);
-    assert_eq!(
-        question.options,
-        vec![
-            agent_harness::PERMISSION_ALLOW,
-            agent_harness::PERMISSION_DENY
-        ]
+fn permission_requests_map_opencode_permissions() {
+    let bash = permission_request(
+        &json!({
+            "id": "per_1", "sessionID": "ses", "permission": "bash",
+            "patterns": ["rm -rf build"], "metadata": {"command": "rm -rf build"},
+            "tool": {"callID": "call-1"},
+        }),
+        "per_1",
+        "ses",
+        Path::new("/w"),
     );
-    assert_eq!(question.question, "Run `rm -rf build`?");
-    for (properties, expected) in [
-        (
-            json!({"permission": "edit", "patterns": ["src/a.rs"], "metadata": {"filepath": "/w/src/a.rs"}}),
-            "Edit /w/src/a.rs?",
-        ),
-        (
-            json!({"permission": "webfetch", "patterns": ["https://example.com"]}),
-            "Fetch https://example.com?",
-        ),
-        (
-            json!({"action": "external_directory", "resources": ["/tmp/*"]}),
-            "Access /tmp/* outside the project?",
-        ),
-        (
-            json!({"permission": "lsp", "patterns": ["a", "b"]}),
-            "Allow lsp for a, b?",
-        ),
-        (json!({"permission": "doom_loop"}), "Allow doom_loop?"),
-        (
-            json!({"permission": "task", "patterns": ["general"]}),
-            "Start a general subagent?",
-        ),
-    ] {
-        assert_eq!(permission_question(&properties).question, expected);
-    }
+    assert_eq!(bash.request_id, "per_1");
+    assert_eq!(bash.session_id, "ses");
+    assert_eq!(bash.provider, OPENCODE_PROFILE_ID);
+    assert_eq!(bash.tool_use_id.as_deref(), Some("call-1"));
+    assert!(matches!(
+        bash.kind,
+        PermissionKind::Exec { ref command, argv: None } if command == "rm -rf build"
+    ));
+
+    let edit = permission_request(
+        &json!({"permission": "edit", "patterns": ["src/a.rs"], "metadata": {"filepath": "/w/src/a.rs"}}),
+        "per_2",
+        "ses",
+        Path::new("/w"),
+    );
+    assert!(matches!(
+        edit.kind,
+        PermissionKind::Edit { ref paths } if paths == &[PathBuf::from("/w/src/a.rs")]
+    ));
+
+    let fetch = permission_request(
+        &json!({"permission": "webfetch", "patterns": ["https://example.com/docs"]}),
+        "per_3",
+        "ses",
+        Path::new("/w"),
+    );
+    assert!(matches!(
+        fetch.kind,
+        PermissionKind::Network { ref host } if host == "example.com"
+    ));
+
+    let ext = permission_request(
+        &json!({"action": "external_directory", "resources": ["/tmp/*"]}),
+        "per_4",
+        "ses",
+        Path::new("/w"),
+    );
+    assert!(matches!(
+        ext.kind,
+        PermissionKind::Other { ref title, ref detail }
+            if title == "external_directory" && detail == "/tmp/*"
+    ));
+
+    let task = permission_request(
+        &json!({"permission": "task", "patterns": ["general"]}),
+        "per_5",
+        "ses",
+        Path::new("/w"),
+    );
+    assert!(matches!(
+        task.kind,
+        PermissionKind::Other { ref title, ref detail } if title == "task" && detail == "general"
+    ));
 }
 
 #[tokio::test]
@@ -2364,25 +2391,6 @@ async fn asking_modes_surface_permissions_and_reply_once_or_reject() {
                         .send(json!({"type": "permission.asked", "properties": data}))
                         .unwrap();
                 }
-                let (request_id, questions) = loop {
-                    if let AgentEvent::InputRequested {
-                        request_id,
-                        questions,
-                    } = wire.next_event().await
-                    {
-                        break (request_id, questions);
-                    }
-                };
-                assert_eq!(request_id, "per_1");
-                assert_eq!(questions.len(), 1);
-                assert_eq!(questions[0].header, agent_harness::PERMISSION_HEADER);
-                assert_eq!(questions[0].question, "Run `make`?");
-                let resolved = loop {
-                    if let AgentEvent::InputResolved { request_id } = wire.next_event().await {
-                        break request_id;
-                    }
-                };
-                assert_eq!(resolved, "per_1");
                 let reply = if allow { "once" } else { "reject" };
                 let (path, expected) = match (v2, version) {
                     (false, _) => ("/permission/per_1/reply", json!({"reply": reply})),
@@ -2395,14 +2403,8 @@ async fn asking_modes_surface_permissions_and_reply_once_or_reject() {
                         json!({"decision": reply}),
                     ),
                 };
-                let posts = wire.posts.lock().unwrap();
-                let replies: Vec<_> = posts
-                    .iter()
-                    .filter(|(posted, _)| posted.contains("permission"))
-                    .collect();
-                assert_eq!(replies.len(), 1, "{permission} {version}: {replies:?}");
-                assert_eq!(replies[0].0, path);
-                assert_eq!(replies[0].1, expected);
+                let body = wire.posted(path).await;
+                assert_eq!(body, expected, "{permission} {version}");
             }
         }
     }
