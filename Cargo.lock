@@ -158,12 +158,22 @@ dependencies = [
  "agent_spi",
  "anyhow",
  "collections",
+ "futures",
  "gpui",
  "imara-diff",
+ "libc",
+ "log",
  "moon_kernel",
+ "parking_lot",
  "project",
  "proptest",
+ "sha2",
+ "sqlez",
+ "tempfile",
  "text",
+ "trash",
+ "util",
+ "zstd",
 ]
 
 [[package]]
