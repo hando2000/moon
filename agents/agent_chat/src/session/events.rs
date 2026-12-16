@@ -93,6 +93,12 @@ impl AgentSession {
                 output,
                 diff,
             } => {
+                if !is_error && let Some(diff) = &diff && let Some((tracker,_,session))=&self.tracked_turn {
+                    let path = self.metadata.cwd.join(&diff.path);
+                    if path.starts_with(&self.metadata.cwd) && !path.components().any(|part| matches!(part,std::path::Component::ParentDir)) {
+                        tracker.update(cx, |tracker,cx| tracker.record_agent_write(session,&path,Some(&id),cx));
+                    }
+                }
                 self.transcript.finish_tool(&id, is_error, output, diff);
                 self.save_entries(cx);
             }
@@ -137,6 +143,12 @@ impl AgentSession {
                 if !error_transitioned {
                     self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
                 }
+                let end = match (&self.phase,status) {
+                    (agent_spi::SessionPhase::Crashed{exit_code,..},_) => agent_changes::TurnEnd::Crashed{exit_code:*exit_code},
+                    (_, DoneStatus::Completed) => agent_changes::TurnEnd::Done,
+                    _ => agent_changes::TurnEnd::Interrupted,
+                };
+                self.finish_tracked_turn(end,cx);
                 self.working = self.prompt_after_stop.is_some();
                 self.compacting = false;
                 self.transcript.text_block_open = false;

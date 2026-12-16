@@ -442,11 +442,71 @@ async fn fake_agent_walks_happy_and_input_edges_and_emits_directory_events(
     cx.update(|cx| scope.dispose(cx));
 }
 
+    struct TestChangesPlugin {
+        path: PathBuf,
+        second: bool,
+        label: SharedString,
+        session_id: SharedString,
+        worktree_id: project::WorktreeId,
+    }
+    impl Plugin for TestChangesPlugin {
+        fn manifest(&self) -> PluginManifest {
+            PluginManifest::new(
+                PluginId::new_static("test.changes"),
+                SharedString::new_static("Test Changes"),
+            )
+            .provides_foreground(&AGENT_CHANGES_SERVICE)
+        }
+        fn activate(
+            &self,
+            plugin_context: &mut PluginContext<'_>,
+            cx: &mut App,
+        ) -> anyhow::Result<()> {
+            let backend = Rc::new(InMemoryBackend::default());
+            let hunk = AgentHunk {
+                id: HunkId(1),
+                session: SessionKey {
+                    session_id: self.session_id.clone(),
+                    provider: FAKE_PROFILE_ID,
+                    label: self.label.clone(),
+                },
+                path: project::ProjectPath {
+                    worktree_id: self.worktree_id,
+                    path: util::rel_path::rel_path("lib.rs").into(),
+                },
+                status: HunkStatus::Pending,
+                baseline_range: language::Point::zero()..language::Point::zero(),
+                current_range: language::Anchor::min_max_range_for_buffer(
+                    language::BufferId::new(1).expect("buffer id"),
+                ),
+                additions: 1,
+                deletions: 0,
+                baseline_source: BaselineSource::PreWrite,
+                partial: false,
+            };
+            if self.second {
+                let mut second=hunk.clone();
+                second.id=HunkId(2);
+                second.path.path=util::rel_path::rel_path("second.txt").into();
+                backend.insert_hunk(self.path.with_file_name("second.txt"),second,String::new(),"two".into(),"two".into())?;
+            }
+            backend.insert_hunk(
+                self.path.clone(),
+                hunk,
+                "old".into(),
+                "new".into(),
+                "new".into(),
+            )?;
+            let tracker = cx.new(|_| AgentChangeTracker::new(backend));
+            plugin_context.provide_foreground(&AGENT_CHANGES_SERVICE, tracker)?;
+            Ok(())
+        }
+    }
 #[gpui::test]
 async fn fake_agent_crash_resume_and_start_fresh_edges(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().expect("tempdir");
     let store = new_store(directory.path(), cx);
-    let (project, _, _) = project_with_worktree(directory.path(), true, cx).await;
+    let (project, worktree, _) = project_with_worktree(directory.path(), true, cx).await;
 
     let fake = ScriptedFakeHarness::new([
         FakeTurn::Script(Script {
@@ -456,7 +516,7 @@ async fn fake_agent_crash_resume_and_start_fresh_edges(cx: &mut TestAppContext) 
                     path: PathBuf::from("partial.txt"),
                     contents: "written before crash".into(),
                 },
-                Step::Crash(42),
+                Step::Write {path:PathBuf::from("second.txt"),contents:"two".into()},Step::Crash(1),
             ],
         }),
         FakeTurn::Script(Script {
@@ -487,6 +547,12 @@ async fn fake_agent_crash_resume_and_start_fresh_edges(cx: &mut TestAppContext) 
         session
     });
 
+    cx.update(|cx|{
+        let kernel=moon_kernel::init(cx);
+        let active=session.read(cx);
+        kernel.register(TestChangesPlugin{path:directory.path().join("partial.txt"),session_id:active.metadata.id.clone().into(),label:active.display_name.clone(),second:true,worktree_id:worktree.read(cx).id()}).expect("register tracker");
+        kernel.activate_plugin(&PluginId::new_static("test.changes"),cx).expect("activate tracker");
+    });
     session.update(cx, |session, cx| session.send_message("do work", cx));
     run_until(cx, |cx| {
         session.read_with(cx, |session, _| {
@@ -505,7 +571,7 @@ async fn fake_agent_crash_resume_and_start_fresh_edges(cx: &mut TestAppContext) 
                 output_tail,
                 ..
             } => {
-                assert_eq!(*exit_code, Some(42));
+                assert_eq!(*exit_code, Some(1));
                 assert!(!output_tail.is_empty());
             }
             other => panic!("expected Crashed, got {other:?}"),
@@ -513,6 +579,12 @@ async fn fake_agent_crash_resume_and_start_fresh_edges(cx: &mut TestAppContext) 
         assert_eq!(session.agent_activity(), Some(AgentActivity::Error));
     });
 
+    cx.read(|cx|{
+        let tracker=agent_changes::agent_changes(cx).expect("tracker");
+        let changes=tracker.read(cx).hunks(agent_changes::HunkFilter::PendingOnly,cx);
+        assert_eq!(changes.len(),2);
+        assert!(changes.iter().all(|change|change.partial));
+    });
     assert!(session.update(cx, |session, cx| {
         session.resume_after_crash("continue work", cx)
     }));
@@ -890,64 +962,14 @@ async fn session_directory_passes_contract_and_checks_provider_review_and_limits
     assert_eq!(fake.requests()[1].prompt, "queued slot");
 
     // D3: pending_review from agent_changes flows into SessionSummary and AgentActivity::ToReview.
-    struct TestChangesPlugin {
-        path: PathBuf,
-        session_id: SharedString,
-        worktree_id: project::WorktreeId,
-    }
-    impl Plugin for TestChangesPlugin {
-        fn manifest(&self) -> PluginManifest {
-            PluginManifest::new(
-                PluginId::new_static("test.changes"),
-                SharedString::new_static("Test Changes"),
-            )
-            .provides_foreground(&AGENT_CHANGES_SERVICE)
-        }
-        fn activate(
-            &self,
-            plugin_context: &mut PluginContext<'_>,
-            cx: &mut App,
-        ) -> anyhow::Result<()> {
-            let backend = Rc::new(InMemoryBackend::default());
-            let hunk = AgentHunk {
-                id: HunkId(1),
-                session: SessionKey {
-                    session_id: self.session_id.clone(),
-                    provider: FAKE_PROFILE_ID,
-                    label: "Fake".into(),
-                },
-                path: project::ProjectPath {
-                    worktree_id: self.worktree_id,
-                    path: util::rel_path::rel_path("lib.rs").into(),
-                },
-                status: HunkStatus::Pending,
-                baseline_range: language::Point::zero()..language::Point::zero(),
-                current_range: language::Anchor::min_max_range_for_buffer(
-                    language::BufferId::new(1).expect("buffer id"),
-                ),
-                additions: 1,
-                deletions: 0,
-                baseline_source: BaselineSource::PreWrite,
-                partial: false,
-            };
-            backend.insert_hunk(
-                self.path.clone(),
-                hunk,
-                "old".into(),
-                "new".into(),
-                "new".into(),
-            )?;
-            let tracker = cx.new(|_| AgentChangeTracker::new(backend));
-            plugin_context.provide_foreground(&AGENT_CHANGES_SERVICE, tracker)?;
-            Ok(())
-        }
-    }
     cx.update(|cx| {
         let kernel = moon_kernel::init(cx);
         kernel
             .register(TestChangesPlugin {
                 path: directory.path().join("lib.rs"),
                 session_id: first_handle.0.clone(),
+                second:false,
+                label:"Fake".into(),
                 worktree_id,
             })
             .expect("register changes");

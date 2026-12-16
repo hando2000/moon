@@ -1057,7 +1057,7 @@ impl ChatView {
     ) -> AnyElement {
         let kind = classify_error_notice(text.as_ref());
         let status = cx.theme().status();
-        let is_warning = kind == ErrorKind::AuthRequired;
+        let is_warning = matches!(kind, ErrorKind::AuthRequired | ErrorKind::MissingExecutable);
         let (base_color, raw_bg, raw_border) = if is_warning {
             (
                 status.warning,
@@ -1078,7 +1078,9 @@ impl ChatView {
         let is_copied = self.copied.as_ref() == Some(&copy_key);
         let session = self.session.read(cx);
         let agent_name = agent_spi::agent_registry(cx).display_name(session.kind());
-        let retry_user_index = (!session.is_working() && session.provider_registered(cx))
+        let current = self.subagent.is_none() && self.entries(cx).iter().rposition(|entry|matches!(entry,Entry::Notice{is_error:true,..}))==Some(index);
+        let crash = current && matches!(session.phase(), agent_spi::SessionPhase::Crashed{..});
+        let retry_user_index = (!crash && !session.is_working() && session.provider_registered(cx))
             .then(|| {
                 let turn_index = self.transcript.turn_for_entry(index)?;
                 if turn_index + 1 != self.transcript.turns.len() {
@@ -1110,9 +1112,19 @@ impl ChatView {
                     agent = agent_name
                 )),
             ),
-            ErrorKind::RunOrNetwork => (ui_text::text!("Error"), None),
+            ErrorKind::RunOrNetwork => (ui_text::text!("The agent could not finish this request"), Some(ui_text::text!("Check your connection and agent settings, then try again."))),
         };
-        let show_settings = matches!(kind, ErrorKind::AuthRequired | ErrorKind::MissingExecutable);
+        let (title,note,log) = match session.phase() {
+            agent_spi::SessionPhase::Crashed{exit_code,at,output_tail} if crash => {
+                let code = exit_code.map(|value|format!("Exit code {value}")).unwrap_or_else(||"Exit code unavailable".into());
+                let details = format!("{code} · {}",at.to_rfc3339());
+                let tail = output_tail.get(output_tail.len().saturating_sub(20)..).unwrap_or_default().join("\n");
+                (ui_text::text!("The session ended unexpectedly"),Some(SharedString::from(details.clone())),format!("{details}\n{text}\n{tail}"))
+            }
+            agent_spi::SessionPhase::Offline{..} if current => (ui_text::text!("Offline"),Some(ui_text::text!("New messages will be queued until the connection returns.")),text.to_string()),
+            _ => (title,note,text.to_string())
+        };
+        let show_settings = !session.provider_registered(cx) || (!crash && retry_user_index.is_none()) || is_warning;
         div()
             .py(px(4.))
             .w_full()
@@ -1183,10 +1195,9 @@ impl ChatView {
                                         .text_color(accent_color),
                                     )
                                     .on_click(cx.listener({
-                                        let text = text.to_string();
                                         move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.copy(copy_key.clone(), text.clone(), cx)
+                                            this.copy(copy_key.clone(), log.clone(), cx)
                                         }
                                     })),
                             ),
@@ -1200,6 +1211,17 @@ impl ChatView {
                     )
                     .when_some(note, |this, note| {
                         this.child(Label::new(note).size(LabelSize::XSmall).color(Color::Muted))
+                    })
+                    .when(crash && session.provider_registered(cx), |this| {
+                        this.child(h_flex().flex_wrap().gap_1()
+                            .child(ui::Button::new(("resume-session",index),ui_text::text!("Resume session"))
+                                .style(ui::ButtonStyle::Primary).on_click(cx.listener(|this,_,_,cx| {
+                                    this.session.update(cx,|session,cx|session.resume_after_crash("Continue the interrupted task. Check existing changes before proceeding.",cx));
+                                })))
+                            .child(ui::Button::new(("fresh-session",index),ui_text::text!("Start fresh with summary"))
+                                .on_click(cx.listener(|this,_,_,cx| {
+                                    this.session.update(cx,|session,cx|session.restart_from_last_request(cx));
+                                }))))
                     })
                     .when(show_settings || retry_user_index.is_some(), |this| {
                         this.child(

@@ -127,6 +127,7 @@ pub struct AgentSession {
     pub(super) phase: agent_spi::SessionPhase,
     pub(super) agent_mode: agent_spi::AgentMode,
     rate_limit_timer: Option<Task<()>>,
+    pub(super) tracked_turn: Option<(gpui::Entity<agent_changes::AgentChangeTracker>, agent_changes::TurnId, agent_changes::SessionKey)>,
     pub(super) working: bool,
     pub(super) compacting: bool,
     pub(super) background_tasks: Vec<BackgroundTask>,
@@ -229,6 +230,7 @@ impl AgentSession {
             phase: agent_spi::SessionPhase::Ready,
             agent_mode,
             rate_limit_timer: None,
+            tracked_turn: None,
             working: false,
             compacting: false,
             background_tasks: Vec::new(),
@@ -363,6 +365,28 @@ impl AgentSession {
                     .log_err();
             }));
         }
+        #[cfg(all(target_os = "macos", not(test)))]
+        if matches!(next, agent_spi::SessionPhase::Offline { .. }) {
+            self.rate_limit_timer = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    // Check the local routing table without sending a probe or replaying a failed turn.
+                    let reachable = cx.background_spawn(async {
+                        std::process::Command::new("/usr/sbin/scutil")
+                            .args(["-r", "0.0.0.0"]).output()
+                            .map(|output| output.status.success() && output.stdout.starts_with(b"Reachable"))
+                    }).await;
+                    match reachable {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            this.update(cx, |session, cx| session.mark_online(cx)).log_err();
+                        }
+                        Err(error) => log::warn!("Failed to check network route: {error}"),
+                    }
+                    break;
+                }
+            }));
+        }
         cx.emit(SessionEvent::PhaseChanged(next));
         cx.notify();
     }
@@ -440,6 +464,18 @@ impl AgentSession {
         true
     }
 
+    pub(crate) fn restart_from_last_request(&mut self, cx:&mut Context<Self>) {
+        let Some(request) = self.entries().iter().rev().find_map(|entry| match entry {
+            Entry::User{text,..}=>Some(text.to_string()),
+            _=>None,
+        }) else {
+            self.push_notice("No previous request was found. Resume the session instead.".into(),true,cx);
+            return;
+        };
+        let summary=format!("The previous session stopped unexpectedly. Review partial changes in the working directory before continuing the last request:\n{request}");
+        self.start_fresh_with_summary(summary,cx);
+    }
+
     pub fn start_fresh_with_summary(&mut self, summary: String, cx: &mut Context<Self>) -> bool {
         let summary = summary.trim().to_string();
         if !matches!(self.phase, agent_spi::SessionPhase::Crashed { .. })
@@ -457,6 +493,7 @@ impl AgentSession {
         if !self.apply_phase_event(super::phase::PhaseEvent::StartFresh, cx) {
             return false;
         }
+        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted,cx);
         self.run = None;
         self.metadata.native_session_id = None;
         self.metadata.fork_source = None;
@@ -522,7 +559,8 @@ impl AgentSession {
             return IdleCheck::Wait(remaining);
         }
         if self.run_is_quiet() {
-            self.run = None;
+            self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted,cx);
+        self.run = None;
             cx.notify();
         }
         if self.must_stay_loaded() {
@@ -969,7 +1007,8 @@ impl AgentSession {
             return;
         }
         if new_turn && (self.restart_on_next_send || self.metadata.dropped_prompt.is_some()) {
-            self.run = None;
+            self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted,cx);
+        self.run = None;
             self.restart_on_next_send = false;
         }
         if let Some(run) = &self.run {
@@ -993,7 +1032,8 @@ impl AgentSession {
                 cx.notify();
                 return;
             }
-            self.run = None;
+            self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted,cx);
+        self.run = None;
         }
         self.start_run(prompt, cx);
     }
@@ -1156,6 +1196,12 @@ impl AgentSession {
             })
     }
 
+    pub(super) fn finish_tracked_turn(&mut self, end:agent_changes::TurnEnd, cx:&mut Context<Self>) {
+        if let Some((tracker, turn, _)) = self.tracked_turn.take() {
+            tracker.update(cx, |tracker,cx| tracker.end_turn(turn,end,cx));
+        }
+    }
+
     pub(super) fn start_run(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
         if !self.project_is_trusted(cx) {
             self.user_stopped = true;
@@ -1275,13 +1321,42 @@ impl AgentSession {
             trusted: self.project_is_trusted(cx),
         };
 
-        let run = spawn_agent_work(cx, async move {
-            agent_loop
-                .execute_run(profile_id, request, environment, controls)
-                .await
+        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted,cx);
+        let interrupt_for_start = interrupt.clone();
+        let baseline = agent_changes::agent_changes(cx).map(|tracker| {
+            let key = agent_changes::SessionKey {
+                session_id: self.metadata.id.clone().into(),
+                provider: profile_id.clone(),
+                label:self.display_name.clone(),
+            };
+            let task = tracker.update(cx,|tracker,cx| tracker.begin_turn(key.clone(), &[self.metadata.cwd.clone().into()],cx));
+            (tracker,key,task)
         });
         let events = cx.spawn(async move |this, cx| {
             let _ide_tools = ide_tools;
+            if let Some((tracker,key,task)) = baseline {
+                let turn = match task.await {
+                    Ok(turn) => turn,
+                    Err(error) => {
+                        this.update(cx, |session,cx| session.fail_run(format!("Could not save the pre-edit snapshot. Check disk space and retry. {error}"),cx)).log_err();
+                        return;
+                    }
+                };
+                let started = this.update(cx, |session,cx| {
+                    session.tracked_turn=Some((tracker,turn,key));
+                    if !session.project_is_trusted(cx) || interrupt_for_start.is_cancelled() {
+                        session.fail_run("Session stopped before launch. Check folder trust and retry.".into(),cx);
+                        return false;
+                    }
+                    true
+                });
+                if !matches!(started,Ok(true)) { return; }
+            }
+            let Ok(run) = this.update(cx, |_,cx| spawn_agent_work(cx, async move {
+            agent_loop
+                .execute_run(profile_id, request, environment, controls)
+                .await
+        })) else {return;};
             let stream = match run.await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(error)) => {
@@ -1380,7 +1455,11 @@ impl AgentSession {
         if !transitioned {
             self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
         }
-        self.transcript.mark_last_message_undelivered();
+        if let agent_spi::SessionPhase::Crashed {exit_code,..}=self.phase {
+            self.finish_tracked_turn(agent_changes::TurnEnd::Crashed{exit_code},cx);
+        } else {
+            self.transcript.mark_last_message_undelivered();
+        }
         self.push_notice(error.to_string(), true, cx);
         self.run_ended(cx);
     }
@@ -1409,6 +1488,7 @@ impl AgentSession {
         if self.user_stopped {
             self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
         }
+        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted,cx);
         self.run = None;
         self.background_tasks.clear();
         self.known_tasks.clear();
@@ -1463,6 +1543,7 @@ impl AgentSession {
     pub(super) fn close_for_deletion(&mut self, cx: &mut Context<Self>) -> Vec<Task<()>> {
         self.deleted = true;
         self.rate_limit_timer = None;
+        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted,cx);
         self.run = None;
         self.pending_entries_save = None;
         self.prompt_after_stop = None;
