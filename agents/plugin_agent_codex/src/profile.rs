@@ -44,8 +44,10 @@ pub const CODEX_PLUGIN_ID: PluginId = PluginId::new_static("moon.agent.codex");
 pub(crate) fn descriptor() -> HarnessDescriptor {
     use PermissionMode::*;
     HarnessDescriptor::new(CODEX_PROFILE_ID, "Codex", || Arc::new(CodexHarness::new()))
-        .with_priority(1)
+        .with_probe(crate::probe::probe())
+        .with_priority(agent_harness::provider_priority::CODEX)
         .with_icon(IconName::AgentCodex)
+        .with_logo_mono(IconName::AgentCodex)
         .with_brand_rgb(0x6CD4B8)
         .with_install_command("npm install -g @openai/codex")
         .with_install_hint(
@@ -85,6 +87,7 @@ mod tests {
     #[test]
     fn codex_keeps_its_identity_and_permissions() {
         let descriptor = descriptor();
+        assert!(descriptor.probe.is_some());
         assert_eq!(descriptor.id.as_str(), "codex");
         assert_eq!((descriptor.harness_factory)().id(), CODEX_PROFILE_ID);
         assert_eq!(

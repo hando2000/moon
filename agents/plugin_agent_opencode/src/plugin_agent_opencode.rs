@@ -2,6 +2,7 @@
 
 mod discovery;
 mod feed;
+mod probe;
 mod profile;
 mod server;
 mod session;
