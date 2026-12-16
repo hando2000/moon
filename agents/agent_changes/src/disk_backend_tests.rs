@@ -41,7 +41,7 @@ struct Harness {
     ledger_root: PathBuf,
     backend: Rc<DiskBackend>,
     tracker: Entity<AgentChangeTracker>,
-    _directory: tempfile::TempDir,
+    _directory: Option<tempfile::TempDir>,
 }
 
 fn session(name: &str) -> SessionKey {
@@ -106,7 +106,19 @@ impl Harness {
             ledger_root,
             backend,
             tracker,
-            _directory: directory,
+            _directory: Some(directory),
+        }
+    }
+
+    /// Open a ledger the caller owns, so a child process and the test that killed it share it.
+    fn at(root: PathBuf, ledger_root: PathBuf, cx: &mut TestAppContext) -> Self {
+        let (backend, tracker) = Self::open(&ledger_root, &root, cx);
+        Self {
+            root,
+            ledger_root,
+            backend,
+            tracker,
+            _directory: None,
         }
     }
 
@@ -1143,4 +1155,316 @@ async fn a_kept_file_whose_directory_cannot_be_synced_is_reported_and_undo_still
         .update(cx, |tracker, cx| tracker.undo_last(epoch, cx));
     task.await.expect("undo").expect("a decision to undo");
     assert_eq!(harness.read("a.txt").as_deref(), Some("a\nB\nc\n"));
+}
+
+#[gpui::test]
+async fn rejecting_one_hunk_leaves_the_other_pending(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "A\nb\nC\n", cx)
+        .await;
+    let ids: Vec<_> = harness
+        .hunks(HunkFilter::Project, cx)
+        .iter()
+        .map(|hunk| hunk.id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+
+    let task = harness.tracker.update(cx, |tracker, cx| {
+        let epoch = tracker.open_review_epoch(claude.clone(), cx);
+        tracker.reject(epoch, &ids[..1], cx)
+    });
+    task.await.expect("reject one hunk");
+
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nb\nC\n"));
+    let left = harness.hunks(HunkFilter::Project, cx);
+    assert_eq!(left.len(), 1);
+    assert!(matches!(left[0].status, HunkStatus::Pending));
+}
+
+/// AC-05.3 at the tracker: Accept all is one decision, and undo of that epoch puts every hunk
+/// back to pending. The Harvest bar itself is the editor (G23).
+#[gpui::test]
+async fn undo_of_accept_all_restores_every_hunk_to_pending(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\n"), ("b.txt", "x\ny\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness.agent_writes(&claude, "a.txt", "A\nb\n", cx).await;
+    harness.agent_writes(&claude, "b.txt", "X\ny\n", cx).await;
+    let ids: Vec<_> = harness
+        .hunks(HunkFilter::Project, cx)
+        .iter()
+        .map(|hunk| hunk.id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+
+    let (epoch, other, decision) = harness.tracker.update(cx, |tracker, cx| {
+        let epoch = tracker.open_review_epoch(claude.clone(), cx);
+        let other = tracker.open_review_epoch(claude.clone(), cx);
+        let decision = tracker.accept(epoch, &ids, cx).expect("accept all");
+        (epoch, other, decision)
+    });
+    assert_eq!(harness.hunks(HunkFilter::Project, cx).len(), 0);
+    assert_eq!(
+        harness
+            .tracker
+            .update(cx, |tracker, cx| tracker.undo_last(other, cx))
+            .await
+            .expect("other epoch"),
+        None
+    );
+
+    let undone = harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.undo_last(epoch, cx))
+        .await
+        .expect("undo");
+    assert_eq!(undone, Some(decision));
+    let hunks = harness.hunks(HunkFilter::Project, cx);
+    assert_eq!(hunks.len(), 2);
+    assert!(
+        hunks
+            .iter()
+            .all(|hunk| matches!(hunk.status, HunkStatus::Pending))
+    );
+    assert_eq!(harness.read("a.txt").as_deref(), Some("A\nb\n"));
+    assert_eq!(harness.read("b.txt").as_deref(), Some("X\ny\n"));
+}
+
+const BEFORE: &str = "before\n";
+const AGENT: &str = "agent\n";
+
+fn child_crash_root() -> Option<PathBuf> {
+    std::env::var("MOON_G22_CRASH_ROOT").ok().map(PathBuf::from)
+}
+
+fn child_harness(cx: &mut TestAppContext) -> Harness {
+    let root = child_crash_root().expect("crash root");
+    let project = root.join("project");
+    fs::create_dir_all(&project).expect("project directory");
+    let project = project.canonicalize().expect("canonical project");
+    fs::write(
+        root.join("project-path"),
+        project.to_str().expect("utf-8 project path"),
+    )
+    .expect("path");
+    fs::write(project.join("a.txt"), BEFORE).expect("file");
+    Harness::at(project, root.join("ledger"), cx)
+}
+
+fn project_of(root: &Path) -> PathBuf {
+    PathBuf::from(fs::read_to_string(root.join("project-path")).expect("project path"))
+}
+
+#[gpui::test]
+async fn child_reject(cx: &mut TestAppContext) {
+    if std::env::var("MOON_G22_CRASH_POINT").ok().as_deref() != Some("reject") {
+        return;
+    }
+    if child_crash_root().is_none() {
+        return;
+    }
+    cx.executor().allow_parking();
+    let harness = child_harness(cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness.agent_writes(&claude, "a.txt", AGENT, cx).await;
+    let _ = harness.reject_all(&claude, cx).await;
+}
+
+#[gpui::test]
+async fn child_undo(cx: &mut TestAppContext) {
+    if std::env::var("MOON_G22_CRASH_POINT").ok().as_deref() != Some("undo") {
+        return;
+    }
+    if child_crash_root().is_none() {
+        return;
+    }
+    cx.executor().allow_parking();
+    let harness = child_harness(cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness.agent_writes(&claude, "a.txt", AGENT, cx).await;
+    let ids: Vec<_> = harness
+        .hunks(HunkFilter::Project, cx)
+        .iter()
+        .map(|hunk| hunk.id)
+        .collect();
+    let epoch = harness.tracker.update(cx, |tracker, cx| {
+        tracker.open_review_epoch(claude.clone(), cx)
+    });
+    harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.reject(epoch, &ids, cx))
+        .await
+        .expect("reject");
+    let _ = harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.undo_last(epoch, cx))
+        .await;
+}
+
+#[test]
+fn child_baseline() {
+    if std::env::var("MOON_G22_CRASH_POINT").ok().as_deref() != Some("baseline") {
+        return;
+    }
+    let Some(root) = child_crash_root() else {
+        return;
+    };
+    let project = root.join("project");
+    fs::create_dir_all(&project).expect("project directory");
+    let project = project.canonicalize().expect("canonical project");
+    fs::write(
+        root.join("project-path"),
+        project.to_str().expect("utf-8 project path"),
+    )
+    .expect("path");
+    let file = project.join("a.txt");
+    fs::write(&file, BEFORE).expect("file");
+    let ledger = Ledger::open(root.join("ledger")).expect("ledger");
+    ledger
+        .record_session(&crate::ledger::StoredSession {
+            id: "test/claude".into(),
+            provider: "test".into(),
+            label: "claude".into(),
+            started_at: 1,
+            ended_at: None,
+            end_status: None,
+        })
+        .expect("session");
+    ledger
+        .add_layer(
+            "test/claude",
+            &file,
+            Some(BEFORE.as_bytes()),
+            BaselineSource::PreWrite,
+            false,
+        )
+        .expect("layer");
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the parent has to spawn a child and then SIGKILL it"
+)]
+fn kill_child(point: &str, root: &Path) {
+    let test_name = format!("disk_backend_tests::child_{point}");
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", &test_name, "--test-threads=1"])
+        .env("MOON_G22_CRASH_POINT", point)
+        .env("MOON_G22_CRASH_ROOT", root)
+        .stdout(std::fs::File::create(root.join("stdout")).expect("stdout"))
+        .stderr(std::fs::File::create(root.join("stderr")).expect("stderr"))
+        .spawn()
+        .expect("spawn child");
+    let ready = root.join("ready");
+    let started = std::time::Instant::now();
+    while !ready.exists() {
+        if started.elapsed() > std::time::Duration::from_secs(90) {
+            let _ = child.kill();
+            panic!(
+                "child did not reach {point}\n{}",
+                std::fs::read_to_string(root.join("stderr")).unwrap_or_default()
+            );
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => panic!(
+                "child exited {status} before {point}\n{}",
+                std::fs::read_to_string(root.join("stderr")).unwrap_or_default()
+            ),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(error) => panic!("waiting for the child: {error}"),
+        }
+    }
+    child.kill().expect("SIGKILL");
+    let status = child.wait().expect("wait for child");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+    }
+}
+
+async fn restore_to_before(harness: &Harness, name: &str, before: &str, cx: &mut TestAppContext) {
+    for _ in 0..8 {
+        if harness.read(name).as_deref() == Some(before) {
+            return;
+        }
+        let hunks = harness.hunks(HunkFilter::Project, cx);
+        let pending: Vec<_> = hunks
+            .iter()
+            .filter(|hunk| matches!(hunk.status, HunkStatus::Pending))
+            .map(|hunk| hunk.id)
+            .collect();
+        if !pending.is_empty() {
+            let owner = hunks[0].session.clone();
+            let task = harness.tracker.update(cx, |tracker, cx| {
+                let epoch = tracker.open_review_epoch(owner, cx);
+                tracker.reject(epoch, &pending, cx)
+            });
+            task.await.expect("reject after restart");
+            continue;
+        }
+        if let Some(hunk) = hunks
+            .iter()
+            .find(|hunk| matches!(hunk.status, HunkStatus::Conflicted { .. }))
+        {
+            let owner = hunk.session.clone();
+            let id = hunk.id;
+            let task = harness.tracker.update(cx, |tracker, cx| {
+                let epoch = tracker.open_review_epoch(owner, cx);
+                tracker.resolve(epoch, id, Resolution::RestoreBaseline, cx)
+            });
+            task.await.expect("restore baseline after restart");
+            continue;
+        }
+        break;
+    }
+    assert_eq!(harness.read(name).as_deref(), Some(before));
+}
+
+fn reopen_killed(root: &Path, cx: &mut TestAppContext) -> Harness {
+    Harness::at(project_of(root), root.join("ledger"), cx)
+}
+
+#[gpui::test]
+async fn kill_during_baseline_write_leaves_the_file_restorable(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("temporary directory");
+    kill_child("baseline", directory.path());
+    let project = project_of(directory.path());
+    // The gate never returned, but the file can still be replaced. The baseline has to survive
+    // that so the old text can be put back.
+    fs::write(project.join("a.txt"), AGENT).expect("agent write");
+    let harness = reopen_killed(directory.path(), cx);
+    restore_to_before(&harness, "a.txt", BEFORE, cx).await;
+}
+
+#[gpui::test]
+async fn kill_during_reject_leaves_the_file_restorable(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("temporary directory");
+    kill_child("reject", directory.path());
+    let harness = reopen_killed(directory.path(), cx);
+    restore_to_before(&harness, "a.txt", BEFORE, cx).await;
+}
+
+#[gpui::test]
+async fn kill_during_undo_leaves_the_file_restorable(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("temporary directory");
+    kill_child("undo", directory.path());
+    let harness = reopen_killed(directory.path(), cx);
+    restore_to_before(&harness, "a.txt", BEFORE, cx).await;
 }

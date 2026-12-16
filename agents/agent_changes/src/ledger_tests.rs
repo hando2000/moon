@@ -419,6 +419,95 @@ proptest! {
 }
 
 #[test]
+fn an_applying_reject_is_finished_when_the_file_already_matches() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let file_path = directory.path().join("a.txt");
+    std::fs::write(&file_path, "before\n").expect("file");
+    let ledger_root = directory.path().join("ledger");
+    {
+        let ledger = Ledger::open(&ledger_root).expect("open ledger");
+        ledger
+            .record_session(&session("claude", 1))
+            .expect("session");
+        let layer = ledger
+            .add_layer(
+                "claude",
+                &file_path,
+                Some(b"before\n"),
+                BaselineSource::PreWrite,
+                false,
+            )
+            .expect("layer");
+        let mut file = FileLayers::new("before\n");
+        file.agent_write(layer, "agent\n");
+        ledger.save_file(&file_path, &file).expect("save");
+        let mut rejected = file.clone();
+        let decision = rejected.reject(layer, &[0]).expect("reject");
+        std::fs::write(&file_path, "before\n").expect("rejected text");
+        ledger
+            .begin_applying(7, "reject", &[(file_path.clone(), decision)])
+            .expect("begin");
+    }
+
+    let snapshot = Ledger::open(&ledger_root)
+        .expect("reopen")
+        .load()
+        .expect("load");
+    let saved = snapshot
+        .files
+        .iter()
+        .find(|file| file.abs_path == file_path)
+        .expect("file");
+    assert_eq!(saved.layers.current(), "before\n");
+}
+
+#[test]
+fn an_applying_reject_is_dropped_when_the_file_was_not_written() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let file_path = directory.path().join("a.txt");
+    std::fs::write(&file_path, "agent\n").expect("file");
+    let ledger_root = directory.path().join("ledger");
+    {
+        let ledger = Ledger::open(&ledger_root).expect("open ledger");
+        ledger
+            .record_session(&session("claude", 1))
+            .expect("session");
+        let layer = ledger
+            .add_layer(
+                "claude",
+                &file_path,
+                Some(b"before\n"),
+                BaselineSource::PreWrite,
+                false,
+            )
+            .expect("layer");
+        let mut file = FileLayers::new("before\n");
+        file.agent_write(layer, "agent\n");
+        ledger.save_file(&file_path, &file).expect("save");
+        let mut rejected = file.clone();
+        let decision = rejected.reject(layer, &[0]).expect("reject");
+        ledger
+            .begin_applying(7, "reject", &[(file_path.clone(), decision)])
+            .expect("begin");
+    }
+
+    let snapshot = Ledger::open(&ledger_root)
+        .expect("reopen")
+        .load()
+        .expect("load");
+    let saved = snapshot
+        .files
+        .iter()
+        .find(|file| file.abs_path == file_path)
+        .expect("file");
+    assert_eq!(saved.layers.current(), "agent\n");
+    assert_eq!(
+        std::fs::read_to_string(&file_path).expect("file"),
+        "agent\n"
+    );
+}
+
+#[test]
 fn a_decision_over_many_files_is_saved_whole_or_not_at_all() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let first = Path::new("/project/a.rs");
