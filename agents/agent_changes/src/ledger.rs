@@ -904,6 +904,18 @@ impl Ledger {
         Ok(())
     }
 
+    /// Layer ids whose file did not exist before the session wrote it.
+    fn created_layer_ids(&self) -> Result<collections::HashSet<u64>> {
+        let rows = self
+            .connection
+            .lock()
+            .select::<(u64, bool)>("SELECT id, created FROM file_layers")?()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, created)| created.then_some(id))
+            .collect())
+    }
+
     /// Finish or drop decisions a kill left in `applying`. Files of one decision are written one
     /// at a time, so a kill can leave them on different sides (02a §1.6: apply again or cancel,
     /// and either result has to be idempotent).
@@ -913,7 +925,13 @@ impl Ledger {
     /// `after`. A file that matches neither side is not overwritten. Files already on `after` are
     /// then put back, so the ledger and the disk stay on `before` and a later open does not treat
     /// the swapped text as an outside edit.
+    ///
+    /// An empty side of a file the agent created is a deletion. Only a missing file is on that
+    /// side: an empty file that is still there is not, and it is left alone when it also does not
+    /// hold the other side's text. Finishing or putting back removes the file instead of writing
+    /// an empty one.
     fn recover_decisions(&self) -> Result<()> {
+        let created = self.created_layer_ids()?;
         let pending = self.connection.lock().select::<(i64, String)>(
             "SELECT id, files_blob FROM decisions WHERE state = 'applying' ORDER BY id",
         )?()?;
@@ -922,8 +940,8 @@ impl Ledger {
             let mut sides = Vec::with_capacity(files.len());
             for (path, decision) in &files {
                 sides.push((
-                    disk_matches(path, decision.after.current())?,
-                    disk_matches(path, decision.before.current())?,
+                    side_matches(path, &decision.after, &created)?,
+                    side_matches(path, &decision.before, &created)?,
                 ));
             }
             let all_after = sides.iter().all(|(on_after, _)| *on_after);
@@ -936,13 +954,13 @@ impl Ledger {
             } else if all_before {
                 self.cancel_decision(id)?;
             } else if every_file_matches_a_side {
-                self.rewrite_decision_files(&files, &sides, true)?;
+                self.rewrite_decision_files(&files, &sides, true, &created)?;
                 self.commit_recovered_decision(id, &files)?;
             } else {
                 log::warn!(
                     "decision {id} was in progress when Moon stopped and a file matched neither side; files already swapped were put back and the decision was dropped"
                 );
-                self.rewrite_decision_files(&files, &sides, false)?;
+                self.rewrite_decision_files(&files, &sides, false, &created)?;
                 self.cancel_decision(id)?;
             }
         }
@@ -961,36 +979,44 @@ impl Ledger {
     /// `to_after` writes every file still on `before` to the `after` text. Otherwise every file
     /// sitting only on `after` is written back to `before`. The exchange is the one `write_files`
     /// uses, so a file that no longer holds the expected text is left alone.
+    ///
+    /// A destination that deletes a file the agent created passes `None` to that exchange, the
+    /// same as `apply`. A file already gone is already on that side. Putting a step back recreates
+    /// a file the step removed, and removes a file the step recreated.
     fn rewrite_decision_files(
         &self,
         files: &[(PathBuf, FileDecision)],
         sides: &[(bool, bool)],
         to_after: bool,
+        created: &collections::HashSet<u64>,
     ) -> Result<()> {
         let keeper = crate::disk_backend::Keeper::new(self.kept_directory("recover"));
         let hooks = crate::disk_backend::WriteHooks::default();
         let mut wrote = Vec::new();
         for ((path, decision), (on_after, on_before)) in files.iter().zip(sides.iter().copied()) {
-            let (expected, content, needed) = if to_after {
-                (
-                    decision.before.current(),
-                    decision.after.current(),
-                    !on_after,
-                )
+            let (source, destination, needed) = if to_after {
+                (&decision.before, &decision.after, !on_after)
             } else {
-                (
-                    decision.after.current(),
-                    decision.before.current(),
-                    on_after && !on_before,
-                )
+                (&decision.after, &decision.before, on_after && !on_before)
             };
-            if !needed || expected == content {
+            let removing = side_deletes(destination, created);
+            let source_removes = side_deletes(source, created);
+            if !needed || (source.current() == destination.current() && removing == source_removes)
+            {
                 continue;
             }
+            if removing && file_is_missing(path)? {
+                continue;
+            }
+            let content = if removing {
+                None
+            } else {
+                Some(destination.current())
+            };
             match crate::disk_backend::replace_if_unchanged(
                 path,
-                Some(expected),
-                Some(content),
+                Some(source.current()),
+                content,
                 &hooks,
                 &keeper,
             ) {
@@ -1009,20 +1035,28 @@ impl Ledger {
                             path.display()
                         );
                     }
-                    wrote.push((path.clone(), expected.to_owned(), content.to_owned()));
+                    wrote.push(RewrittenFile {
+                        path: path.clone(),
+                        now: content.map(str::to_owned),
+                        previous: if source_removes {
+                            None
+                        } else {
+                            Some(source.current().to_owned())
+                        },
+                    });
                 }
                 Err(error) => {
-                    for (path, expected, content) in wrote.into_iter().rev() {
+                    for step in wrote.into_iter().rev() {
                         let keeper =
                             crate::disk_backend::Keeper::new(self.kept_directory("recover"));
                         if let Err(back) = crate::disk_backend::replace_if_unchanged(
-                            &path,
-                            Some(&content),
-                            Some(&expected),
+                            &step.path,
+                            step.now.as_deref(),
+                            step.previous.as_deref(),
                             &crate::disk_backend::WriteHooks::default(),
                             &keeper,
                         ) {
-                            log::error!("putting back {} failed: {back:#}", path.display());
+                            log::error!("putting back {} failed: {back:#}", step.path.display());
                         }
                     }
                     return Err(error);
@@ -1106,6 +1140,46 @@ fn disk_matches(path: &Path, expected: &str) -> Result<bool> {
     match fs::read(path) {
         Ok(bytes) => Ok(bytes == expected.as_bytes()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(expected.is_empty()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// `None` is a missing file. `Some("")` is an empty file that still exists: rejecting a file the
+/// agent created must remove it, while a file that already existed can be left empty.
+struct RewrittenFile {
+    path: PathBuf,
+    now: Option<String>,
+    previous: Option<String>,
+}
+
+/// The same deletion `apply` uses: every layer of this side was created by the agent, its
+/// baseline is empty, and the side's text is empty. A side with no layers is not a deletion, so a
+/// pre-existing file written empty still matches through [`disk_matches`].
+fn side_deletes(layers: &FileLayers, created: &collections::HashSet<u64>) -> bool {
+    let stored = layers.layers();
+    !stored.is_empty()
+        && layers.current().is_empty()
+        && stored
+            .iter()
+            .all(|layer| created.contains(&layer.id.0) && layer.review.baseline().is_empty())
+}
+
+fn side_matches(
+    path: &Path,
+    layers: &FileLayers,
+    created: &collections::HashSet<u64>,
+) -> Result<bool> {
+    if side_deletes(layers, created) {
+        file_is_missing(path)
+    } else {
+        disk_matches(path, layers.current())
+    }
+}
+
+fn file_is_missing(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
         Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
     }
 }

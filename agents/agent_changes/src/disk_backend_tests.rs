@@ -1636,3 +1636,122 @@ async fn a_reject_cut_between_two_files_finishes_or_stays_rejectable(cx: &mut Te
         assert_eq!(harness.read("b.txt").as_deref(), Some(BEFORE));
     }
 }
+
+/// `a.txt` already existed. `new.rs` did not: the agent created it, so its baseline is empty.
+fn prepare_existing_and_created(
+    root: &Path,
+    ledger_root: &Path,
+) -> (Ledger, PreparedFile, PreparedFile) {
+    let ledger = Ledger::open(ledger_root).expect("open ledger");
+    ledger
+        .record_session(&StoredSession {
+            id: "test/claude".into(),
+            provider: "test".into(),
+            label: "claude".into(),
+            started_at: 1,
+            ended_at: None,
+            end_status: None,
+        })
+        .expect("session");
+    let existing = {
+        let path = root.join("a.txt");
+        let layer = ledger
+            .add_layer(
+                "test/claude",
+                &path,
+                Some(BEFORE.as_bytes()),
+                BaselineSource::PreWrite,
+                false,
+            )
+            .expect("layer");
+        let mut agent = FileLayers::new(BEFORE);
+        agent.agent_write(layer, AGENT);
+        ledger.save_file(&path, &agent).expect("save");
+        fs::write(&path, AGENT).expect("agent text");
+        PreparedFile { path, layer, agent }
+    };
+    let created = {
+        let path = root.join("new.rs");
+        let layer = ledger
+            .add_layer(
+                "test/claude",
+                &path,
+                Some(b""),
+                BaselineSource::PreWrite,
+                true,
+            )
+            .expect("layer");
+        let mut agent = FileLayers::new("");
+        agent.agent_write(layer, AGENT);
+        ledger.save_file(&path, &agent).expect("save");
+        fs::write(&path, AGENT).expect("agent text");
+        PreparedFile { path, layer, agent }
+    };
+    (ledger, existing, created)
+}
+
+/// Reject of an existing file and a file the agent created, killed after only the existing file
+/// was restored. Reopening must delete the created file, not leave it empty.
+#[gpui::test]
+async fn a_reject_cut_before_a_created_file_removes_it(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = plain_directory(&[("a.txt", BEFORE)]);
+    let ledger_root = directory.path().join("ledger");
+    {
+        let (ledger, existing, created) = prepare_existing_and_created(&root, &ledger_root);
+        let mut decisions = Vec::new();
+        for file in [&existing, &created] {
+            let mut rejected = file.agent.clone();
+            let decision = rejected.reject(file.layer, &[0]).expect("reject");
+            decisions.push((file.path.clone(), decision));
+        }
+        ledger
+            .begin_applying(7, "reject", &decisions)
+            .expect("begin reject");
+        fs::write(&existing.path, BEFORE).expect("first file rejected");
+    }
+
+    let harness = Harness::at(root, ledger_root, cx);
+    harness.backend.flushed().await;
+    assert_eq!(harness.read("a.txt").as_deref(), Some(BEFORE));
+    assert_eq!(harness.read("new.rs"), None);
+}
+
+/// Undo of a reject that deleted a created file, killed after that file was restored, while
+/// another file matches neither side. Putting the undo back must delete the created file again.
+#[gpui::test]
+async fn an_undo_cut_with_an_unmatched_file_removes_the_created_file(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = plain_directory(&[("a.txt", BEFORE)]);
+    let ledger_root = directory.path().join("ledger");
+    {
+        let (ledger, existing, created) = prepare_existing_and_created(&root, &ledger_root);
+        let mut decisions = Vec::new();
+        for file in [&existing, &created] {
+            let mut rejected = file.agent.clone();
+            rejected.reject(file.layer, &[0]).expect("reject");
+            ledger
+                .save_file(&file.path, &rejected)
+                .expect("save reject");
+            decisions.push((
+                file.path.clone(),
+                FileDecision {
+                    before: rejected,
+                    after: file.agent.clone(),
+                },
+            ));
+        }
+        fs::write(&existing.path, BEFORE).expect("rejected text");
+        fs::remove_file(&created.path).expect("reject deleted the created file");
+        ledger
+            .begin_applying(7, "undo", &decisions)
+            .expect("begin undo");
+        fs::write(&created.path, AGENT).expect("created file restored");
+        fs::write(&existing.path, "other\n").expect("matches neither side");
+    }
+
+    let harness = Harness::at(root, ledger_root, cx);
+    harness.backend.flushed().await;
+    assert_eq!(harness.read("new.rs"), None);
+    assert_eq!(harness.read("a.txt").as_deref(), Some("other\n"));
+}
