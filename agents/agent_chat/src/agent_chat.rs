@@ -5,7 +5,7 @@ mod chat_style;
 mod chat_view;
 mod commit_message;
 mod model_picker;
-mod notifications;
+pub mod notifications;
 mod saved_chats;
 mod session;
 mod slash_commands;
@@ -14,13 +14,13 @@ mod usage_rings;
 pub use agent_chat_settings::{AgentChatSettings, CommitMessageSettings};
 pub use agent_panel::AgentPanel;
 pub use agent_spi::AgentProfileId;
-#[cfg(feature = "egress-test")]
-pub use session::AgentStore;
 pub use chat_panel::ChatPanel;
 pub use chat_view::ChatView;
 pub use commit_message::{
     commit_message_agent_label, commit_message_menu, generate_commit_message,
 };
+#[cfg(feature = "egress-test")]
+pub use session::AgentStore;
 pub use session::{
     JSON_FILE_STORAGE_ID, JSON_STORAGE_PLUGIN_ID, JsonFileSessionStorage,
     JsonFileSessionStoragePlugin, SQLEZ_STORAGE_ID, SQLEZ_STORAGE_PLUGIN_ID, SqlezSessionStorage,
@@ -135,7 +135,8 @@ impl Plugin for AgentChatPlugin {
             Arc::new(AgentChatTextGeneration),
         )?;
         let session_directory = session::create_session_directory(plugin_context.effects(), cx);
-        plugin_context.provide_foreground(&agent_spi::AGENT_SESSION_DIRECTORY, session_directory)?;
+        plugin_context
+            .provide_foreground(&agent_spi::AGENT_SESSION_DIRECTORY, session_directory)?;
         workspace_spi::register_panel(plugin_context.effects(), cx, AgentPanel::load);
         workspace_spi::register_panel(plugin_context.effects(), cx, ChatPanel::load);
         workspace_spi::register_lazy_toolbar_item(
@@ -152,7 +153,11 @@ impl Plugin for AgentChatPlugin {
                 cx.new(|_| chat_panel::AskAgentToolbarItem::new(workspace))
             },
         );
-        workspace_spi::register_quit_guard(plugin_context.effects(), cx, session::quit_warning);
+        workspace_spi::register_agent_quit_guard(
+            plugin_context.effects(),
+            cx,
+            session::quit_warning,
+        );
         workspace_spi::register_agent_activity_provider(
             plugin_context.effects(),
             cx,

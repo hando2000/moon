@@ -130,9 +130,7 @@ impl ChatSessionDirectory {
             let workspace = multi_workspace.read(cx).workspace().clone();
             return Some(workspace.read(cx).project().clone());
         }
-        self.fallback_project
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
+        self.fallback_project.as_ref().and_then(WeakEntity::upgrade)
     }
 
     fn resolve_store(
@@ -147,19 +145,15 @@ impl ChatSessionDirectory {
         AgentStore::global(languages, cx)
     }
 
-    fn select_provider(
-        requested: Option<&AgentProfileId>,
-        cx: &App,
-    ) -> Option<AgentProfileId> {
+    fn select_provider(requested: Option<&AgentProfileId>, cx: &App) -> Option<AgentProfileId> {
         if let Some(id) = requested {
             return is_provider_ready(id, cx).then(|| id.clone());
         }
         let settings = AgentChatSettings::get_global(cx);
         if let Some(default_name) = settings.default_agent.as_deref() {
-            let candidate = AgentChatSettings::from_setting_agent(&AgentChatAgentKey(
-                default_name.to_string(),
-            ))
-            .unwrap_or_else(|| AgentProfileId::from(default_name.to_owned()));
+            let candidate =
+                AgentChatSettings::from_setting_agent(&AgentChatAgentKey(default_name.to_string()))
+                    .unwrap_or_else(|| AgentProfileId::from(default_name.to_owned()));
             if is_provider_ready(&candidate, cx) {
                 return Some(candidate);
             }
@@ -319,6 +313,12 @@ impl AgentSessionDirectory for ChatSessionDirectory {
             .collect()
     }
 
+    fn working_session_count(&self, cx: &App) -> usize {
+        self.existing_store(cx)
+            .map(|store| store.read(cx).working_count(cx))
+            .unwrap_or(0)
+    }
+
     fn send_message(&self, session: &SessionHandle, text: String, cx: &mut App) {
         let Some(store) = self.existing_store(cx) else {
             return;
@@ -338,11 +338,9 @@ impl AgentSessionDirectory for ChatSessionDirectory {
     }
 
     fn focus(&self, target: SessionTarget, window: &mut Window, cx: &mut App) {
-        let handle = match target {
-            SessionTarget::Session(handle)
-            | SessionTarget::ToolRow {
-                session: handle, ..
-            } => handle,
+        let (handle, tool_use_id) = match target {
+            SessionTarget::Session(handle) => (handle, None),
+            SessionTarget::ToolRow { session, tool_use_id } => (session, Some(tool_use_id)),
             _ => return,
         };
         let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() else {
@@ -361,6 +359,9 @@ impl AgentSessionDirectory for ChatSessionDirectory {
                 workspace.update(cx, |workspace, cx| {
                     crate::agent_panel::open_chat(workspace, loaded, window, cx);
                 });
+                if let Some(tool_use_id) = tool_use_id {
+                    window.dispatch_action(Box::new(moon_actions::agent::FocusToolRow { session_id: handle.0.to_string(), tool_use_id }), cx);
+                }
                 return;
             }
             let opening = store.update(cx, |store, cx| store.open_session(handle.0.as_ref(), cx));
@@ -371,6 +372,9 @@ impl AgentSessionDirectory for ChatSessionDirectory {
                         weak_workspace
                             .update_in(cx, |workspace, window, cx| {
                                 crate::agent_panel::open_chat(workspace, loaded, window, cx);
+                                if let Some(tool_use_id) = tool_use_id {
+                                    window.dispatch_action(Box::new(moon_actions::agent::FocusToolRow { session_id: handle.0.to_string(), tool_use_id }), cx);
+                                }
                             })
                             .log_err();
                     }

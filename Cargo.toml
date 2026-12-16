@@ -5,6 +5,7 @@ members = [
     "crates/moon_metrics",
     "crates/moon_credentials",
     "crates/moon_notify",
+    "crates/moon_audio",
     "crates/activity_indicator",
     "agents/agent_chat",
     "agents/agent_chat_settings_content",
@@ -116,6 +117,7 @@ members = [
     "crates/plugin_home",
     "crates/prettier",
     "agents/plugin_agent_antigravity",
+    "agents/plugin_agent_grok",
     "agents/plugin_agent_claude",
     "agents/plugin_agent_codex",
     "agents/plugin_agent_native_dsh",
@@ -331,6 +333,7 @@ platform_title_bar = { path = "crates/platform_title_bar" }
 plugin_home = { path = "crates/plugin_home" }
 prettier = { path = "crates/prettier" }
 plugin_agent_antigravity = { path = "agents/plugin_agent_antigravity" }
+plugin_agent_grok = { path = "agents/plugin_agent_grok" }
 plugin_agent_claude = { path = "agents/plugin_agent_claude" }
 plugin_agent_codex = { path = "agents/plugin_agent_codex" }
 plugin_agent_native_dsh = { path = "agents/plugin_agent_native_dsh" }

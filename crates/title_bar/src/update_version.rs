@@ -114,8 +114,8 @@ impl Render for UpdateVersion {
             AutoUpdateStatus::Updated { version } => {
                 let version = Self::version_tooltip_message(version);
                 UpdateButton::updated(version)
-                    .on_click(|_, _, cx| {
-                        workspace::reload(cx);
+                    .on_click(|_, window, cx| {
+                        auto_update_ui::restart_to_update(window, cx);
                     })
                     .on_dismiss(cx.listener(|this, _, _window, cx| this.dismiss(cx)))
                     .into_any_element()
