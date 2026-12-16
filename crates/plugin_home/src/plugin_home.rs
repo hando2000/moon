@@ -85,6 +85,13 @@ impl Home {
             let loaded = match database.recent_project_workspaces(fs.as_ref()).await {
                 Ok(recent) => recent
                     .into_iter()
+                    // open_paths uses local paths and cannot reconnect to a remote host.
+                    .filter(|entry| {
+                        matches!(
+                            entry.location,
+                            workspace::SerializedWorkspaceLocation::Local
+                        )
+                    })
                     .map(|workspace| {
                         let paths: Vec<PathBuf> =
                             workspace.paths.ordered_paths().cloned().collect();

@@ -323,13 +323,15 @@ impl Onboarding {
 
     pub(crate) fn enter_agents(&mut self, cx: &mut Context<Self>) {
         self.flow.progress.step = OnboardingStep::Agents;
-        self.note_existing_deepseek_key();
         self.watch_providers(cx);
         self.persist_and_apply(cx);
         cx.notify();
     }
 
     fn watch_providers(&mut self, cx: &mut Context<Self>) {
+        if self.step() == OnboardingStep::Agents {
+            self.note_existing_deepseek_key();
+        }
         let already_watching = self.flow.provider_subscription.is_some();
         if !already_watching {
             match agent_harness::probe::subscribe_provider_status(cx) {
@@ -1371,6 +1373,15 @@ mod tests {
             std::thread::yield_now();
         }
         drop(page);
+        cx.update(|cx| {
+            let resumed = Onboarding::open_for_test(store.clone(), None, cx);
+            resumed.update(cx, |page, cx| {
+                assert_eq!(page.step(), OnboardingStep::Agents);
+                page.watch_providers(cx);
+                assert_eq!(page.deepseek_action_label(), "Replace");
+                assert!(page.flow.deepseek_input.is_none());
+            });
+        });
         let saved = store
             .read(&DEEPSEEK_KEY)
             .expect("credential store")
