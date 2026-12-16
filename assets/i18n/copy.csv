@@ -1,0 +1,53 @@
+key,context,en,vi
+welcome.first.title,02 §2.4 #1 · Welcome lần đầu,Good evening.,Chào buổi tối.
+welcome.first.sub,02 §2.4 #1,Open a folder to begin · ⌘O,Mở một thư mục để bắt đầu · ⌘O
+welcome.return.title,02 §2.4 #2 · Home quay lại,The sky is where you left it.,Bầu trời vẫn như lúc bạn rời đi.
+empty.files.no_folder.title,04 C.14 #1 · Sidebar Files chưa mở folder,No sky to map,Chưa mở thư mục nào
+empty.files.no_folder.sub,04 C.14 #1,Open a folder to see its files here. ⌘O,Mở một thư mục để xem file tại đây. ⌘O
+empty.folder.title,04 C.14 #2 · Folder rỗng,A new moon,Trăng non
+empty.editor.title,04 C.14 #3 · Editor không tab,Nothing lit yet,Chưa có file nào đang mở
+empty.editor.sub,04 C.14 #3,"Open a file with ⌘P, or ask an agent with ⌘I.","Mở file bằng ⌘P, hoặc hỏi agent bằng ⌘I."
+empty.search.idle.title,02 §2.4 #3 · 04 C.14 #5b · Search chưa nhập,A clear sky.,Bầu trời còn trống.
+empty.search.idle.sub,02 §2.4 #3,"Type to search 1,204 files · ⌘⇧F",Gõ để tìm trong 1.204 file · ⌘⇧F
+empty.search.no_results.title,02 §2.4 #4 · 04 C.14 #5 · Search không kết quả,Nothing in this part of the sky.,Vùng trời này chưa có gì.
+empty.search.no_results.sub,02 §2.4 #4,No matches for `useTide`. Check include/exclude filters or try regex ⌥⌘R,Không có kết quả cho `useTide`. Kiểm tra bộ lọc include/exclude hoặc thử regex ⌥⌘R
+empty.problems.title,04 C.14 #7 · Problems trống (chỉ empty state),Clear sky.,Trời quang.
+empty.git.clean.title,02 §2.4 #11 · 04 C.14 #12 · Git không thay đổi,Still waters.,Mặt nước lặng.
+empty.git.clean.sub,02 §2.4 #11,No changes since last commit on `main`.,Không có thay đổi nào kể từ commit cuối trên `main`.
+empty.orbit.sessions.title,04 C.14 #13 · 05 A-36 · Orbit chưa có session,No satellites yet.,Chưa có vệ tinh nào.
+empty.orbit.sessions.sub,04 C.14 #13,Start a session to have an agent work alongside you. ⌥⌘N,Bắt đầu một phiên để agent làm việc cùng bạn. ⌥⌘N
+empty.review.title,04 C.14 #9 · Review trống,Nothing to review,Không có gì cần duyệt
+empty.notifications.title,04 C.14 #10 · Notification center,All quiet,Mọi thứ yên tĩnh
+status.diagnostics.ok,04 C.5.7 · Status bar (luôn literal),✓ No problems,✓ Không có lỗi
+status.agent.working,02 §2.4 #5 · Status agent,Claude is working · reading 12 files…,Claude đang làm việc · đang đọc 12 file…
+toast.agent.done.title,02 §2.4 #6 · Toast agent xong,Claude finished.,Claude đã xong.
+toast.agent.done.sub,02 §2.4 #6,"3 files changed, +48 −12 · Review","3 file thay đổi, +48 −12 · Xem lại"
+toast.agent.needs_you.title,02 §2.4 #7 · Toast approval (sticky),Codex needs your call,Codex cần bạn quyết định
+toast.agent.needs_you.sub,02 §2.4 #7 · phím chỉ khi focus trong toast,Run `cargo test` in the terminal? · Allow once ⌘↵ · Deny ⌘⇧⌫,Chạy `cargo test` trong terminal? · Cho phép một lần ⌘↵ · Từ chối ⌘⇧⌫
+toast.accept.done,02 §2.4 #14 · Sau Accept diff,Changes accepted — they're yours now.,"Đã chấp nhận thay đổi, giờ chúng là của bạn."
+toast.reject.undo,04 C.7.5 · Sau Reject hunk (5s),Change rejected · Undo,Đã từ chối thay đổi · Hoàn tác
+error.agent.start.title,02 §2.4 #8 · Lỗi provider,Couldn't start OpenCode,Không khởi động được OpenCode
+error.agent.start.sub,02 §2.4 #8,`opencode` was not found in PATH. Install it or set the path in Settings › Agents.,Không tìm thấy `opencode` trong PATH. Hãy cài đặt hoặc đặt đường dẫn trong Settings › Agents.
+error.lsp.unreachable.title,02 §2.4 #9 · Lỗi mạng/LSP,Couldn't reach rust-analyzer,Không kết nối được rust-analyzer
+error.lsp.unreachable.sub,02 §2.4 #9,Retrying in 10s · Retry now · View log,Thử lại sau 10 giây · Thử ngay · Xem log
+update.ready.title,02 §2.4 #10 · 07 §9 · Thông báo hệ thống (literal),Moon 0.42 is ready.,Moon 0.42 đã sẵn sàng.
+update.ready.sub,02 §2.4 #10,Restart to update · What's new,Khởi động lại để cập nhật · Có gì mới
+usage.context.high.title,02 §2.4 #12 · Usage ring 90%,90% of context used,Đã dùng 90% context
+usage.context.high.sub,02 §2.4 #12,Start a new thread to keep answers sharp · ⌥⌘N,Mở thread mới để câu trả lời chính xác hơn · ⌥⌘N
+dialog.discard.title,02 §2.4 #13 · 04 C.13.2 · Eclipse confirm,Discard all changes in 4 files?,Huỷ mọi thay đổi trong 4 file?
+dialog.discard.body,02 §2.4 #13,This can't be undone.,Thao tác này không thể hoàn tác.
+dialog.discard.confirm,"04 C.13.2 · nút danger-solid, ⌘⌫",Discard 4 files,Huỷ thay đổi 4 file
+dialog.discard.cancel,04 C.13.2 · focus mặc định,Cancel,Thôi
+dialog.unsaved.title,04 C.13.1 · 07 §7 · Đóng tab chưa lưu (confirm thường),Save changes to client.rs?,Lưu thay đổi trong client.rs?
+dialog.unsaved.save,04 C.13.1 · primary-human ↵,Save,Lưu
+dialog.unsaved.dont_save,04 C.13.1 · danger ghost ⌘⌫,Don't save,Không lưu
+dialog.restart_profile.title,04 C.13.1 · Đổi profile,Restart to switch to Creator?,Khởi động lại để chuyển sang Creator?
+onboarding.welcome.title,04 C.3.1 · Bước 1,Code by moonlight.,Viết code dưới ánh trăng.
+onboarding.welcome.cta,04 C.3.1,Begin setup,Bắt đầu thiết lập
+onboarding.agents.title,04 C.3.4 · 07 §10 · tiêu đề literal,Connect your agents,Kết nối agent
+onboarding.agents.illustration,04 C.3.4 · chú thích minh hoạ trái,Your satellites.,Các vệ tinh của bạn.
+onboarding.agents.sign_in,04 C.3.4 · pill ▲ needs_auth,Sign in,Đăng nhập
+onboarding.agents.continue_none,04 C.3.4 · 0 agent sẵn sàng,Continue without agents,Tiếp tục không cần agent
+onboarding.first_light.title,04 C.3.6 · Bước 6,First light.,Ánh sáng đầu tiên.
+agent.state.needs_you,05 A-20 · 07 §1.3 · chấm Harvest + Breath,Needs you,Cần bạn
+composer.placeholder,04 C.9.7 · Composer,"Ask Claude Code — @ to add context, / for commands","Hỏi Claude Code — @ để thêm ngữ cảnh, / cho lệnh"
