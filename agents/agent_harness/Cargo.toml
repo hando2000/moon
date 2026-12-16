@@ -40,6 +40,7 @@ moon_kernel.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+agent_spi = { workspace = true, features = ["test-support"] }
 zeroize.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

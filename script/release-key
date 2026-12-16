@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd -P)"
+default_pub_path="$repo_root/crates/auto_update/moon_update.pub"
+default_secret_path="${XDG_CONFIG_HOME:-$HOME/.config}/moon/moon_update.key"
+
+pub_path="$default_pub_path"
+secret_path="$default_secret_path"
+force=false
+custom_pub=false
+
+usage() {
+    cat <<EOF
+Usage: ${0##*/} [options]
+
+Generate an Ed25519 minisign keypair for signing Moon releases.
+
+Options:
+  --pub <path>     Write the public key to <path>
+                   (default: crates/auto_update/moon_update.pub)
+  --secret <path>  Write the secret key to <path> outside this repository
+                   (default: \${XDG_CONFIG_HOME:-\$HOME/.config}/moon/moon_update.key)
+  --force          Overwrite an existing secret key or configured public key
+  -h, --help       Show this help and exit
+
+The secret key is written with mode 0600 and is NEVER committed or uploaded
+automatically. Follow the printed instructions to set MOON_UPDATE_SECRET_KEY.
+EOF
+}
+
+resolve_abs_path() {
+    local input="$1"
+    local dir base tail=""
+    case "$input" in
+        /*) ;;
+        *) input="$PWD/$input" ;;
+    esac
+    dir="$input"
+    while [ ! -d "$dir" ]; do
+        base="$(basename "$dir")"
+        if [ -n "$tail" ]; then
+            tail="$base/$tail"
+        else
+            tail="$base"
+        fi
+        local parent
+        parent="$(dirname "$dir")"
+        if [ "$parent" = "$dir" ]; then
+            break
+        fi
+        dir="$parent"
+    done
+    local real_dir
+    real_dir="$(cd "$dir" && pwd -P)"
+    if [ -n "$tail" ]; then
+        printf '%s/%s\n' "${real_dir%/}" "$tail"
+    else
+        printf '%s\n' "$real_dir"
+    fi
+}
+
+is_configured_public_key() {
+    local path="$1"
+    [ -f "$path" ] && grep -Eq '^[[:space:]]*[^#[:space:]]' "$path"
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --pub)
+            [ $# -ge 2 ] || { echo "Error: --pub requires a path" >&2; exit 1; }
+            pub_path="$2"
+            custom_pub=true
+            shift 2
+            ;;
+        --secret)
+            [ $# -ge 2 ] || { echo "Error: --secret requires a path" >&2; exit 1; }
+            secret_path="$2"
+            shift 2
+            ;;
+        --force)
+            force=true
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Error: unknown argument: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+resolved_secret="$(resolve_abs_path "$secret_path")"
+case "$resolved_secret" in
+    "$repo_root" | "$repo_root"/*)
+        echo "Error: refusing to write secret key inside the git repository: $secret_path" >&2
+        echo "Choose a path outside $repo_root (default: $default_secret_path)." >&2
+        exit 1
+        ;;
+esac
+
+if [ -e "$secret_path" ] && [ "$force" != true ]; then
+    echo "Error: secret key already exists at $secret_path (pass --force to overwrite)." >&2
+    exit 1
+fi
+
+if is_configured_public_key "$pub_path" && [ "$force" != true ]; then
+    echo "Error: public key is already configured at $pub_path (pass --force to overwrite)." >&2
+    exit 1
+fi
+
+mkdir -p "$(dirname "$pub_path")" "$(dirname "$secret_path")"
+
+if command -v minisign >/dev/null 2>&1; then
+    echo "Generating Ed25519 minisign keypair using minisign CLI..."
+    minisign -G -W -f -p "$pub_path" -s "$secret_path"
+else
+    echo "minisign CLI not found; generating Ed25519 minisign keypair using cargo..."
+    (cd "$repo_root" && cargo run --quiet --package auto_update --example release_key -- "$pub_path" "$secret_path")
+fi
+
+chmod 600 "$secret_path"
+
+public_key_b64="$(sed -n '2p' "$pub_path" | tr -d '\r\n')"
+if [ -z "$public_key_b64" ]; then
+    echo "Error: failed to read generated public key from $pub_path" >&2
+    exit 1
+fi
+
+install_script="$repo_root/script/install.sh"
+install_script_updated=false
+if [ "$custom_pub" = false ] && [ -f "$install_script" ] && grep -q '^MOON_UPDATE_PUBLIC_KEY=' "$install_script"; then
+    tmp_install="$(mktemp)"
+    awk -v key="$public_key_b64" '
+        /^MOON_UPDATE_PUBLIC_KEY=/ { print "MOON_UPDATE_PUBLIC_KEY=\"" key "\""; next }
+        { print }
+    ' "$install_script" > "$tmp_install"
+    chmod --reference="$install_script" "$tmp_install" 2>/dev/null || chmod 755 "$tmp_install"
+    mv "$tmp_install" "$install_script"
+    install_script_updated=true
+fi
+
+cat <<EOF
+
+Minisign release keypair generated.
+
+  Public key:  $pub_path
+  Base64 key:  $public_key_b64
+  Secret key:  $secret_path (mode 0600 — DO NOT COMMIT THIS FILE)
+
+Next steps:
+  1. Upload the secret key to GitHub Actions (not done automatically):
+       gh secret set MOON_UPDATE_SECRET_KEY < "$secret_path"
+  2. Back up "$secret_path" in a password manager, then remove the local file if desired.
+  3. Commit the public key so release builds embed it:
+       git add crates/auto_update/moon_update.pub$(if [ "$install_script_updated" = true ]; then printf ' script/install.sh'; fi)
+EOF

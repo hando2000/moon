@@ -6,6 +6,10 @@ use settings::{ContextTokens, DockSide, RegisterSetting, Settings};
 
 #[derive(Clone, Debug, RegisterSetting)]
 pub struct AgentChatSettings {
+    pub default_mode: agent_spi::AgentMode,
+    pub max_concurrent_sessions: u8,
+    pub when_session_limit_reached: SessionLimitBehavior,
+    pub default_agent: Option<String>,
     pub enabled: bool,
     pub dock: DockSide,
     pub chat_panel_dock: DockSide,
@@ -114,6 +118,14 @@ impl Settings for AgentChatSettings {
             agent_options.insert(id, options);
         }
         Self {
+            default_mode: agent_mode(content.default_mode.unwrap_or(AgentSessionMode::Edit)),
+            max_concurrent_sessions: content.max_concurrent_sessions.unwrap_or(4),
+            when_session_limit_reached: content
+                .when_session_limit_reached
+                .unwrap_or(SessionLimitBehavior::Queue),
+            default_agent: content
+                .default_agent
+                .filter(|agent| !agent.trim().is_empty()),
             enabled: content.enabled.unwrap_or(true),
             dock: content.dock.unwrap_or(DockSide::Left),
             chat_panel_dock: content.chat_panel_dock.unwrap_or(DockSide::Right),
@@ -156,6 +168,14 @@ impl Settings for AgentChatSettings {
                 }
             },
         }
+    }
+}
+
+fn agent_mode(mode: AgentSessionMode) -> agent_spi::AgentMode {
+    match mode {
+        AgentSessionMode::Ask => agent_spi::AgentMode::Ask,
+        AgentSessionMode::Edit => agent_spi::AgentMode::Edit,
+        AgentSessionMode::Agent => agent_spi::AgentMode::Agent,
     }
 }
 

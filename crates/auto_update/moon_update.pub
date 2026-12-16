@@ -1,0 +1,2 @@
+# Unconfigured Moon update verification public key.
+# Run `script/release-key` to generate an Ed25519 minisign keypair and populate this file.

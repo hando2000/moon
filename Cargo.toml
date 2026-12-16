@@ -9,6 +9,7 @@ members = [
     "agents/agent_chat",
     "agents/agent_chat_settings_content",
     "agents/agent_harness",
+    "agents/agent_permissions",
     "agents/agent_spi",
     "agents/agent_changes",
     "agents/agent_ui",
@@ -261,6 +262,7 @@ encoding_selector = { path = "crates/encoding_selector" }
 env_var = { path = "crates/env_var" }
 extension = { path = "crates/extension" }
 extension_host = { path = "crates/extension_host" }
+agent_permissions = { path = "agents/agent_permissions" }
 extensions_ui = { path = "crates/extensions_ui" }
 file_finder = { path = "crates/file_finder" }
 file_icons = { path = "crates/file_icons" }
@@ -538,6 +540,8 @@ mach2 = "0.5"
 markup5ever_rcdom = "0.39"
 mermaid-rs-renderer = { version = "=0.3.1", default-features = false }
 metal = "0.33"
+minisign = "0.11.0"
+minisign-verify = "0.3.2"
 moka = { version = "0.12.10", features = ["sync"] }
 nix = "0.29"
 notify-rust = "4"

@@ -1,32 +1,136 @@
-# Build Moon from source
+# Installing and updating Moon
 
-Use a checkout of this repository and follow the [development instructions](../README.md#development) to set up the pinned Rust toolchain and platform dependencies. Run the desktop app from the repository root.
+Moon targets macOS (Apple Silicon / `aarch64`). Release builds are ad-hoc signed rather than notarized with an Apple Developer ID, and updates are verified with Moon's own Ed25519 [minisign](https://jedisct1.github.io/minisign/) signing key plus SHA-256.
+
+## Install on macOS
+
+### Recommended: `install.sh`
+
+Installing with `curl` does not go through a web browser, so macOS does not attach a `com.apple.quarantine` attribute:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | sh
+```
+
+- Downloads `Moon-aarch64.tar.gz` and `SHA256SUMS.txt` from the latest GitHub Release (or pin a release with `MOON_VERSION=0.1.0`).
+- Verifies the SHA-256 digest before unpacking, and also verifies `Moon-aarch64.tar.gz.minisig` automatically if `minisign` is installed (`brew install minisign`).
+- Installs `Moon.app` into `/Applications`, falling back to `~/Applications` when `/Applications` is not writable.
+- Links the CLI to `~/.local/bin/moon`.
+
+To uninstall:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | sh -s -- --uninstall
+```
+
+### Homebrew
+
+Once the tap `handonn2000/homebrew-moon` is published from `packaging/homebrew/moon.rb`:
+
+```sh
+brew tap handonn2000/moon
+brew install --cask moon
+```
+
+The cask's `postflight` hook removes `com.apple.quarantine` from `Moon.app` and links the `moon` CLI.
+
+### Command line
+
+Both `install.sh` and Homebrew install a `moon` CLI wrapper (`~/.local/bin/moon` for `install.sh`). Add `~/.local/bin` to your `PATH` if it is not already present:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+source ~/.zshrc
+```
+
+## Gatekeeper warning when downloading via a browser
+
+Because Moon is ad-hoc signed without an Apple Developer ID, downloading `Moon-aarch64.dmg` through Safari, Chrome, or another browser causes macOS to tag the file with `com.apple.quarantine`. Opening a quarantined ad-hoc app triggers a macOS Gatekeeper warning ("Moon cannot be opened because the developer cannot be verified" or "Moon is damaged and can't be opened").
+
+Prefer `install.sh` or Homebrew above. If you already dragged `Moon.app` from a browser-downloaded DMG into `/Applications`, clear the quarantine attribute before opening it:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Moon.app
+```
+
+You can also verify the downloaded DMG manually before opening it:
+
+```sh
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+minisign -V -p crates/auto_update/moon_update.pub -m Moon-aarch64.dmg
+```
+
+## Updating Moon
+
+Automatic update checks are **off by default** (`"auto_update": false`). You can:
+
+- Check manually via the **Check for Updates** command (`auto_update::Check`), or enable `"auto_update": true` in settings.
+- Re-run `install.sh` or `brew upgrade --cask moon`.
+
+When Moon's built-in updater downloads a release (`Moon-aarch64.dmg`), it also downloads `Moon-aarch64.dmg.minisig` and verifies:
+
+1. The GitHub Release SHA-256 digest matches the downloaded file.
+2. The Ed25519 minisign signature matches Moon's embedded public key (`crates/auto_update/moon_update.pub`).
+
+If the signature file is missing, malformed, signed with a different key, or does not match the downloaded payload, Moon deletes the downloaded file, refuses to install, and reports the verification error.
+
+### Maintainer key setup
+
+Maintainers generate the Ed25519 minisign release keypair once (never commit the secret key):
+
+```sh
+script/release-key
+gh secret set MOON_UPDATE_SECRET_KEY < "${XDG_CONFIG_HOME:-$HOME/.config}/moon/moon_update.key"
+```
+
+Commit `crates/auto_update/moon_update.pub` (and the synced key in `script/install.sh`) before cutting a release tag `v*`. The `.github/workflows/release.yml` workflow fails fast if `MOON_UPDATE_SECRET_KEY` or `crates/auto_update/moon_update.pub` is missing.
+
+## Update smoke test
+
+### Automated unit verification
+
+Run the `auto_update` test suite to verify valid signatures, tampered payloads, wrong public keys, missing `.minisig` files, corrupt signatures, and fail-closed behavior when no key is configured:
+
+```sh
+cargo test -p auto_update
+```
+
+### End-to-end release smoke test
+
+Before publishing a release to users:
+
+1. **Generate and configure keys (first release only):** run `script/release-key`, upload `MOON_UPDATE_SECRET_KEY` via `gh secret set`, and commit `crates/auto_update/moon_update.pub` + `script/install.sh`.
+2. **Dry-run the release workflow:** trigger `.github/workflows/release.yml` via `workflow_dispatch` (macOS Apple Silicon enabled) and confirm:
+   - The job fails fast with a clear error when `MOON_UPDATE_SECRET_KEY` is absent.
+   - With the secret set, `Moon-aarch64.dmg`, `Moon-aarch64.dmg.minisig`, `Moon-aarch64.tar.gz`, `Moon-aarch64.tar.gz.minisig`, and `SHA256SUMS-*.txt` are produced and pass `minisign -V -p crates/auto_update/moon_update.pub`.
+3. **Test `install.sh` cleanly:** install the built tarball into a temporary directory with `MOON_BUNDLE_PATH`, `MOON_CHECKSUMS_PATH`, `MOON_INSTALL_DIR`, and launch `Moon.app` to verify no Gatekeeper prompt appears. Test `--uninstall` removes the app and CLI symlink.
+4. **Test in-app update rejection & acceptance:**
+   - Verify a build with version `N` updates cleanly to a signed release `N+1` using the matching `Moon-aarch64.dmg` + `Moon-aarch64.dmg.minisig`.
+   - Verify tampering with `Moon-aarch64.dmg`, swapping `.minisig` from another keypair, or omitting `.minisig` causes `auto_update::Check` to reject the update with a clear error and leave the installed app untouched.
+
+## Build Moon from source
+
+Use a checkout of this repository and follow the [development instructions](../README.md#development) to set up the pinned Rust toolchain and platform dependencies. Run the desktop app from the repository root:
 
 ```sh
 cargo run --locked -p moon --bin moon
 ```
 
-To open a local project with a separate Moon data directory, pass a directory dedicated to Moon.
+To open a local project with a separate Moon data directory, pass a directory dedicated to Moon:
 
 ```sh
 cargo run --locked -p moon --bin moon -- --user-data-dir /path/to/moon-data /path/to/project
 ```
 
-Automatic app updates are off by default. Check the [GitHub Releases page](https://github.com/handonn2000/moon/releases) for release status and rebuild from source when you update your checkout.
+### Development build
 
-## Development build
+Use the Rust toolchain pinned in `rust-toolchain.toml`. On macOS install Xcode command line tools and Homebrew `lld` (`brew install lld`). On Linux review `script/linux` before using it to install system packages. Windows requires the MSVC Rust target and Visual Studio C++ build tools with a Windows SDK.
 
-Use the Rust toolchain pinned in rust-toolchain.toml. On macOS install Xcode command line tools and LLVM lld. On Linux review `script/linux` before using it to install system packages. Windows requires the MSVC Rust target and Visual Studio C++ build tools with a Windows SDK.
-
-On macOS and Linux with Make, run the following commands from the repository root.
+On macOS and Linux with Make:
 
 ```sh
 make build
-make run PROFILE=standard
-make run-minimal
-make run-creator
+make run
 ```
 
-On macOS the Makefile enables runtime shaders. For an isolated first launch after building, run `target/debug/moon --user-data-dir "$(mktemp -d)"`. On Windows use the Cargo command above in a developer shell.
-
-Use `make help` to list targets. Review the destination before installing the optional CLI wrapper. It references the local checkout. Keep one Cargo build active at a time when disk space is limited.
+On macOS the Makefile enables runtime shaders. For an isolated first launch after building, run `target/debug/moon --user-data-dir "$(mktemp -d)"`. Keep one Cargo build active at a time when disk space is limited.

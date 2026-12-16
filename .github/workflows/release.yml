@@ -88,39 +88,73 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
+      - name: Verify release signing secret and public key
+        env:
+          MOON_UPDATE_SECRET_KEY: ${{ secrets.MOON_UPDATE_SECRET_KEY }}
+        run: |
+          if [ -z "$MOON_UPDATE_SECRET_KEY" ]; then
+            echo "::error::MOON_UPDATE_SECRET_KEY secret is not configured. Run script/release-key and upload the secret key with: gh secret set MOON_UPDATE_SECRET_KEY < path/to/moon_update.key"
+            exit 1
+          fi
+          if ! grep -Eq '^[[:space:]]*[^#[:space:]]' crates/auto_update/moon_update.pub; then
+            echo "::error::crates/auto_update/moon_update.pub is not configured. Run script/release-key and commit the generated public key before releasing."
+            exit 1
+          fi
       - name: Install Rust toolchain
         run: rustup show
-      - name: Install lld
-        run: brew install lld
+      - name: Install lld and minisign
+        run: brew install lld minisign
       - name: Use the stable release channel
         run: echo stable > apps/desktop/RELEASE_CHANNEL
-      # With MACOS_CERTIFICATE alone the bundle is signed but not notarized.
-      # Without it the bundle is ad-hoc signed.
-      - name: Prepare provisioning profile
-        env:
-          MACOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.MACOS_PROVISIONING_PROFILE }}
-        run: |
-          if [ -n "$MACOS_PROVISIONING_PROFILE_BASE64" ]; then
-            profile_path="$RUNNER_TEMP/embedded.provisionprofile"
-            echo "$MACOS_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$profile_path"
-            echo "MACOS_PROVISIONING_PROFILE=$profile_path" >> "$GITHUB_ENV"
-          fi
-      - name: Bundle
-        env:
-          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
-          APPLE_NOTARIZATION_KEY: ${{ secrets.APPLE_NOTARIZATION_KEY }}
-          APPLE_NOTARIZATION_KEY_ID: ${{ secrets.APPLE_NOTARIZATION_KEY_ID }}
-          APPLE_NOTARIZATION_ISSUER_ID: ${{ secrets.APPLE_NOTARIZATION_ISSUER_ID }}
-          APPLE_NOTARIZATION_TEAM: ${{ secrets.APPLE_NOTARIZATION_TEAM }}
+      # Per D-33, Moon builds are ad-hoc signed (no Apple Developer ID) and
+      # authenticated for auto-update via Moon's own Ed25519 minisign key.
+      - name: Bundle (ad-hoc signed)
         run: script/bundle-mac ${{ matrix.arch }}-apple-darwin
+      - name: Package Moon.app tarball
+        run: |
+          release_dir="target/${{ matrix.arch }}-apple-darwin/release"
+          tarball="${release_dir}/Moon-${{ matrix.arch }}.tar.gz"
+          COPYFILE_DISABLE=1 tar -C "${release_dir}/dmg" -czf "${tarball}" Moon.app
+      - name: Sign macOS artifacts with minisign and write SHA-256 sums
+        env:
+          MOON_UPDATE_SECRET_KEY: ${{ secrets.MOON_UPDATE_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MOON_UPDATE_SECRET_KEY" ]; then
+            echo "::error::MOON_UPDATE_SECRET_KEY secret is missing."
+            exit 1
+          fi
+
+          key_file="$(mktemp "${RUNNER_TEMP}/moon-update-key.XXXXXX")"
+          trap 'rm -f "$key_file"' EXIT
+          chmod 600 "$key_file"
+          printf '%s\n' "$MOON_UPDATE_SECRET_KEY" > "$key_file"
+
+          release_dir="target/${{ matrix.arch }}-apple-darwin/release"
+          dmg="${release_dir}/Moon-${{ matrix.arch }}.dmg"
+          tarball="${release_dir}/Moon-${{ matrix.arch }}.tar.gz"
+          remote_server="target/moon-remote-server-macos-${{ matrix.arch }}.gz"
+
+          for artifact in "$dmg" "$tarball" "$remote_server"; do
+            minisign -S -s "$key_file" -m "$artifact" -x "${artifact}.minisig" </dev/null
+            minisign -V -p crates/auto_update/moon_update.pub -m "$artifact" -x "${artifact}.minisig"
+          done
+
+          (
+            cd "$release_dir"
+            shasum -a 256 "Moon-${{ matrix.arch }}.dmg" "Moon-${{ matrix.arch }}.tar.gz" > "SHA256SUMS-macos-${{ matrix.arch }}.txt"
+          )
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}
           path: |
             target/${{ matrix.arch }}-apple-darwin/release/Moon-${{ matrix.arch }}.dmg
+            target/${{ matrix.arch }}-apple-darwin/release/Moon-${{ matrix.arch }}.dmg.minisig
+            target/${{ matrix.arch }}-apple-darwin/release/Moon-${{ matrix.arch }}.tar.gz
+            target/${{ matrix.arch }}-apple-darwin/release/Moon-${{ matrix.arch }}.tar.gz.minisig
+            target/${{ matrix.arch }}-apple-darwin/release/SHA256SUMS-macos-${{ matrix.arch }}.txt
             target/moon-remote-server-macos-${{ matrix.arch }}.gz
+            target/moon-remote-server-macos-${{ matrix.arch }}.gz.minisig
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
@@ -197,6 +231,12 @@ jobs:
           merge-multiple: true
       - name: Keep debug symbols out of the release assets
         run: find artifacts -name '*.dSYM.zip' -delete
+      - name: Combine SHA-256 checksums
+        run: |
+          if ls artifacts/SHA256SUMS-*.txt >/dev/null 2>&1; then
+            cat artifacts/SHA256SUMS-*.txt > artifacts/SHA256SUMS.txt
+            rm -f artifacts/SHA256SUMS-*.txt
+          fi
       - name: Write the release body
         run: |
           {
