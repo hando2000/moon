@@ -1,0 +1,38 @@
+[package]
+name = "agent_permissions"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/agent_permissions.rs"
+doctest = false
+
+[dependencies]
+anyhow.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+sqlez.workspace = true
+agent_changes.workspace = true
+gpui.workspace = true
+log.workspace = true
+moon_kernel.workspace = true
+shlex.workspace = true
+agent_spi.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+
+[package.metadata.moon]
+ring = "host"
+
+[dev-dependencies]
+tempfile.workspace = true
+agent_spi = { workspace = true, features = ["test-support"] }
+plugin_agent_fake = { path = "../plugin_agent_fake" }
+gpui = { workspace = true, features = ["test-support"] }
+project.workspace = true
+text.workspace = true
