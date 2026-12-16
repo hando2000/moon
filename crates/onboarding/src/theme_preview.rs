@@ -1,4 +1,4 @@
-#![allow(unused, dead_code)]
+#![allow(unused)]
 use gpui::{Hsla, Length};
 use std::{
     cell::LazyCell,
