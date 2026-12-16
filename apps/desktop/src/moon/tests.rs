@@ -262,7 +262,12 @@ async fn test_open_remote_from_existing_connection_reuses_window(
         1,
         "create_new_window: false should reuse the current window"
     );
-    cx.simulate_prompt_answer("Cancel");
+    window
+        .update(cx, |_, window, cx| {
+            assert!(window.has_active_prompt());
+            window.dispatch_action(Box::new(menu::Cancel), cx);
+        })
+        .unwrap();
     executor.run_until_parked();
 }
 
@@ -652,7 +657,12 @@ async fn test_window_edit_state_restoring_disabled(cx: &mut TestAppContext) {
         .unwrap();
     executor.run_until_parked();
 
-    cx.simulate_prompt_answer("Don't Save");
+    window
+        .update(cx, |_, window, cx| {
+            assert!(window.has_active_prompt());
+            window.dispatch_action(Box::new(menu::SecondaryConfirm), cx);
+        })
+        .unwrap();
     close.await.unwrap();
 
     // Advance the clock to ensure that the item has been serialized and dropped from the queue
@@ -718,7 +728,12 @@ async fn test_window_edit_state_restoring_disabled(cx: &mut TestAppContext) {
     assert_eq!(cx.update(|cx| cx.windows().len()), 1);
 
     // The window is successfully closed after the user dismisses the prompt.
-    cx.simulate_prompt_answer("Don't Save");
+    window
+        .update(cx, |_, window, cx| {
+            assert!(window.has_active_prompt());
+            window.dispatch_action(Box::new(menu::SecondaryConfirm), cx);
+        })
+        .unwrap();
     executor.run_until_parked();
     assert_eq!(cx.update(|cx| cx.windows().len()), 0);
 }
@@ -1671,7 +1686,12 @@ async fn test_save_conflicting_item(cx: &mut TestAppContext) {
         })
         .unwrap();
     cx.background_executor.run_until_parked();
-    cx.simulate_prompt_answer("Overwrite");
+    window
+        .update(cx, |_, window, cx| {
+            assert!(window.has_active_prompt());
+            window.dispatch_action(Box::new(menu::SecondaryConfirm), cx);
+        })
+        .unwrap();
     save_task.await.unwrap();
     window
         .update(cx, |_, _, cx| {
@@ -1997,7 +2017,7 @@ async fn test_pane_actions(cx: &mut TestAppContext) {
         close_pinned: false,
     });
     cx.background_executor.run_until_parked();
-    cx.simulate_prompt_answer("Don't Save");
+    cx.dispatch_action(menu::SecondaryConfirm);
     cx.background_executor.run_until_parked();
 
     workspace.read_with(cx, |workspace, cx| {
