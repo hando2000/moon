@@ -160,10 +160,17 @@ dependencies = [
  "collections",
  "gpui",
  "imara-diff",
+ "libc",
+ "log",
  "moon_kernel",
+ "parking_lot",
  "project",
  "proptest",
+ "sha2",
+ "sqlez",
+ "tempfile",
  "text",
+ "zstd",
 ]
 
 [[package]]

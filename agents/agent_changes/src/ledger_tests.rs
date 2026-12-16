@@ -1,0 +1,406 @@
+use std::path::Path;
+
+use proptest::prelude::*;
+
+use crate::BaselineSource;
+use crate::layers::FileLayers;
+use crate::ledger::{BlobKey, Ledger, StoredSession};
+use crate::review::LayerId;
+use crate::review_tests::{Run, step};
+
+fn session(id: &str, started_at: i64) -> StoredSession {
+    StoredSession {
+        id: id.into(),
+        provider: "test".into(),
+        label: id.into(),
+        started_at,
+        ended_at: None,
+        end_status: None,
+    }
+}
+
+fn hunks_of(file: &FileLayers) -> Vec<(LayerId, Vec<crate::review::ReviewHunk>)> {
+    file.layers()
+        .iter()
+        .map(|layer| (layer.id, layer.review.hunks()))
+        .collect()
+}
+
+#[test]
+fn blobs_round_trip_and_are_stored_once() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let first = ledger.store_blob(b"hello\n").expect("store");
+    let second = ledger.store_blob(b"hello\n").expect("store again");
+    assert_eq!(first, second);
+    assert_eq!(ledger.blob(&first).expect("read"), b"hello\n");
+    assert!(ledger.blob(&BlobKey("00".repeat(32))).is_err());
+}
+
+#[test]
+fn a_damaged_blob_is_reported() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let key = ledger.store_blob(b"hello\n").expect("store");
+    let other = ledger.store_blob(b"other\n").expect("store");
+    let path = |key: &BlobKey| {
+        directory
+            .path()
+            .join("blobs")
+            .join(&key.0[..2])
+            .join(format!("{}.zst", key.0))
+    };
+    std::fs::copy(path(&other), path(&key)).expect("overwrite blob");
+    assert!(ledger.blob(&key).is_err());
+}
+
+#[test]
+fn sessions_turns_and_layers_survive_reopening() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = Path::new("/project/src/main.rs");
+    let (claude, codex) = {
+        let ledger = Ledger::open(directory.path()).expect("open ledger");
+        ledger
+            .record_session(&session("claude", 1))
+            .expect("session");
+        ledger
+            .record_session(&session("codex", 2))
+            .expect("session");
+        let turn = ledger.begin_turn("claude", 1).expect("turn");
+        ledger.end_turn(turn, "done", 3).expect("end turn");
+        ledger
+            .end_session("claude", "done", 4)
+            .expect("end session");
+        let claude = ledger
+            .add_layer(
+                "claude",
+                path,
+                Some(b"a\nb\n"),
+                BaselineSource::PreWrite,
+                false,
+            )
+            .expect("layer");
+        let codex = ledger
+            .add_layer("codex", path, None, BaselineSource::Unavailable, false)
+            .expect("layer");
+        let mut file = FileLayers::new("a\nb\n");
+        file.agent_write(claude, "a\nB\n");
+        file.agent_write(codex, "a\nB\nc\n");
+        ledger.save_file(path, &file).expect("save");
+        (claude, codex)
+    };
+
+    let ledger = Ledger::open(directory.path()).expect("reopen ledger");
+    let snapshot = ledger.load().expect("load");
+    assert_eq!(
+        snapshot
+            .sessions
+            .iter()
+            .map(|session| (session.id.as_str(), session.end_status.as_deref()))
+            .collect::<Vec<_>>(),
+        [("claude", Some("done")), ("codex", None)]
+    );
+    ledger.begin_turn("claude", 5).expect("turn");
+    assert_eq!(ledger.load().expect("load").sessions[0].ended_at, None);
+    let [file] = snapshot.files.as_slice() else {
+        panic!("expected one file, got {:?}", snapshot.files);
+    };
+    assert_eq!(file.abs_path, path);
+    assert_eq!(file.layers.current(), "a\nB\nc\n");
+    assert_eq!(
+        file.layer_info
+            .iter()
+            .map(|info| (info.id, info.source))
+            .collect::<Vec<_>>(),
+        [
+            (claude, BaselineSource::PreWrite),
+            (codex, BaselineSource::Unavailable)
+        ]
+    );
+    assert_eq!(file.layers.hunks(claude).len(), 1);
+    assert_eq!(file.layers.hunks(codex).len(), 1);
+}
+
+#[test]
+fn a_captured_layer_that_was_never_saved_keeps_its_baseline() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = Path::new("/project/new.rs");
+    {
+        let ledger = Ledger::open(directory.path()).expect("open ledger");
+        ledger
+            .record_session(&session("claude", 1))
+            .expect("session");
+        ledger
+            .add_layer(
+                "claude",
+                path,
+                Some(b"before\n"),
+                BaselineSource::PreWrite,
+                false,
+            )
+            .expect("layer");
+    }
+    let snapshot = Ledger::open(directory.path())
+        .expect("reopen")
+        .load()
+        .expect("load");
+    let [file] = snapshot.files.as_slice() else {
+        panic!("expected one file");
+    };
+    assert!(file.layers.layers().is_empty());
+    assert_eq!(file.layers.current(), "before\n");
+    assert_eq!(file.unsaved.len(), 1);
+    assert_eq!(file.unsaved[0].1.as_deref(), Some("before\n"));
+}
+
+#[test]
+fn collapsed_layers_leave_the_ledger() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let path = Path::new("/project/a.rs");
+    ledger
+        .record_session(&session("claude", 1))
+        .expect("session");
+    ledger
+        .record_session(&session("codex", 2))
+        .expect("session");
+    let claude = ledger
+        .add_layer(
+            "claude",
+            path,
+            Some(b"a\nb\nc\n"),
+            BaselineSource::GitIndex,
+            false,
+        )
+        .expect("layer");
+    let codex = ledger
+        .add_layer(
+            "codex",
+            path,
+            Some(b"a\nb\nC\n"),
+            BaselineSource::GitIndex,
+            false,
+        )
+        .expect("layer");
+    let mut file = FileLayers::new("a\nb\nc\n");
+    file.agent_write(claude, "a\nb\nC\n");
+    file.agent_write(codex, "A\nb\nC\n");
+    ledger.save_file(path, &file).expect("save");
+    file.accept(claude, &[0]).expect("pending");
+    assert_eq!(file.collapse_reviewed(), [claude]);
+    ledger.save_file(path, &file).expect("save");
+
+    let snapshot = ledger.load().expect("load");
+    assert_eq!(
+        snapshot.files[0]
+            .layer_info
+            .iter()
+            .map(|info| info.id)
+            .collect::<Vec<_>>(),
+        [codex]
+    );
+    assert_eq!(snapshot.files[0].layers, file);
+}
+
+#[test]
+fn saving_a_layer_that_was_never_added_fails() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let mut file = FileLayers::new("a\n");
+    file.agent_write(LayerId(41), "b\n");
+    assert!(ledger.save_file(Path::new("/project/a.rs"), &file).is_err());
+}
+
+#[test]
+fn garbage_collection_keeps_anything_left_to_review() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let day = 24 * 60 * 60;
+    let reviewed_path = Path::new("/project/reviewed.rs");
+    let pending_path = Path::new("/project/pending.rs");
+
+    ledger
+        .record_session(&session("old-reviewed", 0))
+        .expect("session");
+    ledger
+        .record_session(&session("old-pending", 0))
+        .expect("session");
+    ledger
+        .record_session(&session("recent-reviewed", 0))
+        .expect("session");
+    let reviewed = ledger
+        .add_layer(
+            "old-reviewed",
+            reviewed_path,
+            Some(b"x\n"),
+            BaselineSource::Shadow,
+            false,
+        )
+        .expect("layer");
+    let pending = ledger
+        .add_layer(
+            "old-pending",
+            pending_path,
+            Some(b"y\n"),
+            BaselineSource::Shadow,
+            false,
+        )
+        .expect("layer");
+    let recent = ledger
+        .add_layer(
+            "recent-reviewed",
+            Path::new("/project/recent.rs"),
+            Some(b"z\n"),
+            BaselineSource::Shadow,
+            false,
+        )
+        .expect("layer");
+
+    let mut file = FileLayers::new("x\n");
+    file.agent_write(reviewed, "x2\n");
+    file.accept(reviewed, &[0]).expect("pending");
+    ledger.save_file(reviewed_path, &file).expect("save");
+    let mut file = FileLayers::new("y\n");
+    file.agent_write(pending, "y2\n");
+    ledger.save_file(pending_path, &file).expect("save");
+    let mut file = FileLayers::new("z\n");
+    file.agent_write(recent, "z2\n");
+    file.reject(recent, &[0]).expect("pending");
+    ledger
+        .save_file(Path::new("/project/recent.rs"), &file)
+        .expect("save");
+
+    ledger
+        .end_session("old-reviewed", "done", day)
+        .expect("end");
+    ledger.end_session("old-pending", "done", day).expect("end");
+    ledger
+        .end_session("recent-reviewed", "done", 9 * day)
+        .expect("end");
+
+    let collected = ledger
+        .collect_garbage(10 * day, 7 * day, u64::MAX)
+        .expect("collect");
+    assert_eq!(collected.sessions, ["old-reviewed"]);
+    assert!(collected.blobs > 0);
+    let snapshot = ledger.load().expect("load");
+    let mut paths: Vec<_> = snapshot
+        .files
+        .iter()
+        .map(|file| file.abs_path.clone())
+        .collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            Path::new("/project/pending.rs"),
+            Path::new("/project/recent.rs")
+        ]
+    );
+
+    // Over the size cap, reviewed sessions go whatever their age; pending ones never do.
+    let collected = ledger
+        .collect_garbage(10 * day, 7 * day, 0)
+        .expect("collect");
+    assert_eq!(collected.sessions, ["recent-reviewed"]);
+    let snapshot = ledger.load().expect("load");
+    assert_eq!(snapshot.files.len(), 1);
+    assert_eq!(snapshot.files[0].layers.hunks(pending).len(), 1);
+}
+
+const CHILD_ROOT: &str = "MOON_AGENT_CHANGES_LEDGER_CHILD";
+
+/// Run by `a_baseline_survives_a_crash_right_after_capture` in a child process.
+#[test]
+fn capture_then_abort_child() {
+    let Some(root) = std::env::var_os(CHILD_ROOT) else {
+        return;
+    };
+    let ledger = Ledger::open(root).expect("open ledger");
+    ledger
+        .record_session(&session("claude", 1))
+        .expect("session");
+    ledger
+        .add_layer(
+            "claude",
+            Path::new("/project/main.rs"),
+            Some(b"the person's uncommitted text\n"),
+            BaselineSource::Shadow,
+            false,
+        )
+        .expect("layer");
+    std::process::abort();
+}
+
+/// NFR-08: once `add_layer` returns, B survives Moon dying before anything else is written.
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the test waits for a child process that must really abort"
+)]
+fn a_baseline_survives_a_crash_right_after_capture() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "ledger_tests::capture_then_abort_child",
+            "--test-threads=1",
+        ])
+        .env(CHILD_ROOT, directory.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run child");
+    assert!(!status.success(), "the child must die, not exit cleanly");
+
+    let snapshot = Ledger::open(directory.path())
+        .expect("reopen")
+        .load()
+        .expect("load");
+    let [file] = snapshot.files.as_slice() else {
+        panic!("expected one file, got {:?}", snapshot.files);
+    };
+    assert_eq!(
+        file.unsaved[0].1.as_deref(),
+        Some("the person's uncommitted text\n")
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 16, ..ProptestConfig::default() })]
+
+    /// I5: reopening the ledger after any sequence of writes, edits and decisions gives back the
+    /// same layers and the same hunks.
+    #[test]
+    fn restart_gives_back_the_same_hunks(steps in prop::collection::vec(step(2), 1..30)) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = Path::new("/project/file.rs");
+        {
+            let ledger = Ledger::open(directory.path()).expect("open ledger");
+            for id in ["1", "2"] {
+                ledger.record_session(&session(id, 0)).expect("session");
+                let layer = ledger
+                    .add_layer(id, path, None, BaselineSource::Unavailable, false)
+                    .expect("layer");
+                prop_assert_eq!(layer.0.to_string(), id);
+            }
+        }
+        let mut run = Run::new();
+        for step in &steps {
+            run.play(step);
+            let ledger = Ledger::open(directory.path()).expect("open ledger");
+            ledger.save_file(path, &run.file).expect("save");
+        }
+        let snapshot = Ledger::open(directory.path())
+            .expect("reopen")
+            .load()
+            .expect("load");
+        let file = snapshot
+            .files
+            .iter()
+            .find(|file| file.abs_path == path)
+            .expect("the file was saved");
+        prop_assert_eq!(&file.layers, &run.file);
+        prop_assert_eq!(hunks_of(&file.layers), hunks_of(&run.file));
+    }
+}
