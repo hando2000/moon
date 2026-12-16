@@ -30,6 +30,7 @@ workspace_spi.workspace = true
 moon_kernel.workspace = true
 
 [dev-dependencies]
+agent_spi = { workspace = true, features = ["test-support"] }
 http_client.workspace = true
 plugin_agent_native_dsh.workspace = true
 reqwest_client.workspace = true

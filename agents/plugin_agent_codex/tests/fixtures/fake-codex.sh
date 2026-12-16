@@ -353,6 +353,24 @@ case "$turnline" in
   emit '{"method":"turn/completed","params":{"turn":{"id":"t-1"}}}'
   ;;
 
+*scenario:edit-hunk*)
+  has "$thread_line" '"approvalPolicy":"on-request"' ||
+    { fail_turn "$tid" "thread approvalPolicy should be on-request"; exit 0; }
+  target="$PWD/a.rs"
+  emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
+  emit '{"method":"turn/started","params":{"turn":{"id":"t-1"}}}'
+  emit "{\"id\":150,\"method\":\"item/fileChange/requestApproval\",\"params\":{\"itemId\":\"fc-1\",\"changes\":[{\"path\":\"$target\",\"kind\":\"update\"}]}}"
+  read -r a1 || exit 1
+  if has "$a1" '"id":150' && has "$a1" '"decision":"accept"'; then
+    printf 'line 1\nnew line\nline 3\n' > "$target"
+    emit "{\"method\":\"item/started\",\"params\":{\"item\":{\"id\":\"fc-1\",\"type\":\"fileChange\",\"changes\":[{\"path\":\"$target\",\"kind\":\"update\"}]}}}"
+    emit "{\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"fc-1\",\"type\":\"fileChange\",\"status\":\"completed\",\"changes\":[{\"path\":\"$target\",\"kind\":\"update\"}]}}}"
+    emit '{"method":"turn/completed","params":{"turn":{"id":"t-1"}}}'
+  else
+    emit '{"method":"turn/failed","params":{"turn":{"id":"t-1","error":{"message":"file approval declined"}}}}'
+  fi
+  ;;
+
 *scenario:decline*)
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/started","params":{"turn":{"id":"t-1"}}}'

@@ -10,11 +10,15 @@ pub(crate) enum BusOutcome {
 pub(crate) struct BusContext<'a> {
     pub(crate) event: &'a Value,
     pub(crate) session_id: &'a str,
+    pub(crate) control_session_id: &'a str,
     pub(crate) server: &'a Server,
     pub(crate) dir: Option<&'a str>,
     pub(crate) event_tx: &'a EventSender,
     pub(crate) request_input: &'a Arc<RequestInput>,
     pub(crate) permission: PermissionMode,
+    pub(crate) permission_gate: &'a Option<Arc<dyn PermissionGate>>,
+    pub(crate) agent_mode: &'a tokio::sync::watch::Receiver<AgentMode>,
+    pub(crate) cancel: &'a CancellationToken,
     pub(crate) generation: u64,
     pub(crate) failure_tx: &'a mpsc::UnboundedSender<TurnFailure>,
     pub(crate) main_feed: &'a mut SessionFeed,
@@ -68,11 +72,15 @@ pub(crate) async fn handle_bus_event(context: BusContext<'_>) -> BusOutcome {
     let BusContext {
         event,
         session_id,
+        control_session_id,
         server,
         dir,
         event_tx,
         request_input,
         permission,
+        permission_gate,
+        agent_mode,
+        cancel,
         generation,
         failure_tx,
         main_feed,
@@ -443,30 +451,22 @@ pub(crate) async fn handle_bus_event(context: BusContext<'_>) -> BusOutcome {
                 });
                 return BusOutcome::Continue;
             }
-            let question = permission_question(properties);
-            if !send_event(
-                event_tx,
-                AgentEvent::InputRequested {
-                    request_id: request_id.clone(),
-                    questions: vec![question.clone()],
-                },
-            )
-            .await
-            {
-                return BusOutcome::ConsumerGone;
-            }
-            let answer = (request_input)(vec![question.clone()]);
-            let event_tx = event_tx.clone();
+            let gate_session_id = if control_session_id.is_empty() {
+                session.as_str()
+            } else {
+                control_session_id
+            };
+            let cwd = dir.map(Path::new).unwrap_or_else(|| Path::new(""));
+            let request = permission_request(properties, &request_id, gate_session_id, cwd);
+            let permission_gate = permission_gate.clone();
+            let agent_mode = agent_mode.clone();
+            let cancel = cancel.clone();
             tokio::spawn(async move {
-                // A dropped answer must deny, never allow.
-                let answers = answer.await.unwrap_or_default();
-                let allowed = answers.iter().any(|answer| {
-                    answer.question_id == question.id
-                        && answer.labels.iter().any(|label| {
-                            label.eq_ignore_ascii_case(agent_harness::PERMISSION_ALLOW)
-                        })
-                });
-                let reply = if allowed { "once" } else { "reject" };
+                let mode = *agent_mode.borrow();
+                let decision =
+                    decide_permission(permission_gate.as_ref(), request, mode, cancel).await;
+                // Always reply "once", never "always" (ADR-06, 03 §2.1 P4).
+                let reply = if decision.allows() { "once" } else { "reject" };
                 answer_permission(
                     &server,
                     &session,
@@ -477,7 +477,6 @@ pub(crate) async fn handle_bus_event(context: BusContext<'_>) -> BusOutcome {
                     generation,
                 )
                 .await;
-                send_final_event(&event_tx, AgentEvent::InputResolved { request_id }).await;
             });
             BusOutcome::Continue
         }

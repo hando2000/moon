@@ -1,17 +1,18 @@
 //! Portions are MIT licensed, see LICENSE-THIRD-PARTY.
 
 pub use agent_spi::{
-    AccountQuotaProvider, AccountSummary, AgentCapabilities, AgentEvent, AgentPlaceholderTitle,
-    AgentProfileId, AgentProfileSpellings, BackgroundTaskInfo, BackgroundTaskKind,
-    CancellationToken, CatalogFailure, CatalogFailureCode, CommitMessageConfig, DoneStatus,
-    ExternalSession, Harness, HarnessDescriptor, HarnessError, LIVE_PLAN_TOOL_ID, Model,
-    ModelCatalog, ModelContext, ModelOption, ModelOptionChoice, PROVIDER_STATUS_SERVICE,
-    PermissionChoice, PermissionMode, PlanUsage, ProviderAvailability, ProviderProbe,
+    AccountQuotaProvider, AccountSummary, AgentCapabilities, AgentEvent, AgentMode,
+    AgentPlaceholderTitle, AgentProfileId, AgentProfileSpellings, BackgroundTaskInfo,
+    BackgroundTaskKind, CancellationToken, CatalogFailure, CatalogFailureCode, CommandPattern,
+    CommitMessageConfig, DoneStatus, ExternalSession, Harness, HarnessDescriptor, HarnessError,
+    LIVE_PLAN_TOOL_ID, Model, ModelCatalog, ModelContext, ModelOption, ModelOptionChoice,
+    PROVIDER_STATUS_SERVICE, PermissionChoice, PermissionDecision, PermissionGate, PermissionKind,
+    PermissionMode, PermissionRequest, PlanUsage, ProviderAvailability, ProviderProbe,
     ProviderStatusChanges, ProviderStatusSource, ReasoningLevel, RunControls, RunRequest,
     SUBAGENT_INPUT_KEEP, SUBAGENT_MODEL_KEYS, SandboxLevel, Skill, SkillRef, SlashCommand,
     SmallModelHint, Steer, SteerMessage, SteeringMode, TodoItem, TodoStatus, ToolCall, ToolDiff,
     TurnSettings, UsageWindow, UserInputAnswer, UserInputQuestion, agent_placeholder_titles,
-    declare_agent_placeholder_title, declare_agent_profile_spellings,
+    decision_without_gate, declare_agent_placeholder_title, declare_agent_profile_spellings,
     default_permission_description, default_permission_label, provider_priority, provider_status,
     provider_status_changes, standard_permission_choices,
 };
@@ -206,13 +207,49 @@ pub fn crash_message(
 
 pub use acp::{AcpAgent, AcpAgentConfig, AcpHarness};
 
-/// The header of a question asking to allow one action, answered with [`PERMISSION_ALLOW`] or
-/// [`PERMISSION_DENY`].
-pub const PERMISSION_HEADER: &str = "Permission";
-pub const PERMISSION_ALLOW: &str = "Allow";
-pub const PERMISSION_DENY: &str = "Deny";
 /// The header of a question an agent asks without giving one of its own.
 pub const QUESTION_HEADER: &str = "Question";
+
+/// Routes a permission request through `gate`, denying when no gate is ready (03 §2.1 P6).
+pub async fn decide_permission(
+    gate: Option<&std::sync::Arc<dyn PermissionGate>>,
+    request: PermissionRequest,
+    mode: AgentMode,
+    cancel: CancellationToken,
+) -> PermissionDecision {
+    if cancel.is_cancelled() {
+        return PermissionDecision::Cancelled;
+    }
+    match gate {
+        Some(gate) => gate.decide(request, mode, cancel).await,
+        None => decision_without_gate(&request.kind),
+    }
+}
+
+/// Extracts the host from an HTTP(S) URL for `PermissionKind::Network`, falling back to `url`.
+pub fn url_host(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map_or(trimmed, |(_, rest)| rest);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(trimmed);
+    let without_user = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if let Some(bracketed) = without_user.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or(without_user)
+    } else {
+        without_user.split(':').next().unwrap_or(without_user)
+    };
+    if host.is_empty() {
+        trimmed.to_owned()
+    } else {
+        host.to_owned()
+    }
+}
 
 pub fn image_media_type(path: &std::path::Path, bytes: &[u8]) -> Option<&'static str> {
     let by_extension = match path
@@ -362,5 +399,108 @@ mod stderr_tests {
         let snapshot = tail.snapshot().unwrap();
         assert!(snapshot.len() <= 1400);
         assert!(snapshot.ends_with("last stderr line"));
+    }
+}
+
+#[cfg(test)]
+mod permission_migration_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn url_host_extracts_hostname() {
+        assert_eq!(url_host("https://example.com:8443/path?x=1"), "example.com");
+        assert_eq!(url_host("http://user@api.github.com/repos"), "api.github.com");
+        assert_eq!(url_host("https://[::1]:8080/test"), "::1");
+        assert_eq!(url_host("example.org/foo"), "example.org");
+    }
+
+    #[test]
+    fn decide_permission_denies_without_gate_and_cancels_when_cancelled() {
+        let request = PermissionRequest::new(
+            "req-1",
+            "sess-1",
+            AgentProfileId::new_static("test"),
+            PermissionKind::Edit {
+                paths: vec!["a.rs".into()],
+            },
+            "/tmp".into(),
+        );
+        let denied = futures::executor::block_on(decide_permission(
+            None,
+            request.clone(),
+            AgentMode::Edit,
+            CancellationToken::new(),
+        ));
+        assert!(matches!(denied, PermissionDecision::Deny { .. }));
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let cancelled = futures::executor::block_on(decide_permission(
+            None,
+            request,
+            AgentMode::Edit,
+            cancel,
+        ));
+        assert_eq!(cancelled, PermissionDecision::Cancelled);
+    }
+
+    #[test]
+    fn no_legacy_permission_header_remains_in_agents() {
+        let agents_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("agents directory");
+        let forbidden = [
+            concat!("PERMISSION_", "HEADER"),
+            concat!("PERMISSION_", "ALLOW"),
+            concat!("PERMISSION_", "DENY"),
+            concat!("header: \"", "Permission\""),
+            concat!("header: \"", "Tool permission\""),
+        ];
+        let mut violations = Vec::new();
+        scan_rust_files(agents_root, &forbidden, &mut violations);
+        assert!(
+            violations.is_empty(),
+            "legacy permission header references remain:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    fn scan_rust_files(dir: &Path, forbidden: &[&str], violations: &mut Vec<String>) {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(_) => return,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name == "target")
+                {
+                    continue;
+                }
+                scan_rust_files(&path, forbidden, violations);
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                continue;
+            }
+            let Ok(contents) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for (index, line) in contents.lines().enumerate() {
+                for needle in forbidden {
+                    if line.contains(needle) {
+                        violations.push(format!(
+                            "{}:{}: contains `{needle}`",
+                            path.display(),
+                            index + 1
+                        ));
+                    }
+                }
+            }
+        }
     }
 }

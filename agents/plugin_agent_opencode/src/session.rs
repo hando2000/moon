@@ -235,10 +235,14 @@ pub(super) async fn run_session(session: Session) {
         mut steering,
         interrupt,
         permission: mut permission_changes,
+        mode: agent_mode,
+        permission_gate,
+        session_id: control_session_id,
         ..
     } = controls;
     let mut permission_open = true;
     let request_input = Arc::new(request_input);
+    let mut turn_cancel = CancellationToken::new();
     let directory = (!request.cwd.is_empty()).then(|| request.cwd.clone());
     let dir = directory.as_deref();
     let agent = request
@@ -839,6 +843,7 @@ pub(super) async fn run_session(session: Session) {
 
             _ = interrupt.cancelled(), if !interrupt_requested => {
                 interrupt_requested = true;
+                turn_cancel.cancel();
                 if turn.active {
                     turn.idle_ready = true;
                     let abort = tokio::time::timeout(
@@ -884,6 +889,8 @@ pub(super) async fn run_session(session: Session) {
                         if turn.active {
                             stopping = true;
                             stop_ack = Some(ack);
+                            turn_cancel.cancel();
+                            turn_cancel = CancellationToken::new();
                             queued_steers.clear();
                             turn.idle_ready = true;
                             let abort = tokio::time::timeout(
@@ -1010,11 +1017,15 @@ pub(super) async fn run_session(session: Session) {
                         let outcome = handle_bus_event(BusContext {
                             event: &event,
                             session_id: &session_id,
+                            control_session_id: control_session_id.as_ref(),
                             server: &server,
                             dir,
                             event_tx: &event_tx,
                             request_input: &request_input,
                             permission,
+                            permission_gate: &permission_gate,
+                            agent_mode: &agent_mode,
+                            cancel: &turn_cancel,
                             generation: turn_generation,
                             failure_tx: &failure_tx,
                             main_feed: &mut main_feed,

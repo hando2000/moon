@@ -3,7 +3,7 @@ use std::{path::Path, sync::Mutex, time::Duration};
 use agent_spi::{
     AgentEvent, AgentLoop as _, AgentProfileId, DoneStatus, Model, ModelCompletionRequest,
     ModelFinishReason, ModelMessage, ModelProvider, ModelStreamChunk, ModelToolCall,
-    PermissionMode, RunControls, RunRequest, SessionEnvironment, UserInputAnswer,
+    PermissionMode, RunControls, RunRequest, SessionEnvironment,
 };
 use futures::{
     TryStreamExt as _,
@@ -191,6 +191,9 @@ async fn verify_editor_turn(
     let agent = NativeReactLoop::new(provider, tools.cloned()).expect("unique tools");
     let (_steering, steering) = tokio::sync::mpsc::channel(1);
     let (_permissions, permission) = tokio::sync::watch::channel(PermissionMode::AcceptEdits);
+    let gate = Arc::new(agent_spi::FakePermissionGate::new([
+        agent_spi::PermissionDecision::AllowOnce,
+    ]));
     let events = agent
         .execute_run(
             AgentProfileId::new_static("native-ide-test"),
@@ -212,13 +215,13 @@ async fn verify_editor_turn(
             },
             Arc::new(SessionEnvironment::default()),
             RunControls {
-                request_input: Box::new(|_| panic!("accepted edits should not require a prompt")),
+                request_input: Box::new(|_| panic!("permissions must use PermissionGate")),
                 steering,
                 interrupt: CancellationToken::new(),
                 permission,
-                mode: agent_spi::fixed_agent_mode(Default::default()),
-                permission_gate: None,
-                session_id: Default::default(),
+                mode: agent_spi::fixed_agent_mode(agent_spi::AgentMode::Edit),
+                permission_gate: Some(gate.clone()),
+                session_id: "sess-ide-edit".into(),
                 trusted: true,
             },
         )
@@ -227,6 +230,11 @@ async fn verify_editor_turn(
         .try_collect::<Vec<_>>()
         .await
         .expect("native events");
+    assert_eq!(gate.requests().len(), 1);
+    assert!(matches!(
+        gate.requests()[0].0.kind,
+        agent_spi::PermissionKind::Edit { ref paths } if paths == &[std::path::PathBuf::from("main.txt")]
+    ));
     assert!(
         matches!(
             events.last(),
@@ -664,6 +672,10 @@ async fn read_only_and_dont_ask_block_buffer_edits_and_git_staging(cx: &mut Test
             .expect("unique tools");
         let (_steering, steering) = tokio::sync::mpsc::channel(1);
         let (_permissions, permission_receiver) = tokio::sync::watch::channel(permission);
+        let gate = Arc::new(agent_spi::FakePermissionGate::new([
+            agent_spi::PermissionDecision::AllowOnce,
+            agent_spi::PermissionDecision::AllowOnce,
+        ]));
         let events = agent
             .execute_run(
                 AgentProfileId::new_static("native-ide-permission-test"),
@@ -685,24 +697,13 @@ async fn read_only_and_dont_ask_block_buffer_edits_and_git_staging(cx: &mut Test
                 },
                 Arc::new(SessionEnvironment::default()),
                 RunControls {
-                    request_input: Box::new(|questions| {
-                        let (sender, receiver) = tokio::sync::oneshot::channel();
-                        let answers = questions
-                            .into_iter()
-                            .map(|question| UserInputAnswer {
-                                question_id: question.id,
-                                labels: vec!["Allow".into()],
-                            })
-                            .collect();
-                        sender.send(answers).expect("test input receiver");
-                        receiver
-                    }),
+                    request_input: Box::new(|_| panic!("permissions must use PermissionGate")),
                     steering,
                     interrupt: CancellationToken::new(),
                     permission: permission_receiver,
-                    mode: agent_spi::fixed_agent_mode(Default::default()),
-                    permission_gate: None,
-                    session_id: Default::default(),
+                    mode: agent_spi::fixed_agent_mode(agent_spi::AgentMode::Edit),
+                    permission_gate: Some(gate.clone()),
+                    session_id: "sess-ide-perm".into(),
                     trusted: true,
                 },
             )
@@ -711,6 +712,11 @@ async fn read_only_and_dont_ask_block_buffer_edits_and_git_staging(cx: &mut Test
             .try_collect::<Vec<_>>()
             .await
             .expect("native events");
+        if matches!(permission, PermissionMode::ReadOnly | PermissionMode::DontAsk) {
+            assert!(gate.requests().is_empty(), "ReadOnly/DontAsk must block before gate");
+        } else if !permission.skips_prompts() {
+            assert_eq!(gate.requests().len(), 2, "stage + edit must both go through PermissionGate");
+        }
         cx.executor().run_until_parked();
         assert!(
             matches!(

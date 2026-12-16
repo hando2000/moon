@@ -25,9 +25,10 @@ pub const CODEX_PROFILE_ID: AgentProfileId = AgentProfileId::new_static("codex")
 
 use agent_harness::model_context::{ModelContextExt as _, ModelContextSpec};
 use agent_harness::{
-    AgentEvent, AgentProfileId, DoneStatus, ExternalSession, Model, ModelOption, ModelOptionChoice,
-    PermissionMode, ReasoningLevel, RunRequest, Skill, SkillRef, SlashCommand, SteeringMode,
-    UserInputAnswer, UserInputQuestion,
+    AgentEvent, AgentMode, AgentProfileId, CancellationToken, DoneStatus, ExternalSession, Model,
+    ModelOption, ModelOptionChoice, PermissionDecision, PermissionGate, PermissionKind,
+    PermissionMode, PermissionRequest, ReasoningLevel, RunRequest, Skill, SkillRef, SlashCommand,
+    SteeringMode, UserInputAnswer, UserInputQuestion, decide_permission,
 };
 
 use agent_harness::jsonrpc::{Incoming, RpcClient};

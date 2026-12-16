@@ -17,9 +17,10 @@ use crate::jsonrpc::{Incoming, RpcClient};
 use crate::model_context::{ModelContextExt as _, ModelContextSpec};
 use crate::process::{Child, Stdio};
 use crate::{
-    AgentEvent, AgentProfileId, CancellationToken, DoneStatus, ExternalSession, Harness,
-    HarnessError, Model, PermissionMode, ReasoningLevel, RunControls, RunRequest, SlashCommand,
-    Steer, SteeringMode, TurnSettings, UserInputAnswer, UserInputQuestion, shutdown_child,
+    AgentEvent, AgentMode, AgentProfileId, CancellationToken, DoneStatus, ExternalSession, Harness,
+    HarnessError, Model, PermissionDecision, PermissionGate, PermissionKind, PermissionMode,
+    PermissionRequest, ReasoningLevel, RunControls, RunRequest, SlashCommand, Steer, SteeringMode,
+    TurnSettings, shutdown_child,
 };
 use crate::{send_event, send_final_event};
 use normalize::Feed;
@@ -1230,13 +1231,14 @@ async fn run_session(session: Session) {
         stderr_read,
     } = connection;
     let RunControls {
-        request_input,
         mut steering,
         interrupt,
         permission: mut permission_changes,
+        mode: agent_mode,
+        permission_gate,
+        session_id: control_session_id,
         ..
     } = controls;
-    let request_input = Arc::new(request_input);
     let mut permission = agent.resolved_permission(request.permission);
     let mut permission_open = true;
 
@@ -1394,13 +1396,21 @@ async fn run_session(session: Session) {
                 }
                 Some(Incoming::Request { id, method, params }) => {
                     if method == "session/request_permission" {
+                        let gate_session_id = if control_session_id.is_empty() {
+                            session_id.as_str()
+                        } else {
+                            control_session_id.as_ref()
+                        };
                         answer_permission(
                             &agent,
                             &client,
                             id,
                             &params,
+                            gate_session_id,
+                            &cwd,
                             permission.skips_prompts(),
-                            &request_input,
+                            permission_gate.clone(),
+                            agent_mode.clone(),
                             &unanswered,
                         );
                     } else {
@@ -1537,6 +1547,7 @@ async fn run_session(session: Session) {
             _ = interrupt.cancelled(), if !interrupt_sent => {
                 interrupt_sent = true;
                 interrupted = true;
+                unanswered.cancel();
                 if running {
                     if !stopping {
                         client.notify("session/cancel", Some(json!({ "sessionId": session_id })));
@@ -1589,18 +1600,12 @@ async fn run_session(session: Session) {
     }
 }
 
-type RequestInputFn = Box<
-    dyn Fn(Vec<UserInputQuestion>) -> tokio::sync::oneshot::Receiver<Vec<UserInputAnswer>>
-        + Send
-        + Sync,
->;
-
 struct PermissionChoices {
     allow: Option<String>,
     deny: Option<String>,
 }
 
-/// Moon answers permissions with exactly Allow or Deny, so remembered choices map onto those two.
+/// Moon always sends a one-time allow to the CLI (ADR-06, 03 §2.1 P4), never forwarding AllowAlways.
 fn permission_choices(params: &Value) -> PermissionChoices {
     let options: Vec<(&str, &str)> = params
         .get("options")
@@ -1627,48 +1632,96 @@ fn permission_choices(params: &Value) -> PermissionChoices {
     }
 }
 
-fn permission_question(agent: &AcpAgentConfig, params: &Value) -> UserInputQuestion {
+fn tool_location_paths(tool: &Value) -> Vec<PathBuf> {
+    tool.get("locations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|location| location.get("path").and_then(Value::as_str))
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn permission_request(
+    agent: &AcpAgentConfig,
+    id: &Value,
+    session_id: &str,
+    cwd: &Path,
+    params: &Value,
+) -> PermissionRequest {
     let tool = params.get("toolCall").unwrap_or(&Value::Null);
-    let agent = agent.name.as_str();
-    let question = match normalize::tool_call(tool) {
-        crate::ToolCall::Exec { command } if !command.is_empty() => ui_text::text!(
-            "{agent} wants to run `{command}`. Allow it?",
-            agent = agent,
-            command = command
-        ),
-        crate::ToolCall::WriteFile { path, .. } | crate::ToolCall::EditFile { path, .. } => {
-            ui_text::text!(
-                "{agent} wants to change {path}. Allow it?",
-                agent = agent,
-                path = path
-            )
-        }
-        _ => match tool
-            .get("title")
-            .and_then(Value::as_str)
-            .filter(|title| !title.trim().is_empty())
-        {
-            Some(title) => ui_text::text!(
-                "{agent} wants to use {tool}. Allow it?",
-                agent = agent,
-                tool = title
-            ),
-            None => ui_text::text!("{agent} wants to use a tool. Allow it?", agent = agent),
+    let mut locations = tool_location_paths(tool);
+    let kind = match normalize::tool_call(tool) {
+        crate::ToolCall::Exec { command } if !command.is_empty() => PermissionKind::Exec {
+            command,
+            argv: None,
         },
+        crate::ToolCall::WriteFile { path, .. } | crate::ToolCall::EditFile { path, .. } => {
+            if !path.is_empty() {
+                let candidate = PathBuf::from(path);
+                if !locations.contains(&candidate) {
+                    locations.insert(0, candidate);
+                }
+            }
+            PermissionKind::Edit { paths: locations }
+        }
+        crate::ToolCall::ApplyPatch { path } => {
+            if let Some(path) = path.filter(|path| !path.is_empty()) {
+                let candidate = PathBuf::from(path);
+                if !locations.contains(&candidate) {
+                    locations.insert(0, candidate);
+                }
+            }
+            PermissionKind::Edit { paths: locations }
+        }
+        crate::ToolCall::WebFetch { url, .. } => PermissionKind::Network {
+            host: crate::url_host(&url),
+        },
+        crate::ToolCall::Mcp { server, tool, .. } => PermissionKind::Mcp { server, tool },
+        _ if matches!(
+            tool.get("kind").and_then(Value::as_str),
+            Some("edit" | "delete")
+        ) && !locations.is_empty() =>
+        {
+            PermissionKind::Edit { paths: locations }
+        }
+        _ => {
+            let title = tool
+                .get("title")
+                .or_else(|| tool.get("name"))
+                .and_then(Value::as_str)
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or("tool")
+                .to_owned();
+            let detail = tool
+                .get("rawInput")
+                .filter(|value| !value.is_null())
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            PermissionKind::Other { title, detail }
+        }
     };
-    UserInputQuestion {
-        id: uuid::Uuid::new_v4().to_string(),
-        header: crate::PERMISSION_HEADER.to_owned(),
-        question: question.to_string(),
-        options: vec![
-            crate::PERMISSION_ALLOW.to_owned(),
-            crate::PERMISSION_DENY.to_owned(),
-        ],
-        prefill: None,
-        multiline: false,
-        accepts_typed_answer: false,
-        multi_select: false,
+    let request_id = match id {
+        Value::String(text) if !text.is_empty() => text.clone(),
+        Value::Null => uuid::Uuid::new_v4().to_string(),
+        other => other.to_string(),
+    };
+    let mut request = PermissionRequest::new(
+        request_id,
+        session_id,
+        agent.id.clone(),
+        kind,
+        cwd.to_path_buf(),
+    );
+    if let Some(tool_use_id) = tool
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        request = request.with_tool_use_id(tool_use_id);
     }
+    request
 }
 
 fn selected(option_id: &str) -> Value {
@@ -1676,13 +1729,17 @@ fn selected(option_id: &str) -> Value {
 }
 
 /// Every request needs a reply, or the turn waits on it forever.
+#[allow(clippy::too_many_arguments)]
 fn answer_permission(
     agent: &AcpAgentConfig,
     client: &RpcClient,
     id: Value,
     params: &Value,
+    session_id: &str,
+    cwd: &Path,
     auto_approve: bool,
-    request_input: &Arc<RequestInputFn>,
+    permission_gate: Option<Arc<dyn PermissionGate>>,
+    agent_mode: tokio::sync::watch::Receiver<AgentMode>,
     unanswered: &CancellationToken,
 ) {
     let choices = permission_choices(params);
@@ -1696,24 +1753,19 @@ fn answer_permission(
         client.respond(&id, selected(&allow));
         return;
     }
-    let question = permission_question(agent, params);
+    let request = permission_request(agent, &id, session_id, cwd, params);
     let client = client.clone();
-    let request_input = Arc::clone(request_input);
     let unanswered = unanswered.clone();
     tokio::spawn(async move {
-        let answers = tokio::select! {
-            answers = (request_input)(vec![question.clone()]) => answers.unwrap_or_default(),
-            _ = unanswered.cancelled() => {
-                client.respond(&id, withdrawn());
-                return;
-            }
+        let mode = *agent_mode.borrow();
+        let decision =
+            crate::decide_permission(permission_gate.as_ref(), request, mode, unanswered).await;
+        let reply = match decision {
+            PermissionDecision::AllowOnce | PermissionDecision::AllowAlways(_) => selected(&allow),
+            PermissionDecision::Cancelled => withdrawn(),
+            PermissionDecision::Deny { .. } => refusal,
         };
-        let allowed = answers
-            .iter()
-            .filter(|answer| answer.question_id == question.id)
-            .flat_map(|answer| &answer.labels)
-            .any(|label| label.eq_ignore_ascii_case(crate::PERMISSION_ALLOW));
-        client.respond(&id, if allowed { selected(&allow) } else { refusal });
+        client.respond(&id, reply);
     });
 }
 
@@ -1758,9 +1810,9 @@ mod tests {
     }
 
     #[test]
-    fn permission_questions_are_allow_or_deny_mapped_to_the_agents_options() {
+    fn permission_requests_map_to_gate_kinds_and_once_options() {
         let agent = test_agent();
-        let params = json!({
+        let exec_params = json!({
             "toolCall": {
                 "toolCallId": "c", "name": "run_command", "kind": "execute",
                 "title": "ls -1", "rawInput": { "CommandLine": "ls -1" },
@@ -1771,12 +1823,38 @@ mod tests {
                 { "optionId": "deny", "name": "Deny", "kind": "reject_once" },
             ],
         });
-        let question = permission_question(&agent, &params);
-        assert_eq!(question.options, ["Allow", "Deny"]);
-        assert_eq!(question.header, crate::PERMISSION_HEADER);
-        assert!(question.question.starts_with("Antigravity "));
-        assert!(question.question.contains("`ls -1`"));
-        let choices = permission_choices(&params);
+        let request = permission_request(&agent, &json!(7), "sess-1", Path::new("/work"), &exec_params);
+        assert_eq!(request.request_id, "7");
+        assert_eq!(request.session_id, "sess-1");
+        assert_eq!(request.provider, agent.id);
+        assert_eq!(request.tool_use_id.as_deref(), Some("c"));
+        assert_eq!(request.cwd, PathBuf::from("/work"));
+        assert!(matches!(
+            request.kind,
+            PermissionKind::Exec { ref command, argv: None } if command == "ls -1"
+        ));
+
+        let edit_params = json!({
+            "toolCall": {
+                "toolCallId": "e1",
+                "name": "edit_file",
+                "kind": "edit",
+                "locations": [
+                    { "path": "/work/a.rs" },
+                    { "path": "/work/b.rs" }
+                ],
+            },
+        });
+        let edit_request =
+            permission_request(&agent, &json!("req-e"), "sess-1", Path::new("/work"), &edit_params);
+        assert_eq!(edit_request.tool_use_id.as_deref(), Some("e1"));
+        assert!(matches!(
+            edit_request.kind,
+            PermissionKind::Edit { ref paths }
+                if paths == &[PathBuf::from("/work/a.rs"), PathBuf::from("/work/b.rs")]
+        ));
+
+        let choices = permission_choices(&exec_params);
         assert_eq!(choices.allow.as_deref(), Some("allow"));
         assert_eq!(choices.deny.as_deref(), Some("deny"));
 

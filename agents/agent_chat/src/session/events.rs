@@ -35,14 +35,7 @@ impl AgentSession {
             questions,
             responder: Some(responder),
         };
-        // The harness may have asked just before the switch to a mode that skips prompts.
-        let approve = pending.is_tool_permission() && self.skips_prompts();
-        let id = pending.id().to_string();
         self.pending_questions.push(pending);
-        if approve {
-            self.answer_permission(&id, true, cx);
-            return;
-        }
         self.apply_phase_event(super::phase::PhaseEvent::RequestInput, cx);
         cx.emit(SessionEvent::NeedsInput);
         cx.notify();

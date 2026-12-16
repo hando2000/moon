@@ -82,6 +82,7 @@ pub(super) async fn stdin_writer(mut stdin: ChildStdin, mut rx: mpsc::UnboundedR
 pub(super) struct Session {
     pub(super) normalizer: Normalizer,
     pub(super) first_prompt_id: String,
+    pub(super) cwd: PathBuf,
     pub(super) skip_prompts: bool,
     pub(super) child: Child,
     pub(super) stdout_lines: tokio::io::Lines<BufReader<agent_harness::process::ChildStdout>>,
@@ -170,6 +171,7 @@ pub(super) async fn run_session(session: Session) {
     let Session {
         normalizer: mut norm,
         first_prompt_id,
+        cwd,
         skip_prompts,
         mut child,
         mut stdout_lines,
@@ -189,12 +191,16 @@ pub(super) async fn run_session(session: Session) {
         mut steering,
         interrupt,
         mut permission,
+        mode: agent_mode,
+        permission_gate,
+        session_id: control_session_id,
         ..
     } = controls;
     let request_input = Arc::new(request_input);
     let launched_bypass = skip_prompts;
     let mut skip_prompts = skip_prompts;
     let mut permission_open = true;
+    let mut turn_cancel = CancellationToken::new();
 
     let mut pending_steers = std::collections::VecDeque::new();
     let mut unrecorded_prompts = HashSet::from([first_prompt_id]);
@@ -269,7 +275,22 @@ pub(super) async fn run_session(session: Session) {
                     };
                     if let Frame::ControlRequest(req) = frame {
                         request_tasks.retain(|task| !task.is_finished());
-                        request_tasks.extend(handle_control_request(req, skip_prompts, &request_input, &stdin_tx));
+                        let gate_session_id = if !control_session_id.is_empty() {
+                            control_session_id.as_ref()
+                        } else {
+                            norm.session_id.as_deref().unwrap_or("")
+                        };
+                        request_tasks.extend(handle_control_request(
+                            req,
+                            skip_prompts,
+                            gate_session_id,
+                            &cwd,
+                            permission_gate.clone(),
+                            agent_mode.clone(),
+                            turn_cancel.clone(),
+                            &request_input,
+                            &stdin_tx,
+                        ));
                         continue;
                     }
                     if starts_parent_turn(&frame) {
@@ -344,6 +365,8 @@ pub(super) async fn run_session(session: Session) {
                                 }
                                 pending_steers.clear();
                                 unrecorded_prompts.clear();
+                                turn_cancel.cancel();
+                                turn_cancel = CancellationToken::new();
                                 for task in request_tasks.drain(..) {
                                     task.abort();
                                 }
@@ -370,6 +393,8 @@ pub(super) async fn run_session(session: Session) {
                     any_done = true;
                     turn_running = false;
                     unrecorded_prompts.clear();
+                    turn_cancel.cancel();
+                    turn_cancel = CancellationToken::new();
                     for task in request_tasks.drain(..) {
                         task.abort();
                     }
@@ -379,6 +404,8 @@ pub(super) async fn run_session(session: Session) {
                     stopping_turn = true;
                     stop_ack = Some(ack);
                     stop_kill_starts_at = Some(tokio::time::Instant::now() + interrupt_grace);
+                    turn_cancel.cancel();
+                    turn_cancel = CancellationToken::new();
                     if stdin_tx.send(StdinMsg::Line(wire::interrupt_request_line("stop_1"))).is_err() {
                         log::debug!("claude stdin closed before the turn stop was sent");
                     }
@@ -437,6 +464,7 @@ pub(super) async fn run_session(session: Session) {
             _ = interrupt.cancelled(), if !interrupt_sent => {
                 interrupt_sent = true;
                 interrupted = true;
+                turn_cancel.cancel();
                 if stdin_tx.send(StdinMsg::Line(wire::interrupt_request_line("int_1"))).is_err() {
                     log::debug!("claude stdin closed before the interrupt was sent");
                 }
@@ -556,9 +584,15 @@ pub(super) fn permission_args(permission: PermissionMode) -> &'static [&'static 
 }
 
 /// The CLI blocks until every `can_use_tool` request gets a response.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_control_request(
     req: ControlRequestFrame,
     skip_prompts: bool,
+    session_id: &str,
+    cwd: &std::path::Path,
+    permission_gate: Option<Arc<dyn PermissionGate>>,
+    agent_mode: tokio::sync::watch::Receiver<AgentMode>,
+    cancel: CancellationToken,
     request_input: &Arc<RequestInputFn>,
     stdin_tx: &mpsc::UnboundedSender<StdinMsg>,
 ) -> Option<tokio::task::AbortHandle> {
@@ -579,25 +613,27 @@ pub(super) fn handle_control_request(
             stdin_tx.send(StdinMsg::Line(line)).ok();
             return None;
         }
-        let request_input = Arc::clone(request_input);
+        let permission = permission_request(&req, session_id, cwd);
         let stdin_tx = stdin_tx.clone();
         let task = tokio::spawn(async move {
-            let question = permission_question(&req.request.tool_name, &req.request.input);
-            // A dropped sender must deny, never allow.
-            let answers = (request_input)(vec![question.clone()])
-                .await
-                .unwrap_or_default();
-            let accept = answers.iter().any(|answer| {
-                answer.question_id == question.id
-                    && answer
-                        .labels
-                        .iter()
-                        .any(|label| label.eq_ignore_ascii_case(PERMISSION_ALLOW))
-            });
-            let response = if accept {
-                allow_response(req.request.input)
-            } else {
-                deny_response("The user declined this action.")
+            let mode = *agent_mode.borrow();
+            let decision =
+                decide_permission(permission_gate.as_ref(), permission, mode, cancel.clone()).await;
+            let response = match decision {
+                // Never forward AllowAlways to Claude's updatedPermissions (ADR-06, 03 §2.1 P4).
+                agent_harness::PermissionDecision::AllowOnce
+                | agent_harness::PermissionDecision::AllowAlways(_) => {
+                    allow_response(req.request.input)
+                }
+                agent_harness::PermissionDecision::Deny { reason } => {
+                    deny_response(reason.as_deref().unwrap_or("The user declined this action."))
+                }
+                agent_harness::PermissionDecision::Cancelled => {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    deny_response("The request was cancelled.")
+                }
             };
             let line = control_response_line(&req.request_id, response);
             stdin_tx.send(StdinMsg::Line(line)).ok();

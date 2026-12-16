@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 /// Every request must get a reply or the app server stalls waiting for it.
 pub(crate) fn permission_sandbox(permission: PermissionMode) -> agent_harness::SandboxLevel {
@@ -9,12 +10,43 @@ pub(crate) fn permission_sandbox(permission: PermissionMode) -> agent_harness::S
     }
 }
 
+fn rpc_request_id(id: &Value) -> String {
+    match id {
+        Value::String(text) if !text.is_empty() => text.clone(),
+        Value::Null => new_message_id(),
+        other => other.to_string(),
+    }
+}
+
+fn request_cwd(params: &Value, default_cwd: &Path) -> PathBuf {
+    params
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_cwd.to_path_buf())
+}
+
+fn request_tool_use_id(params: &Value) -> Option<&str> {
+    params
+        .get("itemId")
+        .or_else(|| params.get("callId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_server_request(
     client: &RpcClient,
     id: Value,
     method: &str,
     params: &Value,
+    session_id: &str,
+    cwd: &Path,
     skip_prompts: bool,
+    permission_gate: Option<Arc<dyn PermissionGate>>,
+    agent_mode: tokio::sync::watch::Receiver<AgentMode>,
+    cancel: CancellationToken,
     request_input: &Arc<RequestInputFn>,
 ) -> Option<tokio::task::AbortHandle> {
     // A content question, so never auto-approved.
@@ -43,27 +75,24 @@ pub(crate) fn handle_server_request(
         return Some(task.abort_handle());
     }
     if method == "mcpServer/elicitation/request" {
-        let Some((question, replies)) = elicitation_question(params) else {
+        let Some(request) = elicitation_permission_request(&id, params, session_id, cwd) else {
             client.respond(&id, json!({ "action": "decline" }));
             return None;
         };
         let client = client.clone();
-        let request_input = Arc::clone(request_input);
         let task = tokio::spawn(async move {
-            let answers = (request_input)(vec![question.clone()])
-                .await
-                .unwrap_or_default();
-            let reply = answers
-                .iter()
-                .filter(|answer| answer.question_id == question.id)
-                .flat_map(|answer| &answer.labels)
-                .find_map(|label| {
-                    replies
-                        .iter()
-                        .find(|(choice, _)| choice.eq_ignore_ascii_case(label))
-                        .map(|(_, reply)| reply.clone())
-                })
-                .unwrap_or_else(|| json!({ "action": "decline" }));
+            let mode = *agent_mode.borrow();
+            let decision =
+                decide_permission(permission_gate.as_ref(), request, mode, cancel.clone()).await;
+            if matches!(decision, PermissionDecision::Cancelled) && cancel.is_cancelled() {
+                return;
+            }
+            // Never forward `_meta.persist` ("always"/"session") to Codex (ADR-06, 03 §2.1 P4).
+            let reply = if decision.allows() {
+                json!({ "action": "accept", "content": {} })
+            } else {
+                json!({ "action": "decline" })
+            };
             client.respond(&id, reply);
         });
         return Some(task.abort_handle());
@@ -77,22 +106,18 @@ pub(crate) fn handle_server_request(
             client.respond(&id, granted);
             return None;
         }
-        let question = permissions_question(params);
+        let request = permissions_approval_request(&id, params, session_id, cwd);
         let client = client.clone();
-        let request_input = Arc::clone(request_input);
         let task = tokio::spawn(async move {
-            let answers = (request_input)(vec![question.clone()])
-                .await
-                .unwrap_or_default();
-            let allow = answers.iter().any(|a| {
-                a.question_id == question.id
-                    && a.labels
-                        .iter()
-                        .any(|l| l.eq_ignore_ascii_case(agent_harness::PERMISSION_ALLOW))
-            });
+            let mode = *agent_mode.borrow();
+            let decision =
+                decide_permission(permission_gate.as_ref(), request, mode, cancel.clone()).await;
+            if matches!(decision, PermissionDecision::Cancelled) && cancel.is_cancelled() {
+                return;
+            }
             client.respond(
                 &id,
-                if allow {
+                if decision.allows() {
                     granted
                 } else {
                     json!({ "permissions": {} })
@@ -118,22 +143,19 @@ pub(crate) fn handle_server_request(
         return None;
     }
 
-    let question = approval_question(method, params);
+    let request = approval_permission_request(&id, method, params, session_id, cwd);
     let client = client.clone();
-    let request_input = Arc::clone(request_input);
     let task = tokio::spawn(async move {
-        let answers = (request_input)(vec![question.clone()])
-            .await
-            .unwrap_or_default();
-        let accept = answers.iter().any(|a| {
-            a.question_id == question.id
-                && a.labels
-                    .iter()
-                    .any(|l| l.eq_ignore_ascii_case(agent_harness::PERMISSION_ALLOW))
-        });
+        let mode = *agent_mode.borrow();
+        let decision =
+            decide_permission(permission_gate.as_ref(), request, mode, cancel.clone()).await;
+        if matches!(decision, PermissionDecision::Cancelled) && cancel.is_cancelled() {
+            return;
+        }
+        // Always answer with one-time "accept", never "acceptForSession" (ADR-06, 03 §2.1 P4).
         client.respond(
             &id,
-            json!({ "decision": if accept { "accept" } else { "decline" } }),
+            json!({ "decision": if decision.allows() { "accept" } else { "decline" } }),
         );
     });
     Some(task.abort_handle())
@@ -199,10 +221,13 @@ pub(crate) fn user_input_questions(params: &Value) -> Vec<(String, UserInputQues
         .collect()
 }
 
-/// Forms and links are declined because the chat can't show them.
-pub(crate) fn elicitation_question(
+/// Forms with fields and URL links are declined because the chat can't show them.
+pub(crate) fn elicitation_permission_request(
+    id: &Value,
     params: &Value,
-) -> Option<(UserInputQuestion, Vec<(String, Value)>)> {
+    session_id: &str,
+    cwd: &Path,
+) -> Option<PermissionRequest> {
     if params.get("mode").and_then(Value::as_str) != Some("form") {
         return None;
     }
@@ -218,178 +243,182 @@ pub(crate) fn elicitation_question(
         .and_then(Value::as_str)
         .filter(|message| !message.trim().is_empty())?;
     let meta = params.get("_meta");
-    let header = meta
+    let server = meta
         .and_then(|meta| meta.get("connector_name"))
         .or_else(|| params.get("serverName"))
         .and_then(Value::as_str)
         .unwrap_or("Codex")
         .to_owned();
-    let persist: Vec<&str> = meta
-        .and_then(|meta| meta.get("persist"))
-        .and_then(Value::as_array)
-        .map(|choices| choices.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-
-    let accept = |persist: Option<&str>| match persist {
-        Some(persist) => {
-            json!({ "action": "accept", "content": {}, "_meta": { "persist": persist } })
-        }
-        None => json!({ "action": "accept", "content": {} }),
-    };
-    let mut replies = vec![(ui_text::text!("Allow").to_string(), accept(None))];
-    if persist.contains(&"session") {
-        replies.push((
-            ui_text::text!("Allow for this chat").to_string(),
-            accept(Some("session")),
-        ));
+    let mut request = PermissionRequest::new(
+        rpc_request_id(id),
+        session_id,
+        CODEX_PROFILE_ID,
+        PermissionKind::Mcp {
+            server,
+            tool: message.to_owned(),
+        },
+        request_cwd(params, cwd),
+    );
+    if let Some(tool_use_id) = request_tool_use_id(params) {
+        request = request.with_tool_use_id(tool_use_id);
     }
-    if persist.contains(&"always") {
-        replies.push((
-            ui_text::text!("Always allow").to_string(),
-            accept(Some("always")),
-        ));
-    }
-    replies.push((
-        ui_text::text!("Deny").to_string(),
-        json!({ "action": "decline" }),
-    ));
-    let question = UserInputQuestion {
-        id: new_message_id(),
-        header,
-        question: message.to_owned(),
-        options: replies.iter().map(|(choice, _)| choice.clone()).collect(),
-        prefill: None,
-        multiline: false,
-        accepts_typed_answer: false,
-        multi_select: false,
-    };
-    Some((question, replies))
+    Some(request)
 }
 
-pub(crate) fn permissions_question(params: &Value) -> UserInputQuestion {
+pub(crate) fn permissions_approval_request(
+    id: &Value,
+    params: &Value,
+    session_id: &str,
+    cwd: &Path,
+) -> PermissionRequest {
     let permissions = params.get("permissions");
-    let mut wants = Vec::new();
-    if permissions
+    let wants_network = permissions
         .and_then(|permissions| permissions.pointer("/network/enabled"))
         .and_then(Value::as_bool)
-        == Some(true)
-    {
-        wants.push(ui_text::text!("network access"));
-    }
-    let wants_network = !wants.is_empty();
+        == Some(true);
     let file_system = permissions.and_then(|permissions| permissions.get("fileSystem"));
-    let paths_for = |key: &str| -> String {
+    let paths_for = |key: &str| -> Vec<PathBuf> {
         file_system
             .and_then(|file_system| file_system.get(key))
             .and_then(Value::as_array)
-            .map(|paths| paths.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+            .map(|paths| {
+                paths
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from)
+                    .collect()
+            })
             .unwrap_or_default()
-            .join(", ")
     };
     let read_paths = paths_for("read");
-    if !read_paths.is_empty() {
-        wants.push(ui_text::text!("read access to {paths}", paths = read_paths));
-    }
     let write_paths = paths_for("write");
-    if !write_paths.is_empty() {
-        wants.push(ui_text::text!(
-            "write access to {paths}",
-            paths = write_paths
-        ));
-    }
     let has_entries = file_system
         .and_then(|file_system| file_system.get("entries"))
         .and_then(Value::as_array)
         .is_some_and(|entries| !entries.is_empty());
-    if has_entries && (wants.is_empty() || wants_network && wants.len() == 1) {
-        wants.push(ui_text::text!("more file access"));
-    }
-    let mut question = match wants.into_iter().reduce(|first, second| {
-        ui_text::text!("{first} and {second}", first = first, second = second)
-    }) {
-        None => ui_text::text!("Codex wants more access. Allow it?").to_string(),
-        Some(access) => {
-            ui_text::text!("Codex wants {access}. Allow it?", access = access).to_string()
+
+    let kind = if !wants_network && read_paths.is_empty() && !has_entries && !write_paths.is_empty()
+    {
+        PermissionKind::Edit { paths: write_paths }
+    } else if wants_network && write_paths.is_empty() && read_paths.is_empty() && !has_entries {
+        let host = params
+            .get("reason")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.trim().is_empty())
+            .unwrap_or("*")
+            .to_owned();
+        PermissionKind::Network { host }
+    } else {
+        let mut wants = Vec::new();
+        if wants_network {
+            wants.push("network access".to_owned());
+        }
+        if !read_paths.is_empty() {
+            let joined = read_paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            wants.push(format!("read access to {joined}"));
+        }
+        if !write_paths.is_empty() {
+            let joined = write_paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            wants.push(format!("write access to {joined}"));
+        }
+        if has_entries && (wants.is_empty() || wants_network && wants.len() == 1) {
+            wants.push("more file access".to_owned());
+        }
+        let mut detail = wants.join(" and ");
+        if let Some(reason) = params
+            .get("reason")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.trim().is_empty())
+        {
+            if !detail.is_empty() {
+                detail.push_str("\n\n");
+            }
+            detail.push_str(reason);
+        }
+        PermissionKind::Other {
+            title: "Codex permissions".to_owned(),
+            detail,
         }
     };
-    if let Some(reason) = params
-        .get("reason")
-        .and_then(Value::as_str)
-        .filter(|reason| !reason.trim().is_empty())
-    {
-        question = format!("{question}\n\n{reason}");
+
+    let mut request = PermissionRequest::new(
+        rpc_request_id(id),
+        session_id,
+        CODEX_PROFILE_ID,
+        kind,
+        request_cwd(params, cwd),
+    );
+    if let Some(tool_use_id) = request_tool_use_id(params) {
+        request = request.with_tool_use_id(tool_use_id);
     }
-    UserInputQuestion {
-        id: new_message_id(),
-        header: agent_harness::PERMISSION_HEADER.to_owned(),
-        question,
-        options: vec![
-            agent_harness::PERMISSION_ALLOW.into(),
-            agent_harness::PERMISSION_DENY.into(),
-        ],
-        prefill: None,
-        multiline: false,
-        accepts_typed_answer: false,
-        multi_select: false,
-    }
+    request
 }
 
-pub(crate) fn approval_question(method: &str, params: &Value) -> UserInputQuestion {
-    let (header, question) = if method.contains("commandExecution") {
-        let command = match params.get("command") {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Array(parts)) => parts
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" "),
-            _ => String::new(),
+pub(crate) fn approval_permission_request(
+    id: &Value,
+    method: &str,
+    params: &Value,
+    session_id: &str,
+    cwd: &Path,
+) -> PermissionRequest {
+    let kind = if method.contains("commandExecution") {
+        let (command, argv) = match params.get("command") {
+            Some(Value::String(s)) => (s.clone(), None),
+            Some(Value::Array(parts)) => {
+                let argv: Vec<String> = parts
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                let command = argv
+                    .iter()
+                    .map(|part| {
+                        if part.is_empty()
+                            || part.chars().any(|ch| ch.is_whitespace() || ch == '\'' || ch == '"')
+                        {
+                            format!("'{}'", part.replace('\'', "'\\''"))
+                        } else {
+                            part.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (command, Some(argv))
+            }
+            _ => (String::new(), None),
         };
-        (
-            agent_harness::PERMISSION_HEADER.to_owned(),
-            if command.is_empty() {
-                ui_text::text!("Codex wants to run a command. Allow it?").to_string()
-            } else {
-                ui_text::text!(
-                    "Codex wants to run `{command}`. Allow it?",
-                    command = command
-                )
-                .to_string()
-            },
-        )
+        PermissionKind::Exec { command, argv }
     } else {
-        let paths: Vec<&str> = params
+        let paths: Vec<PathBuf> = params
             .get("changes")
             .and_then(Value::as_array)
             .map(|a| a.as_slice())
             .unwrap_or_default()
             .iter()
             .filter_map(|c| c.get("path").and_then(Value::as_str))
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
             .collect();
-        (
-            agent_harness::PERMISSION_HEADER.to_owned(),
-            if paths.is_empty() {
-                ui_text::text!("Codex wants to modify files. Allow it?").to_string()
-            } else {
-                ui_text::text!(
-                    "Codex wants to modify {paths}. Allow it?",
-                    paths = paths.join(", ")
-                )
-                .to_string()
-            },
-        )
+        PermissionKind::Edit { paths }
     };
-    UserInputQuestion {
-        id: new_message_id(),
-        header,
-        question,
-        options: vec![
-            agent_harness::PERMISSION_ALLOW.into(),
-            agent_harness::PERMISSION_DENY.into(),
-        ],
-        prefill: None,
-        multiline: false,
-        accepts_typed_answer: false,
-        multi_select: false,
+    let mut request = PermissionRequest::new(
+        rpc_request_id(id),
+        session_id,
+        CODEX_PROFILE_ID,
+        kind,
+        request_cwd(params, cwd),
+    );
+    if let Some(tool_use_id) = request_tool_use_id(params) {
+        request = request.with_tool_use_id(tool_use_id);
     }
+    request
 }

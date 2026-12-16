@@ -292,11 +292,52 @@ async fn project_with_worktree(
     (project, worktree, worktrees)
 }
 
+fn install_fake_provider_status(cx: &mut TestAppContext) -> Arc<FakeProviderStatus> {
+    let provider_status = Arc::new(FakeProviderStatus::default());
+    struct TestProviderStatusPlugin(Arc<FakeProviderStatus>);
+    impl Plugin for TestProviderStatusPlugin {
+        fn manifest(&self) -> PluginManifest {
+            PluginManifest::new(
+                PluginId::new_static("test.provider_status"),
+                SharedString::new_static("Test Provider Status"),
+            )
+            .provides_shared(&PROVIDER_STATUS_SERVICE)
+        }
+        fn activate(
+            &self,
+            plugin_context: &mut PluginContext<'_>,
+            _cx: &mut App,
+        ) -> anyhow::Result<()> {
+            plugin_context.provide_shared(&PROVIDER_STATUS_SERVICE, self.0.clone())?;
+            Ok(())
+        }
+    }
+    cx.update(|cx| {
+        let kernel = moon_kernel::init(cx);
+        kernel
+            .register(TestProviderStatusPlugin(provider_status.clone()))
+            .expect("register provider status");
+        kernel
+            .activate_plugin(&PluginId::new_static("test.provider_status"), cx)
+            .expect("activate provider status");
+    });
+
+    provider_status
+}
+
 #[gpui::test]
 async fn fake_agent_walks_happy_and_input_edges_and_emits_directory_events(
     cx: &mut TestAppContext,
 ) {
     let directory = tempfile::tempdir().expect("tempdir");
+    let provider_status = install_fake_provider_status(cx);
+    provider_status.set(
+        FAKE_PROFILE_ID,
+        ProviderAvailability::Ready {
+            version: Some("1.0.0".into()),
+            account_masked: None,
+        },
+    );
     let store = new_store(directory.path(), cx);
     let (project, _, _) = project_with_worktree(directory.path(), true, cx).await;
 
@@ -354,7 +395,16 @@ async fn fake_agent_walks_happy_and_input_edges_and_emits_directory_events(
         .update(cx, |store, cx| store.open_session(handle.0.as_ref(), cx))
         .await
         .expect("open session");
-    session.update(cx, |session, cx| session.answer_permission("q-1", true, cx));
+    session.update(cx, |session, cx| {
+        session.answer(
+            "q-1",
+            vec![agent_harness::UserInputAnswer {
+                question_id: "q-1".into(),
+                labels: vec!["Yes".into()],
+            }],
+            cx,
+        )
+    });
 
     run_until(cx, |cx| {
         cx.read(|cx| session_dir.read(cx).0.phase(&handle, cx)) == Some(SessionPhase::Ready)
@@ -690,6 +740,7 @@ async fn session_directory_passes_contract_and_checks_provider_review_and_limits
     cx: &mut TestAppContext,
 ) {
     let directory = tempfile::tempdir().expect("tempdir");
+    let provider_status = install_fake_provider_status(cx);
     let store = new_store(directory.path(), cx);
     let (project, worktree, worktrees) = project_with_worktree(directory.path(), false, cx).await;
     let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
@@ -717,34 +768,6 @@ async fn session_directory_passes_contract_and_checks_provider_review_and_limits
         );
     });
 
-    let provider_status = Arc::new(FakeProviderStatus::default());
-    struct TestProviderStatusPlugin(Arc<FakeProviderStatus>);
-    impl Plugin for TestProviderStatusPlugin {
-        fn manifest(&self) -> PluginManifest {
-            PluginManifest::new(
-                PluginId::new_static("test.provider_status"),
-                SharedString::new_static("Test Provider Status"),
-            )
-            .provides_shared(&PROVIDER_STATUS_SERVICE)
-        }
-        fn activate(
-            &self,
-            plugin_context: &mut PluginContext<'_>,
-            _cx: &mut App,
-        ) -> anyhow::Result<()> {
-            plugin_context.provide_shared(&PROVIDER_STATUS_SERVICE, self.0.clone())?;
-            Ok(())
-        }
-    }
-    cx.update(|cx| {
-        let kernel = moon_kernel::init(cx);
-        kernel
-            .register(TestProviderStatusPlugin(provider_status.clone()))
-            .expect("register provider status");
-        kernel
-            .activate_plugin(&PluginId::new_static("test.provider_status"), cx)
-            .expect("activate provider status");
-    });
 
     cx.update_window(window_handle, |_, window, cx| {
         let dir = session_dir.read(cx).0.clone();

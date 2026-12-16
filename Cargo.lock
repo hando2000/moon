@@ -183,6 +183,7 @@ dependencies = [
  "agent_changes",
  "agent_chat_settings_content",
  "agent_harness",
+ "agent_permissions",
  "agent_spi",
  "anyhow",
  "async-trait",
@@ -9492,23 +9493,33 @@ dependencies = [
 name = "plugin_agent_antigravity"
 version = "0.1.0"
 dependencies = [
+ "agent_changes",
  "agent_chat_settings_content",
  "agent_harness",
+ "agent_permissions",
+ "agent_spi",
  "futures",
  "gpui",
  "icons",
  "moon_kernel",
+ "plugin_agent_fake",
+ "project",
  "serde_json",
  "tempfile",
+ "text",
  "tokio",
+ "util",
 ]
 
 [[package]]
 name = "plugin_agent_claude"
 version = "0.1.0"
 dependencies = [
+ "agent_changes",
  "agent_chat_settings_content",
  "agent_harness",
+ "agent_permissions",
+ "agent_spi",
  "async-trait",
  "base64 0.22.1",
  "futures",
@@ -9517,14 +9528,18 @@ dependencies = [
  "log",
  "moon_credentials",
  "moon_kernel",
+ "plugin_agent_fake",
+ "project",
  "security-framework",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "text",
  "tokio",
  "tracing",
  "ui_text",
+ "util",
  "uuid",
 ]
 
@@ -9532,8 +9547,11 @@ dependencies = [
 name = "plugin_agent_codex"
 version = "0.1.0"
 dependencies = [
+ "agent_changes",
  "agent_chat_settings_content",
  "agent_harness",
+ "agent_permissions",
+ "agent_spi",
  "async-trait",
  "base64 0.22.1",
  "futures",
@@ -9542,12 +9560,16 @@ dependencies = [
  "log",
  "moon_credentials",
  "moon_kernel",
+ "plugin_agent_fake",
+ "project",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "text",
  "tokio",
  "tracing",
  "ui_text",
+ "util",
  "uuid",
 ]
 
@@ -9567,6 +9589,8 @@ dependencies = [
 name = "plugin_agent_native_dsh"
 version = "0.1.0"
 dependencies = [
+ "agent_changes",
+ "agent_permissions",
  "agent_spi",
  "anyhow",
  "async-trait",
@@ -9577,6 +9601,8 @@ dependencies = [
  "log",
  "moon_credentials",
  "moon_kernel",
+ "plugin_agent_fake",
+ "project",
  "rhai",
  "schemars",
  "serde",
@@ -9584,6 +9610,7 @@ dependencies = [
  "settings",
  "smol",
  "tempfile",
+ "text",
  "tokio",
  "util",
 ]
@@ -9592,8 +9619,11 @@ dependencies = [
 name = "plugin_agent_opencode"
 version = "0.1.0"
 dependencies = [
+ "agent_changes",
  "agent_chat_settings_content",
  "agent_harness",
+ "agent_permissions",
+ "agent_spi",
  "async-trait",
  "base64 0.22.1",
  "futures",
@@ -9604,13 +9634,17 @@ dependencies = [
  "libc",
  "log",
  "moon_kernel",
+ "plugin_agent_fake",
+ "project",
  "serde",
  "serde_json",
  "tempfile",
+ "text",
  "tokio",
  "tokio-util",
  "tracing",
  "ui_text",
+ "util",
  "uuid",
  "zed-reqwest",
 ]

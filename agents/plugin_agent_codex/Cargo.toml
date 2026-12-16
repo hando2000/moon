@@ -30,10 +30,17 @@ uuid.workspace = true
 moon_kernel.workspace = true
 
 [dev-dependencies]
+agent_changes.workspace = true
+agent_permissions.workspace = true
+agent_spi = { workspace = true, features = ["test-support"] }
 moon_credentials.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
+plugin_agent_fake = { path = "../plugin_agent_fake" }
+project.workspace = true
 tempfile.workspace = true
+text.workspace = true
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "test-util"] }
+util.workspace = true
 
 [package.metadata.moon]
 ring = "plugin"

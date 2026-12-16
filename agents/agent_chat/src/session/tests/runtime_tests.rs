@@ -1,4 +1,5 @@
 use super::*;
+use futures::StreamExt as _;
 
 #[gpui::test]
 fn unloaded_profile_is_not_reused_for_new_harnesses(cx: &mut TestAppContext) {
@@ -254,6 +255,16 @@ async fn claude_reply_streams_into_the_transcript_and_is_saved(cx: &mut TestAppC
 async fn permissions_and_questions_wait_for_the_user(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().expect("temporary directory");
     let store = new_store(directory.path(), cx);
+    let (broker, mut approvals) = agent_permissions::PermissionBroker::new();
+    cx.update(|cx| {
+        let kernel = moon_kernel::init(cx);
+        kernel
+            .register(agent_permissions::PermissionPlugin::new(broker))
+            .expect("register permission plugin");
+        kernel
+            .activate_plugin(&agent_permissions::PERMISSION_PLUGIN_ID, cx)
+            .expect("activate permission plugin");
+    });
     let session = store.update(cx, |store, cx| {
         store.create_session(
             plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
@@ -265,26 +276,21 @@ async fn permissions_and_questions_wait_for_the_user(cx: &mut TestAppContext) {
         session.send_message("scenario:askuser", cx)
     });
 
-    run_until(cx, |cx| {
-        session.read_with(cx, |session, _| !session.pending_questions().is_empty())
-    });
-    let permission_id = session.read_with(cx, |session, _| {
-        let pending = &session.pending_questions()[0];
-        assert!(pending.is_permission());
-        assert_eq!(pending.questions[0].question, "Run `ls`?");
-        pending.id().to_string()
-    });
-    session.update(cx, |session, cx| {
-        session.answer_permission(&permission_id, true, cx)
-    });
+    let approval = approvals.next().await.expect("permission reaches broker");
+    assert!(matches!(
+        approval.request.kind,
+        agent_spi::PermissionKind::Exec { ref command, .. } if command == "ls"
+    ));
+    assert!(
+        session.read_with(cx, |session, _| session.pending_questions().is_empty()),
+        "permissions must not appear in pending_questions"
+    );
+    approval
+        .respond(agent_spi::PermissionDecision::AllowOnce)
+        .expect("broker waiting");
 
     run_until(cx, |cx| {
-        session.read_with(cx, |session, _| {
-            session
-                .pending_questions()
-                .first()
-                .is_some_and(|pending| !pending.is_permission())
-        })
+        session.read_with(cx, |session, _| !session.pending_questions().is_empty())
     });
     let (question_id, answers) = session.read_with(cx, |session, _| {
         let pending = &session.pending_questions()[0];
@@ -386,25 +392,6 @@ async fn withdrawn_questions_leave_the_picker(cx: &mut TestAppContext) {
             .collect();
         assert_eq!(ids, ["waiting", "local"]);
     });
-}
-
-#[test]
-fn only_allow_or_deny_permission_requests_count_as_tool_permissions() {
-    let question = |options: &[&str]| PendingQuestion {
-        questions: vec![UserInputQuestion {
-            id: "q".into(),
-            header: agent_harness::PERMISSION_HEADER.into(),
-            question: "Proceed?".into(),
-            options: options.iter().map(|option| option.to_string()).collect(),
-            multi_select: false,
-            prefill: None,
-            multiline: false,
-            accepts_typed_answer: false,
-        }],
-        responder: None,
-    };
-    assert!(question(&["Allow", "Deny"]).is_tool_permission());
-    assert!(!question(&["Yes", "No"]).is_tool_permission());
 }
 
 #[gpui::test]
@@ -519,7 +506,7 @@ async fn agent_activity_changes_are_announced_only_when_they_change(cx: &mut Tes
 }
 
 #[gpui::test]
-async fn switching_to_full_access_approves_a_waiting_permission(cx: &mut TestAppContext) {
+async fn full_access_skips_permission_gate_and_reaches_user_question(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().expect("temporary directory");
     let store = new_store(directory.path(), cx);
     let session = store.update(cx, |store, cx| {
@@ -530,26 +517,18 @@ async fn switching_to_full_access_approves_a_waiting_permission(cx: &mut TestApp
         )
     });
     session.update(cx, |session, cx| {
-        session.send_message("scenario:askuser", cx)
-    });
-    run_until(cx, |cx| {
-        session.read_with(cx, |session, _| !session.pending_questions().is_empty())
-    });
-
-    session.update(cx, |session, cx| {
         session.update_settings(
             |settings| settings.permission = PermissionMode::FullAccess,
             cx,
-        )
+        );
+        session.send_message("scenario:askuser", cx);
     });
 
     run_until(cx, |cx| {
-        session.read_with(cx, |session, _| {
-            session
-                .pending_questions()
-                .first()
-                .is_some_and(|pending| !pending.is_permission())
-        })
+        session.read_with(cx, |session, _| !session.pending_questions().is_empty())
+    });
+    session.read_with(cx, |session, _| {
+        assert_eq!(session.pending_questions()[0].questions[0].question, "Pick one");
     });
 }
 

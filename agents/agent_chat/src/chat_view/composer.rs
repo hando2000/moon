@@ -832,9 +832,6 @@ impl ChatView {
         let Some(pending) = self.session.read(cx).pending_questions().first() else {
             return;
         };
-        if pending.is_permission() {
-            return;
-        }
         let pending_id = pending.id().to_string();
         let count = pending.questions.len();
         let page_index = self
@@ -1050,7 +1047,6 @@ impl ChatView {
         let Some(question) = pending.questions.get(page_index) else {
             return div().into_any_element();
         };
-        let is_permission = pending.is_permission();
         let selected = self
             .selected_options
             .get(&question.id)
@@ -1061,43 +1057,18 @@ impl ChatView {
             .get(&question.id)
             .map(|(editor, _)| editor.clone());
         let answer_editor = typed_editor.clone().filter(|_| question.options.is_empty());
-        let options: Vec<AnyElement> = if is_permission {
-            [
-                (ui_text::text!("Allow"), true),
-                (ui_text::text!("Deny"), false),
-            ]
-            .into_iter()
+        let options: Vec<AnyElement> = question
+            .options
+            .iter()
             .enumerate()
-            .map(|(position, (label, allow))| {
+            .map(|(position, option)| {
+                let picked = selected.contains(option);
                 let pending_id = pending_id.clone();
+                let question_id = question.id.clone();
+                let option = option.clone();
+                let multi_select = question.multi_select;
                 self.render_option_row(
-                    format!("permission-{pending_id}-{position}").into(),
-                    position + 1,
-                    label.into_any_element(),
-                    false,
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.session.update(cx, |session, cx| {
-                        session.answer_permission(&pending_id, allow, cx)
-                    })
-                }))
-                .into_any_element()
-            })
-            .collect()
-        } else {
-            question
-                .options
-                .iter()
-                .enumerate()
-                .map(|(position, option)| {
-                    let picked = selected.contains(option);
-                    let pending_id = pending_id.clone();
-                    let question_id = question.id.clone();
-                    let option = option.clone();
-                    let multi_select = question.multi_select;
-                    self.render_option_row(
-                        format!("option-{}-{position}", question.id).into(),
+                    format!("option-{}-{position}", question.id).into(),
                         position + 1,
                         option.clone().into_any_element(),
                         picked,
@@ -1134,13 +1105,10 @@ impl ChatView {
                             .into_any_element()
                         }),
                 )
-                .collect()
-        };
+                .collect();
         let answered = !self.answer_labels(question, cx).is_empty();
         let is_last_page = page_index + 1 >= count;
-        let header = if is_permission {
-            ui_text::text!("Permission").to_string()
-        } else if question.header == agent_harness::QUESTION_HEADER {
+        let header = if question.header == agent_harness::QUESTION_HEADER {
             ui_text::SharedString::new_static(agent_harness::QUESTION_HEADER).to_string()
         } else {
             question.header.clone()
@@ -1288,37 +1256,34 @@ impl ChatView {
                                         this.stop(&Stop, window, cx)
                                     })),
                             )
-                            .when(!is_permission, |this| {
-                                let pending_id = pending_id.clone();
-                                this.child(
-                                    div()
-                                        .id("agent-question-next")
-                                        .px(px(16.))
-                                        .py(px(6.))
-                                        .rounded(px(8.))
-                                        .bg(colors.text)
-                                        .text_size(ui(13.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(page(cx))
-                                        .when(!answered, |this| this.opacity(0.4))
-                                        .when(answered, |this| {
-                                            this.cursor_pointer()
-                                                .hover(|style| style.opacity(0.9))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.advance_question(
-                                                        &pending_id,
-                                                        page_index,
-                                                        count,
-                                                        cx,
-                                                    )
-                                                }))
-                                        })
-                                        .child(if is_last_page {
-                                            ui_text::text!("Submit")
-                                        } else {
-                                            ui_text::text!("Next")
-                                        }),
-                                )
+                            .child({
+                                div()
+                                    .id("agent-question-next")
+                                    .px(px(16.))
+                                    .py(px(6.))
+                                    .rounded(px(8.))
+                                    .bg(colors.text)
+                                    .text_size(ui(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(page(cx))
+                                    .when(!answered, |this| this.opacity(0.4))
+                                    .when(answered, |this| {
+                                        this.cursor_pointer()
+                                            .hover(|style| style.opacity(0.9))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.advance_question(
+                                                    &pending_id,
+                                                    page_index,
+                                                    count,
+                                                    cx,
+                                                )
+                                            }))
+                                    })
+                                    .child(if is_last_page {
+                                        ui_text::text!("Submit")
+                                    } else {
+                                        ui_text::text!("Next")
+                                    })
                             }),
                     ),
             )

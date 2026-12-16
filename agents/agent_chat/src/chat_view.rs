@@ -758,7 +758,6 @@ impl ChatView {
         let free_text: Vec<(String, bool, bool)> = session
             .pending_questions()
             .iter()
-            .filter(|pending| !pending.is_permission())
             .flat_map(|pending| &pending.questions)
             .filter(|question| question.options.is_empty() || question.accepts_typed_answer)
             .map(|question| {

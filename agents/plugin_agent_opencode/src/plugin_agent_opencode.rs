@@ -34,9 +34,10 @@ use tokio::sync::mpsc;
 
 use agent_harness::model_context::{ModelContextExt as _, ModelContextSpec};
 use agent_harness::{
-    AgentEvent, AgentProfileId, DoneStatus, ExternalSession, Model, PermissionMode, ReasoningLevel,
-    RunRequest, Skill, SkillRef, SlashCommand, SteeringMode, TurnSettings, UserInputAnswer,
-    UserInputQuestion,
+    AgentEvent, AgentMode, AgentProfileId, CancellationToken, DoneStatus, ExternalSession, Model,
+    PermissionGate, PermissionKind, PermissionMode, PermissionRequest, ReasoningLevel, RunRequest,
+    Skill, SkillRef, SlashCommand, SteeringMode, TurnSettings, UserInputAnswer, UserInputQuestion,
+    decide_permission, url_host,
 };
 use agent_harness::{Harness, HarnessError, RunControls, Steer};
 use discovery::{
@@ -117,12 +118,8 @@ fn forced_asks(mode: PermissionMode) -> &'static [&'static str] {
     }
 }
 
-fn auto_approves(mode: PermissionMode, permission: &str) -> bool {
-    match mode {
-        PermissionMode::FullAccess => true,
-        PermissionMode::AcceptEdits => permission == "edit",
-        _ => false,
-    }
+fn auto_approves(mode: PermissionMode, _permission: &str) -> bool {
+    mode.skips_prompts()
 }
 
 fn wildcard_matches(pattern: &str, text: &str) -> bool {
@@ -206,7 +203,12 @@ fn primary_agent_rules<'a>(agents: &'a Value, requested: Option<&str>) -> Option
     agent.get("permission").filter(|rules| rules.is_array())
 }
 
-fn permission_question(properties: &Value) -> UserInputQuestion {
+fn permission_request(
+    properties: &Value,
+    request_id: &str,
+    session_id: &str,
+    cwd: &Path,
+) -> PermissionRequest {
     let permission = properties
         .get("permission")
         .or_else(|| properties.get("action"))
@@ -219,6 +221,7 @@ fn permission_question(properties: &Value) -> UserInputQuestion {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        .filter(|pattern| !pattern.is_empty())
         .collect();
     let metadata = |key: &str| {
         properties
@@ -227,56 +230,81 @@ fn permission_question(properties: &Value) -> UserInputQuestion {
             .filter(|value| !value.is_empty())
     };
     let first_pattern = patterns.first().copied();
-    let specific =
-        match permission {
-            "bash" => metadata("command")
-                .map(|command| ui_text::text!("Run `{command}`?", command = command)),
-            "edit" => metadata("filepath")
+    let kind = match permission {
+        "bash" => PermissionKind::Exec {
+            command: metadata("command")
                 .or(first_pattern)
-                .map(|path| ui_text::text!("Edit {path}?", path = path)),
-            "read" => metadata("filepath")
-                .or(first_pattern)
-                .map(|path| ui_text::text!("Read {path}?", path = path)),
-            "webfetch" => metadata("url")
-                .or(first_pattern)
-                .map(|url| ui_text::text!("Fetch {url}?", url = url)),
-            "websearch" => metadata("query")
-                .or(first_pattern)
-                .map(|query| ui_text::text!("Search the web for \"{query}\"?", query = query)),
-            "task" => first_pattern
-                .map(|agent| ui_text::text!("Start a {agent} subagent?", agent = agent)),
-            "external_directory" => (!patterns.is_empty()).then(|| {
-                ui_text::text!(
-                    "Access {paths} outside the project?",
-                    paths = patterns.join(", ")
-                )
-            }),
-            _ => None,
-        };
-    let question = specific
-        .unwrap_or_else(|| match (permission, patterns.is_empty()) {
-            ("", _) => ui_text::text!("OpenCode wants permission to continue. Allow it?"),
-            (permission, true) => ui_text::text!("Allow {permission}?", permission = permission),
-            (permission, false) => ui_text::text!(
-                "Allow {permission} for {paths}?",
-                permission = permission,
-                paths = patterns.join(", ")
-            ),
-        })
-        .to_string();
-    UserInputQuestion {
-        id: uuid::Uuid::new_v4().to_string(),
-        header: agent_harness::PERMISSION_HEADER.into(),
-        question,
-        options: vec![
-            agent_harness::PERMISSION_ALLOW.into(),
-            agent_harness::PERMISSION_DENY.into(),
-        ],
-        multi_select: false,
-        prefill: None,
-        multiline: false,
-        accepts_typed_answer: false,
+                .unwrap_or_default()
+                .to_owned(),
+            argv: None,
+        },
+        "edit" | "write" | "patch" => {
+            let mut paths = Vec::new();
+            for key in ["filepath", "filePath", "path"] {
+                if let Some(path) = metadata(key) {
+                    let path = PathBuf::from(path);
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
+            if paths.is_empty() {
+                paths.extend(patterns.iter().map(PathBuf::from));
+            }
+            PermissionKind::Edit { paths }
+        }
+        "webfetch" => PermissionKind::Network {
+            host: url_host(metadata("url").or(first_pattern).unwrap_or_default()),
+        },
+        name if name.starts_with("mcp") => {
+            let (server, tool) = name
+                .strip_prefix("mcp__")
+                .and_then(|rest| rest.split_once("__"))
+                .or_else(|| name.split_once(':'))
+                .unwrap_or((name, first_pattern.unwrap_or_default()));
+            PermissionKind::Mcp {
+                server: server.to_owned(),
+                tool: tool.to_owned(),
+            }
+        }
+        _ => {
+            let detail = match permission {
+                "read" => metadata("filepath")
+                    .or(first_pattern)
+                    .unwrap_or_default()
+                    .to_owned(),
+                "websearch" => metadata("query")
+                    .or(first_pattern)
+                    .unwrap_or_default()
+                    .to_owned(),
+                _ => patterns.join(", "),
+            };
+            PermissionKind::Other {
+                title: if permission.is_empty() {
+                    "OpenCode".to_owned()
+                } else {
+                    permission.to_owned()
+                },
+                detail,
+            }
+        }
+    };
+    let mut request = PermissionRequest::new(
+        request_id,
+        session_id,
+        OPENCODE_PROFILE_ID,
+        kind,
+        cwd.to_path_buf(),
+    );
+    if let Some(tool_use_id) = properties
+        .pointer("/tool/callID")
+        .or_else(|| properties.pointer("/metadata/callID"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        request = request.with_tool_use_id(tool_use_id);
     }
+    request
 }
 
 fn plan_prompt(prompt: &str, skills: &[SkillRef], attachments: &[String]) -> (String, bool) {
