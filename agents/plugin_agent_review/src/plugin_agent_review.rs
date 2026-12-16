@@ -3,43 +3,57 @@ mod markers;
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 use agent_changes::{
-    AGENT_CHANGES_SERVICE, AgentChangeTracker, ChangeEvent, HunkId, HunkStatus, SessionKey,
-    agent_changes,
+    AGENT_CHANGES_SERVICE, AgentChangeTracker, AgentHunk, ChangeEvent, DecisionId, HunkFilter,
+    HunkId, HunkStatus, SessionKey, agent_changes,
 };
 use anyhow::Result;
-use editor::hunk_source::accept_fade;
 use editor::Editor;
+use editor::hunk_source::{AGENT_HUNK_KEY_CONTEXT, set_hunk_presented_hook};
 use editor_hunks::{
     decide_all, decide_one, hunk_at_cursor, install_editor, pending_in_active_buffer,
     select_adjacent, with_focused_editor,
 };
-use gpui::{App, AppContext as _, Entity, Subscription, WeakEntity};
-use moon_actions::agent_review::{AcceptAll, AcceptHunk, NextHunk, PrevHunk, RejectAll, RejectHunk};
+use gpui::{App, AppContext as _, Entity, Global, Subscription, Task, WeakEntity};
+use moon_actions::agent_review::{
+    AcceptAll, AcceptHunk, NextHunk, OpenReview, PrevHunk, RejectAll, RejectHunk, UndoDecision,
+};
 use moon_kernel::{KernelError, Plugin, PluginContext, PluginId, PluginManifest};
 use project::ProjectPath;
+use smallvec::SmallVec;
 use text::Anchor;
+use workspace_spi::{Notice, NoticeAction, NoticeActionStyle, NoticeKind, NoticeSource};
 
 use crate::markers::marker_for;
 
 pub const HUNK_LATENCY_SPAN: &str = "agent.hunk_latency";
 const REVIEW_PLUGIN_ID: PluginId = PluginId::new_static("moon.agent.review");
+const UNDO_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub(crate) struct ShownHunk {
     pub id: HunkId,
     pub session: SessionKey,
+    pub path: ProjectPath,
     pub range: Range<Anchor>,
     pub buffer_id: text::BufferId,
     pub status: HunkStatus,
 }
+
+#[derive(Clone)]
+struct LastReject {
+    decision: DecisionId,
+    notice: workspace_spi::NoticeId,
+}
+
+struct ReviewActions;
+impl Global for ReviewActions {}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Fade {
@@ -49,12 +63,15 @@ pub(crate) struct Fade {
 
 #[derive(Default)]
 pub(crate) struct ReviewState {
-    pub(crate) glow_until: HashMap<ProjectPath, Instant>,
+    pub(crate) glow_started: HashMap<HunkId, Instant>,
+    pub(crate) known_hunks: HashSet<HunkId>,
     pub(crate) fades: HashMap<HunkId, Fade>,
     pub(crate) shown: Vec<ShownHunk>,
     pending_latency: HashMap<ProjectPath, Instant>,
     editors: Vec<WeakEntity<Editor>>,
     installs: Vec<Subscription>,
+    background: Vec<Task<()>>,
+    last_reject: Option<LastReject>,
     #[cfg(test)]
     samples: Vec<Duration>,
     #[cfg(test)]
@@ -74,7 +91,11 @@ fn set_review(state: Option<Rc<RefCell<ReviewState>>>) {
 }
 
 pub(crate) fn schedule_editor_notify(cx: &mut App) {
-    cx.defer(|cx| {
+    notify_changed_files(None, cx);
+}
+
+fn notify_changed_files(paths: Option<Vec<ProjectPath>>, cx: &mut App) {
+    cx.defer(move |cx| {
         let Some(state) = review_state() else {
             return;
         };
@@ -88,6 +109,20 @@ pub(crate) fn schedule_editor_notify(cx: &mut App) {
                 .collect()
         };
         for editor in editors {
+            if let Some(paths) = &paths {
+                if !editor
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .all_buffers_iter()
+                    .any(|buffer| {
+                        editor_hunks::project_path_of(&buffer, cx)
+                            .is_some_and(|path| paths.contains(&path))
+                    })
+                {
+                    continue;
+                }
+            }
             editor.update(cx, |_, cx| cx.notify());
         }
     });
@@ -110,18 +145,27 @@ struct ReviewPlugin;
 
 impl Plugin for ReviewPlugin {
     fn manifest(&self) -> PluginManifest {
-        PluginManifest::new(REVIEW_PLUGIN_ID, "Agent Review".into()).provides_foreground(
-            &AGENT_CHANGES_SERVICE,
-        )
+        PluginManifest::new(REVIEW_PLUGIN_ID, "Agent Review".into())
+            .provides_foreground(&AGENT_CHANGES_SERVICE)
     }
 
     fn activate(&self, context: &mut PluginContext<'_>, cx: &mut App) -> Result<()> {
         let state = Rc::new(RefCell::new(ReviewState::default()));
         set_review(Some(state.clone()));
         let retained = state.clone();
-        context.effects().effect(move |_| {
-            retained.borrow_mut().installs.clear();
-            retained.borrow_mut().editors.clear();
+        context.effects().effect(move |cx| {
+            set_hunk_presented_hook(None);
+            let notice = {
+                let mut state = retained.borrow_mut();
+                let notice = state.last_reject.take().map(|last| last.notice);
+                state.background.clear();
+                state.installs.clear();
+                state.editors.clear();
+                notice
+            };
+            if let Some(notice) = notice {
+                workspace_spi::retract_notice(cx, notice);
+            }
             set_review(None);
         });
 
@@ -133,17 +177,19 @@ impl Plugin for ReviewPlugin {
         let tracker = open_tracker(&state, cx)?;
         let events = cx.subscribe(&tracker, |_tracker, event, cx| match event {
             ChangeEvent::WriteObserved { path, at, .. } => {
-                let until = Instant::now() + accept_fade(cx.reduce_motion());
-                if let Some(state) = review_state() {
-                    let mut state = state.borrow_mut();
-                    state.pending_latency.insert(path.clone(), *at);
-                    state.glow_until.insert(path.clone(), until);
+                if let Some(tracker) = agent_changes(cx) {
+                    let hunks = tracker.read(cx).hunks(HunkFilter::Path(path.clone()), cx);
+                    if let Some(state) = review_state() {
+                        let mut state = state.borrow_mut();
+                        state.pending_latency.insert(path.clone(), *at);
+                        note_new_hunks(&mut state, &hunks, *at);
+                    }
                 }
-                schedule_editor_notify(cx);
+                notify_changed_files(Some(vec![path.clone()]), cx);
             }
             ChangeEvent::HunksChanged { paths } => {
                 workspace_spi::notify_file_markers_changed(paths.clone(), cx);
-                schedule_editor_notify(cx);
+                notify_changed_files(Some(paths.to_vec()), cx);
             }
             ChangeEvent::DecisionApplied { .. }
             | ChangeEvent::SessionSummary { .. }
@@ -153,23 +199,188 @@ impl Plugin for ReviewPlugin {
         context.effects().retain_subscription(events);
         context.provide_foreground(&AGENT_CHANGES_SERVICE, tracker)?;
 
-        workspace_spi::register_file_marker_provider(
-            context.effects(),
-            cx,
-            |path, cx| {
-                let tracker = agent_changes(cx)?;
-                let hunks = tracker
-                    .read(cx)
-                    .hunks(agent_changes::HunkFilter::Path(path.clone()), cx);
-                marker_for(&hunks)
-            },
-        );
+        workspace_spi::register_file_marker_provider(context.effects(), cx, |path, cx| {
+            let tracker = agent_changes(cx)?;
+            let hunks = tracker
+                .read(cx)
+                .hunks(agent_changes::HunkFilter::Path(path.clone()), cx);
+            marker_for(&hunks)
+        });
 
         let editors = cx.observe_new::<Editor>(|editor, _, cx| install_editor(editor, cx));
         context.effects().retain_subscription(editors);
         install_actions(cx);
+        seed_known_hunks(cx);
+        set_hunk_presented_hook(Some(Rc::new(|range| record_presented(range))));
         Ok(())
     }
+}
+
+fn seed_known_hunks(cx: &App) {
+    let Some(tracker) = agent_changes(cx) else {
+        return;
+    };
+    let Some(state) = review_state() else {
+        return;
+    };
+    let hunks = tracker.read(cx).hunks(HunkFilter::Project, cx);
+    let mut state = state.borrow_mut();
+    for hunk in hunks {
+        state.known_hunks.insert(hunk.id);
+    }
+}
+
+pub(crate) fn note_new_hunks(state: &mut ReviewState, hunks: &[AgentHunk], at: Instant) {
+    for hunk in hunks {
+        if state.known_hunks.insert(hunk.id) && matches!(hunk.status, HunkStatus::Pending) {
+            state.glow_started.insert(hunk.id, at);
+        }
+    }
+}
+
+fn record_presented(range: &Range<Anchor>) {
+    let Some(state) = review_state() else {
+        return;
+    };
+    let path = {
+        let state = state.borrow();
+        state
+            .shown
+            .iter()
+            .find(|entry| entry.range == *range)
+            .map(|entry| entry.path.clone())
+    };
+    let Some(path) = path else {
+        return;
+    };
+    let mut state = state.borrow_mut();
+    let Some(at) = state.pending_latency.remove(&path) else {
+        return;
+    };
+    let duration = at.elapsed();
+    #[cfg(test)]
+    state.samples.push(duration);
+    moon_metrics::record_latency(HUNK_LATENCY_SPAN, duration, &[]);
+}
+
+pub(crate) fn present_hunk_diff(session: &SessionKey, cx: &mut App) {
+    cx.dispatch_action(&OpenReview {
+        session_id: Some(session.session_id.to_string()),
+    });
+}
+
+fn remember_task(task: Task<()>) {
+    if let Some(state) = review_state() {
+        state.borrow_mut().background.push(task);
+    }
+}
+
+pub(crate) fn watch_reject(task: Task<Result<DecisionId>>, cx: &mut App) {
+    let follow = cx.spawn(async move |cx| {
+        let result = task.await;
+        cx.update(|cx| {
+            match result {
+                Ok(id) => offer_undo(id, cx),
+                Err(error) => log::error!("reject hunk failed: {error:#}"),
+            }
+            schedule_editor_notify(cx);
+        });
+    });
+    remember_task(follow);
+}
+
+pub(crate) fn watch_resolve(task: Task<Result<DecisionId>>, cx: &mut App) {
+    let follow = cx.spawn(async move |cx| {
+        let result = task.await;
+        if let Err(error) = &result {
+            log::error!("resolve hunk failed: {error:#}");
+        }
+        cx.update(schedule_editor_notify);
+    });
+    remember_task(follow);
+}
+
+fn offer_undo(id: DecisionId, cx: &mut App) {
+    if let Some(previous) = review_state().and_then(|state| state.borrow_mut().last_reject.take()) {
+        workspace_spi::retract_notice(cx, previous.notice);
+    }
+    let mut actions = SmallVec::new();
+    actions.push(NoticeAction {
+        label: "Undo".into(),
+        action: Box::new(UndoDecision),
+        style: NoticeActionStyle::PrimaryHuman,
+        keybinding_context: Some(AGENT_HUNK_KEY_CONTEXT),
+    });
+    let notice = workspace_spi::post_notice(
+        cx,
+        Notice {
+            source: NoticeSource::Moon,
+            kind: NoticeKind::Info,
+            title: "Edit rejected".into(),
+            body: Some("Undo is available for 5 seconds.".into()),
+            actions,
+            dedupe_key: Some("agent.hunk.undo".into()),
+            target: None,
+            created_at: Instant::now(),
+        },
+    );
+    if let Some(state) = review_state() {
+        state.borrow_mut().last_reject = Some(LastReject {
+            decision: id,
+            notice,
+        });
+    }
+    let retract = cx.spawn(async move |cx| {
+        cx.background_executor().timer(UNDO_WINDOW).await;
+        cx.update(|cx| {
+            workspace_spi::retract_notice(cx, notice);
+            if let Some(state) = review_state() {
+                let mut state = state.borrow_mut();
+                if state
+                    .last_reject
+                    .as_ref()
+                    .is_some_and(|last| last.notice == notice)
+                {
+                    state.last_reject = None;
+                }
+            }
+        });
+    });
+    remember_task(retract);
+}
+
+fn undo_rejected_hunk(cx: &mut App) {
+    let Some(last) = review_state().and_then(|state| state.borrow().last_reject.clone()) else {
+        return;
+    };
+    let Some(tracker) = agent_changes(cx) else {
+        return;
+    };
+    let task = tracker.update(cx, |tracker, cx| tracker.undo(last.decision, cx));
+    let follow = cx.spawn(async move |cx| {
+        let result = task.await;
+        cx.update(|cx| {
+            match result {
+                Ok(()) => {
+                    let id = last.decision;
+                    workspace_spi::retract_notice(cx, last.notice);
+                    if let Some(state) = review_state() {
+                        let mut state = state.borrow_mut();
+                        if state
+                            .last_reject
+                            .as_ref()
+                            .is_some_and(|entry| entry.decision == id)
+                        {
+                            state.last_reject = None;
+                        }
+                    }
+                }
+                Err(error) => log::error!("undo hunk failed: {error:#}"),
+            }
+            schedule_editor_notify(cx);
+        });
+    });
+    remember_task(follow);
 }
 
 fn open_tracker(
@@ -190,16 +401,17 @@ fn open_tracker(
 }
 
 fn install_actions(cx: &mut App) {
-    static INSTALLED: AtomicBool = AtomicBool::new(false);
-    if INSTALLED.swap(true, Ordering::SeqCst) {
+    if cx.has_global::<ReviewActions>() {
         return;
     }
+    cx.set_global(ReviewActions);
     cx.on_action(|_: &AcceptHunk, cx| act_one(true, cx));
     cx.on_action(|_: &RejectHunk, cx| act_one(false, cx));
     cx.on_action(|_: &AcceptAll, cx| act_all(true, cx));
     cx.on_action(|_: &RejectAll, cx| act_all(false, cx));
     cx.on_action(|_: &NextHunk, cx| act_move(true, cx));
     cx.on_action(|_: &PrevHunk, cx| act_move(false, cx));
+    cx.on_action(|_: &UndoDecision, cx| undo_rejected_hunk(cx));
 }
 
 fn act_one(accept: bool, cx: &mut App) {
@@ -326,20 +538,6 @@ impl agent_changes::disk_backend::PathResolver for ProjectPaths {
 }
 
 #[cfg(test)]
-fn flush_presented_latency() {
-    let Some(state) = review_state() else {
-        return;
-    };
-    let mut state = state.borrow_mut();
-    let pending = std::mem::take(&mut state.pending_latency);
-    for (_path, at) in pending {
-        let duration = at.elapsed();
-        state.samples.push(duration);
-        moon_metrics::record_latency(HUNK_LATENCY_SPAN, duration, &[]);
-    }
-}
-
-#[cfg(test)]
 fn clear_latency_samples() {
     if let Some(state) = review_state() {
         let mut state = state.borrow_mut();
@@ -419,9 +617,10 @@ mod tests {
                     )?;
                     let markers = workspace_spi::file_markers(&path, cx);
                     anyhow::ensure!(
-                        markers
-                            .iter()
-                            .any(|marker| matches!(marker, workspace_spi::FileMarker::AgentUnreviewed { count: 1 })),
+                        markers.iter().any(|marker| matches!(
+                            marker,
+                            workspace_spi::FileMarker::AgentUnreviewed { count: 1 }
+                        )),
                         "expected an unreviewed marker, got {markers:?}"
                     );
                     Ok(())
@@ -434,9 +633,39 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_later_write_does_not_restart_glow_on_an_old_hunk() {
+        let session = session();
+        let path = ProjectPath::root_path(WorktreeId::from_usize(1));
+        let first = hunk(1, &session, path.clone());
+        let second = hunk(2, &session, path);
+        let mut state = ReviewState::default();
+        let first_write = Instant::now();
+        note_new_hunks(&mut state, &[first.clone()], first_write);
+        let second_write = first_write + Duration::from_millis(50);
+        note_new_hunks(&mut state, &[first.clone(), second.clone()], second_write);
+        assert_eq!(state.glow_started.get(&first.id), Some(&first_write));
+        assert_eq!(state.glow_started.get(&second.id), Some(&second_write));
+
+        let mut seeded = ReviewState::default();
+        seeded.known_hunks.insert(first.id);
+        note_new_hunks(&mut seeded, &[first.clone(), second.clone()], second_write);
+        assert!(!seeded.glow_started.contains_key(&first.id));
+        assert_eq!(seeded.glow_started.get(&second.id), Some(&second_write));
+    }
+
     #[perf(iterations = 1)]
     #[gpui::test]
     async fn hunk_latency_p95_stays_within_200ms(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            assets::Assets.load_test_fonts(cx);
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            init(cx).expect("start review");
+        });
         let mut next_id = 1u64;
         for count in [1usize, 10, 100] {
             let directory = tempfile::tempdir().expect("temp directory");
@@ -458,49 +687,151 @@ mod tests {
                 .await
                 .expect("fake agent writes");
 
-            cx.update(|cx| {
-                init(cx).expect("start review");
+            let mut windows = Vec::new();
+            for index in 0..count {
+                let name = format!("file{index}.txt");
+                let absolute = directory.path().join(&name);
+                let contents = std::fs::read_to_string(&absolute).expect("read agent file");
+                let window = cx.add_window(|window, cx| {
+                    let buffer = cx.new(|cx| language::Buffer::local(contents.clone(), cx));
+                    Editor::for_buffer(buffer, None, window, cx)
+                });
+                windows.push((window, absolute, contents));
+            }
+
+            {
                 clear_latency_samples();
                 let backend = review_state()
                     .and_then(|state| state.borrow().test_backend.clone())
                     .expect("in-memory tracker");
-                let tracker = agent_changes(cx).expect("tracker");
+                let tracker = cx.update(|cx| agent_changes(cx).expect("tracker"));
                 let session = session();
-                for index in 0..count {
-                    let absolute = directory.path().join(format!("file{index}.txt"));
+                for (window, absolute, contents) in &windows {
                     let id = next_id;
                     next_id += 1;
-                    backend
-                        .insert_hunk(
-                            absolute.clone(),
-                            hunk(
-                                id,
-                                &session,
-                                ProjectPath::root_path(WorktreeId::from_usize(id as usize)),
-                            ),
-                            "before".into(),
-                            "after".into(),
-                            "after".into(),
-                        )
-                        .expect("insert hunk");
-                    tracker.update(cx, |tracker, cx| {
-                        tracker.record_agent_write(&session, &absolute, None, cx);
-                    });
+                    window
+                        .update(cx, |editor, _window, cx| {
+                            let buffer = editor.active_buffer(cx).expect("buffer");
+                            let snapshot = buffer.read(cx).text_snapshot();
+                            let path = editor_hunks::project_path_of(&buffer, cx).expect("path");
+                            let mut agent_hunk = hunk(id, &session, path);
+                            agent_hunk.current_range =
+                                snapshot.anchor_before(0)..snapshot.anchor_after(snapshot.len());
+                            backend
+                                .insert_hunk(
+                                    absolute.clone(),
+                                    agent_hunk,
+                                    "before".into(),
+                                    contents.clone(),
+                                    contents.clone(),
+                                )
+                                .expect("insert hunk");
+                            tracker.update(cx, |tracker, cx| {
+                                tracker.record_agent_write(&session, absolute, None, cx);
+                            });
+                            cx.notify();
+                        })
+                        .expect("record write");
+                    cx.update_window((*window).into(), |_, window, cx| {
+                        window.draw(cx).clear(cx);
+                        window.remove_window();
+                    })
+                    .expect("draw");
                 }
-            });
-            cx.update(|_cx| {
-                flush_presented_latency();
                 let samples = review_state()
                     .map(|state| state.borrow().samples.clone())
                     .unwrap_or_default();
-                assert_eq!(samples.len(), count, "{count} hunks should each record a sample");
+                assert_eq!(
+                    samples.len(),
+                    count,
+                    "{count} hunks should each record a sample"
+                );
                 let percentile = p95(&samples);
                 assert!(
                     percentile <= Duration::from_millis(200),
                     "p95 for {count} hunks was {percentile:?}"
                 );
-            });
+            }
         }
+    }
+
+    #[gpui::test]
+    fn conflict_requires_an_explicit_choice(cx: &mut TestAppContext) {
+        use agent_changes::{ConflictSource, Resolution};
+        cx.update(|cx| {
+            init(cx).expect("start review");
+            let backend = review_state()
+                .and_then(|state| state.borrow().test_backend.clone())
+                .expect("backend");
+            let session = session();
+            for (number, resolution, expected) in [
+                (1, Resolution::KeepMine, "mine"),
+                (2, Resolution::TakeAgent, "agent"),
+            ] {
+                let mut change = hunk(
+                    number,
+                    &session,
+                    ProjectPath::root_path(WorktreeId::from_usize(3)),
+                );
+                change.status = HunkStatus::Conflicted {
+                    by: ConflictSource::Human,
+                };
+                let id = change.id;
+                backend
+                    .insert_hunk(
+                        PathBuf::from("/tmp/conflict"),
+                        change.clone(),
+                        "before".into(),
+                        "agent".into(),
+                        "mine".into(),
+                    )
+                    .expect("insert");
+                for accept in [true, false] {
+                    decide_one(&session, id, &change.status, accept, cx);
+                    decide_all(std::slice::from_ref(&change), accept, cx);
+                    assert_eq!(backend.current(id).as_deref(), Some("mine"));
+                }
+                editor_hunks::resolve_conflict(&session, id, resolution, cx);
+                assert_eq!(backend.current(id).as_deref(), Some(expected));
+            }
+        });
+    }
+    #[gpui::test]
+    fn undo_reject_restores_pending_text(cx: &mut TestAppContext) {
+        let id = HunkId(41);
+        let backend = cx.update(|cx| {
+            init(cx).expect("start review");
+            let backend = review_state()
+                .and_then(|state| state.borrow().test_backend.clone())
+                .expect("backend");
+            let path = ProjectPath::root_path(WorktreeId::from_usize(3));
+            backend
+                .insert_hunk(
+                    PathBuf::from("/tmp/undo.txt"),
+                    hunk(id.0, &session(), path),
+                    "before".into(),
+                    "after".into(),
+                    "after".into(),
+                )
+                .expect("insert");
+            decide_one(&session(), id, &HunkStatus::Pending, false, cx);
+            backend
+        });
+        cx.executor().run_until_parked();
+        assert_eq!(backend.current(id).as_deref(), Some("before"));
+        cx.update(|cx| cx.dispatch_action(&UndoDecision));
+        cx.executor().run_until_parked();
+        assert_eq!(backend.current(id).as_deref(), Some("after"));
+        cx.update(|cx| {
+            let tracker = agent_changes(cx).expect("tracker");
+            assert!(
+                tracker
+                    .read(cx)
+                    .hunks(HunkFilter::Project, cx)
+                    .iter()
+                    .any(|change| change.id == id && matches!(change.status, HunkStatus::Pending))
+            );
+        });
     }
 
     #[gpui::test]
@@ -524,7 +855,11 @@ mod tests {
             decide_one(&session, HunkId(40), &HunkStatus::Pending, true, cx);
             let tracker = agent_changes(cx).expect("tracker");
             let hunks = tracker.read(cx).hunks(HunkFilter::Path(path), cx);
-            assert!(hunks.iter().any(|hunk| matches!(hunk.status, HunkStatus::Accepted)));
+            assert!(
+                hunks
+                    .iter()
+                    .any(|hunk| matches!(hunk.status, HunkStatus::Accepted))
+            );
         });
     }
 }

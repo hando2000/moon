@@ -1,10 +1,5 @@
 use std::{
-    cell::RefCell,
-    cmp::Ordering,
-    collections::BTreeMap,
-    ops::Range,
-    rc::Rc,
-    time::Duration,
+    cell::RefCell, cmp::Ordering, collections::BTreeMap, ops::Range, rc::Rc, time::Duration,
 };
 
 use gpui::{
@@ -18,8 +13,7 @@ use ui::MoonDuration;
 
 use crate::{
     DisplayRow, Editor, EditorMode, EditorSnapshot, RowExt, SelectionEffects,
-    display_map::ToDisplayPoint,
-    scroll::ScrollPixelOffset,
+    display_map::ToDisplayPoint, scroll::ScrollPixelOffset,
 };
 
 pub trait ExternalHunkSource: 'static {
@@ -42,8 +36,9 @@ pub struct HunkStyle {
     pub rail_color_token: SharedString,
     pub background_color_token: SharedString,
     pub fade: f32,
-    /// Harvest glow while the agent is still writing. Accept fades without glow.
-    pub glow: bool,
+    /// Multiplier for `accent.agent.glow` while the agent is writing. `0` means no glow.
+    /// Accept and reject fade this to `0` and do not glow.
+    pub glow: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +72,31 @@ pub fn reject_fade(reduce_motion: bool) -> Duration {
     }
 }
 
+/// Harvest glow (B-05). Holds at full token strength for 400ms, then eases to 0 over 800ms
+/// with `ease.tide`. Reduce motion holds an absolute alpha of 0.12 for 1.2s and then turns off,
+/// with no interpolation. The returned value multiplies the token alpha, so `1` paints the token
+/// as authored and `0.12 / token_alpha` paints 12%.
+pub fn harvest_glow_alpha(elapsed: Duration, reduce_motion: bool, token_alpha: f32) -> f32 {
+    const HOLD: Duration = Duration::from_millis(400);
+    const FADE: Duration = Duration::from_millis(800);
+    const REDUCED_FOR: Duration = Duration::from_millis(1200);
+    const REDUCED_ALPHA: f32 = 0.12;
+    if reduce_motion {
+        if elapsed < REDUCED_FOR && token_alpha > 0.0 {
+            (REDUCED_ALPHA / token_alpha).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    } else if elapsed <= HOLD {
+        1.0
+    } else if elapsed >= HOLD + FADE {
+        0.0
+    } else {
+        let progress = (elapsed.as_secs_f32() - HOLD.as_secs_f32()) / FADE.as_secs_f32();
+        1.0 - ui::MoonEasing::Tide.curve()(progress.clamp(0.0, 1.0))
+    }
+}
+
 /// Alpha of a hunk that is fading out. `1` at the start, `0` once `duration` has elapsed.
 pub fn visible_alpha(elapsed: Duration, duration: Duration, reduce_motion: bool) -> f32 {
     if duration.is_zero() {
@@ -97,7 +117,11 @@ pub fn visible_alpha(elapsed: Duration, duration: Duration, reduce_motion: bool)
     1.0 - eased
 }
 
-pub fn cursor_inside(cursor: &Anchor, range: &Range<Anchor>, buffer: &text::BufferSnapshot) -> bool {
+pub fn cursor_inside(
+    cursor: &Anchor,
+    range: &Range<Anchor>,
+    buffer: &text::BufferSnapshot,
+) -> bool {
     if cursor.buffer_id != range.start.buffer_id {
         return false;
     }
@@ -167,15 +191,28 @@ impl Editor {
         let Some(range) = snapshot.anchor_range_in_buffer(range) else {
             return;
         };
-        self.change_selections(
-            SelectionEffects::default(),
-            window,
-            cx,
-            |selections| {
-                selections.select_anchor_ranges([range]);
-            },
-        );
+        self.change_selections(SelectionEffects::default(), window, cx, |selections| {
+            selections.select_anchor_ranges([range]);
+        });
     }
+}
+
+thread_local! {
+    static ON_PRESENTED: RefCell<Option<Rc<dyn Fn(&Range<Anchor>)>>> = const { RefCell::new(None) };
+}
+
+/// Called from layout once a hunk has passed the visible-row filter and is in the paint list.
+/// Key-context queries do not call this.
+pub fn set_hunk_presented_hook(hook: Option<Rc<dyn Fn(&Range<Anchor>)>>) {
+    ON_PRESENTED.with(|slot| *slot.borrow_mut() = hook);
+}
+
+fn notify_presented(range: &Range<Anchor>) {
+    ON_PRESENTED.with(|slot| {
+        if let Some(hook) = slot.borrow().as_ref() {
+            hook(range);
+        }
+    });
 }
 
 pub(crate) fn extend_key_context(editor: &Editor, key_context: &mut gpui::KeyContext, cx: &App) {
@@ -276,6 +313,7 @@ pub(crate) fn layout_external_hunks(
         if end_row < visible_rows.start || start_row >= visible_rows.end {
             continue;
         }
+        notify_presented(&hunk.range);
         let paint_start = start_row.max(visible_rows.start);
         let paint_end = end_row.next_row().min(visible_rows.end);
         let row_count = paint_end.0.saturating_sub(paint_start.0).max(1);
@@ -285,23 +323,25 @@ pub(crate) fn layout_external_hunks(
         let rail = resolve_hunk_color(hunk.style.rail_color_token.as_ref(), cx).opacity(fade);
         let background =
             resolve_hunk_color(hunk.style.background_color_token.as_ref(), cx).opacity(fade);
-        let glow = hunk.style.glow.then(|| {
-            resolve_hunk_color(AGENT_GLOW_TOKEN, cx).opacity((fade * 0.85).clamp(0.0, 1.0))
-        });
-        if fade < 1.0 || hunk.style.glow {
+        let glow_alpha = hunk.style.glow.clamp(0.0, 1.0);
+        let glow = (glow_alpha > 0.0)
+            .then(|| resolve_hunk_color(AGENT_GLOW_TOKEN, cx).opacity(glow_alpha));
+        if fade < 1.0 || glow_alpha > 0.0 {
             animating = true;
         }
         let controls = if (start_row..=end_row).contains(&cursor_row) {
-            source.render_controls(&hunk, window, cx).map(|mut element| {
-                let element_size =
-                    element.layout_as_root(size(px(420.0), px(32.0)).into(), window, cx);
-                let x = (text_bounds.right() - right_margin - px(10.0) - element_size.width)
-                    .max(text_bounds.left());
-                window.with_absolute_element_offset(point(x, origin_y), |window| {
-                    element.prepaint(window, cx);
-                });
-                element
-            })
+            source
+                .render_controls(&hunk, window, cx)
+                .map(|mut element| {
+                    let element_size =
+                        element.layout_as_root(size(px(420.0), px(32.0)).into(), window, cx);
+                    let x = (text_bounds.right() - right_margin - px(10.0) - element_size.width)
+                        .max(text_bounds.left());
+                    window.with_absolute_element_offset(point(x, origin_y), |window| {
+                        element.prepaint(window, cx);
+                    });
+                    element
+                })
         } else {
             None
         };
@@ -467,6 +507,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn harvest_glow_holds_then_ebbs_on_tide() {
+        assert_eq!(harvest_glow_alpha(Duration::ZERO, false, 1.0), 1.0);
+        assert_eq!(
+            harvest_glow_alpha(Duration::from_millis(400), false, 1.0),
+            1.0
+        );
+        assert_eq!(
+            harvest_glow_alpha(Duration::from_millis(1200), false, 1.0),
+            0.0
+        );
+        let quarter = harvest_glow_alpha(Duration::from_millis(600), false, 1.0);
+        let eased = 1.0 - ui::MoonEasing::Tide.curve()(0.25);
+        assert!(
+            (quarter - eased).abs() < 1e-4,
+            "quarter {quarter} eased {eased}"
+        );
+        assert!(
+            quarter > 0.75,
+            "tide starts slower than a linear fade, got {quarter}"
+        );
+        let reduced = harvest_glow_alpha(Duration::ZERO, true, 0.28);
+        assert!((reduced - (0.12 / 0.28)).abs() < 1e-4, "reduced {reduced}");
+        assert_eq!(
+            harvest_glow_alpha(Duration::from_millis(1199), true, 0.28),
+            reduced
+        );
+        assert_eq!(
+            harvest_glow_alpha(Duration::from_millis(1200), true, 0.28),
+            0.0
+        );
+        assert_eq!(harvest_glow_alpha(Duration::ZERO, true, 0.0), 0.0);
+    }
+
     #[gpui::test]
     fn cursor_inside_includes_the_start_and_a_point_hunk(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
@@ -480,7 +554,11 @@ mod tests {
             assert!(!cursor_inside(&end, &range, &snapshot));
             let point = start..start;
             assert!(cursor_inside(&start, &point, &snapshot));
-            assert!(!cursor_inside(&snapshot.anchor_before(1), &point, &snapshot));
+            assert!(!cursor_inside(
+                &snapshot.anchor_before(1),
+                &point,
+                &snapshot
+            ));
         });
     }
 }
