@@ -1,0 +1,511 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
+
+use gpui::{App, AppContext as _, Entity, TestAppContext};
+use project::{ProjectPath, WorktreeId};
+use util::rel_path::RelPath;
+
+use crate::{
+    AgentChangeTracker, BaselineSource, ConflictSource, HunkFilter, HunkStatus, Resolution,
+    SessionKey, TurnEnd,
+    disk_backend::{DiskBackend, PathResolver},
+    ledger::Ledger,
+};
+
+struct Resolver {
+    root: PathBuf,
+}
+
+impl PathResolver for Resolver {
+    fn project_path(&self, abs_path: &Path, _: &App) -> Option<ProjectPath> {
+        let relative = abs_path.strip_prefix(&self.root).ok()?;
+        Some(ProjectPath {
+            worktree_id: WorktreeId::from_usize(1),
+            path: RelPath::new_test(relative.to_str()?).into_arc(),
+        })
+    }
+
+    fn buffer(&self, _: &Path, _: &App) -> Option<text::BufferSnapshot> {
+        None
+    }
+}
+
+struct Harness {
+    root: PathBuf,
+    ledger_root: PathBuf,
+    backend: Rc<DiskBackend>,
+    tracker: Entity<AgentChangeTracker>,
+    _directory: tempfile::TempDir,
+}
+
+fn session(name: &str) -> SessionKey {
+    SessionKey {
+        session_id: name.to_owned().into(),
+        provider: agent_spi::AgentProfileId("test".into()),
+        label: name.to_owned().into(),
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test setup runs git to completion before anything else happens"
+)]
+fn git(root: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["-c", "user.name=Moon", "-c", "user.email=moon@example.com"])
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("run git");
+    assert!(status.success(), "git {args:?} failed");
+}
+
+fn repository(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let root = directory
+        .path()
+        .join("project")
+        .canonicalize()
+        .unwrap_or_else(|_| directory.path().join("project"));
+    fs::create_dir_all(&root).expect("project directory");
+    let root = root.canonicalize().expect("canonical root");
+    git(&root, &["init", "-q"]);
+    for (name, content) in files {
+        fs::write(root.join(name), content).expect("write file");
+    }
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "start", "--allow-empty"]);
+    (directory, root)
+}
+
+fn plain_directory(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let root = directory.path().join("project");
+    fs::create_dir_all(&root).expect("project directory");
+    let root = root.canonicalize().expect("canonical root");
+    for (name, content) in files {
+        fs::write(root.join(name), content).expect("write file");
+    }
+    (directory, root)
+}
+
+impl Harness {
+    fn new(directory: tempfile::TempDir, root: PathBuf, cx: &mut TestAppContext) -> Self {
+        let ledger_root = directory.path().join("ledger");
+        let (backend, tracker) = Self::open(&ledger_root, &root, cx);
+        Self {
+            root,
+            ledger_root,
+            backend,
+            tracker,
+            _directory: directory,
+        }
+    }
+
+    fn open(
+        ledger_root: &Path,
+        root: &Path,
+        cx: &mut TestAppContext,
+    ) -> (Rc<DiskBackend>, Entity<AgentChangeTracker>) {
+        let ledger = Arc::new(Ledger::open(ledger_root).expect("open ledger"));
+        let restored = DiskBackend::load(&ledger).expect("load ledger");
+        let resolver = Rc::new(Resolver {
+            root: root.to_path_buf(),
+        });
+        let backend = Rc::new(
+            cx.update(|cx| DiskBackend::new(ledger, restored, resolver, cx))
+                .expect("backend"),
+        );
+        let tracker = cx.new(|_| AgentChangeTracker::new(backend.clone()));
+        (backend, tracker)
+    }
+
+    /// Drop the tracker and start another from the same ledger, as a restart would.
+    async fn restart(&mut self, cx: &mut TestAppContext) {
+        self.backend.flushed().await;
+        let (backend, tracker) = Self::open(&self.ledger_root, &self.root, cx);
+        self.backend = backend;
+        self.tracker = tracker;
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    async fn begin_turn(&self, session: &SessionKey, cx: &mut TestAppContext) -> crate::TurnId {
+        let worktrees: Vec<Arc<Path>> = vec![self.root.clone().into()];
+        self.tracker
+            .update(cx, |tracker, cx| {
+                tracker.begin_turn(session.clone(), &worktrees, cx)
+            })
+            .await
+            .expect("begin turn")
+    }
+
+    async fn agent_writes(
+        &self,
+        session: &SessionKey,
+        name: &str,
+        content: &str,
+        cx: &mut TestAppContext,
+    ) {
+        let path = self.path(name);
+        fs::write(&path, content).expect("agent write");
+        self.tracker.update(cx, |tracker, cx| {
+            tracker.record_agent_write(session, &path, None, cx)
+        });
+        self.backend.flushed().await;
+    }
+
+    fn hunks(&self, filter: HunkFilter, cx: &mut TestAppContext) -> Vec<crate::AgentHunk> {
+        self.tracker
+            .read_with(cx, |tracker, cx| tracker.hunks(filter, cx))
+    }
+
+    fn read(&self, name: &str) -> Option<String> {
+        fs::read_to_string(self.path(name)).ok()
+    }
+
+    async fn reject_all(
+        &self,
+        session: &SessionKey,
+        cx: &mut TestAppContext,
+    ) -> anyhow::Result<crate::DecisionId> {
+        let ids: Vec<_> = self
+            .hunks(HunkFilter::Session(session.clone()), cx)
+            .iter()
+            .map(|hunk| hunk.id)
+            .collect();
+        let task = self.tracker.update(cx, |tracker, cx| {
+            let epoch = tracker.open_review_epoch(session.clone(), cx);
+            tracker.reject(epoch, &ids, cx)
+        });
+        task.await
+    }
+}
+
+#[gpui::test]
+async fn a_clean_file_takes_its_baseline_from_the_git_index(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "one\ntwo\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "one\nTWO\n", cx)
+        .await;
+
+    let hunks = harness.hunks(HunkFilter::Session(claude.clone()), cx);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].baseline_source, BaselineSource::GitIndex);
+    assert!(matches!(hunks[0].status, HunkStatus::Pending));
+
+    harness.reject_all(&claude, cx).await.expect("reject");
+    assert_eq!(harness.read("a.txt").as_deref(), Some("one\ntwo\n"));
+    assert!(harness.hunks(HunkFilter::Project, cx).is_empty());
+}
+
+#[gpui::test]
+async fn a_dirty_file_keeps_the_person_s_uncommitted_text(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "one\n")]);
+    fs::write(root.join("a.txt"), "one\nmine, not committed\n").expect("person edit");
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "one\nmine, not committed\nagent\n", cx)
+        .await;
+
+    let hunks = harness.hunks(HunkFilter::Project, cx);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].baseline_source, BaselineSource::Shadow);
+    harness.reject_all(&claude, cx).await.expect("reject");
+    assert_eq!(
+        harness.read("a.txt").as_deref(),
+        Some("one\nmine, not committed\n")
+    );
+}
+
+#[gpui::test]
+async fn a_dirty_file_too_large_to_shadow_cannot_be_rejected(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("big.txt", "small\n")]);
+    let large = "x\n".repeat(crate::baseline::SHADOW_FILE_LIMIT as usize / 2 + 1);
+    fs::write(root.join("big.txt"), &large).expect("person edit");
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "big.txt", &format!("{large}agent\n"), cx)
+        .await;
+
+    let hunks = harness.hunks(HunkFilter::Project, cx);
+    assert!(!hunks.is_empty());
+    assert!(
+        hunks
+            .iter()
+            .all(|hunk| hunk.baseline_source == BaselineSource::Unavailable)
+    );
+    assert!(harness.reject_all(&claude, cx).await.is_err());
+    assert_eq!(
+        harness.read("big.txt").map(|text| text.len()),
+        Some(large.len() + "agent\n".len())
+    );
+}
+
+#[gpui::test]
+async fn rejecting_a_file_the_agent_created_deletes_it(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "one\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "new.rs", "fn main() {}\n", cx)
+        .await;
+    assert_eq!(harness.hunks(HunkFilter::Project, cx).len(), 1);
+
+    harness.reject_all(&claude, cx).await.expect("reject");
+    assert_eq!(harness.read("new.rs"), None);
+}
+
+#[gpui::test]
+async fn a_pre_write_capture_is_the_baseline(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = plain_directory(&[("a.txt", "before\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    // A person edits the file after the turn started, then the CLI asks to write it.
+    fs::write(harness.path("a.txt"), "before\nperson\n").expect("person edit");
+    let path = harness.path("a.txt");
+    let source = harness
+        .tracker
+        .update(cx, |tracker, cx| {
+            tracker.capture_baseline(&claude, &path, cx)
+        })
+        .await
+        .expect("capture");
+    assert_eq!(source, BaselineSource::PreWrite);
+    harness
+        .agent_writes(&claude, "a.txt", "before\nperson\nagent\n", cx)
+        .await;
+
+    harness.reject_all(&claude, cx).await.expect("reject");
+    assert_eq!(harness.read("a.txt").as_deref(), Some("before\nperson\n"));
+}
+
+#[gpui::test]
+async fn a_plain_directory_uses_turn_start_shadows(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = plain_directory(&[("a.txt", "one\n")]);
+    fs::create_dir_all(root.join("target")).expect("target directory");
+    fs::write(root.join("target/out.txt"), "built\n").expect("build output");
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "one\nagent\n", cx)
+        .await;
+    harness
+        .agent_writes(&claude, "target/out.txt", "rebuilt\n", cx)
+        .await;
+
+    let hunks = harness.hunks(HunkFilter::Project, cx);
+    let source_of = |name: &str| {
+        hunks
+            .iter()
+            .find(|hunk| hunk.path.path.as_unix_str() == name)
+            .map(|hunk| hunk.baseline_source)
+    };
+    assert_eq!(source_of("a.txt"), Some(BaselineSource::Shadow));
+    // Build output is never shadowed, so its baseline is not known.
+    assert_eq!(
+        source_of("target/out.txt"),
+        Some(BaselineSource::Unavailable)
+    );
+}
+
+#[gpui::test]
+async fn accept_and_undo_follow_the_epoch(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\nd\ne\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "A\nb\nc\nd\nE\n", cx)
+        .await;
+    let ids: Vec<_> = harness
+        .hunks(HunkFilter::Project, cx)
+        .iter()
+        .map(|hunk| hunk.id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+
+    let (epoch, other) = harness.tracker.update(cx, |tracker, cx| {
+        (
+            tracker.open_review_epoch(claude.clone(), cx),
+            tracker.open_review_epoch(claude.clone(), cx),
+        )
+    });
+    harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.accept(epoch, &ids[..1], cx))
+        .expect("accept");
+    let rejected = harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.reject(epoch, &ids[1..], cx))
+        .await
+        .expect("reject");
+    assert_eq!(harness.read("a.txt").as_deref(), Some("A\nb\nc\nd\ne\n"));
+    assert_eq!(harness.hunks(HunkFilter::Project, cx).len(), 0);
+
+    let undone = harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.undo_last(other, cx))
+        .await
+        .expect("other epoch");
+    assert_eq!(undone, None);
+    let undone = harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.undo_last(epoch, cx))
+        .await
+        .expect("undo");
+    assert_eq!(undone, Some(rejected));
+    assert_eq!(harness.read("a.txt").as_deref(), Some("A\nb\nc\nd\nE\n"));
+    assert_eq!(harness.hunks(HunkFilter::Project, cx).len(), 1);
+}
+
+#[gpui::test]
+async fn undo_refuses_after_a_later_edit(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "a\nB\nc\n", cx)
+        .await;
+    let decision = harness.reject_all(&claude, cx).await.expect("reject");
+    let path = harness.path("a.txt");
+    fs::write(&path, "a\nb\nc\nlater\n").expect("person edit");
+    harness.tracker.update(cx, |_, cx| {
+        harness
+            .backend
+            .note_human_edit(&path, "a\nb\nc\nlater\n".into(), cx)
+    });
+    let undone = harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.undo(decision, cx))
+        .await;
+    assert!(undone.is_err());
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nb\nc\nlater\n"));
+}
+
+#[gpui::test]
+async fn an_epoch_cannot_decide_another_session_s_hunks(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\nd\ne\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    let codex = session("codex");
+    harness.begin_turn(&claude, cx).await;
+    harness.begin_turn(&codex, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "a\nB\nc\nd\ne\n", cx)
+        .await;
+    harness
+        .agent_writes(&codex, "a.txt", "a\nB2\nc\nd\ne\n", cx)
+        .await;
+
+    let claude_hunks = harness.hunks(HunkFilter::Session(claude.clone()), cx);
+    assert_eq!(claude_hunks.len(), 1);
+    assert!(matches!(
+        &claude_hunks[0].status,
+        HunkStatus::Conflicted { by: ConflictSource::Session(by) } if *by == codex
+    ));
+    let codex_hunks = harness.hunks(HunkFilter::Session(codex.clone()), cx);
+    let result = harness.tracker.update(cx, |tracker, cx| {
+        let epoch = tracker.open_review_epoch(claude.clone(), cx);
+        tracker.accept(epoch, &[codex_hunks[0].id], cx)
+    });
+    assert!(result.is_err());
+
+    harness.reject_all(&codex, cx).await.expect("reject codex");
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nB\nc\nd\ne\n"));
+    let claude_hunks = harness.hunks(HunkFilter::Session(claude.clone()), cx);
+    assert!(matches!(claude_hunks[0].status, HunkStatus::Pending));
+}
+
+#[gpui::test]
+async fn the_review_survives_a_restart(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\n"), ("b.txt", "x\ny\nz\n")]);
+    let mut harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    let turn = harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "a\nB\nc\n", cx)
+        .await;
+    harness
+        .agent_writes(&claude, "b.txt", "x\nY\nz\n", cx)
+        .await;
+    harness.tracker.update(cx, |tracker, cx| {
+        tracker.end_turn(turn, TurnEnd::Crashed { exit_code: None }, cx)
+    });
+    let summary = |hunks: Vec<crate::AgentHunk>| {
+        let mut summary: Vec<_> = hunks
+            .into_iter()
+            .map(|hunk| {
+                (
+                    hunk.id,
+                    hunk.path.path.as_unix_str().to_owned(),
+                    hunk.baseline_range,
+                    hunk.partial,
+                )
+            })
+            .collect();
+        summary.sort_by(|left, right| left.1.cmp(&right.1));
+        summary
+    };
+    let before = summary(harness.hunks(HunkFilter::Project, cx));
+    assert!(before.iter().all(|hunk| hunk.3), "the turn crashed");
+
+    // b.txt changes while Moon is closed.
+    harness.restart(cx).await;
+    fs::write(harness.path("b.txt"), "x\nY changed while closed\nz\n").expect("outside edit");
+    harness.restart(cx).await;
+
+    let after = harness.hunks(HunkFilter::Project, cx);
+    assert_eq!(summary(after.clone())[0], before[0]);
+    let b = after
+        .iter()
+        .find(|hunk| hunk.path.path.as_unix_str() == "b.txt")
+        .expect("b.txt hunk");
+    assert!(matches!(
+        b.status,
+        HunkStatus::Conflicted {
+            by: ConflictSource::External
+        }
+    ));
+    for hunk in harness.hunks(HunkFilter::Project, cx) {
+        let task = harness.tracker.update(cx, |tracker, cx| {
+            let epoch = tracker.open_review_epoch(claude.clone(), cx);
+            match hunk.status {
+                HunkStatus::Pending => tracker.reject(epoch, &[hunk.id], cx),
+                _ => tracker.resolve(epoch, hunk.id, Resolution::RestoreBaseline, cx),
+            }
+        });
+        task.await.expect("decide");
+    }
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nb\nc\n"));
+    assert_eq!(harness.read("b.txt").as_deref(), Some("x\ny\nz\n"));
+}

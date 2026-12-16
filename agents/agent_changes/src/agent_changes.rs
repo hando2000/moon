@@ -7,8 +7,12 @@ use moon_kernel::ForegroundServiceKey;
 use project::ProjectPath;
 use text::{Anchor, Point};
 
+pub mod baseline;
 #[cfg(any(test, feature = "test-support"))]
 pub mod contract_tests;
+pub mod disk_backend;
+#[cfg(test)]
+mod disk_backend_tests;
 pub mod in_memory;
 #[cfg(test)]
 mod in_memory_tests;
