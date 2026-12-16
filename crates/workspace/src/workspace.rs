@@ -10322,8 +10322,17 @@ fn deserialize_remote_project(
 pub const RESTART_WORKSPACE_IDS_KEY: &str = "restart_pending_workspace_ids";
 
 pub fn reload(cx: &mut App) {
-    let should_confirm =
-        WorkspaceSettings::get_global(cx).confirm_quit && quit_warning(cx).is_none();
+    reload_inner(false, cx);
+}
+
+pub fn reload_after_agent_confirmation(cx: &mut App) {
+    reload_inner(true, cx);
+}
+
+fn reload_inner(agent_confirmed: bool, cx: &mut App) {
+    let should_confirm = !agent_confirmed
+        && WorkspaceSettings::get_global(cx).confirm_quit
+        && quit_warning(cx).is_none();
     let mut workspace_windows = cx
         .windows()
         .into_iter()
@@ -10360,7 +10369,7 @@ pub fn reload(cx: &mut App) {
             }
         }
 
-        restart_and_restore_workspaces(&workspace_windows, None, cx).await?;
+        restart_and_restore_workspaces_inner(&workspace_windows, None, agent_confirmed, cx).await?;
         anyhow::Ok(())
     })
     .detach_and_log_err(cx);
@@ -10374,7 +10383,16 @@ pub async fn restart_and_restore_workspaces(
     restart_path: Option<PathBuf>,
     cx: &mut AsyncApp,
 ) -> anyhow::Result<bool> {
-    if !prepare_windows_to_quit(workspace_windows, cx).await {
+    restart_and_restore_workspaces_inner(workspace_windows, restart_path, false, cx).await
+}
+
+async fn restart_and_restore_workspaces_inner(
+    workspace_windows: &[WindowHandle<MultiWorkspace>],
+    restart_path: Option<PathBuf>,
+    agent_confirmed: bool,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<bool> {
+    if !prepare_windows_to_quit_inner(workspace_windows, agent_confirmed, cx).await {
         return Ok(false);
     }
     if let Some(restart_path) = restart_path {
@@ -10426,7 +10444,7 @@ type QuitGuard = Rc<dyn Fn(&App) -> Option<String>>;
 #[derive(Default)]
 struct QuitGuardState {
     next_id: usize,
-    guards: collections::BTreeMap<usize, QuitGuard>,
+    guards: collections::BTreeMap<usize, (bool, QuitGuard)>,
 }
 
 struct QuitGuardRegistry(Rc<RefCell<QuitGuardState>>);
@@ -10437,6 +10455,21 @@ impl Global for QuitGuardRegistry {}
 /// [`Subscription`] unregisters it.
 pub fn register_quit_guard(
     cx: &mut App,
+    guard: impl Fn(&App) -> Option<String> + 'static,
+) -> Subscription {
+    register_quit_guard_inner(cx, false, guard)
+}
+
+pub fn register_agent_quit_guard(
+    cx: &mut App,
+    guard: impl Fn(&App) -> Option<String> + 'static,
+) -> Subscription {
+    register_quit_guard_inner(cx, true, guard)
+}
+
+fn register_quit_guard_inner(
+    cx: &mut App,
+    agent: bool,
     guard: impl Fn(&App) -> Option<String> + 'static,
 ) -> Subscription {
     let state = if let Some(registry) = cx.try_global::<QuitGuardRegistry>() {
@@ -10450,7 +10483,7 @@ pub fn register_quit_guard(
         let mut guard_map = state.borrow_mut();
         let id = guard_map.next_id;
         guard_map.next_id += 1;
-        guard_map.guards.insert(id, Rc::new(guard));
+        guard_map.guards.insert(id, (agent, Rc::new(guard)));
         id
     };
     Subscription::new(move || {
@@ -10459,8 +10492,19 @@ pub fn register_quit_guard(
 }
 
 pub fn quit_warning(cx: &App) -> Option<String> {
+    quit_warning_inner(cx, false)
+}
+
+fn quit_warning_inner(cx: &App, skip_agent: bool) -> Option<String> {
     let registry = cx.try_global::<QuitGuardRegistry>()?;
-    let guards: Vec<QuitGuard> = registry.0.borrow().guards.values().cloned().collect();
+    let guards: Vec<QuitGuard> = registry
+        .0
+        .borrow()
+        .guards
+        .values()
+        .filter(|(agent, _)| !skip_agent || !agent)
+        .map(|(_, guard)| guard.clone())
+        .collect();
     let warnings: Vec<String> = guards
         .into_iter()
         .filter_map(|guard| guard(cx))
@@ -10581,12 +10625,13 @@ static SHOWING_QUIT_WARNING: AtomicBool = AtomicBool::new(false);
 
 async fn confirm_quit_warning(
     workspace_windows: &[WindowHandle<MultiWorkspace>],
+    skip_agent: bool,
     cx: &mut AsyncApp,
 ) -> bool {
     if SHOWING_QUIT_WARNING.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
-    let warning = cx.update(|cx| quit_warning(cx));
+    let warning = cx.update(|cx| quit_warning_inner(cx, skip_agent));
     let (Some(warning), Some(window)) = (warning, workspace_windows.first()) else {
         return true;
     };
@@ -10618,7 +10663,15 @@ pub async fn prepare_windows_to_quit(
     workspace_windows: &[WindowHandle<MultiWorkspace>],
     cx: &mut AsyncApp,
 ) -> bool {
-    if !confirm_quit_warning(workspace_windows, cx).await {
+    prepare_windows_to_quit_inner(workspace_windows, false, cx).await
+}
+
+async fn prepare_windows_to_quit_inner(
+    workspace_windows: &[WindowHandle<MultiWorkspace>],
+    skip_agent: bool,
+    cx: &mut AsyncApp,
+) -> bool {
+    if !confirm_quit_warning(workspace_windows, skip_agent, cx).await {
         return false;
     }
     // If the user cancels any save prompt, then keep the app open.
@@ -11291,6 +11344,21 @@ fn load_legacy_panel_size(
 
 #[cfg(test)]
 mod tests {
+    #[gpui::test]
+    fn confirmed_agent_warning_preserves_other_guards(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let _agent = super::register_agent_quit_guard(cx, |_| Some("Agent working".into()));
+            let _other = super::register_quit_guard(cx, |_| Some("Build running".into()));
+            assert_eq!(
+                super::quit_warning_inner(cx, true).as_deref(),
+                Some("Build running")
+            );
+            assert_eq!(
+                super::quit_warning(cx).as_deref(),
+                Some("Agent working\nBuild running")
+            );
+        });
+    }
     use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
     use super::*;

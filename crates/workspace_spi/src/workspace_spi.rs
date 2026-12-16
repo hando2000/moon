@@ -140,6 +140,15 @@ pub fn register_quit_guard(
     effects.retain_subscription(subscription);
 }
 
+pub fn register_agent_quit_guard(
+    effects: &mut EffectScope,
+    cx: &mut App,
+    guard: impl Fn(&App) -> Option<String> + 'static,
+) {
+    let subscription = workspace::register_agent_quit_guard(cx, guard);
+    effects.retain_subscription(subscription);
+}
+
 /// Registers a project agent-activity provider whose lifetime is bound to `effects`.
 pub fn register_agent_activity_provider(
     effects: &mut EffectScope,
@@ -1242,9 +1251,8 @@ pub fn register_toast_anchor(
     let anchor: ToastAnchor = Rc::new(anchor);
     effects.effect(|cx| workspace::moon_frame::notify_toast_anchors_changed(cx));
     let ws_anchor = anchor.clone();
-    let ws_sub = workspace::moon_frame::register_toast_anchor(cx, move |window, cx| {
-        ws_anchor(window, cx)
-    });
+    let ws_sub =
+        workspace::moon_frame::register_toast_anchor(cx, move |window, cx| ws_anchor(window, cx));
     effects.retain_subscription(ws_sub);
     register_v1!(effects, cx, anchors, anchor);
 }

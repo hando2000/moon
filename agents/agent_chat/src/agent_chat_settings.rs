@@ -10,6 +10,7 @@ pub struct AgentChatSettings {
     pub max_concurrent_sessions: u8,
     pub when_session_limit_reached: SessionLimitBehavior,
     pub default_agent: Option<String>,
+    pub approval_reminder_minutes: Option<u32>,
     pub enabled: bool,
     pub dock: DockSide,
     pub chat_panel_dock: DockSide,
@@ -126,6 +127,7 @@ impl Settings for AgentChatSettings {
             default_agent: content
                 .default_agent
                 .filter(|agent| !agent.trim().is_empty()),
+            approval_reminder_minutes: content.approval_reminder_minutes.or(Some(10)),
             enabled: content.enabled.unwrap_or(true),
             dock: content.dock.unwrap_or(DockSide::Left),
             chat_panel_dock: content.chat_panel_dock.unwrap_or(DockSide::Right),

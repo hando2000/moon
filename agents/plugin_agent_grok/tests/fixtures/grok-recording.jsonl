@@ -1,0 +1,24 @@
+{"jsonrpc":"2.0","method":"_x.ai/settings/update","params":{}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{}}},"authMethods":[]}}
+{"jsonrpc":"2.0","method":"_x.ai/announcements/update","params":{}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"grok-recording","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Agent"},{"id":"plan","name":"Plan"},{"id":"ask","name":"Ask"}]}}}
+{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{}}
+{"jsonrpc":"2.0","method":"_x.ai/mcp_initialized","params":{}}
+{"jsonrpc":"2.0","method":"_x.ai/announcements/update","params":{}}
+{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{}}
+{"jsonrpc":"2.0","method":"_x.ai/sessions/changed","params":{}}
+{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{}}
+{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{}}
+{"jsonrpc":"2.0","method":"_x.ai/mcp/tools_changed","params":{}}
+{"jsonrpc":"2.0","method":"_x.ai/mcp/tools_changed","params":{}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"grok-recording","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"The"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"grok-recording","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":" user"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"grok-recording","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":" wants"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"grok-recording","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":" me to reply with exactly the word \"pong\"."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"grok-recording","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pong"}}}}
+{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{}}
+{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{}}
+{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{}}
+{"jsonrpc":"2.0","method":"_x.ai/session/prompt_complete","params":{}}
+{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}

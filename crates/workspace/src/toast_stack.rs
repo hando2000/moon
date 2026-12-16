@@ -8,8 +8,7 @@ use std::{
 
 use gpui::{
     Action as _, AnyElement, App, BoxShadow, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle,
-    Focusable, FontWeight, Global, InteractiveElement as _, IntoElement, MouseButton,
+    FocusHandle, Focusable, FontWeight, Global, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement, Pixels, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
     Styled, Subscription, Task, WeakEntity, Window, WindowId, div, point, px, relative,
 };
@@ -24,10 +23,10 @@ use moon_notify::{
 };
 use theme::ActiveTheme;
 use ui::{
-    AgentAvatar, AgentAvatarSize, AgentAvatarState, Button, ButtonSize, ButtonStyle,
-    FluentBuilder, Icon, IconButton, IconName, IconSize, Label, LabelSize, MoonDuration,
-    MoonEasing, PhaseLoader, PhaseLoaderMode, PhaseLoaderVariant, StatusGlyph, StatusGlyphKind,
-    Tooltip, WithScrollbar, h_flex, prelude::*, v_flex,
+    AgentAvatar, AgentAvatarSize, AgentAvatarState, Button, ButtonSize, ButtonStyle, FluentBuilder,
+    Icon, IconButton, IconName, IconSize, Label, LabelSize, MoonDuration, MoonEasing, PhaseLoader,
+    PhaseLoaderMode, PhaseLoaderVariant, StatusGlyph, StatusGlyphKind, Tooltip, WithScrollbar,
+    h_flex, prelude::*, v_flex,
 };
 
 use crate::{
@@ -348,7 +347,10 @@ fn dispatch_notice_target(target: &NoticeTarget, window: &mut Window, cx: &mut A
             window.dispatch_action(
                 Box::new(FocusToolRow {
                     session_id: session_id.to_string(),
-                    tool_use_id: tool_use_id.as_ref().map(ToString::to_string).unwrap_or_default(),
+                    tool_use_id: tool_use_id
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
                 }),
                 cx,
             );
@@ -610,15 +612,7 @@ impl ToastStack {
         };
         let shadows = elevated_card_shadows(cx);
 
-        let (
-            title,
-            body,
-            kind,
-            is_agent,
-            target,
-            icon_el,
-            raw_actions,
-        ) = {
+        let (title, body, kind, is_agent, target, icon_el, raw_actions) = {
             let hub = self.hub.read(cx);
             let stored = hub.notice(id)?;
             let notice = &stored.notice;
@@ -876,7 +870,11 @@ impl ToastStack {
                     .size(IconSize::XSmall)
                     .color(Color::Muted),
             )
-            .child(Label::new(label).size(LabelSize::XSmall).color(Color::Muted))
+            .child(
+                Label::new(label)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            )
             .into_any_element()
     }
 }
@@ -1199,11 +1197,7 @@ impl NotificationCenter {
                                         .size(LabelSize::Custom(rems_from_px(13.0_f32)))
                                         .weight(FontWeight::SEMIBOLD),
                                 )
-                                .child(
-                                    Label::new(age)
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
-                                ),
+                                .child(Label::new(age).size(LabelSize::XSmall).color(Color::Muted)),
                         )
                         .when_some(body, |this, body| {
                             this.child(
@@ -1545,25 +1539,18 @@ impl Render for NotificationBell {
             .on_click(|_, window, cx| {
                 window.dispatch_action(ToggleNotificationCenter.boxed_clone(), cx);
             })
-            .child(
-                Icon::new(IconName::Bell)
-                    .size(IconSize::XSmall)
-                    .color(if has_attention || unread > 0 {
-                        Color::Default
-                    } else {
-                        Color::Muted
-                    }),
-            )
+            .child(Icon::new(IconName::Bell).size(IconSize::XSmall).color(
+                if has_attention || unread > 0 {
+                    Color::Default
+                } else {
+                    Color::Muted
+                },
+            ))
             .when(has_attention, |this| {
                 this.child(StatusGlyph::new(StatusGlyphKind::AgentNeedsYou))
             })
             .when(!has_attention && unread > 0, |this| {
-                this.child(
-                    div()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(moon.accent_human),
-                )
+                this.child(div().size(px(6.0)).rounded_full().bg(moon.accent_human))
             })
             .when(unread > 0, |this| {
                 this.child(
@@ -1646,7 +1633,10 @@ mod tests {
     fn key_contexts_roles_and_action_styles_match_canonical_spec() {
         assert_eq!(toast_key_context(NoticeKind::Info), "Toast");
         assert_eq!(toast_key_context(NoticeKind::AgentDone), "Toast");
-        assert_eq!(toast_key_context(NoticeKind::AgentNeedsYou), "Toast approval");
+        assert_eq!(
+            toast_key_context(NoticeKind::AgentNeedsYou),
+            "Toast approval"
+        );
 
         assert_eq!(toast_aria_role(NoticeKind::Info), Role::Status);
         assert_eq!(toast_aria_role(NoticeKind::Warning), Role::Status);
@@ -1682,9 +1672,8 @@ mod tests {
             origin: point(px(996.0), px(720.0)),
             size: size(px(400.0), px(154.0)),
         };
-        let _anchor_sub = window_cx.update(|_, cx| {
-            register_toast_anchor(cx, move |_, _| Some(composer_bounds))
-        });
+        let _anchor_sub =
+            window_cx.update(|_, cx| register_toast_anchor(cx, move |_, _| Some(composer_bounds)));
         window_cx.update(|window, cx| {
             let workspace_bounds = Bounds {
                 origin: point(px(0.0), px(40.0)),
@@ -1702,7 +1691,11 @@ mod tests {
         let id = window_cx.update(|_, cx| {
             stack.update(cx, |stack, cx| stack.set_window_active(true, cx));
             hub.update(cx, |hub, cx| {
-                hub.post(make_notice(NoticeKind::Info, "Ready"), RouteContext::default(), cx)
+                hub.post(
+                    make_notice(NoticeKind::Info, "Ready"),
+                    RouteContext::default(),
+                    cx,
+                )
             })
         });
 
@@ -1760,7 +1753,8 @@ mod tests {
             hub.post(make_notice(NoticeKind::Info, "Rust is ready"), ctx, cx);
         });
 
-        let bell = window_cx.update(|_, cx| cx.new(|cx| NotificationBell::new_with_hub(hub.clone(), cx)));
+        let bell =
+            window_cx.update(|_, cx| cx.new(|cx| NotificationBell::new_with_hub(hub.clone(), cx)));
         bell.read_with(window_cx, |bell, cx| {
             assert_eq!(bell.unread_count(cx), 2);
             assert!(bell.has_attention(cx));

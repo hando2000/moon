@@ -12,9 +12,6 @@ mod transcript;
 
 use std::{path::PathBuf, time::Duration};
 
-pub(crate) use directory::create_session_directory;
-#[cfg(test)]
-pub(crate) use directory::session_directory_for_store;
 pub use active_session::AgentSession;
 #[cfg(test)]
 pub(crate) use active_session::{ActiveRun, RunInput};
@@ -25,6 +22,9 @@ pub use agent_spi::{
     ChatListPrefs, ChatOutcome, ContextSnapshot, Prompt, RunSettings, SavedMessage,
     SerializedEntry, SessionMetadata, ToolStatus,
 };
+pub(crate) use directory::create_session_directory;
+#[cfg(test)]
+pub(crate) use directory::session_directory_for_store;
 use gpui::{App, SharedString};
 use moon_kernel::KernelError;
 pub use sqlez_storage::{
