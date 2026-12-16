@@ -2767,6 +2767,8 @@ impl Editor {
             key_context.add("in_preview");
         }
 
+        hunk_source::extend_key_context(self, &mut key_context, cx);
+
         key_context
     }
 

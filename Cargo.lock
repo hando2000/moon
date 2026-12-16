@@ -7456,9 +7456,11 @@ dependencies = [
  "plugin_agent_grok",
  "plugin_agent_native_dsh",
  "plugin_agent_opencode",
+ "plugin_agent_review",
  "plugin_extension_agents",
  "plugin_home",
  "plugin_ide_agent_tools",
+ "plugin_moon_bar",
  "pretty_assertions",
  "profiling",
  "project",
@@ -9705,6 +9707,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin_agent_review"
+version = "0.1.0"
+dependencies = [
+ "agent_changes",
+ "agent_spi",
+ "anyhow",
+ "assets",
+ "editor",
+ "gpui",
+ "language",
+ "log",
+ "moon_actions",
+ "moon_kernel",
+ "moon_metrics",
+ "paths",
+ "plugin_agent_fake",
+ "project",
+ "settings",
+ "smallvec",
+ "tempfile",
+ "text",
+ "theme",
+ "theme_settings",
+ "ui",
+ "util",
+ "util_macros",
+ "workspace_spi",
+]
+
+[[package]]
 name = "plugin_extension_agents"
 version = "0.1.0"
 dependencies = [
@@ -9766,6 +9798,27 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "workspace",
+ "workspace_spi",
+]
+
+[[package]]
+name = "plugin_moon_bar"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "editor",
+ "fuzzy_nucleo",
+ "gpui",
+ "menu",
+ "moon_actions",
+ "moon_kernel",
+ "project",
+ "serde_json",
+ "text",
+ "theme",
+ "ui",
+ "util",
  "workspace",
  "workspace_spi",
 ]
@@ -10217,6 +10270,7 @@ dependencies = [
  "ui_text",
  "util",
  "workspace",
+ "workspace_spi",
 ]
 
 [[package]]

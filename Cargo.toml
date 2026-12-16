@@ -115,6 +115,7 @@ members = [
     "crates/picker_preview",
     "crates/platform_title_bar",
     "crates/plugin_home",
+    "crates/plugin_moon_bar",
     "crates/prettier",
     "agents/plugin_agent_antigravity",
     "agents/plugin_agent_grok",
@@ -122,6 +123,7 @@ members = [
     "agents/plugin_agent_codex",
     "agents/plugin_agent_native_dsh",
     "agents/plugin_agent_opencode",
+    "agents/plugin_agent_review",
     "agents/plugin_extension_agents",
     "agents/plugin_ide_agent_tools",
     "crates/project",
@@ -315,6 +317,7 @@ markdown = { path = "crates/markdown" }
 markdown_preview = { path = "crates/markdown_preview" }
 menu = { path = "crates/menu" }
 mermaid_render = { path = "crates/mermaid_render" }
+moon_metrics = { path = "crates/moon_metrics" }
 multi_buffer = { path = "crates/multi_buffer" }
 net = { path = "crates/net" }
 node_runtime = { path = "crates/node_runtime" }
@@ -338,8 +341,10 @@ plugin_agent_claude = { path = "agents/plugin_agent_claude" }
 plugin_agent_codex = { path = "agents/plugin_agent_codex" }
 plugin_agent_native_dsh = { path = "agents/plugin_agent_native_dsh" }
 plugin_agent_opencode = { path = "agents/plugin_agent_opencode" }
+plugin_agent_review = { path = "agents/plugin_agent_review" }
 plugin_extension_agents = { path = "agents/plugin_extension_agents" }
 plugin_ide_agent_tools = { path = "agents/plugin_ide_agent_tools" }
+plugin_moon_bar = { path = "crates/plugin_moon_bar" }
 project = { path = "crates/project" }
 project_debugger = { path = "crates/project_debugger" }
 project_panel = { path = "crates/project_panel" }
@@ -901,6 +906,7 @@ notifications = { codegen-units = 1 }
 outline = { codegen-units = 1 }
 paths = { codegen-units = 1 }
 prettier = { codegen-units = 1 }
+plugin_moon_bar = { codegen-units = 1 }
 project_symbols = { codegen-units = 1 }
 refineable = { codegen-units = 1 }
 release_channel = { codegen-units = 1 }
