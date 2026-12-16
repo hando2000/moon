@@ -236,6 +236,11 @@ impl AgentStore {
             .map(|store| store.0.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn install_as_global_for_test(store: Entity<Self>, cx: &mut App) {
+        cx.set_global(GlobalAgentStore(store));
+    }
+
     pub(crate) fn pending_review_count(session_id: &str, cx: &App) -> usize {
         agent_changes::agent_changes(cx).map_or(0, |tracker| {
             tracker
@@ -305,7 +310,9 @@ impl AgentStore {
     pub(crate) fn active_turn_count_except(&self, except_id: &str, cx: &App) -> usize {
         self.live
             .iter()
-            .filter(|(id, session)| id.as_str() != except_id && session_holds_a_turn(&session.read(cx)))
+            .filter(|(id, session)| {
+                id.as_str() != except_id && session_holds_a_turn(&session.read(cx))
+            })
             .count()
     }
 
@@ -327,13 +334,14 @@ impl AgentStore {
         cx: &mut Context<Self>,
     ) {
         let mut live = Vec::new();
-        self.directory_listeners.retain(|weak| match weak.upgrade() {
-            Some(entity) => {
-                live.push(entity);
-                true
-            }
-            None => false,
-        });
+        self.directory_listeners
+            .retain(|weak| match weak.upgrade() {
+                Some(entity) => {
+                    live.push(entity);
+                    true
+                }
+                None => false,
+            });
         for directory in live {
             let event = event.clone();
             directory.update(cx, |_, cx| cx.emit(event));
@@ -366,7 +374,7 @@ impl AgentStore {
         }
     }
 
-    fn working_count(&self, cx: &App) -> usize {
+    pub(super) fn working_count(&self, cx: &App) -> usize {
         self.live
             .values()
             .filter(|session| {
@@ -600,7 +608,10 @@ impl AgentStore {
                         }
                     }
                     this.sort();
-                    this.emit_directory_event(agent_spi::SessionDirectoryEvent::SessionsChanged, cx);
+                    this.emit_directory_event(
+                        agent_spi::SessionDirectoryEvent::SessionsChanged,
+                        cx,
+                    );
                     cx.notify();
                 })
                 .log_err();

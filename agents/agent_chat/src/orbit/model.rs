@@ -102,7 +102,9 @@ pub(crate) fn avatar_state(
     queued: bool,
 ) -> SessionMark {
     match phase {
-        SessionPhase::Working | SessionPhase::WarmingUp => SessionMark::Avatar(AgentAvatarState::Running),
+        SessionPhase::Working | SessionPhase::WarmingUp => {
+            SessionMark::Avatar(AgentAvatarState::Running)
+        }
         SessionPhase::WaitingInput => SessionMark::Avatar(AgentAvatarState::NeedsYou),
         SessionPhase::NeedsAuth => SessionMark::SignIn,
         SessionPhase::Crashed { .. } | SessionPhase::RateLimited { .. } => {

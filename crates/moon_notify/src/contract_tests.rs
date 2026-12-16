@@ -59,10 +59,23 @@ pub fn routing_table(router: &dyn ChannelRouter) {
     let mut update = notice(NoticeKind::Info);
     update.source = NoticeSource::Update;
     assert_eq!(router.route(&update, &focused_hidden).auto_dismiss, None);
+    assert!(router.route(&update, &unfocused).channels.is_empty());
+    let mut lsp = notice(NoticeKind::Info);
+    lsp.source = NoticeSource::Lsp {
+        name: "rust-analyzer".into(),
+    };
+    assert!(router.route(&lsp, &unfocused).channels.is_empty());
     let info = notice(NoticeKind::Info);
     assert!(
         router
             .route(&info, &unfocused)
+            .channels
+            .contains(&Channel::CenterOnly)
+    );
+    let success = notice(NoticeKind::Success);
+    assert!(
+        router
+            .route(&success, &unfocused)
             .channels
             .contains(&Channel::CenterOnly)
     );

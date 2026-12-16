@@ -5,7 +5,7 @@ mod chat_style;
 mod chat_view;
 mod commit_message;
 mod model_picker;
-mod notifications;
+pub mod notifications;
 mod orbit;
 mod saved_chats;
 mod session;
@@ -155,7 +155,11 @@ impl Plugin for AgentChatPlugin {
                 cx.new(|_| chat_panel::AskAgentToolbarItem::new(workspace))
             },
         );
-        workspace_spi::register_quit_guard(plugin_context.effects(), cx, session::quit_warning);
+        workspace_spi::register_agent_quit_guard(
+            plugin_context.effects(),
+            cx,
+            session::quit_warning,
+        );
         workspace_spi::register_agent_activity_provider(
             plugin_context.effects(),
             cx,

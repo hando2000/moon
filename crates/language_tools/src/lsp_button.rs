@@ -16,8 +16,10 @@ use language::{BinaryStatus, BufferId, ServerHealth};
 use lsp::{LanguageServerId, LanguageServerName, LanguageServerSelector};
 use path::PathStyle;
 use project::{
-    LspStore, LspStoreEvent, Worktree, lsp_store::log_store::GlobalLogStore,
-    project_settings::ProjectSettings, trusted_worktrees::TrustedWorktrees,
+    LspStore, LspStoreEvent, Worktree,
+    lsp_store::{LANGUAGE_SERVER_EXHAUSTED_SUFFIX, log_store::GlobalLogStore},
+    project_settings::ProjectSettings,
+    trusted_worktrees::TrustedWorktrees,
 };
 use settings::{Settings as _, SettingsStore};
 use ui::{
@@ -1401,6 +1403,18 @@ impl StatusItemView for LspButton {
     }
 }
 
+fn crash_banner_message(servers: &LanguageServers) -> Option<String> {
+    servers
+        .binary_statuses
+        .values()
+        .find_map(|status| match &status.status {
+            BinaryStatus::Failed { error } if error.ends_with(LANGUAGE_SERVER_EXHAUSTED_SUFFIX) => {
+                Some(error.clone())
+            }
+            _ => None,
+        })
+}
+
 impl Render for LspButton {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl ui::IntoElement {
         let is_restricted = self
@@ -1444,41 +1458,73 @@ impl Render for LspButton {
 
         let lsp_button = cx.weak_entity();
 
-        div().child(
-            PopoverMenu::new("lsp-tool")
-                .on_open(Rc::new(move |_window, _cx| {}))
-                .menu(move |_, cx| {
-                    lsp_button
-                        .read_with(cx, |lsp_button, _| lsp_button.lsp_menu.clone())
-                        .ok()
-                        .flatten()
-                })
-                .anchor(Anchor::BottomLeft)
-                .with_handle(self.popover_menu_handle.clone())
-                .trigger_with_tooltip(
-                    IconButton::new("zed-lsp-tool-button", IconName::BoltOutlined)
-                        .indicator(Indicator::dot().color(indicator_color))
-                        .icon_size(IconSize::Small)
-                        .tab_index(0isize)
-                        .aria_label(ui_text::text!("Language Servers"))
-                        .when(is_restricted, |s| s.icon_color(Color::Warning))
-                        .indicator_border_color(Some(cx.theme().colors().status_bar_background)),
-                    move |_window, cx| {
-                        Tooltip::with_meta(
-                            ui_text::text!("Language Servers"),
-                            Some(&ToggleMenu),
-                            description.clone(),
-                            cx,
-                        )
-                    },
-                ),
-        )
+        let crash_message = crash_banner_message(&self.server_state.read(cx).language_servers);
+        div()
+            .when_some(crash_message, |this, message| {
+                this.child(
+                    ui::Banner::new()
+                        .severity(ui::Severity::Error)
+                        .child(Label::new(message)),
+                )
+            })
+            .child(
+                PopoverMenu::new("lsp-tool")
+                    .on_open(Rc::new(move |_window, _cx| {}))
+                    .menu(move |_, cx| {
+                        lsp_button
+                            .read_with(cx, |lsp_button, _| lsp_button.lsp_menu.clone())
+                            .ok()
+                            .flatten()
+                    })
+                    .anchor(Anchor::BottomLeft)
+                    .with_handle(self.popover_menu_handle.clone())
+                    .trigger_with_tooltip(
+                        IconButton::new("zed-lsp-tool-button", IconName::BoltOutlined)
+                            .indicator(Indicator::dot().color(indicator_color))
+                            .icon_size(IconSize::Small)
+                            .tab_index(0isize)
+                            .aria_label(ui_text::text!("Language Servers"))
+                            .when(is_restricted, |s| s.icon_color(Color::Warning))
+                            .indicator_border_color(Some(
+                                cx.theme().colors().status_bar_background,
+                            )),
+                        move |_window, cx| {
+                            Tooltip::with_meta(
+                                ui_text::text!("Language Servers"),
+                                Some(&ToggleMenu),
+                                description.clone(),
+                                cx,
+                            )
+                        },
+                    ),
+            )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use project::lsp_store::language_server_exhausted_message;
+
+    #[test]
+    fn crash_banner_tracks_exhausted_retries() {
+        let mut servers = LanguageServers::default();
+        assert_eq!(crash_banner_message(&servers), None);
+        let message = language_server_exhausted_message(&server_name("rust-analyzer"));
+        servers.update_binary_status(
+            BinaryStatus::Failed {
+                error: message.clone(),
+            },
+            None,
+            server_name("rust-analyzer"),
+        );
+        assert_eq!(
+            crash_banner_message(&servers).as_deref(),
+            Some(message.as_str())
+        );
+        servers.update_binary_status(BinaryStatus::Starting, None, server_name("rust-analyzer"));
+        assert_eq!(crash_banner_message(&servers), None);
+    }
 
     fn server_id(n: usize) -> LanguageServerId {
         LanguageServerId(n)

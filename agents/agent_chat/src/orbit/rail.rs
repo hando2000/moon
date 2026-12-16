@@ -44,12 +44,12 @@ impl Render for OrbitRail {
                     .as_ref()
                     .map(|store| {
                         let store = store.read(cx);
-                        let queued = store
-                            .loaded_session(summary.handle.0.as_ref())
-                            .is_some_and(|session| {
+                        let queued = store.loaded_session(summary.handle.0.as_ref()).is_some_and(
+                            |session| {
                                 let session = session.read(cx);
                                 !session.is_working() && !session.queue().is_empty()
-                            });
+                            },
+                        );
                         let updated_at = store
                             .sessions_metadata()
                             .find(|metadata| metadata.id == summary.handle.0.as_ref())
@@ -328,10 +328,10 @@ pub(super) fn session_avatar(
                     ),
                     name,
                 )
-                    .provider_icon(logo)
-                    .size(AgentAvatarSize::Custom(size))
-                    .state(ui::AgentAvatarState::Idle)
-                    .focused_session(focused),
+                .provider_icon(logo)
+                .size(AgentAvatarSize::Custom(size))
+                .state(ui::AgentAvatarState::Idle)
+                .focused_session(focused),
             )
             .child(
                 div().absolute().bottom(px(0.)).right(px(0.)).child(

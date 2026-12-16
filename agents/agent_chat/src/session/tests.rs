@@ -385,7 +385,11 @@ fn occupy_turn(session: &Entity<AgentSession>, cx: &mut TestAppContext) {
     });
 }
 
-fn open_claude(store: &Entity<AgentStore>, directory: &Path, cx: &mut TestAppContext) -> Entity<AgentSession> {
+fn open_claude(
+    store: &Entity<AgentStore>,
+    directory: &Path,
+    cx: &mut TestAppContext,
+) -> Entity<AgentSession> {
     store.update(cx, |store, cx| {
         store.create_session(
             plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
@@ -473,10 +477,7 @@ fn session_metadata_without_agent_mode_stays_edit() {
         RunSettings::default(),
     );
     let mut value = serde_json::to_value(&metadata).expect("metadata json");
-    value
-        .as_object_mut()
-        .expect("object")
-        .remove("agent_mode");
+    value.as_object_mut().expect("object").remove("agent_mode");
     let restored: SessionMetadata = serde_json::from_value(value).expect("old metadata");
     assert_eq!(restored.agent_mode, agent_spi::AgentMode::Edit);
 }

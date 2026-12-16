@@ -23,7 +23,7 @@ pub fn reject_zed_host(host: Option<&str>) -> Result<()> {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         anyhow::ensure!(
             host != "zed.dev" && !host.ends_with(".zed.dev"),
-            "Moon does not contact zed.dev"
+            "Moon does not contact upstream Zed services"
         );
     }
     Ok(())

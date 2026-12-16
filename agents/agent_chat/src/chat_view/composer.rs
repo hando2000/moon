@@ -1065,43 +1065,43 @@ impl ChatView {
                 let multi_select = question.multi_select;
                 self.render_option_row(
                     format!("option-{}-{position}", question.id).into(),
-                        position + 1,
-                        option.clone().into_any_element(),
-                        picked,
+                    position + 1,
+                    option.clone().into_any_element(),
+                    picked,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.pick_option(
+                        pending_id.clone(),
+                        question_id.clone(),
+                        option.clone(),
+                        multi_select,
+                        count,
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.pick_option(
-                            pending_id.clone(),
-                            question_id.clone(),
-                            option.clone(),
-                            multi_select,
-                            count,
+                }))
+                .into_any_element()
+            })
+            .chain(
+                typed_editor
+                    .filter(|_| !question.options.is_empty())
+                    .map(|editor| {
+                        let typed = !editor.read(cx).text(cx).trim().is_empty()
+                            && (question.multi_select || selected.is_empty());
+                        let focus = editor.focus_handle(cx);
+                        self.render_option_row(
+                            format!("option-{}-typed", question.id).into(),
+                            question.options.len() + 1,
+                            editor.into_any_element(),
+                            typed,
                             cx,
                         )
-                    }))
-                    .into_any_element()
-                })
-                .chain(
-                    typed_editor
-                        .filter(|_| !question.options.is_empty())
-                        .map(|editor| {
-                            let typed = !editor.read(cx).text(cx).trim().is_empty()
-                                && (question.multi_select || selected.is_empty());
-                            let focus = editor.focus_handle(cx);
-                            self.render_option_row(
-                                format!("option-{}-typed", question.id).into(),
-                                question.options.len() + 1,
-                                editor.into_any_element(),
-                                typed,
-                                cx,
-                            )
-                            .cursor_text()
-                            .on_click(move |_, window, cx| window.focus(&focus, cx))
-                            .into_any_element()
-                        }),
-                )
-                .collect();
+                        .cursor_text()
+                        .on_click(move |_, window, cx| window.focus(&focus, cx))
+                        .into_any_element()
+                    }),
+            )
+            .collect();
         let answered = !self.answer_labels(question, cx).is_empty();
         let is_last_page = page_index + 1 >= count;
         let header = if question.header == agent_harness::QUESTION_HEADER {
