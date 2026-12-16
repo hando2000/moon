@@ -252,6 +252,30 @@ async fn claude_reply_streams_into_the_transcript_and_is_saved(cx: &mut TestAppC
 }
 
 #[gpui::test]
+async fn approval_gate_routes_to_session_and_waits_for_user(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    let session = store.update(cx, |store, cx| {
+        store.create_session(
+            plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+            directory.path().to_path_buf(),
+            cx,
+        )
+    });
+    session.update(cx, |session, cx| session.send_message("scenario:askuser", cx));
+    run_until(cx, |cx| session.read_with(cx, |session, _| !session.approvals.is_empty()));
+    session.update(cx, |session,cx| {
+        assert_eq!(session.phase(), &agent_spi::SessionPhase::WaitingInput);
+        let approval = session.approvals.first().expect("queued approval");
+        assert_eq!(approval.description(),"ls");
+        let id = approval.id.clone();
+        session.respond(&id,true,false,cx);
+        assert!(session.approvals.is_empty());
+    });
+    run_until(cx, |cx| session.read_with(cx, |session, _| !session.pending_questions().is_empty()));
+}
+
+#[gpui::test]
 async fn permissions_and_questions_wait_for_the_user(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().expect("temporary directory");
     let store = new_store(directory.path(), cx);

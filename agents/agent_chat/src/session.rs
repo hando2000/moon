@@ -1,3 +1,4 @@
+pub(crate) mod approval;
 mod active_session;
 mod directory;
 mod events;
