@@ -208,6 +208,9 @@ pub fn current_route_context(cx: &App) -> RouteContext {
 
 /// Posts a [`Notice`] to the global [`NotificationHub`] using the current route context.
 pub fn post_notice(cx: &mut App, notice: Notice) -> NoticeId {
+    if crate::night_mode::wants_hold(cx, &notice) {
+        return crate::night_mode::hold(cx, notice);
+    }
     let ctx = current_route_context(cx);
     post_notice_with_context(cx, notice, ctx)
 }
@@ -220,6 +223,9 @@ pub fn post_notice_with_context(cx: &mut App, notice: Notice, ctx: RouteContext)
 
 /// Retracts a notice by ID from the global [`NotificationHub`] (visible stack and history).
 pub fn retract_notice(cx: &mut App, id: NoticeId) {
+    if crate::night_mode::retract_held(cx, id) {
+        return;
+    }
     if let Some(hub) = moon_notify::try_global_hub(cx) {
         hub.update(cx, |hub, cx| hub.retract(id, cx));
     }

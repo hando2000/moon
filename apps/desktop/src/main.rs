@@ -308,6 +308,8 @@ fn main() {
     }
 
     zlog::init();
+    // t0 of startup.workspace_usable. Splash reads this later and does not move it.
+    moon_splash::record_process_launch();
 
     if stdout_is_a_pty() {
         zlog::init_output_stdout();
@@ -510,6 +512,8 @@ fn main() {
             "the {runtime_profile} profile's plugins were active {} ms after launch",
             launched_at.elapsed().as_millis()
         );
+        // Splash stays off the usable path: the window is created only after 600ms.
+        moon_splash::arm(launched_at, cx);
         let app_state = match registry.shared(&BOOTSTRAP_APP_STATE_KEY) {
             Ok(app_state) => app_state,
             Err(error) => {
@@ -567,6 +571,13 @@ fn main() {
                 tx.send(()).ok();
             }
         });
+        let splash_usable = cx.observe_new::<workspace::Workspace>(|_, window, _| {
+            if let Some(window) = window {
+                window.on_next_frame(|_, cx| {
+                    moon_splash::note_workspace_usable(cx);
+                });
+            }
+        });
 
         let restore_finished = cx.background_spawn(restore_task).shared();
 
@@ -610,6 +621,7 @@ fn main() {
 
         cx.spawn(async move |cx| {
             let _first_window_subscription = _first_window_subscription;
+            let _splash_usable = splash_usable;
             let first_window_placed = first_window_rx.shared();
             while let Some(urls) = open_rx.next().await {
                 // On a macOS cold launch, `zed <path>` arrives here after startup already

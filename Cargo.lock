@@ -7429,6 +7429,7 @@ dependencies = [
  "moon_actions",
  "moon_env_vars",
  "moon_kernel",
+ "moon_splash",
  "node_runtime",
  "objc",
  "onboarding",
@@ -7562,6 +7563,17 @@ dependencies = [
  "settings",
  "settings_content",
  "smallvec",
+]
+
+[[package]]
+name = "moon_splash"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "log",
+ "moon_metrics",
+ "theme",
+ "ui",
 ]
 
 [[package]]

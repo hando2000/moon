@@ -192,6 +192,7 @@ workspace.workspace = true
 moon_actions.workspace = true
 moon_env_vars.workspace = true
 moon_kernel.workspace = true
+moon_splash.workspace = true
 zlog.workspace = true
 zlog_settings.workspace = true
 ztracing.workspace = true

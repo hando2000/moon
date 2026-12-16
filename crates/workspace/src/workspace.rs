@@ -9,6 +9,7 @@ pub mod item;
 pub mod markers;
 mod modal_layer;
 pub mod moon_frame;
+pub mod night_mode;
 mod multi_workspace;
 #[cfg(test)]
 mod multi_workspace_tests;
@@ -988,6 +989,7 @@ pub fn init(app_state: Arc<AppState>, cx: &mut App) {
     theme_preview::init(cx);
     toast_layer::init(cx);
     toast_stack::init(cx);
+    night_mode::init(cx);
     dialog::init(cx);
     history_manager::init(app_state.fs.clone(), cx);
 
@@ -2709,11 +2711,11 @@ impl Workspace {
     }
 
     pub fn activity_bar_visible(&self, cx: &App) -> bool {
-        ActivityBarSettings::get_global(cx).show
+        ActivityBarSettings::get_global(cx).show && !night_mode::hides_chrome(cx)
     }
 
     pub fn status_bar_visible(&self, cx: &App) -> bool {
-        StatusBarSettings::get_global(cx).show
+        StatusBarSettings::get_global(cx).show && !night_mode::hides_chrome(cx)
     }
 
     pub fn multi_workspace(&self) -> Option<&WeakEntity<MultiWorkspace>> {
@@ -7622,7 +7624,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Stateful<Div>> {
-        if self.zoomed_position == Some(position) {
+        if self.zoomed_position == Some(position) || night_mode::hides_chrome(cx) {
             return None;
         }
 
@@ -7950,6 +7952,7 @@ impl Workspace {
         if cx.stop_active_drag(window) {
         } else if let Some((notification_id, _)) = self.notifications.pop() {
             dismiss_app_notification(&notification_id, cx);
+        } else if night_mode::handle_escape(cx) {
         } else {
             cx.propagate();
         }
@@ -8557,7 +8560,7 @@ impl Render for Workspace {
             log::info!("Rendered first frame");
         }
 
-        let pad_center_pane = self.centered_layout
+        let pad_center_pane = (self.centered_layout || night_mode::center_layout(cx))
             && self.center.panes().len() == 1
             && self.active_item(cx).is_some();
         let pad_zoomed_pane =
@@ -8610,13 +8613,24 @@ impl Render for Workspace {
             });
         }
 
-        let left_edge_rails =
+        let hides_chrome = night_mode::hides_chrome(cx);
+        let left_edge_rails = if hides_chrome {
+            Vec::new()
+        } else {
             self.edge_rail_host
-                .render_side(edge_rail::EdgeSide::Left, window, cx);
-        let right_edge_rails =
+                .render_side(edge_rail::EdgeSide::Left, window, cx)
+        };
+        let right_edge_rails = if hides_chrome {
+            Vec::new()
+        } else {
             self.edge_rail_host
-                .render_side(edge_rail::EdgeSide::Right, window, cx);
-        let right_rail_width = edge_rail::total_width_on(edge_rail::EdgeSide::Right, cx);
+                .render_side(edge_rail::EdgeSide::Right, window, cx)
+        };
+        let right_rail_width = if hides_chrome {
+            gpui::Pixels::ZERO
+        } else {
+            edge_rail::total_width_on(edge_rail::EdgeSide::Right, cx)
+        };
         let toast_anchor_bounds = moon_frame::resolve_toast_anchor(window, cx);
         let toast_placement =
             moon_frame::compute_toast_placement(self.bounds, right_rail_width, toast_anchor_bounds);
@@ -8650,7 +8664,11 @@ impl Render for Workspace {
             .size_full()
             .flex()
             .flex_col()
-            .bg(colors.background)
+            .bg(if night_mode::hides_chrome(cx) {
+                cx.theme().moon().surface_sunken
+            } else {
+                colors.background
+            })
             .map(|this| match window.window_decorations() {
                 Decorations::Server => this,
                 Decorations::Client { tiling } => this.rounded_client_corners(tiling),
@@ -8667,7 +8685,11 @@ impl Render for Workspace {
             // a tab group: region navigation lands on the first control (per
             // the ARIA toolbar pattern), Tab steps through them, and arrow keys
             // move between them once focus is inside.
-            .when_some(self.titlebar_item.clone(), |this, item| {
+            .when_some(
+                self.titlebar_item
+                    .clone()
+                    .filter(|_| !night_mode::hides_chrome(cx)),
+                |this, item| {
                 this.child(
                     div()
                         .id("titlebar-region")
@@ -9113,6 +9135,18 @@ impl Render for Workspace {
                             .children(toast_overlay)
                             .children(notification_center_overlay),
                     )
+                    .when(night_mode::shows_satellite(cx), |parent| {
+                        parent.child(
+                            div()
+                                .absolute()
+                                .top(px(12.))
+                                .right(px(12.))
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(cx.theme().moon().accent_agent),
+                        )
+                    })
                     .when(self.status_bar_visible(cx), |parent| {
                         parent.child(self.status_bar.clone())
                     })
