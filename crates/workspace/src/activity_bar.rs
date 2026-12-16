@@ -1,11 +1,12 @@
 use crate::dock::{Dock, PanelHandle, activate_panel_button, panel_button_context_menu};
-use crate::{ActivityBarSettings, Workspace};
+use crate::{ActivityBarSettings, AgentActivity, Workspace};
 use gpui::{
-    Action, Anchor, App, Context, Entity, FocusHandle, Focusable as _, IntoElement, ParentElement,
-    Pixels, Render, SharedString, Styled, Subscription, Task, WeakEntity, Window, px,
+    Action, Anchor, App, BoxShadow, Context, Entity, FocusHandle, Focusable as _, IntoElement,
+    ParentElement, Pixels, Render, SharedString, Styled, Subscription, Task, WeakEntity, Window,
+    point, px,
 };
 use settings::{ActivityBarPosition, Settings as _, SettingsStore};
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 use ui::{
     ButtonSize, ContextMenu, CountBadge, Icon, IconButton, IconName, IconSize, PopoverMenu,
     Tooltip, prelude::*, right_click_menu,
@@ -47,15 +48,18 @@ pub(crate) fn bar_width(window: &Window, cx: &App) -> Pixels {
 }
 
 /// Entries are shown in this order by `Panel::panel_key()` until the user drags
-/// them around. Panels not listed come after, in dock order (left dock first).
-const DEFAULT_ORDER: [&str; 6] = [
+/// them around. Agent panels live on the Orbit rail (07 §2) and are excluded here.
+const DEFAULT_ORDER: [&str; 5] = [
     "ProjectPanel",
     "SearchPanel",
     "GitPanel",
     "OutlinePanel",
     "DebugPanel",
-    "AgentPanel",
 ];
+
+fn is_excluded_agent_panel(panel: &dyn PanelHandle, cx: &App) -> bool {
+    panel.is_agent_panel(cx) || matches!(panel.panel_key(), "AgentPanel" | "ChatPanel")
+}
 
 const ORDER_KEY: &str = "activity_bar_order";
 
@@ -133,9 +137,11 @@ impl ActivityBar {
         right_dock: Entity<Dock>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let activity_changes = crate::ensure_agent_activity_changes(cx);
         let subscriptions = vec![
             cx.observe(&left_dock, |_, _, cx| cx.notify()),
             cx.observe(&right_dock, |_, _, cx| cx.notify()),
+            cx.observe(&activity_changes, |_, _, cx| cx.notify()),
             cx.observe_global::<SettingsStore>(|_, cx| cx.notify()),
         ];
         let kvp = db::kvp::KeyValueStore::global(cx);
@@ -205,6 +211,9 @@ impl ActivityBar {
         let mut entries = Vec::new();
         for dock in [&self.left_dock, &self.right_dock] {
             for (panel_index, panel) in dock.read(cx).panels().enumerate() {
+                if is_excluded_agent_panel(panel.as_ref(), cx) {
+                    continue;
+                }
                 let Some(icon) = panel.icon(window, cx) else {
                     continue;
                 };
@@ -275,6 +284,11 @@ impl ActivityBar {
 
         let icon_rems = icon_rems(window, cx);
         let button_height = button_height(window, cx);
+        let bar_on_right = on_right(cx);
+        let theme = cx.theme().clone();
+        let active_indicator_color = theme.moon().accent_human;
+        let focus_glow = theme.moon().focus_glow;
+        let focus_glow_blur = theme.moon_tokens().focus_glow_blur;
         let button = move |is_menu_open: bool| {
             let action = action.boxed_clone();
             let focus_handle = focus_handle.clone();
@@ -283,8 +297,14 @@ impl ActivityBar {
             // tooltip when panel state changes (e.g., via keyboard shortcut)
             IconButton::new((key, is_active as u64), icon)
                 .size(ButtonSize::Large)
+                .width(button_height)
                 .height(button_height.into())
                 .icon_size(IconSize::Custom(icon_rems))
+                .icon_color(if is_active {
+                    Color::Default
+                } else {
+                    Color::Muted
+                })
                 .toggle_state(is_active)
                 .tab_index(0isize)
                 .aria_label(ui_text::SharedString::new_static(icon_tooltip))
@@ -327,9 +347,13 @@ impl ActivityBar {
                     .anchor(menu_anchor)
                     .attach(menu_attach)
                     .trigger(move |is_menu_open, _window, _cx| {
-                        div()
+                        let indicator_height = px(20.0).min(button_height);
+                        let indicator_top = ((button_height - indicator_height) * 0.5).max(Pixels::ZERO);
+                        h_flex()
                             .id(SharedString::from(format!("activity-bar-entry-{key}")))
                             .relative()
+                            .w_full()
+                            .justify_center()
                             .rounded_md()
                             .on_drag(DraggedActivityBarEntry { key, icon }, |entry, _, _, cx| {
                                 cx.new(|_| entry.clone())
@@ -346,6 +370,29 @@ impl ActivityBar {
                                 }
                             })
                             .on_drop(on_drop)
+                            .when(is_active, |this| {
+                                let mut indicator = div()
+                                    .absolute()
+                                    .top(indicator_top)
+                                    .w(px(2.0))
+                                    .h(indicator_height)
+                                    .bg(active_indicator_color);
+                                indicator = if bar_on_right {
+                                    indicator.right_0().rounded_l_full()
+                                } else {
+                                    indicator.left_0().rounded_r_full()
+                                };
+                                if focus_glow_blur > Pixels::ZERO {
+                                    indicator = indicator.shadow(vec![BoxShadow {
+                                        color: focus_glow,
+                                        offset: point(px(0.0), px(0.0)),
+                                        blur_radius: focus_glow_blur,
+                                        spread_radius: px(0.0),
+                                        inset: false,
+                                    }]);
+                                }
+                                this.child(indicator)
+                            })
                             .child(button(is_menu_open))
                             .when_some(badge_count, |this, count| {
                                 this.child(CountBadge::new(count))
@@ -359,21 +406,23 @@ impl ActivityBar {
 
 impl Render for ActivityBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.theme().colors();
+        let theme = cx.theme().clone();
+        let colors = theme.colors();
+        let border_width = theme.moon_tokens().border_width.max(px(1.0));
         let bar = v_flex()
             .id("activity-bar")
             .flex_none()
             .w(bar_width(window, cx))
             .h_full()
             .items_center()
-            .gap_2()
+            .gap_1()
             .py_1()
             .bg(colors.status_bar_background)
             .map(|bar| {
                 if on_right(cx) {
-                    bar.border_l_1()
+                    bar.border_l(border_width)
                 } else {
-                    bar.border_r_1()
+                    bar.border_r(border_width)
                 }
             })
             .border_color(colors.border);
@@ -389,18 +438,36 @@ impl Render for ActivityBar {
             .when(show_extensions, |bar| {
                 bar.child(self.render_extensions_button(window, cx))
             })
-            .child(self.render_toggle_theme_mode_button(window, cx))
+            .child(self.render_accounts_and_agents_button(window, cx))
             .child(self.render_settings_menu(window, cx))
     }
 }
 
 impl ActivityBar {
+    pub fn accounts_need_sign_in(&self, cx: &App) -> bool {
+        let roots: Vec<PathBuf> = self
+            .workspace
+            .upgrade()
+            .map(|workspace| {
+                workspace
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::project_agent_activity(&roots, cx) == Some(AgentActivity::SignIn)
+    }
+
     fn render_extensions_button(&self, window: &Window, cx: &App) -> impl IntoElement {
         let workspace = self.workspace.clone();
+        let slot_size = button_height(window, cx);
         IconButton::new("activity-bar-extensions", IconName::Blocks)
             .size(ButtonSize::Large)
-            .height(button_height(window, cx).into())
+            .width(slot_size)
+            .height(slot_size.into())
             .icon_size(IconSize::Custom(icon_rems(window, cx)))
+            .icon_color(Color::Muted)
             .tab_index(0isize)
             .aria_label(ui_text::text!("Extensions"))
             .tooltip(move |_window, cx| {
@@ -429,41 +496,70 @@ impl ActivityBar {
             })
     }
 
-    fn render_toggle_theme_mode_button(&self, window: &Window, cx: &App) -> impl IntoElement {
+    fn render_accounts_and_agents_button(&self, window: &Window, cx: &App) -> impl IntoElement {
         let workspace = self.workspace.clone();
-        IconButton::new("activity-bar-toggle-theme-mode", IconName::Moon)
-            .size(ButtonSize::Large)
-            .height(button_height(window, cx).into())
-            .icon_size(IconSize::Custom(icon_rems(window, cx)))
-            .tab_index(0isize)
-            .aria_label(ui_text::text!("Toggle Theme Mode"))
-            .tooltip(move |_window, cx| {
-                Tooltip::for_action(
-                    ui_text::text!("Toggle Theme Mode"),
-                    &moon_actions::theme::ToggleMode,
-                    cx,
+        let needs_sign_in = self.accounts_need_sign_in(cx);
+        let slot_size = button_height(window, cx);
+        let tooltip_label = if needs_sign_in {
+            ui_text::text!("Accounts & Agents · Sign in required")
+        } else {
+            ui_text::text!("Accounts & Agents")
+        };
+
+        div()
+            .id("activity-bar-accounts-agents-slot")
+            .relative()
+            .child(
+                IconButton::new("activity-bar-accounts-agents", IconName::Person)
+                    .size(ButtonSize::Large)
+                    .width(slot_size)
+                    .height(slot_size.into())
+                    .icon_size(IconSize::Custom(icon_rems(window, cx)))
+                    .icon_color(Color::Muted)
+                    .tab_index(0isize)
+                    .aria_label(tooltip_label.clone())
+                    .tooltip(Tooltip::text(tooltip_label))
+                    .on_click(move |_, window, cx| {
+                        let action = moon_actions::OpenSettingsPage {
+                            page: "Agent Chat".into(),
+                            target: Some(moon_actions::OpenSettingsAtTarget::User),
+                        };
+                        if let Some(workspace) = workspace.upgrade() {
+                            workspace
+                                .read(cx)
+                                .focus_handle(cx)
+                                .dispatch_action(&action, window, cx);
+                        } else {
+                            window.dispatch_action(action.boxed_clone(), cx);
+                        }
+                    }),
+            )
+            .when(needs_sign_in, |this| {
+                this.child(
+                    div()
+                        .id("activity-bar-accounts-sign-in-badge")
+                        .absolute()
+                        .top(px(2.0))
+                        .right(px(2.0))
+                        .child(
+                            Icon::new(IconName::Warning)
+                                .size(IconSize::XSmall)
+                                .color(Color::Warning),
+                        ),
                 )
-            })
-            .on_click(move |_, window, cx| {
-                let action = moon_actions::theme::ToggleMode;
-                if let Some(workspace) = workspace.upgrade() {
-                    workspace
-                        .read(cx)
-                        .focus_handle(cx)
-                        .dispatch_action(&action, window, cx);
-                } else {
-                    window.dispatch_action(action.boxed_clone(), cx);
-                }
             })
     }
 
     fn render_settings_menu(&self, window: &Window, cx: &App) -> impl IntoElement {
+        let slot_size = button_height(window, cx);
         PopoverMenu::new("activity-bar-settings-menu")
             .trigger_with_tooltip(
                 IconButton::new("activity-bar-settings", IconName::ActivitySettings)
                     .size(ButtonSize::Large)
-                    .height(button_height(window, cx).into())
+                    .width(slot_size)
+                    .height(slot_size.into())
                     .icon_size(IconSize::Custom(icon_rems(window, cx)))
+                    .icon_color(Color::Muted)
                     .tab_index(0isize)
                     .aria_label(ui_text::text!("Manage")),
                 Tooltip::text(ui_text::text!("Manage")),
@@ -721,5 +817,128 @@ mod tests {
                 .unwrap()
         });
         assert_eq!(stored, r#"["OutlinePanel","ProjectPanel"]"#);
+    }
+
+    struct DummyAgentPanel {
+        focus_handle: FocusHandle,
+    }
+
+    impl EventEmitter<PanelEvent> for DummyAgentPanel {}
+
+    impl Focusable for DummyAgentPanel {
+        fn focus_handle(&self, _cx: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl Render for DummyAgentPanel {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().track_focus(&self.focus_handle(cx))
+        }
+    }
+
+    impl Panel for DummyAgentPanel {
+        fn persistent_name() -> &'static str {
+            "Agent Panel"
+        }
+
+        fn panel_key() -> &'static str {
+            "AgentPanel"
+        }
+
+        fn position(&self, _window: &Window, _cx: &App) -> DockPosition {
+            DockPosition::Right
+        }
+
+        fn position_is_valid(&self, position: DockPosition) -> bool {
+            position == DockPosition::Right
+        }
+
+        fn set_position(&mut self, _: DockPosition, _: &mut Window, _: &mut Context<Self>) {}
+
+        fn default_size(&self, _window: &Window, _cx: &App) -> Pixels {
+            px(400.)
+        }
+
+        fn icon(&self, _window: &Window, _cx: &App) -> Option<IconName> {
+            Some(IconName::ActivityAgent)
+        }
+
+        fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
+            Some("Agent Panel")
+        }
+
+        fn toggle_action(&self) -> Box<dyn Action> {
+            ToggleFirstPanel.boxed_clone()
+        }
+
+        fn activation_priority(&self) -> u32 {
+            10
+        }
+
+        fn is_agent_panel(&self) -> bool {
+            true
+        }
+    }
+
+    #[gpui::test]
+    async fn test_activity_bar_matches_07_excludes_agent_and_tracks_sign_in(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        assert!(!DEFAULT_ORDER.contains(&"AgentPanel"));
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            crate::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            window.set_rem_size(px(16.0));
+            assert_eq!(icon_size(window, cx), px(20.0));
+            assert_eq!(button_height(window, cx), px(36.0));
+            assert_eq!(bar_width(window, cx), px(44.0));
+
+            let project_panel = cx.new(|cx| IconPanel::<1> {
+                focus_handle: cx.focus_handle(),
+            });
+            let agent_panel = cx.new(|cx| DummyAgentPanel {
+                focus_handle: cx.focus_handle(),
+            });
+            workspace.add_panel(project_panel, window, cx);
+            workspace.add_panel(agent_panel, window, cx);
+        });
+        cx.run_until_parked();
+
+        let keys = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activity_bar().read(cx).entry_keys(window, cx)
+        });
+        assert_eq!(
+            keys,
+            vec!["ProjectPanel"],
+            "agent panels must live on Orbit rail, not in the activity bar (07 §2)"
+        );
+
+        let needs_sign_in_initially = workspace.read_with(cx, |workspace, cx| {
+            workspace.activity_bar().read(cx).accounts_need_sign_in(cx)
+        });
+        assert!(!needs_sign_in_initially);
+
+        let subscription = cx.update(|_, cx| {
+            crate::register_agent_activity_provider(cx, |_, _| Some(AgentActivity::SignIn))
+        });
+        let needs_sign_in = workspace.read_with(cx, |workspace, cx| {
+            workspace.activity_bar().read(cx).accounts_need_sign_in(cx)
+        });
+        assert!(needs_sign_in);
+
+        drop(subscription);
+        let needs_sign_in_after_drop = workspace.read_with(cx, |workspace, cx| {
+            workspace.activity_bar().read(cx).accounts_need_sign_in(cx)
+        });
+        assert!(!needs_sign_in_after_drop);
     }
 }

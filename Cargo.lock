@@ -12993,6 +12993,7 @@ dependencies = [
  "settings",
  "smallvec",
  "theme",
+ "theme_settings",
  "ui",
  "ui_text",
  "util",

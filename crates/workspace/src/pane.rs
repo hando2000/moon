@@ -561,11 +561,13 @@ impl Pane {
             None
         };
 
+        let file_marker_changes = crate::markers::ensure_file_marker_changes(cx);
         let subscriptions = vec![
             cx.on_focus(&focus_handle, window, Pane::focus_in),
             cx.on_focus_in(&focus_handle, window, Pane::focus_in),
             cx.on_focus_out(&focus_handle, window, Pane::focus_out),
             cx.observe_global_in::<SettingsStore>(window, Self::settings_changed),
+            cx.observe(&file_marker_changes, |_, _, cx| cx.notify()),
             cx.subscribe(&project, Self::project_events),
         ];
 
@@ -2943,6 +2945,11 @@ impl Pane {
         let close_side = &settings.close_position;
         let show_close_button = &settings.show_close_button;
         let indicator = render_item_indicator(item.boxed_clone(), cx);
+        let agent_file_markers = item
+            .project_path(cx)
+            .map(|path| crate::markers::file_markers(&path, cx))
+            .unwrap_or_default();
+        let agent_marker_element = crate::markers::render_tab_file_markers(&agent_file_markers, cx);
         let tab_tooltip_content = item.tab_tooltip_content(cx);
         let item_id = item.item_id();
         let is_pinned = self.is_tab_pinned(ix);
@@ -3137,6 +3144,7 @@ impl Pane {
                         None
                     })
                     .child(label)
+                    .children(agent_marker_element)
                     .map(|this| match tab_tooltip_content {
                         Some(TabTooltipContent::Text(text)) => {
                             if capability.editable() {

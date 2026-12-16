@@ -164,6 +164,7 @@ fn render_project_tab(
     index: usize,
     key: ProjectGroupKey,
     activity: Option<AgentActivity>,
+    harvest: gpui::Hsla,
 ) -> impl IntoElement {
     let mut tooltip_lines: Vec<String> = key
         .path_list()
@@ -189,13 +190,22 @@ fn render_project_tab(
                         .size(LabelSize::Small)
                         .color(Color::Muted),
                 )
-                .when_some(activity, |this, activity| {
-                    this.child(Indicator::dot().color(match activity {
-                        AgentActivity::Working => Color::Accent,
-                        AgentActivity::ToReview(_) => Color::Accent,
-                        AgentActivity::NeedsInput | AgentActivity::SignIn => Color::Warning,
-                        AgentActivity::Error => Color::Error,
-                    }))
+                .when_some(activity, |this, activity| match activity {
+                    AgentActivity::Working
+                    | AgentActivity::ToReview(_)
+                    | AgentActivity::NeedsInput => this.child(
+                        div()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(harvest)
+                            .flex_none(),
+                    ),
+                    AgentActivity::SignIn => this.child(
+                        Icon::new(IconName::Warning)
+                            .size(IconSize::XSmall)
+                            .color(Color::Warning),
+                    ),
+                    AgentActivity::Error => this.child(Indicator::dot().color(Color::Error)),
                 }),
         )
         .tooltip(Tooltip::text(tooltip))
@@ -285,6 +295,7 @@ pub struct TitleBar {
     workspace: WeakEntity<Workspace>,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
     application_menu: Option<Entity<ApplicationMenu>>,
+    moon_bar_trigger_view: Option<(usize, gpui::AnyView)>,
     _subscriptions: Vec<Subscription>,
     banner: Option<Entity<OnboardingBanner>>,
     update_version: Entity<UpdateVersion>,
@@ -387,120 +398,109 @@ impl Render for TitleBar {
 
         children.push(
             h_flex()
+                .flex_1()
+                .min_w_0()
                 .h_full()
-                .gap_0p5()
+                .items_center()
+                .justify_start()
+                .overflow_x_hidden()
                 .child(
-                    gpui::img("images/moon_icon.png")
-                        .size(px(22.))
-                        .rounded_sm()
-                        .mr_2()
-                        .flex_none(),
-                )
-                .map(|title_bar| {
-                    let mut render_project_items = title_bar_settings.show_branch_name
-                        || title_bar_settings.show_project_items;
-                    title_bar
-                        .when_some(
-                            self.application_menu.clone().filter(|_| !show_menus),
-                            |title_bar, menu| {
-                                // Hide the project/branch items to make room when the
-                                // menu bar is expanded -- except in accessible mode,
-                                // where the menu bar is always expanded but those
-                                // controls must still remain reachable.
-                                render_project_items &= !menu
-                                    .update(cx, |menu, cx| menu.all_menus_shown(cx))
-                                    || cx.accessible_mode();
-                                title_bar.child(menu)
-                            },
+                    h_flex()
+                        .h_full()
+                        .items_center()
+                        .gap_0p5()
+                        .child(
+                            gpui::img("images/moon_icon.png")
+                                .size(px(22.))
+                                .rounded_sm()
+                                .mr_2()
+                                .flex_none(),
                         )
-                        .children(self.render_restricted_mode(cx))
-                        .when(render_project_items, |title_bar| {
+                        .map(|title_bar| {
+                            let mut render_project_items = title_bar_settings.show_branch_name
+                                || title_bar_settings.show_project_items;
                             title_bar
-                                .when(title_bar_settings.show_project_items, |title_bar| {
-                                    title_bar
-                                        .children(self.render_project_host(cx))
-                                        .child(self.render_project_tabs(project_name, window, cx))
-                                })
                                 .when_some(
-                                    repository.filter(|_| is_git_enabled),
-                                    |title_bar, repository| {
-                                        title_bar.children(self.render_worktree_and_branch(
-                                            repository,
-                                            linked_worktree_name,
-                                            cx,
-                                        ))
+                                    self.application_menu.clone().filter(|_| !show_menus),
+                                    |title_bar, menu| {
+                                        // Hide the project/branch items to make room when the
+                                        // menu bar is expanded -- except in accessible mode,
+                                        // where the menu bar is always expanded but those
+                                        // controls must still remain reachable.
+                                        render_project_items &= !menu
+                                            .update(cx, |menu, cx| menu.all_menus_shown(cx))
+                                            || cx.accessible_mode();
+                                        title_bar.child(menu)
                                     },
                                 )
+                                .children(self.render_restricted_mode(cx))
+                                .when(render_project_items, |title_bar| {
+                                    title_bar
+                                        .when(title_bar_settings.show_project_items, |title_bar| {
+                                            title_bar
+                                                .children(self.render_project_host(cx))
+                                                .child(self.render_project_tabs(
+                                                    project_name,
+                                                    window,
+                                                    cx,
+                                                ))
+                                        })
+                                        .when_some(
+                                            repository.filter(|_| is_git_enabled),
+                                            |title_bar, repository| {
+                                                title_bar.children(self.render_worktree_and_branch(
+                                                    repository,
+                                                    linked_worktree_name,
+                                                    cx,
+                                                ))
+                                            },
+                                        )
+                                })
                         })
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                )
                 .into_any_element(),
         );
 
-        if title_bar_settings.show_onboarding_banner {
-            if let Some(banner) = &self.banner {
-                children.push(banner.clone().into_any_element())
-            }
-        }
-
-        let colors = cx.theme().colors();
-        let show_search_label = window.viewport_size().width >= px(1024.);
-        let focus_ring = BoxShadow {
-            color: colors.border_focused,
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(0.),
-            spread_radius: px(2.),
-            inset: false,
-        };
-        let search_pill = h_flex()
-            .id("title-bar-search-pill")
-            .role(Role::Button)
-            .aria_label(ui_text::text!("Search files and commands"))
-            .tab_index(0isize)
-            .cursor_pointer()
-            .h(px(26.))
-            .px_2p5()
-            .gap_1p5()
-            .rounded_md()
-            .border_1()
-            .border_color(colors.border_variant)
-            .bg(colors.elevated_surface_background)
-            .hover(|style| style.border_color(colors.border).bg(colors.element_hover))
-            .focus_visible(move |style| style.shadow(vec![focus_ring]))
-            .child(
-                Icon::new(IconName::MagnifyingGlass)
-                    .size(IconSize::Small)
-                    .color(Color::Muted),
-            )
-            .when(show_search_label, |this| {
-                this.child(
-                    Label::new(ui_text::text!("Search files and commands"))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
+        let moon_bar_width =
+            workspace::moon_frame::moon_bar_trigger_width(window.viewport_size().width);
+        let moon_bar_trigger = self.render_moon_bar_trigger(moon_bar_width, window, cx);
+        children.push(
+            h_flex()
+                .flex_none()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .px_2()
+                .child(
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(moon_bar_trigger),
                 )
-            })
-            .tooltip(Tooltip::text(ui_text::text!(
-                "Search files (⌘P) · Commands (⇧⌘P)"
-            )))
-            .on_click(cx.listener(|this, _, window, cx| {
-                let action = workspace::ToggleFileFinder::default();
-                if let Some(workspace) = this.workspace.upgrade() {
-                    workspace
-                        .read(cx)
-                        .focus_handle(cx)
-                        .dispatch_action(&action, window, cx);
-                } else {
-                    window.dispatch_action(action.boxed_clone(), cx);
-                }
-            }));
+                .into_any_element(),
+        );
+
+        let banner = title_bar_settings
+            .show_onboarding_banner
+            .then(|| self.banner.clone())
+            .flatten();
 
         children.push(
             h_flex()
-                .pr_1()
-                .gap_1()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(search_pill)
-                .child(self.update_version.clone())
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .items_center()
+                .justify_end()
+                .pr_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when_some(banner, |this, banner| this.child(banner))
+                        .child(self.update_version.clone()),
+                )
                 .into_any_element(),
         );
 
@@ -612,6 +612,11 @@ impl TitleBar {
         if let Some(changes) = workspace::agent_activity_changes(cx) {
             subscriptions.push(cx.observe(&changes, |_, _, cx| cx.notify()));
         }
+        let moon_bar_changes = workspace::moon_frame::ensure_moon_bar_trigger_changes(cx);
+        subscriptions.push(cx.observe(&moon_bar_changes, |this, _, cx| {
+            this.moon_bar_trigger_view = None;
+            cx.notify();
+        }));
 
         let banner = None;
 
@@ -621,6 +626,7 @@ impl TitleBar {
             workspace: workspace.weak_handle(),
             multi_workspace: multi_workspace.clone(),
             project,
+            moon_bar_trigger_view: None,
             _subscriptions: subscriptions,
             banner,
             update_version,
@@ -640,6 +646,102 @@ impl TitleBar {
             self._subscriptions
                 .push(cx.observe(&multi_workspace, |_, _, cx| cx.notify()));
         }
+    }
+
+    fn render_moon_bar_trigger(
+        &mut self,
+        pill_width: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some((factory_id, factory)) = workspace::moon_frame::moon_bar_trigger_factory(cx) {
+            let view = match &self.moon_bar_trigger_view {
+                Some((cached_id, view)) if *cached_id == factory_id => view.clone(),
+                _ => {
+                    let view = factory(window, cx);
+                    self.moon_bar_trigger_view = Some((factory_id, view.clone()));
+                    view
+                }
+            };
+            return div()
+                .id("title-bar-moon-bar-slot")
+                .w(pill_width)
+                .h(workspace::moon_frame::MOON_BAR_TRIGGER_HEIGHT)
+                .child(view)
+                .into_any_element();
+        }
+        self.moon_bar_trigger_view = None;
+
+        let theme = cx.theme().clone();
+        let colors = theme.colors();
+        let moon = theme.moon();
+        let border_width = theme.moon_tokens().border_width.max(px(1.0));
+        let focus_ring = BoxShadow {
+            color: colors.border_focused,
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(2.),
+            inset: false,
+        };
+        let show_shortcut_hint = pill_width >= px(300.0);
+        let shortcut_hint = if cfg!(target_os = "macos") {
+            "⌘P"
+        } else {
+            "Ctrl+P"
+        };
+
+        h_flex()
+            .id("title-bar-search-pill")
+            .role(Role::Button)
+            .aria_label(ui_text::text!("Search files and commands"))
+            .tab_index(0isize)
+            .cursor_pointer()
+            .w(pill_width)
+            .h(workspace::moon_frame::MOON_BAR_TRIGGER_HEIGHT)
+            .px_2p5()
+            .gap_1p5()
+            .items_center()
+            .rounded_md()
+            .border(border_width)
+            .border_color(colors.border_variant)
+            .bg(moon.surface_panel)
+            .hover(|style| style.border_color(colors.border).bg(colors.element_hover))
+            .focus_visible(move |style| style.shadow(vec![focus_ring]))
+            .child(
+                Icon::new(IconName::MagnifyingGlass)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Label::new(ui_text::text!("Search files and commands"))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .truncate(),
+                ),
+            )
+            .when(show_shortcut_hint, |this| {
+                this.child(
+                    Label::new(shortcut_hint)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+            })
+            .tooltip(Tooltip::text(ui_text::text!(
+                "Search files (⌘P) · Commands (⇧⌘P)"
+            )))
+            .on_click(cx.listener(|this, _, window, cx| {
+                let action = moon_actions::moon_bar::Toggle { mode: None };
+                if let Some(workspace) = this.workspace.upgrade() {
+                    workspace
+                        .read(cx)
+                        .focus_handle(cx)
+                        .dispatch_action(&action, window, cx);
+                } else {
+                    window.dispatch_action(action.boxed_clone(), cx);
+                }
+            }))
+            .into_any_element()
     }
 
     fn worktree_count(&self, cx: &App) -> usize {
@@ -916,7 +1018,8 @@ impl TitleBar {
                 other_tabs_left -= 1;
                 let roots = multi_workspace.read(cx).project_group_roots(&key, cx);
                 let activity = workspace::project_agent_activity(&roots, cx);
-                let tab = render_project_tab(index, key.clone(), activity);
+                let harvest = cx.theme().moon().accent_agent;
+                let tab = render_project_tab(index, key.clone(), activity, harvest);
                 tabs = tabs.child(draggable_project_tab(
                     index,
                     key,
@@ -1307,5 +1410,64 @@ mod tests {
             }),
             Some("plum-warbler".into())
         );
+    }
+
+    #[gpui::test]
+    async fn title_bar_mounts_centered_moon_bar_trigger_and_supports_custom_override(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use project::FakeFs;
+        use std::{cell::RefCell, rc::Rc};
+
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            platform_title_bar::PlatformTitleBar::init(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let title_bar = workspace.update_in(cx, |workspace, window, cx| {
+            window.set_rem_size(px(16.0));
+            #[cfg(target_os = "macos")]
+            assert_eq!(platform_title_bar_height(window), px(40.0));
+            cx.new(|cx| TitleBar::new("title-bar-test", workspace, None, window, cx))
+        });
+
+        struct CustomMoonBarTrigger;
+        impl Render for CustomMoonBarTrigger {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div().id("custom-moon-bar-trigger").size_full()
+            }
+        }
+
+        let built = Rc::new(RefCell::new(0usize));
+        let subscription = cx.update(|_, cx| {
+            let built = built.clone();
+            workspace::moon_frame::register_moon_bar_trigger(cx, move |_, cx| {
+                *built.borrow_mut() += 1;
+                cx.new(|_| CustomMoonBarTrigger).into()
+            })
+        });
+
+        title_bar.update_in(cx, |title_bar, window, cx| {
+            let _ = title_bar.render_moon_bar_trigger(px(520.0), window, cx);
+            let _ = title_bar.render_moon_bar_trigger(px(520.0), window, cx);
+            assert!(title_bar.moon_bar_trigger_view.is_some());
+        });
+        assert_eq!(*built.borrow(), 1);
+
+        drop(subscription);
+        cx.update(|_, cx| workspace::moon_frame::notify_moon_bar_trigger_changed(cx));
+        cx.run_until_parked();
+
+        title_bar.update_in(cx, |title_bar, window, cx| {
+            let _ = title_bar.render_moon_bar_trigger(px(520.0), window, cx);
+            assert!(title_bar.moon_bar_trigger_view.is_none());
+        });
     }
 }

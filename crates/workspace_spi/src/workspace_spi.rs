@@ -1001,13 +1001,23 @@ mod v1_contract_tests {
                 },
             );
             assert_eq!(edge_rails(cx).len(), 1);
+            assert_eq!(
+                workspace::edge_rail::total_width_on(workspace::edge_rail::EdgeSide::Left, cx),
+                gpui::px(44.0)
+            );
             assert_eq!(toast_anchors(cx).len(), 1);
+            assert_eq!(workspace::moon_frame::toast_anchors(cx).len(), 1);
             assert_eq!(moon_bar_providers(cx).len(), 1);
             assert_eq!(with_notices(cx, |notices| notices.len()), Some(1));
             assert!(commit_guards(&[], cx).is_none());
             scope.dispose(cx);
             assert!(edge_rails(cx).is_empty());
+            assert_eq!(
+                workspace::edge_rail::total_width_on(workspace::edge_rail::EdgeSide::Left, cx),
+                gpui::Pixels::ZERO
+            );
             assert!(toast_anchors(cx).is_empty());
+            assert!(workspace::moon_frame::toast_anchors(cx).is_empty());
             assert!(moon_bar_providers(cx).is_empty());
             assert_eq!(with_notices(cx, |notices| notices.len()), Some(0));
             let registry = cx.global::<V1Registry>().0.borrow();
@@ -1050,10 +1060,15 @@ mod v1_contract_tests {
                 file_markers(&path, cx).as_slice(),
                 &[FileMarker::AgentConflicted]
             );
+            assert_eq!(
+                workspace::markers::file_markers(&path, cx).as_slice(),
+                &[workspace::markers::FileMarker::AgentConflicted]
+            );
             notify_file_markers_changed(vec![path.clone()], cx);
             assert_eq!(file_marker_changes(cx).read(cx).0, vec![path.clone()]);
             scope.dispose(cx);
             assert!(file_markers(&path, cx).is_empty());
+            assert!(workspace::markers::file_markers(&path, cx).is_empty());
         });
     }
 }
@@ -1181,7 +1196,22 @@ macro_rules! register_v1 {
     }};
 }
 pub fn register_edge_rail(effects: &mut EffectScope, cx: &mut App, spec: EdgeRailSpec) {
-    register_v1!(effects, cx, rails, Rc::new(spec));
+    let spec = Rc::new(spec);
+    let ws_side = match spec.side {
+        EdgeSide::Left => workspace::edge_rail::EdgeSide::Left,
+        EdgeSide::Right => workspace::edge_rail::EdgeSide::Right,
+    };
+    let ws_spec = workspace::edge_rail::EdgeRailSpec {
+        id: spec.id.clone(),
+        side: ws_side,
+        width: spec.width,
+        order: spec.order,
+        build: spec.build.clone(),
+    };
+    effects.effect(|cx| workspace::edge_rail::notify_edge_rails_changed(cx));
+    let ws_sub = workspace::edge_rail::register_edge_rail(cx, ws_spec);
+    effects.retain_subscription(ws_sub);
+    register_v1!(effects, cx, rails, spec);
 }
 pub fn edge_rails(cx: &App) -> Vec<Rc<EdgeRailSpec>> {
     cx.try_global::<V1Registry>()
@@ -1193,7 +1223,14 @@ pub fn register_toast_anchor(
     cx: &mut App,
     anchor: impl Fn(&Window, &App) -> Option<gpui::Bounds<gpui::Pixels>> + 'static,
 ) {
-    register_v1!(effects, cx, anchors, Rc::new(anchor));
+    let anchor: ToastAnchor = Rc::new(anchor);
+    effects.effect(|cx| workspace::moon_frame::notify_toast_anchors_changed(cx));
+    let ws_anchor = anchor.clone();
+    let ws_sub = workspace::moon_frame::register_toast_anchor(cx, move |window, cx| {
+        ws_anchor(window, cx)
+    });
+    effects.retain_subscription(ws_sub);
+    register_v1!(effects, cx, anchors, anchor);
 }
 pub fn toast_anchors(cx: &App) -> Vec<ToastAnchor> {
     cx.try_global::<V1Registry>()
@@ -1205,7 +1242,19 @@ pub fn register_file_marker_provider(
     cx: &mut App,
     provider: impl Fn(&project::ProjectPath, &App) -> Option<FileMarker> + 'static,
 ) {
-    register_v1!(effects, cx, markers, Rc::new(provider));
+    let provider: MarkerProvider = Rc::new(provider);
+    let ws_provider = provider.clone();
+    let ws_sub = workspace::markers::register_file_marker_provider(cx, move |path, cx| {
+        ws_provider(path, cx).map(|marker| match marker {
+            FileMarker::AgentUnreviewed { count } => {
+                workspace::markers::FileMarker::AgentUnreviewed { count }
+            }
+            FileMarker::AgentConflicted => workspace::markers::FileMarker::AgentConflicted,
+        })
+    });
+    effects.effect(|cx| workspace::markers::notify_file_markers_changed(Vec::new(), cx));
+    effects.retain_subscription(ws_sub);
+    register_v1!(effects, cx, markers, provider);
 }
 pub fn file_markers(path: &project::ProjectPath, cx: &App) -> smallvec::SmallVec<[FileMarker; 2]> {
     let providers: Vec<_> = cx
@@ -1361,6 +1410,7 @@ pub fn file_marker_changes(cx: &mut App) -> Entity<FileMarkerChanges> {
     changes
 }
 pub fn notify_file_markers_changed(paths: Vec<project::ProjectPath>, cx: &mut App) {
+    workspace::markers::notify_file_markers_changed(paths.clone(), cx);
     file_marker_changes(cx).update(cx, |changes, cx| {
         changes.0 = paths;
         cx.notify();
