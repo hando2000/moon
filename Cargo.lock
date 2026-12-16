@@ -7445,6 +7445,7 @@ dependencies = [
  "plugin_agent_opencode",
  "plugin_extension_agents",
  "plugin_ide_agent_tools",
+ "plugin_moon_bar",
  "pretty_assertions",
  "profiling",
  "project",
@@ -9697,6 +9698,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin_moon_bar"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "editor",
+ "fuzzy_nucleo",
+ "gpui",
+ "menu",
+ "moon_actions",
+ "moon_kernel",
+ "project",
+ "text",
+ "theme",
+ "ui",
+ "util",
+ "workspace",
+ "workspace_spi",
+]
+
+[[package]]
 name = "png"
 version = "0.17.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10142,6 +10163,7 @@ dependencies = [
  "ui_text",
  "util",
  "workspace",
+ "workspace_spi",
 ]
 
 [[package]]

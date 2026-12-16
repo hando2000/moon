@@ -378,6 +378,7 @@ pub(crate) fn register_bootstrap_plugins(
 
             go_to_line::init(cx);
             file_finder::init(cx);
+            plugin_moon_bar::init(cx);
             tab_switcher::init(cx);
             project_panel::init(cx);
             snippets_ui::init(cx);

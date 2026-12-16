@@ -8,7 +8,15 @@ use ordered_float::OrderedFloat;
 use picker::{Picker, PickerDelegate, PreviewUpdate};
 use project::{Project, Symbol, lsp_store::SymbolLocation};
 use settings::Settings;
-use std::{cmp::Reverse, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    cmp::Reverse,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::AtomicBool,
+    },
+};
 use theme::ActiveTheme;
 use theme_settings::ThemeSettings;
 use util::ResultExt;
@@ -18,6 +26,17 @@ use workspace::{
 };
 
 pub fn init(cx: &mut App) {
+    workspace_spi::activate_contributions(
+        "moon.project_symbols.moon_bar",
+        |effects, cx| {
+            workspace_spi::register_moon_bar_provider(
+                effects,
+                cx,
+                Rc::new(WorkspaceSymbolsProvider::default()),
+            );
+        },
+        cx,
+    );
     cx.observe_new(
         |workspace: &mut Workspace, _window, _: &mut Context<Workspace>| {
             workspace.register_action(
@@ -337,6 +356,196 @@ impl PickerDelegate for ProjectSymbolsDelegate {
     }
 }
 
+struct WorkspaceSymbolsProvider {
+    generation: Rc<Cell<u64>>,
+    symbols: Rc<RefCell<Vec<Symbol>>>,
+}
+
+impl Default for WorkspaceSymbolsProvider {
+    fn default() -> Self {
+        Self {
+            generation: Rc::new(Cell::new(0)),
+            symbols: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+}
+
+impl workspace_spi::MoonBarProvider for WorkspaceSymbolsProvider {
+    fn mode(&self) -> workspace_spi::MoonBarMode {
+        workspace_spi::MoonBarMode::WorkspaceSymbols
+    }
+
+    fn placeholder(&self) -> gpui::SharedString {
+        "Search symbols in the workspace".into()
+    }
+
+    fn query(
+        &self,
+        query: workspace_spi::MoonBarQuery,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Vec<workspace_spi::MoonBarItem>> {
+        let Some(workspace) = Workspace::for_window(window, cx) else {
+            return Task::ready(Vec::new());
+        };
+        let project = workspace.read(cx).project().clone();
+        let query_text = query.text.to_string();
+        let query_filter = query_text
+            .rsplit_once("::")
+            .map(|(_, suffix)| suffix.to_string())
+            .unwrap_or_else(|| query_text.clone());
+        let symbols_task = project.update(cx, |project, cx| project.symbols(&query_text, cx));
+        let executor = cx.background_executor().clone();
+        let generation = self.generation.clone();
+        let symbols_slot = self.symbols.clone();
+        let ticket = generation.get().saturating_add(1);
+        generation.set(ticket);
+        window.spawn(cx, async move |_| {
+            let symbols = match symbols_task.await {
+                Ok(symbols) => symbols,
+                Err(error) => {
+                    return vec![
+                        workspace_spi::MoonBarItem::new(
+                            "note:symbols",
+                            "Symbols unavailable — language server is starting",
+                        )
+                        .with_detail(error.to_string()),
+                    ];
+                }
+            };
+            if generation.get() != ticket {
+                return Vec::new();
+            }
+            let candidates: Vec<_> = symbols
+                .iter()
+                .enumerate()
+                .map(|(id, symbol)| StringMatchCandidate::new(id, symbol.label.filter_text()))
+                .collect();
+            let matches = fuzzy::match_strings(
+                &candidates,
+                &query_filter,
+                false,
+                true,
+                100,
+                &AtomicBool::new(false),
+                executor,
+            )
+            .await;
+            if generation.get() != ticket {
+                return Vec::new();
+            }
+            let mut ordered = Vec::new();
+            let mut items = Vec::new();
+            for matched in matches {
+                let Some(symbol) = symbols.get(matched.candidate_id) else {
+                    continue;
+                };
+                let label = symbol.label.filter_text().to_string();
+                let highlights = highlight_ranges(&label, &matched.positions);
+                let detail = symbol_detail(symbol);
+                let id = format!("ws:{}", ordered.len());
+                items.push(
+                    workspace_spi::MoonBarItem::new(id, label)
+                        .with_highlights(highlights)
+                        .with_detail(detail),
+                );
+                ordered.push(symbol.clone());
+            }
+            *symbols_slot.borrow_mut() = ordered;
+            items
+        })
+    }
+
+    fn confirm(
+        &self,
+        item: &workspace_spi::MoonBarItem,
+        kind: workspace_spi::ConfirmKind,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if item.id.starts_with("note:") {
+            return;
+        }
+        let Some(index) = item
+            .id
+            .strip_prefix("ws:")
+            .and_then(|index| index.parse::<usize>().ok())
+        else {
+            return;
+        };
+        let Some(symbol) = self.symbols.borrow().get(index).cloned() else {
+            return;
+        };
+        let Some(workspace) = Workspace::for_window(window, cx) else {
+            return;
+        };
+        let project = workspace.read(cx).project().clone();
+        let buffer = project.update(cx, |project, cx| project.open_buffer_for_symbol(&symbol, cx));
+        let secondary = kind == workspace_spi::ConfirmKind::Secondary;
+        let workspace = workspace.downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let buffer = buffer.await?;
+                workspace.update_in(cx, |workspace, window, cx| {
+                    let position = buffer
+                        .read(cx)
+                        .clip_point_utf16(symbol.range.start, Bias::Left);
+                    let pane = if secondary {
+                        Some(workspace.adjacent_pane(window, cx))
+                    } else {
+                        None
+                    };
+                    let editor = workspace.open_project_item::<Editor>(
+                        pane,
+                        buffer,
+                        true,
+                        true,
+                        true,
+                        true,
+                        window,
+                        cx,
+                    );
+                    editor.update(cx, |editor, cx| {
+                        let multibuffer_snapshot = editor.buffer().read(cx).snapshot(cx);
+                        let Some(buffer_snapshot) = multibuffer_snapshot.as_singleton() else {
+                            return;
+                        };
+                        let text_anchor = buffer_snapshot.anchor_before(position);
+                        let Some(anchor) = multibuffer_snapshot.anchor_in_buffer(text_anchor) else {
+                            return;
+                        };
+                        editor.change_selections(
+                            SelectionEffects::scroll(Autoscroll::center()),
+                            window,
+                            cx,
+                            |selections| selections.select_ranges([anchor..anchor]),
+                        );
+                    });
+                })?;
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
+    }
+}
+
+fn highlight_ranges(label: &str, positions: &[usize]) -> Vec<std::ops::Range<usize>> {
+    positions
+        .iter()
+        .copied()
+        .filter_map(|start| {
+            let next = label.get(start..)?.chars().next()?;
+            Some(start..start + next.len_utf8())
+        })
+        .collect()
+}
+
+fn symbol_detail(symbol: &Symbol) -> String {
+    match &symbol.path {
+        SymbolLocation::InProject(path) => path.path.as_unix_str().to_string(),
+        SymbolLocation::OutsideProject { abs_path, .. } => abs_path.display().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,6 +823,15 @@ mod tests {
             release_channel::init(semver::Version::new(0, 0, 0), cx);
             editor::init(cx);
         });
+    }
+
+    #[gpui::test]
+    fn registers_workspace_symbols_on_the_moon_bar(cx: &mut gpui::App) {
+        super::init(cx);
+        let registered = workspace_spi::moon_bar_providers(cx).iter().any(|provider| {
+            provider.mode() == workspace_spi::MoonBarMode::WorkspaceSymbols
+        });
+        assert!(registered);
     }
 
     fn symbol(name: &str, path: impl AsRef<Path>) -> lsp::SymbolInformation {
