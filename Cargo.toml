@@ -11,6 +11,7 @@ members = [
     "agents/agent_harness",
     "agents/agent_spi",
     "agents/agent_changes",
+    "agents/agent_ui",
     "crates/askpass",
     "crates/assets",
     "crates/auto_update",
@@ -227,6 +228,7 @@ agent_chat_settings_content = { path = "agents/agent_chat_settings_content" }
 agent_harness = { path = "agents/agent_harness" }
 agent_spi = { path = "agents/agent_spi" }
 agent_changes = { path = "agents/agent_changes" }
+agent_ui = { path = "agents/agent_ui" }
 moon_notify = { path = "crates/moon_notify" }
 askpass = { path = "crates/askpass" }
 assets = { path = "crates/assets" }

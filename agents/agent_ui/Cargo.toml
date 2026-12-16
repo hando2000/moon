@@ -1,0 +1,28 @@
+[package]
+name = "agent_ui"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/agent_ui.rs"
+doctest = false
+
+[dependencies]
+gpui.workspace = true
+smallvec.workspace = true
+theme.workspace = true
+ui.workspace = true
+ui_text.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+settings = { workspace = true, features = ["test-support"] }
+theme_settings.workspace = true
+
+[package.metadata.moon]
+ring = "host"

@@ -1,6 +1,370 @@
-use gpui::{FontWeight, Hsla, Rgba, rgb};
+use std::f32::consts::PI;
 
-use crate::prelude::*;
+use gpui::{FontWeight, Hsla, PathBuilder, Rgba, Role, canvas, point, rgb};
+
+use crate::{PhaseLoader, PhaseLoaderVariant, prelude::*};
+
+/// Canonical non-color-only status glyph shapes enforcing BR-23 and 07 §1.3–1.4.
+///
+/// Warnings and sign-in prompts always use a triangle (`▲`), agent needs-you uses a
+/// solid Harvest dot (never `!`), agent unreviewed uses a half-disc (`◐`), and errors use `⊗`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusGlyphKind {
+    /// Hollow circle (new moon) — idle / pending / not checked.
+    NewMoon,
+    /// Solid circle (full moon) — ready / clean.
+    FullMoon,
+    /// Solid 6px Harvest dot — agent waiting for user ("Needs you", never `!`).
+    AgentNeedsYou,
+    /// Half-disc (`◐`) 8px Harvest — agent unreviewed file marker (07 §1.4).
+    AgentUnreviewed,
+    /// Half-disc (`◐`) Harvest paired with warning triangle (`▲`) — conflicted file (BR-23).
+    AgentConflicted,
+    /// Solid 6px `text.primary` @70% dot — unsaved file marker (07 §1.4).
+    Unsaved,
+    /// Warning triangle (`▲`) in `status.warning` — warnings & sign-in required (BR-23).
+    WarningTriangle,
+    /// Error circle-cross (`⊗`) in `status.error`.
+    Error,
+    /// Success checkmark (`✓`) in `status.success`.
+    Success,
+    /// Denied / cancelled circle-slash (`⊘`) in `text.disabled`.
+    Denied,
+    /// Offline / disconnected indicator in `text.disabled`.
+    Offline,
+}
+
+impl StatusGlyphKind {
+    /// Returns `true` when this glyph renders a BR-23 warning triangle (`▲`).
+    pub fn is_warning_triangle(self) -> bool {
+        matches!(self, Self::WarningTriangle | Self::AgentConflicted)
+    }
+
+    /// Returns `true` when this glyph represents an agent-owned Harvest indicator.
+    pub fn is_agent_harvest(self) -> bool {
+        matches!(
+            self,
+            Self::AgentNeedsYou | Self::AgentUnreviewed | Self::AgentConflicted
+        )
+    }
+}
+
+/// Standalone BR-23 status glyph element using shape + color tokens.
+#[derive(IntoElement)]
+pub struct StatusGlyph {
+    kind: StatusGlyphKind,
+    size: Option<Pixels>,
+    color_override: Option<Hsla>,
+}
+
+impl StatusGlyph {
+    /// Creates a new [`StatusGlyph`] for the given canonical shape kind.
+    pub fn new(kind: StatusGlyphKind) -> Self {
+        Self {
+            kind,
+            size: None,
+            color_override: None,
+        }
+    }
+
+    /// Overrides the glyph size in pixels.
+    pub fn size(mut self, size: Pixels) -> Self {
+        self.size = Some(size);
+        self
+    }
+
+    /// Overrides the default semantic color for the glyph.
+    pub fn color(mut self, color: Hsla) -> Self {
+        self.color_override = Some(color);
+        self
+    }
+
+    /// Returns the default pixel size for this glyph kind per 07 §1.3–1.4.
+    pub fn default_size(kind: StatusGlyphKind) -> Pixels {
+        match kind {
+            StatusGlyphKind::AgentNeedsYou | StatusGlyphKind::Unsaved => px(6.0),
+            StatusGlyphKind::NewMoon
+            | StatusGlyphKind::FullMoon
+            | StatusGlyphKind::AgentUnreviewed
+            | StatusGlyphKind::AgentConflicted => px(8.0),
+            StatusGlyphKind::WarningTriangle
+            | StatusGlyphKind::Error
+            | StatusGlyphKind::Success
+            | StatusGlyphKind::Denied
+            | StatusGlyphKind::Offline => px(12.0),
+        }
+    }
+}
+
+fn paint_circle(
+    window: &mut Window,
+    center: gpui::Point<Pixels>,
+    radius: Pixels,
+    color: Hsla,
+    stroke_width: Option<Pixels>,
+) {
+    let segments = 24;
+    let mut builder = match stroke_width {
+        Some(width) => PathBuilder::stroke(width),
+        None => PathBuilder::fill(),
+    };
+    for step in 0..=segments {
+        let angle = (step as f32 / segments as f32) * 2.0 * PI;
+        let vertex = point(
+            center.x + radius * angle.cos(),
+            center.y + radius * angle.sin(),
+        );
+        if step == 0 {
+            builder.move_to(vertex);
+        } else {
+            builder.line_to(vertex);
+        }
+    }
+    builder.close();
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_half_disc(window: &mut Window, center: gpui::Point<Pixels>, radius: Pixels, color: Hsla) {
+    paint_circle(window, center, radius, color.opacity(0.28), Some(px(1.0)));
+    let segments = 16;
+    let mut builder = PathBuilder::fill();
+    for step in 0..=segments {
+        let phi = (step as f32 / segments as f32) * PI;
+        let vertex = point(center.x - radius * phi.sin(), center.y - radius * phi.cos());
+        if step == 0 {
+            builder.move_to(vertex);
+        } else {
+            builder.line_to(vertex);
+        }
+    }
+    builder.close();
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_triangle(
+    window: &mut Window,
+    center: gpui::Point<Pixels>,
+    size: Pixels,
+    color: Hsla,
+) {
+    let half_base = size * 0.5;
+    let top_offset = size * 0.44;
+    let bottom_offset = size * 0.42;
+    let mut builder = PathBuilder::fill();
+    builder.move_to(point(center.x, center.y - top_offset));
+    builder.line_to(point(center.x + half_base, center.y + bottom_offset));
+    builder.line_to(point(center.x - half_base, center.y + bottom_offset));
+    builder.close();
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+impl RenderOnce for StatusGlyph {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        let size = self.size.unwrap_or_else(|| Self::default_size(self.kind));
+
+        match self.kind {
+            StatusGlyphKind::WarningTriangle => {
+                let color = self.color_override.unwrap_or(theme.status().warning);
+                if size <= px(10.0) {
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            paint_triangle(window, bounds.center(), size, color);
+                        },
+                    )
+                    .flex_none()
+                    .size(size)
+                    .into_any_element()
+                } else {
+                    Icon::new(IconName::Warning)
+                        .size(IconSize::Custom(rems_from_px(size / px(1.0))))
+                        .color(Color::Custom(color))
+                        .into_any_element()
+                }
+            }
+            StatusGlyphKind::Error => {
+                let color = self.color_override.unwrap_or(theme.status().error);
+                Icon::new(IconName::XCircle)
+                    .size(IconSize::Custom(rems_from_px(size / px(1.0))))
+                    .color(Color::Custom(color))
+                    .into_any_element()
+            }
+            StatusGlyphKind::Success => {
+                let color = self.color_override.unwrap_or(theme.status().success);
+                Icon::new(IconName::Check)
+                    .size(IconSize::Custom(rems_from_px(size / px(1.0))))
+                    .color(Color::Custom(color))
+                    .into_any_element()
+            }
+            StatusGlyphKind::Offline => {
+                let color = self.color_override.unwrap_or(theme.colors().text_disabled);
+                Icon::new(IconName::Disconnected)
+                    .size(IconSize::Custom(rems_from_px(size / px(1.0))))
+                    .color(Color::Custom(color))
+                    .into_any_element()
+            }
+            StatusGlyphKind::Denied => {
+                let color = self.color_override.unwrap_or(theme.colors().text_disabled);
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let center = bounds.center();
+                        let radius = (bounds.size.width.min(bounds.size.height) * 0.42).max(px(2.0));
+                        paint_circle(window, center, radius, color, Some(px(1.25)));
+                        let offset = radius * 0.7;
+                        let mut slash = PathBuilder::stroke(px(1.25));
+                        slash.move_to(point(center.x - offset, center.y + offset));
+                        slash.line_to(point(center.x + offset, center.y - offset));
+                        if let Ok(path) = slash.build() {
+                            window.paint_path(path, color);
+                        }
+                    },
+                )
+                .flex_none()
+                .size(size)
+                .into_any_element()
+            }
+            StatusGlyphKind::NewMoon => {
+                let color = self.color_override.unwrap_or(theme.colors().text_muted);
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let radius = (bounds.size.width.min(bounds.size.height) * 0.42).max(px(2.0));
+                        paint_circle(window, bounds.center(), radius, color, Some(px(1.25)));
+                    },
+                )
+                .flex_none()
+                .size(size)
+                .into_any_element()
+            }
+            StatusGlyphKind::FullMoon => {
+                let color = self.color_override.unwrap_or(theme.status().success);
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let radius = (bounds.size.width.min(bounds.size.height) * 0.45).max(px(2.0));
+                        paint_circle(window, bounds.center(), radius, color, None);
+                    },
+                )
+                .flex_none()
+                .size(size)
+                .into_any_element()
+            }
+            StatusGlyphKind::AgentNeedsYou => {
+                let color = self.color_override.unwrap_or(theme.moon().accent_agent);
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let radius = (bounds.size.width.min(bounds.size.height) * 0.5).max(px(2.0));
+                        paint_circle(window, bounds.center(), radius, color, None);
+                    },
+                )
+                .flex_none()
+                .size(size)
+                .into_any_element()
+            }
+            StatusGlyphKind::Unsaved => {
+                let color = self
+                    .color_override
+                    .unwrap_or_else(|| theme.colors().text.opacity(0.70));
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let radius = (bounds.size.width.min(bounds.size.height) * 0.5).max(px(2.0));
+                        paint_circle(window, bounds.center(), radius, color, None);
+                    },
+                )
+                .flex_none()
+                .size(size)
+                .into_any_element()
+            }
+            StatusGlyphKind::AgentUnreviewed => {
+                let color = self.color_override.unwrap_or(theme.moon().accent_agent);
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let radius = (bounds.size.width.min(bounds.size.height) * 0.45).max(px(2.5));
+                        paint_half_disc(window, bounds.center(), radius, color);
+                    },
+                )
+                .flex_none()
+                .size(size)
+                .into_any_element()
+            }
+            StatusGlyphKind::AgentConflicted => {
+                let harvest = self.color_override.unwrap_or(theme.moon().accent_agent);
+                let warning = theme.status().warning;
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(3.0))
+                    .child(StatusGlyph::new(StatusGlyphKind::AgentUnreviewed).size(size).color(harvest))
+                    .child(StatusGlyph::new(StatusGlyphKind::WarningTriangle).size(size).color(warning))
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+/// Real domain status variants for [`StatusPill`] (05 A-20 & BR-23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoonStatus {
+    Idle,
+    Checking,
+    Ready,
+    Running,
+    NeedsYou,
+    Warning,
+    NeedsSignIn,
+    Error,
+    Offline,
+}
+
+impl MoonStatus {
+    /// Returns the default English label from 05 A-20 / `copy.csv`.
+    pub fn default_label(self) -> SharedString {
+        match self {
+            Self::Idle => "Not checked".into(),
+            Self::Checking => "Checking…".into(),
+            Self::Ready => "Ready".into(),
+            Self::Running => "Running".into(),
+            Self::NeedsYou => "Needs you".into(),
+            Self::Warning => "Warning".into(),
+            Self::NeedsSignIn => "Sign in".into(),
+            Self::Error => "Not installed".into(),
+            Self::Offline => "Offline".into(),
+        }
+    }
+
+    /// Returns the canonical BR-23 non-color glyph shape for this status.
+    pub fn glyph_kind(self) -> StatusGlyphKind {
+        match self {
+            Self::Idle | Self::Checking => StatusGlyphKind::NewMoon,
+            Self::Ready => StatusGlyphKind::FullMoon,
+            Self::Running | Self::NeedsYou => StatusGlyphKind::AgentNeedsYou,
+            Self::Warning | Self::NeedsSignIn => StatusGlyphKind::WarningTriangle,
+            Self::Error => StatusGlyphKind::Error,
+            Self::Offline => StatusGlyphKind::Offline,
+        }
+    }
+
+    /// Returns `true` when this status displays a warning triangle (`▲`, BR-23).
+    pub fn uses_warning_triangle(self) -> bool {
+        self.glyph_kind().is_warning_triangle()
+    }
+
+    /// Returns `true` when this status uses the Harvest agent light source.
+    pub fn is_agent_owned(self) -> bool {
+        matches!(self, Self::Running | Self::NeedsYou)
+    }
+}
 
 /// Semantic tone for [`StatusPill`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -9,17 +373,21 @@ pub enum StatusTone {
     Warning,
     Error,
     Accent,
+    Agent,
     #[default]
     Muted,
 }
 
-/// Compact rounded pill displaying a semantic status label and optional leading icon.
+/// Compact rounded pill displaying a semantic status label and leading status glyph.
 #[derive(IntoElement)]
 pub struct StatusPill {
     label: SharedString,
+    detail: Option<SharedString>,
     tone: StatusTone,
+    status: Option<MoonStatus>,
     icon: Option<IconName>,
     label_size: LabelSize,
+    static_phase: Option<f32>,
 }
 
 impl StatusPill {
@@ -27,10 +395,45 @@ impl StatusPill {
     pub fn new(label: impl Into<SharedString>) -> Self {
         Self {
             label: label.into(),
+            detail: None,
             tone: StatusTone::Muted,
+            status: None,
             icon: None,
             label_size: LabelSize::XSmall,
+            static_phase: None,
         }
+    }
+
+    /// Creates a [`StatusPill`] bound to a real [`MoonStatus`] with canonical BR-23 glyph and tone.
+    pub fn from_status(status: MoonStatus) -> Self {
+        let tone = match status {
+            MoonStatus::Idle | MoonStatus::Checking | MoonStatus::Offline => StatusTone::Muted,
+            MoonStatus::Ready => StatusTone::Success,
+            MoonStatus::Running | MoonStatus::NeedsYou => StatusTone::Agent,
+            MoonStatus::Warning | MoonStatus::NeedsSignIn => StatusTone::Warning,
+            MoonStatus::Error => StatusTone::Error,
+        };
+        Self {
+            label: status.default_label(),
+            detail: None,
+            tone,
+            status: Some(status),
+            icon: None,
+            label_size: LabelSize::XSmall,
+            static_phase: None,
+        }
+    }
+
+    /// Overrides the pill's text label.
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    /// Appends a secondary detail segment after `·` (e.g. `"2m"` -> `"Running · 2m"`).
+    pub fn detail(mut self, detail: impl Into<Option<SharedString>>) -> Self {
+        self.detail = detail.into();
+        self
     }
 
     /// Sets the semantic tone of the pill.
@@ -50,6 +453,12 @@ impl StatusPill {
         self.label_size = size;
         self
     }
+
+    /// Fixes the animated phase fraction for deterministic snapshots on `Checking`/`Running` pills.
+    pub fn static_phase(mut self, phase: f32) -> Self {
+        self.static_phase = Some(phase);
+        self
+    }
 }
 
 impl RenderOnce for StatusPill {
@@ -57,28 +466,39 @@ impl RenderOnce for StatusPill {
         let theme = cx.theme();
         let is_light = theme.appearance.is_light();
         let colors = theme.colors();
-        let status = theme.status();
+        let status_colors = theme.status();
+        let moon = theme.moon();
+        let border_width = theme.moon_tokens().border_width;
 
         let (base_fg, raw_bg, raw_border) = match self.tone {
             StatusTone::Success => (
-                status.success,
-                status.success_background,
-                status.success_border,
+                status_colors.success,
+                status_colors.success_background,
+                status_colors.success_border,
             ),
             StatusTone::Warning => (
-                status.warning,
-                status.warning_background,
-                status.warning_border,
+                status_colors.warning,
+                status_colors.warning_background,
+                status_colors.warning_border,
             ),
-            StatusTone::Error => (status.error, status.error_background, status.error_border),
+            StatusTone::Error => (
+                status_colors.error,
+                status_colors.error_background,
+                status_colors.error_border,
+            ),
             StatusTone::Accent => (
-                colors.text_accent,
-                status.info_background,
-                status.info_border,
+                moon.accent_human_text,
+                moon.accent_human_subtle,
+                moon.accent_human.opacity(0.35),
+            ),
+            StatusTone::Agent => (
+                moon.accent_agent_text,
+                moon.accent_agent_subtle,
+                moon.accent_agent.opacity(0.35),
             ),
             StatusTone::Muted => (
                 colors.text_muted,
-                colors.element_background,
+                colors.element_hover,
                 colors.border_variant,
             ),
         };
@@ -92,25 +512,77 @@ impl RenderOnce for StatusPill {
         let effective_bg = colors.surface_background.blend(bg_color);
         let fg_color = accessible_foreground(base_fg, effective_bg, is_light);
 
+        let leading_glyph: Option<AnyElement> = if let Some(icon) = self.icon {
+            Some(
+                Icon::new(icon)
+                    .size(IconSize::XSmall)
+                    .color(Color::Custom(fg_color))
+                    .into_any_element(),
+            )
+        } else if let Some(moon_status) = self.status {
+            match moon_status {
+                MoonStatus::Checking => {
+                    let mut loader = PhaseLoader::new(SharedString::from(format!(
+                        "status-pill-checking-{}",
+                        self.label
+                    )))
+                        .size(px(12.0))
+                        .variant(PhaseLoaderVariant::Custom(fg_color));
+                    if let Some(phase) = self.static_phase {
+                        loader = loader.phase_override(phase);
+                    }
+                    Some(loader.into_any_element())
+                }
+                MoonStatus::Running => {
+                    let mut loader = PhaseLoader::new(SharedString::from(format!(
+                        "status-pill-running-{}",
+                        self.label
+                    )))
+                        .size(px(12.0))
+                        .variant(PhaseLoaderVariant::Agent);
+                    if let Some(phase) = self.static_phase {
+                        loader = loader.phase_override(phase);
+                    }
+                    Some(loader.into_any_element())
+                }
+                other => Some(
+                    StatusGlyph::new(other.glyph_kind())
+                        .color(fg_color)
+                        .into_any_element(),
+                ),
+            }
+        } else if self.tone == StatusTone::Warning {
+            // BR-23: Warning pills never rely on color alone; default to ▲ triangle.
+            Some(
+                StatusGlyph::new(StatusGlyphKind::WarningTriangle)
+                    .color(fg_color)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let display_label: SharedString = match self.detail {
+            Some(detail) if !detail.is_empty() => format!("{} · {}", self.label, detail).into(),
+            _ => self.label,
+        };
+
+        let pill_id: SharedString = format!("status-pill-{display_label}").into();
         h_flex()
+            .id(pill_id)
+            .role(Role::Status)
             .flex_none()
             .items_center()
-            .gap_1()
+            .gap(px(6.0))
             .rounded_full()
             .px_2()
             .py_0p5()
-            .border_1()
+            .border(border_width)
             .border_color(border_color)
             .bg(bg_color)
-            .when_some(self.icon, |this, icon| {
-                this.child(
-                    Icon::new(icon)
-                        .size(IconSize::XSmall)
-                        .color(Color::Custom(fg_color)),
-                )
-            })
+            .when_some(leading_glyph, |this, glyph| this.child(glyph))
             .child(
-                Label::new(self.label)
+                Label::new(display_label)
                     .size(self.label_size)
                     .weight(FontWeight::MEDIUM)
                     .line_height_style(LineHeightStyle::UiLabel)
@@ -383,5 +855,24 @@ mod tests {
         let dark_bg = dark_surface.blend(dark_navy.opacity(0.16));
         let dark_fg = accessible_foreground(dark_navy, dark_bg, false);
         assert!(contrast_ratio(dark_fg, dark_bg) >= 4.5);
+    }
+
+    #[test]
+    fn br23_warning_and_sign_in_use_triangle_distinct_from_agent_needs_you() {
+        assert!(MoonStatus::Warning.uses_warning_triangle());
+        assert!(MoonStatus::NeedsSignIn.uses_warning_triangle());
+        assert_eq!(MoonStatus::NeedsSignIn.default_label(), "Sign in");
+
+        assert!(!MoonStatus::NeedsYou.uses_warning_triangle());
+        assert!(MoonStatus::NeedsYou.is_agent_owned());
+        assert_eq!(MoonStatus::NeedsYou.glyph_kind(), StatusGlyphKind::AgentNeedsYou);
+        assert_eq!(MoonStatus::NeedsYou.default_label(), "Needs you");
+        assert!(!MoonStatus::NeedsYou.default_label().contains('!'));
+
+        assert_eq!(MoonStatus::Error.glyph_kind(), StatusGlyphKind::Error);
+        assert_eq!(StatusGlyph::default_size(StatusGlyphKind::AgentNeedsYou), px(6.0));
+        assert_eq!(StatusGlyph::default_size(StatusGlyphKind::AgentUnreviewed), px(8.0));
+        assert!(StatusGlyphKind::AgentConflicted.is_warning_triangle());
+        assert!(StatusGlyphKind::AgentConflicted.is_agent_harvest());
     }
 }

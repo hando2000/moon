@@ -1,3 +1,5 @@
+use std::f32::consts::TAU;
+
 use crate::{IconButtonShape, prelude::*};
 
 use gpui::{prelude::FluentBuilder, *};
@@ -469,5 +471,548 @@ impl From<&'static str> for SectionHeader {
     fn from(val: &'static str) -> Self {
         let label: SharedString = val.into();
         SectionHeader::new(label)
+    }
+}
+
+/// Canonical dialog widths from 07 §7 & 05 A-29.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModalSize {
+    /// 400px — compact confirmations and Eclipse dialogs.
+    #[default]
+    Small,
+    /// 520px — standard forms and multi-item confirmations.
+    Medium,
+    /// 640px — complex pickers and multi-section dialogs.
+    Large,
+}
+
+impl ModalSize {
+    /// Returns the dialog container width in pixels.
+    pub fn width(self) -> Pixels {
+        match self {
+            Self::Small => px(400.0),
+            Self::Medium => px(520.0),
+            Self::Large => px(640.0),
+        }
+    }
+}
+
+/// Canonical dialog variants from 05 A-29 & 07 §7.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModalVariant {
+    /// Form or settings dialog with standard scrim.
+    #[default]
+    Standard,
+    /// Reversible confirmation (e.g. unsaved tab close — never uses Eclipse).
+    Confirm,
+    /// Irreversible destructive confirmation (Eclipse scrim, 85% eclipsed moon, `DangerSolid`, default focus on Cancel).
+    EclipseConfirm,
+}
+
+/// Which button receives default focus when a dialog opens (07 §7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalDefaultFocus {
+    Primary,
+    Cancel,
+}
+
+impl ModalVariant {
+    /// Resolves the backdrop scrim color for this variant from [`theme::MoonColors`].
+    pub fn scrim_color(self, cx: &App) -> Hsla {
+        match self {
+            Self::Standard | Self::Confirm => cx.theme().moon().scrim_default,
+            Self::EclipseConfirm => cx.theme().moon().scrim_eclipse,
+        }
+    }
+
+    /// Returns the canonical confirm button style for this variant (07 §7).
+    pub fn confirm_button_style(self) -> ButtonStyle {
+        match self {
+            Self::Standard | Self::Confirm => ButtonStyle::PrimaryHuman,
+            Self::EclipseConfirm => ButtonStyle::DangerSolid,
+        }
+    }
+
+    /// Returns which action receives default keyboard focus (07 §7: Cancel for destructive/confirm).
+    pub fn default_focus(self) -> ModalDefaultFocus {
+        match self {
+            Self::Standard => ModalDefaultFocus::Primary,
+            Self::Confirm | Self::EclipseConfirm => ModalDefaultFocus::Cancel,
+        }
+    }
+}
+
+/// Maximum number of affected target items displayed before collapsing into `"and N more"` (05 A-29).
+pub const MODAL_MAX_VISIBLE_ITEMS: usize = 5;
+
+/// Splits a list of affected items into the visible slice (at most 5) and overflow count.
+pub fn modal_affected_items_summary<T>(items: &[T]) -> (&[T], usize) {
+    let visible_count = items.len().min(MODAL_MAX_VISIBLE_ITEMS);
+    (&items[..visible_count], items.len().saturating_sub(visible_count))
+}
+
+/// Renders the 85%-occulted Eclipse moon icon used in [`ModalVariant::EclipseConfirm`] headers (05 A-29).
+fn render_eclipse_moon_icon(cx: &App) -> AnyElement {
+    let error_color = cx.theme().status().error;
+    let limb_color = cx.theme().colors().text;
+    let occult_color = cx.theme().moon().surface_elevated;
+
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let center = bounds.center();
+            let radius = (bounds.size.width.min(bounds.size.height) * 0.44).max(px(4.0));
+            let paint_disc = |window: &mut Window, disc_center: Point<Pixels>, disc_radius: Pixels, color: Hsla| {
+                let segments = 32;
+                let mut builder = PathBuilder::fill();
+                for step in 0..=segments {
+                    let angle = (step as f32 / segments as f32) * TAU;
+                    let vertex = point(
+                        disc_center.x + disc_radius * angle.cos(),
+                        disc_center.y + disc_radius * angle.sin(),
+                    );
+                    if step == 0 {
+                        builder.move_to(vertex);
+                    } else {
+                        builder.line_to(vertex);
+                    }
+                }
+                builder.close();
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            };
+
+            // Outer lunar disc with warm/error corona rim.
+            paint_disc(window, center, radius + px(1.0), error_color.opacity(0.65));
+            paint_disc(window, center, radius, limb_color);
+            // Dark shadow disc shifted slightly so ~85% of the lunar disc is eclipsed, leaving a thin crescent.
+            paint_disc(
+                window,
+                point(center.x + radius * 0.24, center.y - radius * 0.08),
+                radius * 0.94,
+                occult_color,
+            );
+        },
+    )
+    .flex_none()
+    .size(px(20.0))
+    .into_any_element()
+}
+
+/// Moon-styled dialog surface supporting `Standard`, `Confirm`, and `EclipseConfirm` (05 A-29 & 07 §7).
+#[derive(IntoElement)]
+pub struct MoonDialog {
+    id: ElementId,
+    variant: ModalVariant,
+    size: ModalSize,
+    title: SharedString,
+    subtitle: Option<SharedString>,
+    body_text: Option<SharedString>,
+    affected_items: Vec<SharedString>,
+    children: SmallVec<[AnyElement; 2]>,
+    footer_start: Option<AnyElement>,
+    footer_actions: SmallVec<[AnyElement; 3]>,
+    show_scrim: bool,
+    show_dismiss: bool,
+}
+
+impl MoonDialog {
+    /// Creates a new [`MoonDialog`] with [`ModalVariant::Standard`] and [`ModalSize::Small`].
+    pub fn new(id: impl Into<ElementId>, title: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            variant: ModalVariant::Standard,
+            size: ModalSize::Small,
+            title: title.into(),
+            subtitle: None,
+            body_text: None,
+            affected_items: Vec::new(),
+            children: SmallVec::new(),
+            footer_start: None,
+            footer_actions: SmallVec::new(),
+            show_scrim: false,
+            show_dismiss: true,
+        }
+    }
+
+    /// Creates an irreversible [`ModalVariant::EclipseConfirm`] dialog with canonical `Cancel` (default)
+    /// and `DangerSolid` destructive confirm actions (05 A-29 & 07 §7).
+    pub fn eclipse_confirm(
+        id: impl Into<ElementId>,
+        title: impl Into<SharedString>,
+        confirm_label: impl Into<SharedString>,
+        on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_confirm: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        let id = id.into();
+        let cancel_button = Button::new((id.clone(), "cancel"), "Cancel")
+            .style(ButtonStyle::Secondary)
+            .size(ButtonSize::Medium)
+            .on_click(on_cancel)
+            .into_any_element();
+        let confirm_button = Button::new((id.clone(), "confirm"), confirm_label)
+            .style(ButtonStyle::DangerSolid)
+            .size(ButtonSize::Medium)
+            .on_click(on_confirm)
+            .into_any_element();
+
+        Self::new(id, title)
+            .variant(ModalVariant::EclipseConfirm)
+            .size(ModalSize::Small)
+            .show_dismiss(false)
+            .footer_action(cancel_button)
+            .footer_action(confirm_button)
+    }
+
+    /// Creates a standard unsaved-file confirmation dialog (never Eclipse, 07 §7).
+    pub fn unsaved_confirm(
+        id: impl Into<ElementId>,
+        file_name: &str,
+        on_save: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_dont_save: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        let id = id.into();
+        let dont_save_button = Button::new((id.clone(), "dont-save"), "Don't save")
+            .style(ButtonStyle::Danger)
+            .size(ButtonSize::Medium)
+            .on_click(on_dont_save)
+            .into_any_element();
+        let cancel_button = Button::new((id.clone(), "cancel"), "Cancel")
+            .style(ButtonStyle::Secondary)
+            .size(ButtonSize::Medium)
+            .on_click(on_cancel)
+            .into_any_element();
+        let save_button = Button::new((id.clone(), "save"), "Save")
+            .style(ButtonStyle::PrimaryHuman)
+            .size(ButtonSize::Medium)
+            .on_click(on_save)
+            .into_any_element();
+
+        Self::new(id, format!("Save changes to {file_name}?"))
+            .variant(ModalVariant::Confirm)
+            .size(ModalSize::Small)
+            .footer_start(dont_save_button)
+            .footer_action(cancel_button)
+            .footer_action(save_button)
+    }
+
+    /// Sets the dialog variant (`Standard`, `Confirm`, or `EclipseConfirm`).
+    pub fn variant(mut self, variant: ModalVariant) -> Self {
+        self.variant = variant;
+        self
+    }
+
+    /// Sets the dialog width preset (`Small` 400px, `Medium` 520px, `Large` 640px).
+    pub fn size(mut self, size: ModalSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// Sets an optional subtitle beneath the title.
+    pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
+    /// Sets the primary descriptive body text.
+    pub fn body(mut self, text: impl Into<SharedString>) -> Self {
+        self.body_text = Some(text.into());
+        self
+    }
+
+    /// Lists affected targets (e.g. file paths); capped at 5 rows plus `"and N more"`.
+    pub fn affected_items(
+        mut self,
+        items: impl IntoIterator<Item = impl Into<SharedString>>,
+    ) -> Self {
+        self.affected_items = items.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Wraps the dialog in its canonical theme scrim backdrop when `true`.
+    pub fn show_scrim(mut self, show: bool) -> Self {
+        self.show_scrim = show;
+        self
+    }
+
+    /// Controls visibility of the top-right dismiss icon button.
+    pub fn show_dismiss(mut self, show: bool) -> Self {
+        self.show_dismiss = show;
+        self
+    }
+
+    /// Sets the left-aligned footer slot (e.g. checkbox or destructive ghost action).
+    pub fn footer_start(mut self, element: impl IntoElement) -> Self {
+        self.footer_start = Some(element.into_any_element());
+        self
+    }
+
+    /// Appends a right-aligned action button to the footer.
+    pub fn footer_action(mut self, element: impl IntoElement) -> Self {
+        self.footer_actions.push(element.into_any_element());
+        self
+    }
+}
+
+impl ParentElement for MoonDialog {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for MoonDialog {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        let moon = theme.moon();
+        let moon_tokens = theme.moon_tokens();
+        let colors = theme.colors();
+        let high_contrast = moon_tokens.high_contrast;
+        let border_color = if self.variant == ModalVariant::EclipseConfirm && high_contrast {
+            theme.status().error
+        } else if high_contrast {
+            moon.border_control
+        } else {
+            colors.border
+        };
+
+        let mut shadows: Vec<BoxShadow> = moon_tokens.elevation[4].shadows.iter().cloned().collect();
+        if !high_contrast {
+            shadows.push(BoxShadow {
+                color: moon.rim_light_start,
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            });
+        }
+
+        let (visible_items, overflow_count) = modal_affected_items_summary(&self.affected_items);
+        let is_eclipse = self.variant == ModalVariant::EclipseConfirm;
+        let dialog_role = if is_eclipse {
+            Role::AlertDialog
+        } else {
+            Role::Dialog
+        };
+
+        let container = v_flex()
+            .id(self.id)
+            .role(dialog_role)
+            .aria_label(self.title.clone())
+            .w(self.size.width())
+            .max_w_full()
+            .rounded(px(14.0))
+            .bg(moon.surface_elevated)
+            .border(moon_tokens.border_width)
+            .border_color(border_color)
+            .when(!shadows.is_empty(), |this| this.shadow(shadows))
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px(px(20.0))
+                    .pt(px(16.0))
+                    .pb(px(12.0))
+                    .gap(px(10.0))
+                    .items_start()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(10.0))
+                            .items_center()
+                            .when(is_eclipse, |this| this.child(render_eclipse_moon_icon(cx)))
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap(px(2.0))
+                                    .child(
+                                        Label::new(self.title)
+                                            .size(LabelSize::Custom(rems_from_px(16.0_f32)))
+                                            .weight(FontWeight::SEMIBOLD)
+                                            .color(Color::Default),
+                                    )
+                                    .when_some(self.subtitle, |this, subtitle| {
+                                        this.child(
+                                            Label::new(subtitle)
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when(self.show_dismiss, |this| {
+                        this.child(
+                            IconButton::new("moon-dialog-dismiss", IconName::Close)
+                                .icon_size(IconSize::Small)
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(menu::Cancel.boxed_clone(), cx);
+                                }),
+                        )
+                    }),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .px(px(20.0))
+                    .pb(px(16.0))
+                    .gap(px(10.0))
+                    .when_some(self.body_text, |this, text| {
+                        this.child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(colors.text_muted)
+                                .child(text),
+                        )
+                    })
+                    .when(!visible_items.is_empty(), |this| {
+                        this.child(
+                            v_flex()
+                                .w_full()
+                                .p(px(10.0))
+                                .gap(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(moon.surface_sunken)
+                                .border(moon_tokens.border_width)
+                                .border_color(colors.border_variant)
+                                .children(visible_items.iter().cloned().map(|item| {
+                                    div()
+                                        .font_buffer(cx)
+                                        .text_size(px(12.0))
+                                        .text_color(colors.text)
+                                        .child(item)
+                                }))
+                                .when(overflow_count > 0, |this| {
+                                    this.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(colors.text_muted)
+                                            .child(format!("and {overflow_count} more")),
+                                    )
+                                }),
+                        )
+                    })
+                    .children(self.children),
+            )
+            .when(self.footer_start.is_some() || !self.footer_actions.is_empty(), |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .px(px(20.0))
+                        .py(px(12.0))
+                        .justify_between()
+                        .items_center()
+                        .gap(px(8.0))
+                        .border_t(moon_tokens.border_width)
+                        .border_color(colors.border_variant)
+                        .child(div().when_some(self.footer_start, |this, slot| this.child(slot)))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .children(self.footer_actions),
+                        ),
+                )
+            });
+
+        if self.show_scrim {
+            let scrim = self.variant.scrim_color(cx);
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .bg(scrim)
+                .child(container)
+                .into_any_element()
+        } else {
+            container.into_any_element()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ButtonStyle, ModalDefaultFocus, ModalSize, ModalVariant, modal_affected_items_summary,
+    };
+    use gpui::px;
+    use theme::ActiveTheme;
+
+    #[test]
+    fn modal_sizes_variants_and_item_overflow_follow_07_and_05() {
+        assert_eq!(ModalSize::Small.width(), px(400.0));
+        assert_eq!(ModalSize::Medium.width(), px(520.0));
+        assert_eq!(ModalSize::Large.width(), px(640.0));
+
+        assert_eq!(
+            ModalVariant::Confirm.confirm_button_style(),
+            ButtonStyle::PrimaryHuman
+        );
+        assert_eq!(
+            ModalVariant::EclipseConfirm.confirm_button_style(),
+            ButtonStyle::DangerSolid
+        );
+        assert_eq!(
+            ModalVariant::EclipseConfirm.default_focus(),
+            ModalDefaultFocus::Cancel
+        );
+        assert_eq!(
+            ModalVariant::Confirm.default_focus(),
+            ModalDefaultFocus::Cancel
+        );
+
+        let items = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs", "g.rs"];
+        let (visible, overflow) = modal_affected_items_summary(&items);
+        assert_eq!(visible.len(), 5);
+        assert_eq!(overflow, 2);
+
+        let few = ["a.rs", "b.rs"];
+        let (visible_few, overflow_few) = modal_affected_items_summary(&few);
+        assert_eq!(visible_few.len(), 2);
+        assert_eq!(overflow_few, 0);
+    }
+
+    #[gpui::test]
+    fn modal_scrims_resolve_for_all_three_moon_themes(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../../assets/themes/moon/moon.json"),
+            )
+            .expect("bundled moon themes load");
+        });
+
+        for theme_name in [
+            theme::MOON_NOCTURNE_THEME,
+            theme::MOON_DAYMOON_THEME,
+            theme::MOON_ECLIPSE_THEME,
+        ] {
+            cx.update(|cx| {
+                let selected = theme::ThemeRegistry::global(cx)
+                    .get(theme_name)
+                    .expect("moon theme exists");
+                theme::GlobalTheme::update_theme(cx, selected);
+
+                assert_eq!(
+                    ModalVariant::Standard.scrim_color(cx),
+                    cx.theme().moon().scrim_default
+                );
+                assert_eq!(
+                    ModalVariant::Confirm.scrim_color(cx),
+                    cx.theme().moon().scrim_default
+                );
+                assert_eq!(
+                    ModalVariant::EclipseConfirm.scrim_color(cx),
+                    cx.theme().moon().scrim_eclipse
+                );
+            });
+        }
     }
 }

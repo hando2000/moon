@@ -518,6 +518,29 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     })
     .log_err();
 
+    // Run Moon 05 UI components visual tests across Nocturne, Daymoon, and Eclipse.
+    println!("\n--- Test 11: moon_components (3 themes) ---");
+    for (test_name, theme_name) in [
+        ("moon_components_nocturne", theme::MOON_NOCTURNE_THEME),
+        ("moon_components_daymoon", theme::MOON_DAYMOON_THEME),
+        ("moon_components_eclipse", theme::MOON_ECLIPSE_THEME),
+    ] {
+        match run_moon_component_visual_test(test_name, theme_name, &mut cx, update_baseline) {
+            Ok(TestResult::Passed) => {
+                println!("✓ {test_name}: PASSED");
+                passed += 1;
+            }
+            Ok(TestResult::BaselineUpdated(_)) => {
+                println!("✓ {test_name}: Baselines updated");
+                updated += 1;
+            }
+            Err(error) => {
+                eprintln!("✗ {test_name}: FAILED - {error}");
+                failed += 1;
+            }
+        }
+    }
+
     // Run until all cleanup tasks complete
     cx.run_until_parked();
 
@@ -1447,6 +1470,266 @@ fn run_error_wrapping_visual_tests(
         cx.advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
     }
+
+    Ok(test_result)
+}
+
+#[cfg(target_os = "macos")]
+struct MoonComponentsTestView;
+
+#[cfg(target_os = "macos")]
+impl gpui::Render for MoonComponentsTestView {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use agent_ui::{
+            AgentErrorAction, AgentErrorBlock, ToolKind, ToolRowFrame, ToolRowStatus,
+        };
+        use std::f32::consts::FRAC_PI_2;
+        use ui::{
+            AgentAvatar, AgentAvatarSize, AgentAvatarState, Button, ButtonSize, ButtonStyle,
+            IconName, MoonDialog, MoonStatus, PhaseLoader, PhaseLoaderMode, PhaseLoaderVariant,
+            StatusGlyph, StatusGlyphKind, StatusPill, UsageRing, UsageRingSize, h_flex,
+            prelude::*, v_flex,
+        };
+
+        v_flex()
+            .size_full()
+            .bg(cx.theme().colors().background)
+            .p(px(16.0))
+            .gap(px(12.0))
+            .child(
+                h_flex()
+                    .gap(px(8.0))
+                    .items_center()
+                    .child(
+                        Button::new("btn_human", "Allow once")
+                            .style(ButtonStyle::PrimaryHuman)
+                            .size(ButtonSize::Medium),
+                    )
+                    .child(
+                        Button::new("btn_agent", "Ask Claude")
+                            .style(ButtonStyle::PrimaryAgent)
+                            .size(ButtonSize::Medium),
+                    )
+                    .child(
+                        Button::new("btn_secondary", "Cancel")
+                            .style(ButtonStyle::Secondary)
+                            .size(ButtonSize::Medium),
+                    )
+                    .child(
+                        Button::new("btn_danger", "Discard")
+                            .style(ButtonStyle::Danger)
+                            .size(ButtonSize::Medium),
+                    )
+                    .child(
+                        Button::new("btn_danger_solid", "Discard 7 files")
+                            .style(ButtonStyle::DangerSolid)
+                            .size(ButtonSize::Medium),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap(px(14.0))
+                    .items_center()
+                    .child(
+                        PhaseLoader::new("pl_human")
+                            .size(px(16.0))
+                            .phase_override(0.25),
+                    )
+                    .child(
+                        PhaseLoader::new("pl_agent")
+                            .size(px(16.0))
+                            .variant(PhaseLoaderVariant::Agent)
+                            .phase_override(0.70),
+                    )
+                    .child(PhaseLoader::determinate("pl_det_0", 0.0).size(px(18.0)))
+                    .child(PhaseLoader::determinate("pl_det_50", 0.5).size(px(18.0)))
+                    .child(PhaseLoader::determinate("pl_det_100", 1.0).size(px(18.0)))
+                    .child(
+                        PhaseLoader::new("pl_err")
+                            .mode(PhaseLoaderMode::Error)
+                            .size(px(18.0)),
+                    )
+                    .child(
+                        AgentAvatar::new("av_idle", "Claude Code")
+                            .provider_icon(IconName::AgentClaude)
+                            .size(AgentAvatarSize::Transcript24)
+                            .state(AgentAvatarState::Idle),
+                    )
+                    .child(
+                        AgentAvatar::new("av_running", "Claude Code")
+                            .provider_icon(IconName::AgentClaude)
+                            .size(AgentAvatarSize::Transcript24)
+                            .state(AgentAvatarState::Running)
+                            .orbit_angle(-FRAC_PI_2 + 0.9),
+                    )
+                    .child(
+                        AgentAvatar::new("av_needs_you", "Codex")
+                            .provider_icon(IconName::AgentCodex)
+                            .size(AgentAvatarSize::Transcript24)
+                            .state(AgentAvatarState::NeedsYou),
+                    )
+                    .child(
+                        AgentAvatar::new("av_done", "Antigravity")
+                            .provider_icon(IconName::AgentAntigravity)
+                            .size(AgentAvatarSize::Transcript24)
+                            .state(AgentAvatarState::Done),
+                    )
+                    .child(
+                        AgentAvatar::new("av_error", "OpenCode")
+                            .provider_icon(IconName::AgentOpencode)
+                            .size(AgentAvatarSize::Transcript24)
+                            .state(AgentAvatarState::Error),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap(px(10.0))
+                    .items_center()
+                    .child(UsageRing::new(0.32).id("ur_32"))
+                    .child(UsageRing::new(0.62).id("ur_62"))
+                    .child(UsageRing::new(0.82).id("ur_82"))
+                    .child(UsageRing::new(0.94).id("ur_94"))
+                    .child(
+                        UsageRing::new(0.80)
+                            .id("ur_lg_80")
+                            .size(UsageRingSize::Lg32),
+                    )
+                    .child(StatusPill::from_status(MoonStatus::Ready))
+                    .child(
+                        StatusPill::from_status(MoonStatus::Running)
+                            .detail(Some("2m".into()))
+                            .static_phase(0.3),
+                    )
+                    .child(StatusPill::from_status(MoonStatus::NeedsYou))
+                    .child(StatusPill::from_status(MoonStatus::NeedsSignIn))
+                    .child(StatusPill::from_status(MoonStatus::Error))
+                    .child(StatusGlyph::new(StatusGlyphKind::AgentUnreviewed))
+                    .child(StatusGlyph::new(StatusGlyphKind::AgentConflicted)),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(12.0))
+                    .items_start()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap(px(8.0))
+                            .child(
+                                ToolRowFrame::new("tool_running", "Running")
+                                    .tool_kind(ToolKind::Bash)
+                                    .target_mono("cargo test -p ui")
+                                    .meta("12s")
+                                    .status(ToolRowStatus::Running)
+                                    .static_phase(0.35),
+                            )
+                            .child(
+                                ToolRowFrame::new("tool_approval", "Claude wants to run")
+                                    .tool_kind(ToolKind::Bash)
+                                    .target_mono("rm -rf target/")
+                                    .status(ToolRowStatus::NeedsPermission { destructive: true })
+                                    .show_always_allow(true),
+                            )
+                            .child(
+                                AgentErrorBlock::new(
+                                    "agent_err",
+                                    "OpenCode",
+                                    "Couldn't start OpenCode",
+                                    "`opencode` was not found in PATH. Install it or set the path in Settings › Agents.",
+                                )
+                                .provider_icon(IconName::AgentOpencode)
+                                .reassurance("Your 3 unreviewed changes are safe in Review.")
+                                .log_lines([
+                                    "exec: opencode --stdio: ENOENT",
+                                    "PATH=/usr/local/bin:/usr/bin:/bin",
+                                ])
+                                .action(AgentErrorAction::restart_agent(
+                                    "err_restart",
+                                    "Restart session",
+                                ))
+                                .action(AgentErrorAction::secondary(
+                                    "err_settings",
+                                    "Open settings",
+                                )),
+                            ),
+                    )
+                    .child(
+                        MoonDialog::eclipse_confirm(
+                            "eclipse_dialog",
+                            "Discard all changes in 7 files?",
+                            "Discard 7 files",
+                            |_, _, _| {},
+                            |_, _, _| {},
+                        )
+                        .body("This can't be undone.")
+                        .affected_items([
+                            "crates/ui/src/components/modal.rs",
+                            "crates/ui/src/components/agent_avatar.rs",
+                            "crates/ui/src/components/moon_badges.rs",
+                            "agents/agent_ui/src/tool_row.rs",
+                            "agents/agent_ui/src/agent_error.rs",
+                            "crates/ui/src/components/progress/phase_loader.rs",
+                            "crates/ui/src/components/progress/usage_ring.rs",
+                        ]),
+                    ),
+            )
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_moon_component_visual_test(
+    test_name: &str,
+    theme_name: &str,
+    cx: &mut VisualTestAppContext,
+    update_baseline: bool,
+) -> Result<TestResult> {
+    cx.update(|cx| {
+        let selected_theme = theme::ThemeRegistry::global(cx).get(theme_name)?;
+        let selected_theme = theme_settings::apply_increase_contrast(
+            selected_theme,
+            cx.accessibility_options().increase_contrast,
+        );
+        theme::GlobalTheme::update_theme(cx, selected_theme);
+        cx.refresh_windows();
+        Ok::<_, anyhow::Error>(())
+    })?;
+    cx.run_until_parked();
+
+    let bounds = Bounds {
+        origin: point(px(0.0), px(0.0)),
+        size: size(px(1020.0), px(620.0)),
+    };
+    let window = cx
+        .update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                |_window, cx| cx.new(|_| MoonComponentsTestView),
+            )
+        })
+        .with_context(|| format!("Failed to open {test_name} window"))?;
+
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, _cx| {
+        window.refresh();
+    })?;
+    cx.run_until_parked();
+
+    let test_result = run_visual_test(test_name, window.into(), cx, update_baseline)?;
+
+    cx.update_window(window.into(), |_, window, _cx| {
+        window.remove_window();
+    })
+    .log_err();
+    cx.run_until_parked();
 
     Ok(test_result)
 }
