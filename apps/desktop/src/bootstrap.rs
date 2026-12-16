@@ -389,6 +389,7 @@ pub(crate) fn register_bootstrap_plugins(
             settings_profile_selector::init(cx);
             title_bar::init(cx);
             onboarding::init(cx);
+            plugin_home::init(cx);
             let profile = runtime_profile.kernel_profile();
             settings_ui::set_runtime_profile(profile.id, profile.feature_tags, cx);
             settings_ui::init(cx);

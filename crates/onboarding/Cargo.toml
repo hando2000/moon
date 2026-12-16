@@ -16,21 +16,27 @@ default = []
 
 [dependencies]
 workspace_spi.workspace = true
+agent_harness.workspace = true
+agent_spi.workspace = true
 anyhow.workspace = true
 component.workspace = true
 db.workspace = true
 documented.workspace = true
 fs.workspace = true
 fuzzy.workspace = true
+git.workspace = true
 gpui.workspace = true
 ui_text.workspace = true
 install_cli.workspace = true
 menu.workspace = true
+moon_credentials.workspace = true
 notifications.workspace = true
+paths.workspace = true
 picker.workspace = true
 project.workspace = true
 schemars.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 settings.workspace = true
 theme.workspace = true
 theme_settings.workspace = true
@@ -41,7 +47,13 @@ moon_actions.workspace = true
 zlog.workspace = true
 
 [dev-dependencies]
+agent_spi = {workspace = true, features = ["test-support"]}
+async-trait.workspace = true
 db = {workspace = true, features = ["test-support"]}
+fs = {workspace = true, features = ["test-support"]}
+gpui = {workspace = true, features = ["test-support"]}
+settings = {workspace = true, features = ["test-support"]}
+tokio = {workspace = true, features = ["macros", "rt", "time"]}
 
 [package.metadata.cargo-shear]
 ignored = ["component", "documented"]
