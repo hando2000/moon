@@ -171,6 +171,10 @@ pub use worktree::{
     UpdatedEntriesSet, UpdatedGitRepositoriesSet, Worktree, WorktreeId, WorktreeSettings,
 };
 
+fn language_server_retry_delay(attempt: usize) -> Option<Duration> {
+    [2, 4, 8].get(attempt).copied().map(Duration::from_secs)
+}
+
 const SERVER_LAUNCHING_BEFORE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SERVER_PROGRESS_THROTTLE_TIMEOUT: Duration = Duration::from_millis(100);
 const WORKSPACE_DIAGNOSTICS_TOKEN_START: &str = "id:";
@@ -310,6 +314,7 @@ pub struct LocalLspStore {
     fs: Arc<dyn Fs>,
     languages: Arc<LanguageRegistry>,
     language_server_ids: HashMap<LanguageServerSeed, UnifiedLanguageServer>,
+    language_server_restart_attempts: HashMap<LanguageServerSeed, usize>,
     yarn: Entity<YarnPathStore>,
     pub language_servers: HashMap<LanguageServerId, LanguageServerState>,
     buffers_being_formatted: HashSet<BufferId>,
@@ -4833,6 +4838,7 @@ impl LspStore {
                 supplementary_language_servers: Default::default(),
                 languages: languages.clone(),
                 language_server_ids: Default::default(),
+                language_server_restart_attempts: Default::default(),
                 language_servers: Default::default(),
                 last_workspace_edits_by_language_server: Default::default(),
                 language_server_watched_paths: Default::default(),
@@ -12502,6 +12508,13 @@ impl LspStore {
             } else {
                 self.stop_local_language_servers_for_buffers(&[], only_restart_servers.clone(), cx)
             };
+            if let Some(local) = self.as_local_mut() {
+                local.language_server_restart_attempts.retain(|seed, _| {
+                    !stopped_names.contains(&seed.name)
+                        && !only_restart_servers
+                            .contains(&LanguageServerSelector::Name(seed.name.clone()))
+                });
+            }
             cx.spawn(async move |lsp_store, cx| {
                 stop_task.await;
                 lsp_store.update(cx, |lsp_store, cx| {
@@ -12984,6 +12997,88 @@ impl LspStore {
                 process_id: language_server.process_id(),
             },
         );
+
+        cx.spawn({
+            let language_server = language_server.clone();
+            let key = key.clone();
+            async move |store, cx| {
+                language_server.exited().await;
+                let delay = store
+                    .update(cx, |store, cx| {
+                        let local = store.as_local_mut()?;
+                        if !matches!(
+                            local.language_servers.get(&server_id),
+                            Some(LanguageServerState::Running { .. })
+                        ) {
+                            return None;
+                        }
+                        let attempt = local
+                            .language_server_restart_attempts
+                            .entry(key.clone())
+                            .or_default();
+                        let attempt_number = *attempt;
+                        let delay = language_server_retry_delay(attempt_number);
+                        *attempt += 1;
+                        if attempt_number == 0 {
+                            cx.emit(LspStoreEvent::Notification(format!(
+                                "{} crashed; restarting language server",
+                                key.name
+                            )));
+                        } else if delay.is_none() {
+                            local.update_binary_status(
+                                key.name.clone(),
+                                BinaryStatus::Failed {
+                                    error: format!("{} crashed 3 times", key.name),
+                                },
+                            );
+                        }
+                        delay.map(|delay| cx.background_executor().timer(delay))
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(delay) = delay {
+                    delay.await;
+                    store
+                        .update(cx, |store, cx| {
+                            let Some(local) = store.as_local() else {
+                                return;
+                            };
+                            if !matches!(
+                                local.language_servers.get(&server_id),
+                                Some(LanguageServerState::Running { .. })
+                            ) {
+                                return;
+                            }
+                            let buffers: Vec<_> = store.buffer_store.read(cx).buffers().collect();
+                            let (_, stop_task) = store.stop_local_language_servers_for_buffers(
+                                &[],
+                                HashSet::from_iter([LanguageServerSelector::Id(server_id)]),
+                                cx,
+                            );
+                            cx.spawn(async move |store, cx| {
+                                stop_task.await;
+                                store
+                                    .update(cx, |store, cx| {
+                                        for buffer in buffers {
+                                            store.register_buffer_with_language_servers(
+                                                &buffer,
+                                                HashSet::from_iter([LanguageServerSelector::Name(
+                                                    key.name.clone(),
+                                                )]),
+                                                true,
+                                                cx,
+                                            );
+                                        }
+                                    })
+                                    .log_err();
+                            })
+                            .detach();
+                        })
+                        .log_err();
+                }
+            }
+        })
+        .detach();
 
         cx.emit(LspStoreEvent::LanguageServerAdded(
             server_id,
@@ -16074,6 +16169,154 @@ fn extend_formatting_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crashed_language_server_retry_delays_are_bounded() {
+        assert_eq!(language_server_retry_delay(0), Some(Duration::from_secs(2)));
+        assert_eq!(language_server_retry_delay(1), Some(Duration::from_secs(4)));
+        assert_eq!(language_server_retry_delay(2), Some(Duration::from_secs(8)));
+        assert_eq!(language_server_retry_delay(3), None);
+    }
+
+    #[gpui::test]
+    async fn crashed_server_restarts_with_backoff(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            release_channel::init(Version::new(0, 0, 0), cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            util::path!("/the-root"),
+            serde_json::json!({ "main.rs": "fn main() {}" }),
+        )
+        .await;
+        let project = crate::Project::test(fs, [util::path!("/the-root").as_ref()], cx).await;
+        let languages = project.read_with(cx, |project, _| project.languages().clone());
+        let rust = language::rust_lang();
+        rust.set_theme(&theme::SyntaxTheme::new([(
+            "keyword".to_string(),
+            gpui::rgba(0xff0000ff).into(),
+        )]));
+        languages.add(rust);
+        let mut servers = languages.register_fake_lsp("Rust", language::FakeLspAdapter::default());
+        let (mut binary_statuses, _status_subscription) =
+            languages.language_server_binary_statuses();
+        let store = project.read_with(cx, |project, _| project.lsp_store());
+        let (notification_sender, notification_receiver) = std::sync::mpsc::channel();
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&store, move |_, event, _| {
+                if let LspStoreEvent::Notification(message) = event {
+                    notification_sender
+                        .send(message.clone())
+                        .expect("record notification");
+                }
+            })
+        });
+        let (buffer, _handle) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(util::path!("/the-root/main.rs"), cx)
+            })
+            .await
+            .expect("open buffer");
+        let mut server = servers.next().await.expect("start server");
+        cx.run_until_parked();
+        let highlighted = |cx: &gpui::TestAppContext| {
+            buffer.read_with(cx, |buffer, _| {
+                let snapshot = buffer.snapshot();
+                snapshot
+                    .chunks(
+                        0..snapshot.len(),
+                        LanguageAwareStyling {
+                            tree_sitter: true,
+                            diagnostics: false,
+                        },
+                    )
+                    .any(|chunk| chunk.text == "fn" && chunk.syntax_highlight_id.is_some())
+            })
+        };
+        assert!(highlighted(cx));
+        for seconds in [2, 4, 8] {
+            let shutdown = server.server.shutdown().expect("fake server is running");
+            cx.background_executor.spawn(shutdown).detach();
+            cx.run_until_parked();
+            drop(server);
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(Duration::from_secs(seconds - 1));
+            cx.run_until_parked();
+            assert!(servers.try_recv().is_err(), "server restarted too early");
+            assert!(
+                highlighted(cx),
+                "syntax highlighting remains during backoff"
+            );
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            server = servers.try_recv().expect("server should restart");
+        }
+        let shutdown = server.server.shutdown().expect("fake server is running");
+        cx.background_executor.spawn(shutdown).detach();
+        cx.run_until_parked();
+        drop(server);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(16));
+        cx.run_until_parked();
+        assert!(servers.try_recv().is_err(), "retry limit must be enforced");
+        assert_eq!(notification_receiver.try_iter().count(), 1);
+        assert!(
+            std::iter::from_fn(|| binary_statuses.try_recv().ok())
+                .any(|(_, _, status)| matches!(status, BinaryStatus::Failed { .. }))
+        );
+        store.update(cx, |store, cx| store.restart_all_language_servers(cx));
+        cx.run_until_parked();
+        let server = servers.try_recv().expect("manual restart starts server");
+        let shutdown = server.server.shutdown().expect("fake server is running");
+        cx.background_executor.spawn(shutdown).detach();
+        cx.run_until_parked();
+        drop(server);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(
+            servers.try_recv().is_ok(),
+            "manual restart resets retry budget"
+        );
+    }
+
+    #[gpui::test]
+    async fn intentionally_stopped_server_does_not_restart(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            release_channel::init(Version::new(0, 0, 0), cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            util::path!("/the-root"),
+            serde_json::json!({ "main.rs": "fn main() {}" }),
+        )
+        .await;
+        let project = crate::Project::test(fs, [util::path!("/the-root").as_ref()], cx).await;
+        let languages = project.read_with(cx, |project, _| project.languages().clone());
+        languages.add(language::rust_lang());
+        let mut servers = languages.register_fake_lsp("Rust", language::FakeLspAdapter::default());
+        let (_buffer, _handle) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(util::path!("/the-root/main.rs"), cx)
+            })
+            .await
+            .expect("open buffer");
+        let _server = servers.next().await.expect("start server");
+        let store = project.read_with(cx, |project, _| project.lsp_store());
+        store.update(cx, |store, cx| store.stop_all_language_servers(cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(20));
+        cx.run_until_parked();
+        assert!(
+            servers.try_recv().is_err(),
+            "intentional stop must not restart"
+        );
+    }
 
     #[gpui::test]
     async fn test_fetch_inlay_hints_after_buffer_edit(cx: &mut gpui::TestAppContext) {

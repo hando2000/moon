@@ -137,6 +137,7 @@ pub struct LanguageServer {
     #[allow(clippy::type_complexity)]
     io_tasks: Mutex<Option<(Task<Option<()>>, Task<Option<()>>)>>,
     output_done_rx: Mutex<Option<barrier::Receiver>>,
+    exited_rx: async_channel::Receiver<()>,
     server: Arc<Mutex<Option<Child>>>,
     workspace_folders: Option<Arc<Mutex<BTreeSet<Uri>>>>,
     root_uri: Uri,
@@ -602,6 +603,7 @@ impl LanguageServer {
     {
         let (outbound_tx, outbound_rx) = async_channel::unbounded::<String>();
         let (output_done_tx, output_done_rx) = barrier::channel();
+        let (exited_tx, exited_rx) = async_channel::bounded::<()>(1);
         let notification_handlers =
             Arc::new(Mutex::new(HashMap::<_, NotificationHandler>::default()));
         let response_handlers =
@@ -632,7 +634,7 @@ impl LanguageServer {
             let io_handlers = io_handlers.clone();
             let pending_respond_tasks = pending_respond_tasks.clone();
             async move |cx| {
-                Self::handle_incoming_messages(
+                let result = Self::handle_incoming_messages(
                     stdout,
                     unhandled_notification_wrapper,
                     notification_handlers,
@@ -642,7 +644,9 @@ impl LanguageServer {
                     cx,
                 )
                 .log_err()
-                .await
+                .await;
+                drop(exited_tx);
+                result
             }
         });
         let stderr_input_task = stderr
@@ -714,6 +718,7 @@ impl LanguageServer {
             executor: cx.background_executor().clone(),
             io_tasks: Mutex::new(Some((input_task, output_task))),
             output_done_rx: Mutex::new(Some(output_done_rx)),
+            exited_rx,
             server: Arc::new(Mutex::new(server)),
             workspace_folders,
             root_uri,
@@ -721,6 +726,12 @@ impl LanguageServer {
     }
 
     /// List of code action kinds this language server reports being able to emit.
+    pub async fn exited(&self) {
+        match self.exited_rx.recv().await {
+            Ok(()) | Err(_) => {}
+        }
+    }
+
     pub fn code_action_kinds(&self) -> Option<Vec<CodeActionKind>> {
         self.code_action_kinds.clone()
     }
@@ -2165,6 +2176,25 @@ mod tests {
     #[ctor::ctor(unsafe)]
     fn init_logger() {
         zlog::init_test();
+    }
+
+    #[gpui::test]
+    async fn test_server_exit_is_observable(cx: &mut TestAppContext) {
+        let (server, fake) = FakeLanguageServer::new(
+            LanguageServerId(0),
+            LanguageServerBinary {
+                path: "path/to/language-server".into(),
+                arguments: vec![],
+                env: None,
+            },
+            "the-lsp".to_string(),
+            Default::default(),
+            &mut cx.to_async(),
+        );
+        let exited = server.exited();
+        drop(fake);
+        cx.background_executor.advance_clock(SERVER_SHUTDOWN_TIMEOUT);
+        exited.await;
     }
 
     #[gpui::test]
