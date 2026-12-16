@@ -5,6 +5,7 @@ members = [
     "crates/moon_metrics",
     "crates/moon_credentials",
     "crates/moon_notify",
+    "crates/moon_audio",
     "crates/activity_indicator",
     "agents/agent_chat",
     "agents/agent_chat_settings_content",

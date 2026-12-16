@@ -1085,3 +1085,80 @@ async fn session_directory_service_registers_with_plugin_and_focuses_chat(cx: &m
     cx.run_until_parked();
     assert!(cx.read(|cx| agent_spi::session_directory(cx).is_none()));
 }
+
+#[gpui::test]
+async fn approval_notification_response_focuses_tool_row(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_tokio::init(cx);
+        workspace::AppState::test(cx);
+        editor::init(cx);
+        command_palette_hooks::init(cx);
+        crate::init(None, cx);
+    });
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (project, _, _) = project_with_worktree(directory.path(), true, cx).await;
+    let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+    });
+
+    let fake = ScriptedFakeHarness::new([FakeTurn::Script(Script {
+        steps: vec![
+            Step::Emit(session_started_event("focused")),
+            Step::Emit(done_event(DoneStatus::Completed, None)),
+        ],
+    })]);
+    let mut scope = EffectScope::default();
+    cx.update(|_, cx| register_fake_provider(fake, &mut scope, cx));
+
+    let handle = cx.update(|window, cx| {
+        let dir = agent_spi::session_directory(cx).expect("registered session directory");
+        let implementation = dir.read(cx).0.clone();
+        implementation
+            .start_turn(
+                TurnRequest::new("hello workspace", TurnOrigin::Home).provider(FAKE_PROFILE_ID),
+                window,
+                cx,
+            )
+            .expect("start turn in workspace")
+    });
+    let focused = Rc::new(RefCell::new(None));
+    cx.update(|_, cx| {
+        let focused = focused.clone();
+        cx.on_action(move |action: &moon_actions::agent::FocusToolRow, _| {
+            *focused.borrow_mut() = Some(action.clone());
+        });
+    });
+    let tag = crate::notifications::approval_tag(handle.0.as_ref(), "tool-9");
+    cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
+        tag: tag.into(),
+        action_id: None,
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        focused.borrow().as_ref(),
+        Some(&moon_actions::agent::FocusToolRow {
+            session_id: handle.0.to_string(),
+            tool_use_id: "tool-9".into(),
+        })
+    );
+    multi_workspace.read_with(cx, |multi, cx| {
+        let workspace = multi.workspace();
+        let chats: Vec<_> = workspace
+            .read(cx)
+            .items_of_type::<crate::ChatView>(cx)
+            .collect();
+        let docked = workspace
+            .read(cx)
+            .panel::<crate::ChatPanel>(cx)
+            .and_then(|panel| panel.read(cx).active_chat(cx));
+        let opened_id = chats
+            .first()
+            .or(docked.as_ref())
+            .map(|chat| chat.read(cx).session().read(cx).metadata().id.clone());
+        assert_eq!(opened_id.as_deref(), Some(handle.0.as_ref()));
+    });
+    cx.update(|_, cx| scope.dispose(cx));
+}

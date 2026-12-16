@@ -597,6 +597,15 @@ impl AgentSession {
                 || agent_harness::leading_command(&prompt.text).is_none())
     }
 
+    pub(crate) fn last_run_started(&self) -> Option<Instant> {
+        self.working_since
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_run_started_for_test(&mut self, started: Option<Instant>) {
+        self.working_since = started;
+    }
+
     pub fn working_since(&self) -> Option<Instant> {
         self.working.then_some(self.working_since).flatten()
     }
