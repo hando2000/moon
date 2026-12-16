@@ -17,6 +17,8 @@ enum CliCommand {
     GenTheme,
     /// Checks generated Moon tokens and contrast.
     CheckTokens,
+    /// Checks the Moon keymap v1: canonical keys, shadowing and reachable actions.
+    CheckKeymap(tasks::check_keymap::CheckKeymapArgs),
     /// Checks workspace crate ring boundaries and plugin effect hygiene.
     CheckRings(tasks::check_rings::CheckRingsArgs),
     /// Runs the plugin Dylint rules on every crate that can implement a plugin.
@@ -44,6 +46,7 @@ fn main() -> Result<()> {
     match args.command {
         CliCommand::GenTheme => tasks::gen_theme::run_generate(),
         CliCommand::CheckTokens => tasks::gen_theme::run_check(),
+        CliCommand::CheckKeymap(args) => tasks::check_keymap::run_check_keymap(args),
         CliCommand::CheckRings(args) => tasks::check_rings::run_check_rings(args),
         CliCommand::PluginLints(args) => tasks::check_rings::run_plugin_lints(args),
         CliCommand::Clippy(args) => tasks::clippy::run_clippy(args),

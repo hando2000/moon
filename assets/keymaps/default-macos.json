@@ -137,10 +137,10 @@
       "ctrl-cmd-space": "editor::ShowCharacterPalette",
       "cmd-;": "editor::ToggleLineNumbers",
       "cmd-'": "editor::ToggleSelectedDiffHunks",
-      "cmd-\"": "editor::ExpandAllDiffHunks",
+      "alt-cmd-\"": "editor::ExpandAllDiffHunks",
       "cmd-alt-g b": "git::Blame",
       "cmd-alt-g m": "git::OpenModifiedFiles",
-      "cmd-i": "editor::ShowSignatureHelp",
+      "cmd-shift-space": "editor::ShowSignatureHelp",
       "f9": "editor::ToggleBreakpoint",
       "shift-f9": "editor::EditLogBreakpoint",
       "ctrl-f12": "editor::GoToDeclaration",
@@ -156,7 +156,7 @@
       "enter": "editor::Newline",
       "cmd-enter": "editor::NewlineBelow",
       "cmd-shift-enter": "editor::NewlineAbove",
-      "cmd-k z": "editor::ToggleSoftWrap",
+      "cmd-k cmd-z": "editor::ToggleSoftWrap",
       "cmd-f": "buffer_search::Deploy",
       "cmd-alt-l": ["buffer_search::Deploy", { "selection_search_enabled": true }],
       "cmd-e": "buffer_search::UseSelectionForFind",
@@ -318,6 +318,7 @@
       "cmd-k e": ["pane::CloseItemsToTheLeft", { "close_pinned": false }],
       "cmd-k t": ["pane::CloseItemsToTheRight", { "close_pinned": false }],
       "cmd-k u": ["pane::CloseCleanItems", { "close_pinned": false }],
+      "cmd-k o": ["pane::CloseOtherItems", { "close_pinned": false }],
       "cmd-k w": ["pane::CloseAllItems", { "close_pinned": false }],
       "cmd-k cmd-w": "workspace::CloseAllItemsAndPanes",
       "cmd-f": "project_search::ToggleFocus",
@@ -474,7 +475,6 @@
       "ctrl-cmd-f": "moon::ToggleFullScreen",
       // Change the default action on `menu::Confirm` by setting the parameter
       // "alt-cmd-o": ["projects::OpenRecent", {"create_new_window": true }],
-      "alt-cmd-o": "projects::OpenRecent",
       "ctrl-r": "projects::OpenRecent",
       "ctrl-cmd-o": ["projects::OpenRemote", { "from_existing_connection": false }],
       "ctrl-cmd-shift-o": ["projects::OpenRemote", { "from_existing_connection": true }],
@@ -523,7 +523,6 @@
       "cmd-shift-p": "command_palette::Toggle",
       "cmd-shift-m": "diagnostics::Deploy",
       "cmd-shift-e": "project_panel::ToggleFocus",
-      "cmd-shift-b": "outline_panel::ToggleFocus",
       "ctrl-shift-g": "git_panel::ToggleFocus",
       "cmd-shift-d": "debug_panel::ToggleFocus",
       "ctrl-cmd-i": "agent_chat::ToggleChatPanel",
@@ -1368,6 +1367,125 @@
       "enter": "agent_chat::AcceptCommand",
       "tab": "agent_chat::AcceptCommand",
       "escape": "agent_chat::DismissCommands",
+    },
+  },
+  // Moon keymap v1 (07 §2, §12; 03 §5). Keep these sections last: a later
+  // section wins over an earlier one on the same node, and `cargo xtask
+  // check-keymap` fails if anything after them shadows a v1 binding. Earlier
+  // bindings for the same keys (file_finder, command_palette, outline...) stay
+  // as fallbacks: GPUI tries them while the Moon action has no handler yet.
+  {
+    "context": "Workspace",
+    "use_key_equivalents": true,
+    "bindings": {
+      "alt-cmd-0": "agent::ToggleOrbit",
+      "cmd-\"": "workspace::ToggleNotificationCenter",
+      "cmd-k z": "workspace::ToggleNightMode",
+      "alt-cmd-o": "workspace::OpenHome",
+      "cmd-p": ["moon_bar::Toggle", { "mode": "Files" }],
+      "cmd-shift-p": ["moon_bar::Toggle", { "mode": "Commands" }],
+      "cmd-shift-o": ["moon_bar::Toggle", { "mode": "FileSymbols" }],
+      "cmd-t": ["moon_bar::Toggle", { "mode": "WorkspaceSymbols" }],
+      "ctrl-g": ["moon_bar::Toggle", { "mode": "Line" }],
+    },
+  },
+  {
+    "context": "Editor && mode == full",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-i": "agent::InlineAsk",
+      "cmd-shift-o": ["moon_bar::Toggle", { "mode": "FileSymbols" }],
+      "ctrl-g": ["moon_bar::Toggle", { "mode": "Line" }],
+    },
+  },
+  {
+    "context": "Editor && agent_hunk",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-y": "agent_review::AcceptHunk",
+      "cmd-shift-backspace": "agent_review::RejectHunk",
+      "alt-cmd-y": "agent_review::AcceptAll",
+      "alt-cmd-backspace": "agent_review::RejectAll",
+      "alt-cmd-down": "agent_review::NextHunk",
+      "alt-cmd-up": "agent_review::PrevHunk",
+    },
+  },
+  {
+    "context": "ReviewTab",
+    "use_key_equivalents": true,
+    "bindings": {
+      "j": "agent_review::NextHunk",
+      "down": "agent_review::NextHunk",
+      "k": "agent_review::PrevHunk",
+      "up": "agent_review::PrevHunk",
+      "shift-j": "agent_review::NextFile",
+      "shift-k": "agent_review::PrevFile",
+      "cmd-y": "agent_review::AcceptHunk",
+      "cmd-shift-backspace": "agent_review::RejectHunk",
+      "alt-cmd-y": "agent_review::AcceptAll",
+      "alt-cmd-backspace": "agent_review::RejectAll",
+      "cmd-z": "agent_review::UndoDecision",
+      "e": "agent_review::EditHunk",
+      "c": "agent_review::CommentHunk",
+      "n": "agent_review::SendFeedback",
+    },
+  },
+  {
+    // A conflicted hunk must be resolved, not accepted blindly (AC-05.4).
+    "context": "ReviewTab && conflict",
+    "bindings": {
+      "cmd-y": null,
+    },
+  },
+  {
+    "context": "AgentChat",
+    "use_key_equivalents": true,
+    "bindings": {
+      "alt-cmd-n": "agent::NewSession",
+      "alt-cmd-m": "agent::OpenModelPicker",
+      "cmd-}": "agent::NextSession",
+      "cmd-{": "agent::PrevSession",
+      "cmd-.": "agent::StopAgent",
+      "escape": "agent::StopAgent",
+      "cmd-r": ["agent_review::OpenReview", { "session_id": null }],
+    },
+  },
+  {
+    // The composer is an editor, whose own `cmd-.` would win otherwise.
+    "context": "AgentChat > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-.": "agent::StopAgent",
+    },
+  },
+  {
+    "context": "ToolRow && approval",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-enter": "agent::AllowOnce",
+      "cmd-shift-backspace": "agent::Deny",
+    },
+  },
+  {
+    "context": "Toast",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-r": ["agent_review::OpenReview", { "session_id": null }],
+    },
+  },
+  {
+    "context": "Toast && approval",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-enter": "agent::AllowOnce",
+      "cmd-shift-backspace": "agent::Deny",
+    },
+  },
+  {
+    "context": "InlineAsk > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-enter": "agent::SendToOrbit",
     },
   },
 ]

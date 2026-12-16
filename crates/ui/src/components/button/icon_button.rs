@@ -252,7 +252,18 @@ impl RenderOnce for IconButton {
         } else if is_selected {
             self.selected_icon_color.unwrap_or(Color::Selected)
         } else {
-            let base_color = self.icon_color.color(cx);
+            let base_color = if self.icon_color == Color::Default {
+                match self.base.style {
+                    ButtonStyle::PrimaryHuman => cx.theme().moon().text_on_accent,
+                    ButtonStyle::PrimaryAgent | ButtonStyle::DangerSolid => {
+                        cx.theme().moon().text_on_agent
+                    }
+                    ButtonStyle::Danger | ButtonStyle::Destructive => cx.theme().status().error,
+                    _ => self.icon_color.color(cx),
+                }
+            } else {
+                self.icon_color.color(cx)
+            };
             Color::Custom(base_color.opacity(self.alpha.unwrap_or(1.0)))
         };
 

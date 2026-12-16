@@ -115,7 +115,7 @@ impl From<ButtonStyle> for Color {
     fn from(style: ButtonStyle) -> Self {
         match style {
             ButtonStyle::Tinted(tint) => tint.into(),
-            ButtonStyle::Destructive => Color::Error,
+            ButtonStyle::Destructive | ButtonStyle::Danger => Color::Error,
             _ => Color::Default,
         }
     }
@@ -126,6 +126,25 @@ impl From<ButtonStyle> for Color {
 pub enum ButtonStyle {
     /// A high-emphasis primary action button.
     Primary,
+
+    /// Moon primary action owned by the human light source (Selene).
+    ///
+    /// Used for human decisions including Allow, Accept, Approve, Save, and Send.
+    PrimaryHuman,
+
+    /// Moon primary action delegating new work to an agent (Harvest).
+    ///
+    /// Used only to start or retry agent work (e.g. "Ask Claude", "Restart session").
+    PrimaryAgent,
+
+    /// Moon secondary button on an elevated surface with a control border.
+    Secondary,
+
+    /// Moon contextual destructive button with an error wash and border.
+    Danger,
+
+    /// Moon solid destructive confirmation button (e.g. inside Eclipse confirm dialogs).
+    DangerSolid,
 
     /// A destructive action button using semantic error styling.
     Destructive,
@@ -222,7 +241,24 @@ fn primary_foreground(is_light: bool) -> Hsla {
     }
 }
 
+fn shift_lightness(mut color: Hsla, delta: f32) -> Hsla {
+    color.l = (color.l + delta).clamp(0.0, 1.0);
+    color
+}
+
 impl ButtonStyle {
+    /// Returns `true` for the two-light-source Moon button variants defined in 05 A-01.
+    pub fn is_moon_variant(self) -> bool {
+        matches!(
+            self,
+            ButtonStyle::PrimaryHuman
+                | ButtonStyle::PrimaryAgent
+                | ButtonStyle::Secondary
+                | ButtonStyle::Danger
+                | ButtonStyle::DangerSolid
+        )
+    }
+
     pub(crate) fn enabled(
         self,
         elevation: Option<ElevationIndex>,
@@ -241,6 +277,51 @@ impl ButtonStyle {
                     border_color: transparent_black(),
                     label_color: foreground,
                     icon_color: foreground,
+                }
+            }
+            ButtonStyle::PrimaryHuman => {
+                let moon = cx.theme().moon();
+                ButtonLikeStyles {
+                    background: moon.accent_human,
+                    border_color: transparent_black(),
+                    label_color: moon.text_on_accent,
+                    icon_color: moon.text_on_accent,
+                }
+            }
+            ButtonStyle::PrimaryAgent => {
+                let moon = cx.theme().moon();
+                ButtonLikeStyles {
+                    background: moon.accent_agent,
+                    border_color: transparent_black(),
+                    label_color: moon.text_on_agent,
+                    icon_color: moon.text_on_agent,
+                }
+            }
+            ButtonStyle::Secondary => {
+                let theme = cx.theme();
+                ButtonLikeStyles {
+                    background: theme.moon().surface_elevated,
+                    border_color: theme.moon().border_control,
+                    label_color: theme.colors().text,
+                    icon_color: theme.colors().text,
+                }
+            }
+            ButtonStyle::Danger => {
+                let error = cx.theme().status().error;
+                ButtonLikeStyles {
+                    background: error.opacity(0.14),
+                    border_color: error.opacity(0.40),
+                    label_color: error,
+                    icon_color: error,
+                }
+            }
+            ButtonStyle::DangerSolid => {
+                let theme = cx.theme();
+                ButtonLikeStyles {
+                    background: theme.status().error,
+                    border_color: transparent_black(),
+                    label_color: theme.moon().text_on_agent,
+                    icon_color: theme.moon().text_on_agent,
                 }
             }
             ButtonStyle::Destructive => ButtonLikeStyles {
@@ -307,6 +388,56 @@ impl ButtonStyle {
                     border_color: transparent_black(),
                     label_color: foreground,
                     icon_color: foreground,
+                }
+            }
+            ButtonStyle::PrimaryHuman => {
+                let moon = cx.theme().moon();
+                ButtonLikeStyles {
+                    background: moon.accent_human_hover,
+                    border_color: transparent_black(),
+                    label_color: moon.text_on_accent,
+                    icon_color: moon.text_on_accent,
+                }
+            }
+            ButtonStyle::PrimaryAgent => {
+                let moon = cx.theme().moon();
+                ButtonLikeStyles {
+                    background: moon.accent_agent_hover,
+                    border_color: transparent_black(),
+                    label_color: moon.text_on_agent,
+                    icon_color: moon.text_on_agent,
+                }
+            }
+            ButtonStyle::Secondary => {
+                let theme = cx.theme();
+                ButtonLikeStyles {
+                    background: theme.colors().element_hover,
+                    border_color: theme.moon().border_control,
+                    label_color: theme.colors().text,
+                    icon_color: theme.colors().text,
+                }
+            }
+            ButtonStyle::Danger => {
+                let error = cx.theme().status().error;
+                ButtonLikeStyles {
+                    background: error.opacity(0.20),
+                    border_color: error,
+                    label_color: error,
+                    icon_color: error,
+                }
+            }
+            ButtonStyle::DangerSolid => {
+                let theme = cx.theme();
+                let delta = if theme.appearance.is_light() {
+                    -0.06
+                } else {
+                    0.06
+                };
+                ButtonLikeStyles {
+                    background: shift_lightness(theme.status().error, delta),
+                    border_color: transparent_black(),
+                    label_color: theme.moon().text_on_agent,
+                    icon_color: theme.moon().text_on_agent,
                 }
             }
             ButtonStyle::Destructive => {
@@ -386,6 +517,51 @@ impl ButtonStyle {
                     icon_color: foreground,
                 }
             }
+            ButtonStyle::PrimaryHuman => {
+                let moon = cx.theme().moon();
+                ButtonLikeStyles {
+                    background: moon.accent_human_pressed,
+                    border_color: transparent_black(),
+                    label_color: moon.text_on_accent,
+                    icon_color: moon.text_on_accent,
+                }
+            }
+            ButtonStyle::PrimaryAgent => {
+                let moon = cx.theme().moon();
+                ButtonLikeStyles {
+                    background: moon.accent_agent_pressed,
+                    border_color: transparent_black(),
+                    label_color: moon.text_on_agent,
+                    icon_color: moon.text_on_agent,
+                }
+            }
+            ButtonStyle::Secondary => {
+                let theme = cx.theme();
+                ButtonLikeStyles {
+                    background: theme.colors().ghost_element_active,
+                    border_color: theme.moon().border_control,
+                    label_color: theme.colors().text,
+                    icon_color: theme.colors().text,
+                }
+            }
+            ButtonStyle::Danger => {
+                let error = cx.theme().status().error;
+                ButtonLikeStyles {
+                    background: error.opacity(0.28),
+                    border_color: error,
+                    label_color: error,
+                    icon_color: error,
+                }
+            }
+            ButtonStyle::DangerSolid => {
+                let theme = cx.theme();
+                ButtonLikeStyles {
+                    background: shift_lightness(theme.status().error, -0.08),
+                    border_color: transparent_black(),
+                    label_color: theme.moon().text_on_agent,
+                    icon_color: theme.moon().text_on_agent,
+                }
+            }
             ButtonStyle::Destructive => {
                 let mut background = cx.theme().status().error_background;
                 if background.a < 0.99 {
@@ -450,7 +626,17 @@ impl ButtonStyle {
         cx: &mut App,
     ) -> ButtonLikeStyles {
         match self {
-            ButtonStyle::Primary | ButtonStyle::Destructive => ButtonLikeStyles {
+            ButtonStyle::PrimaryHuman | ButtonStyle::PrimaryAgent => ButtonLikeStyles {
+                background: cx.theme().moon().surface_elevated,
+                border_color: transparent_black(),
+                label_color: Color::Disabled.color(cx),
+                icon_color: Color::Disabled.color(cx),
+            },
+            ButtonStyle::Primary
+            | ButtonStyle::Secondary
+            | ButtonStyle::Danger
+            | ButtonStyle::DangerSolid
+            | ButtonStyle::Destructive => ButtonLikeStyles {
                 background: cx.theme().colors().element_disabled,
                 border_color: cx.theme().colors().border_disabled,
                 label_color: Color::Disabled.color(cx),
@@ -502,8 +688,12 @@ impl ButtonStyle {
 /// Can also be used to size non-button elements to align with [`Button`]s.
 #[derive(Default, PartialEq, Clone, Copy)]
 pub enum ButtonSize {
+    /// 40px (onboarding / splash hero CTA).
+    XLarge,
     Large,
     Medium,
+    /// 24px (canonical Moon `sm` control height).
+    Small,
     #[default]
     Default,
     Compact,
@@ -513,8 +703,10 @@ pub enum ButtonSize {
 impl ButtonSize {
     pub fn rems(self) -> Rems {
         match self {
+            ButtonSize::XLarge => rems_from_px(40_f32),
             ButtonSize::Large => rems_from_px(32_f32),
             ButtonSize::Medium => rems_from_px(28_f32),
+            ButtonSize::Small => rems_from_px(24_f32),
             ButtonSize::Default => rems_from_px(22_f32),
             ButtonSize::Compact => rems_from_px(18_f32),
             ButtonSize::None => rems_from_px(16_f32),
@@ -792,12 +984,15 @@ impl ParentElement for ButtonLike {
 }
 
 impl RenderOnce for ButtonLike {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let style = self
             .selected_style
             .filter(|_| self.selected)
             .unwrap_or(self.style);
 
+        let is_moon_style = style.is_moon_variant();
+        let high_contrast = cx.theme().moon_tokens().high_contrast;
+        let moon_border_width = cx.theme().moon_tokens().border_width;
         let has_border = matches!(
             style,
             ButtonStyle::Outlined
@@ -805,7 +1000,38 @@ impl RenderOnce for ButtonLike {
                 | ButtonStyle::OutlinedCustom(_)
                 | ButtonStyle::Tinted(_)
                 | ButtonStyle::Destructive
+                | ButtonStyle::Secondary
+                | ButtonStyle::Danger
         );
+        let enabled_styles = if self.disabled {
+            style.disabled(self.layer, window, cx)
+        } else {
+            style.enabled(self.layer, cx)
+        };
+        let rim_shadow = (!self.disabled && !high_contrast).then(|| match style {
+            ButtonStyle::PrimaryHuman => Some(vec![BoxShadow {
+                color: gpui::rgba(0xffffff59).into(),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            }]),
+            ButtonStyle::PrimaryAgent => Some(vec![BoxShadow {
+                color: gpui::rgba(0xfff0d266).into(),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            }]),
+            ButtonStyle::Secondary => Some(vec![BoxShadow {
+                color: cx.theme().moon().rim_light_start,
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            }]),
+            _ => None,
+        });
 
         self.base
             .h_flex()
@@ -840,23 +1066,46 @@ impl RenderOnce for ButtonLike {
             .when_some(self.width, |this, width| {
                 this.w(width).justify_center().text_center()
             })
-            .when(has_border, |this| this.border_1())
+            .when(has_border, |this| {
+                if is_moon_style {
+                    this.border(moon_border_width)
+                } else {
+                    this.border_1()
+                }
+            })
             .when_some(self.rounding, |this, rounding| {
-                this.when(rounding.top_left, |this| this.rounded_tl_sm())
-                    .when(rounding.top_right, |this| this.rounded_tr_sm())
-                    .when(rounding.bottom_right, |this| this.rounded_br_sm())
-                    .when(rounding.bottom_left, |this| this.rounded_bl_sm())
+                if is_moon_style {
+                    let radius = if self.size == ButtonSize::XLarge {
+                        px(10.0)
+                    } else {
+                        px(6.0)
+                    };
+                    this.when(rounding.top_left, |this| this.rounded_tl(radius))
+                        .when(rounding.top_right, |this| this.rounded_tr(radius))
+                        .when(rounding.bottom_right, |this| this.rounded_br(radius))
+                        .when(rounding.bottom_left, |this| this.rounded_bl(radius))
+                } else {
+                    this.when(rounding.top_left, |this| this.rounded_tl_sm())
+                        .when(rounding.top_right, |this| this.rounded_tr_sm())
+                        .when(rounding.bottom_right, |this| this.rounded_br_sm())
+                        .when(rounding.bottom_left, |this| this.rounded_bl_sm())
+                }
             })
             .gap(DynamicSpacing::Base04.rems(cx))
             .map(|this| match self.size {
+                ButtonSize::XLarge => this.px(px(20.0)),
+                ButtonSize::Large if is_moon_style => this.px(px(16.0)),
+                ButtonSize::Medium if is_moon_style => this.px(px(12.0)),
+                ButtonSize::Small => this.px(px(8.0)),
                 ButtonSize::Large | ButtonSize::Medium => this.px(DynamicSpacing::Base08.rems(cx)),
                 ButtonSize::Default | ButtonSize::Compact => {
                     this.px(DynamicSpacing::Base04.rems(cx))
                 }
                 ButtonSize::None => this.px_px(),
             })
-            .border_color(style.enabled(self.layer, cx).border_color)
-            .bg(style.enabled(self.layer, cx).background)
+            .border_color(enabled_styles.border_color)
+            .bg(enabled_styles.background)
+            .when_some(rim_shadow.flatten(), |this, shadows| this.shadow(shadows))
             .when(self.disabled, |this| {
                 if self.cursor_style == CursorStyle::PointingHand {
                     this.cursor_not_allowed()
@@ -867,13 +1116,33 @@ impl RenderOnce for ButtonLike {
             .when(!self.disabled, |this| {
                 let hovered_style = style.hovered(self.layer, cx);
                 let active_style = style.active(cx);
-                let focus_ring = BoxShadow {
-                    color: cx.theme().colors().border_focused,
+                let focus_ring_color = if style == ButtonStyle::PrimaryAgent {
+                    cx.theme().moon().accent_agent
+                } else {
+                    cx.theme().colors().border_focused
+                };
+                let mut focus_shadows = vec![BoxShadow {
+                    color: focus_ring_color,
                     offset: point(px(0.), px(0.)),
                     blur_radius: px(0.),
                     spread_radius: px(2.),
                     inset: false,
-                };
+                }];
+                let glow_blur = cx.theme().moon_tokens().focus_glow_blur;
+                if is_moon_style && !high_contrast && glow_blur > px(0.0) {
+                    let glow_color = if style == ButtonStyle::PrimaryAgent {
+                        cx.theme().moon().accent_agent_glow
+                    } else {
+                        cx.theme().moon().focus_glow
+                    };
+                    focus_shadows.push(BoxShadow {
+                        color: glow_color,
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: glow_blur,
+                        spread_radius: px(0.),
+                        inset: false,
+                    });
+                }
 
                 this.cursor(self.cursor_style)
                     .hover(move |refinement: StyleRefinement| {
@@ -885,7 +1154,7 @@ impl RenderOnce for ButtonLike {
                         }
                     })
                     .focus_visible(move |refinement: StyleRefinement| {
-                        refinement.shadow(vec![focus_ring])
+                        refinement.shadow(focus_shadows)
                     })
                     .active(move |active: StyleRefinement| {
                         let active = active.bg(active_style.background);
@@ -1044,5 +1313,67 @@ impl Component for ButtonLike {
                 ),
             ])
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn button_size_covers_canonical_moon_heights() {
+        assert_eq!(ButtonSize::Small.rems(), rems_from_px(24.0_f32));
+        assert_eq!(ButtonSize::Medium.rems(), rems_from_px(28.0_f32));
+        assert_eq!(ButtonSize::Large.rems(), rems_from_px(32.0_f32));
+        assert_eq!(ButtonSize::XLarge.rems(), rems_from_px(40.0_f32));
+    }
+
+    #[gpui::test]
+    fn two_light_source_button_styles_use_canonical_tokens_in_three_themes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../../../assets/themes/moon/moon.json"),
+            )
+            .expect("bundled moon themes load");
+        });
+
+        for theme_name in [
+            theme::MOON_NOCTURNE_THEME,
+            theme::MOON_DAYMOON_THEME,
+            theme::MOON_ECLIPSE_THEME,
+        ] {
+            cx.update(|cx| {
+                let selected = theme::ThemeRegistry::global(cx)
+                    .get(theme_name)
+                    .expect("moon theme exists");
+                theme::GlobalTheme::update_theme(cx, selected);
+
+                let human = ButtonStyle::PrimaryHuman.enabled(None, cx);
+                let agent = ButtonStyle::PrimaryAgent.enabled(None, cx);
+                let danger = ButtonStyle::Danger.enabled(None, cx);
+                let danger_solid = ButtonStyle::DangerSolid.enabled(None, cx);
+                let secondary = ButtonStyle::Secondary.enabled(None, cx);
+
+                assert_eq!(human.background, cx.theme().moon().accent_human);
+                assert_eq!(human.label_color, cx.theme().moon().text_on_accent);
+                assert_eq!(agent.background, cx.theme().moon().accent_agent);
+                assert_eq!(agent.label_color, cx.theme().moon().text_on_agent);
+                assert_ne!(
+                    human.background, agent.background,
+                    "human (Selene) and agent (Harvest) buttons must be distinct in {theme_name}"
+                );
+                assert_eq!(danger.label_color, cx.theme().status().error);
+                assert_eq!(danger_solid.background, cx.theme().status().error);
+                assert_eq!(danger_solid.label_color, cx.theme().moon().text_on_agent);
+                assert_eq!(secondary.background, cx.theme().moon().surface_elevated);
+                assert_eq!(secondary.border_color, cx.theme().moon().border_control);
+            });
+        }
     }
 }
