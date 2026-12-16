@@ -29,10 +29,10 @@ pub(super) struct Flow {
     fs: Option<Arc<dyn Fs>>,
     provider_subscription: Option<agent_harness::probe::ProviderStatusSubscription>,
     status_watch: Option<Subscription>,
-    deepseek_draft: String,
+    deepseek_input: Option<Entity<ui_input::InputField>>,
     deepseek_saved: bool,
     output_for: Option<String>,
-    key_focused: bool,
+    save_failed: bool,
     sample_clicked: bool,
 }
 
@@ -48,10 +48,10 @@ impl Flow {
             fs,
             provider_subscription: None,
             status_watch: None,
-            deepseek_draft: String::new(),
+            deepseek_input: None,
             deepseek_saved: false,
             output_for: None,
-            key_focused: false,
+            save_failed: false,
             sample_clicked: false,
         }
     }
@@ -63,10 +63,10 @@ impl Flow {
             fs: self.fs.clone(),
             provider_subscription: None,
             status_watch: None,
-            deepseek_draft: self.deepseek_draft.clone(),
+            deepseek_input: None,
             deepseek_saved: self.deepseek_saved,
             output_for: None,
-            key_focused: false,
+            save_failed: false,
             sample_clicked: self.sample_clicked,
         }
     }
@@ -284,6 +284,7 @@ impl Onboarding {
         }
         let source = agent_spi::provider_status(cx);
         self.flow.progress = defaults_on_skip(source.as_deref());
+        self.watch_providers(cx);
         self.persist_and_apply(cx);
         cx.notify();
     }
@@ -469,23 +470,16 @@ impl Onboarding {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn enter_deepseek_key(&mut self, key: &str, cx: &mut Context<Self>) {
-        self.flow.deepseek_draft = key.to_string();
-        self.flow.deepseek_saved = false;
-        self.save_deepseek_key(cx);
-    }
-
-    pub(crate) fn save_deepseek_key(&mut self, cx: &mut Context<Self>) {
-        let draft = self.flow.deepseek_draft.trim().to_string();
+    fn save_deepseek_key(&mut self, draft: &str, cx: &mut Context<Self>) {
+        let draft = draft.trim();
         if draft.is_empty() {
             return;
         }
         match self.flow.credentials.write(&DEEPSEEK_KEY, draft.as_bytes()) {
             Ok(()) => {
-                self.flow.deepseek_draft.clear();
+                self.flow.deepseek_input = None;
                 self.flow.deepseek_saved = true;
-                self.flow.key_focused = false;
+                self.flow.save_failed = false;
                 if let Some(source) = agent_spi::provider_status(cx) {
                     let id = AgentProfileId::new("dsh-native");
                     source.refresh(Some(&id));
@@ -493,6 +487,8 @@ impl Onboarding {
                 cx.notify();
             }
             Err(error) => {
+                self.flow.save_failed = true;
+                cx.notify();
                 zlog::error!("failed to save DeepSeek key: {error}");
             }
         }
@@ -501,19 +497,12 @@ impl Onboarding {
     pub(crate) fn activate_deepseek_button(&mut self, cx: &mut Context<Self>) {
         if self.flow.deepseek_saved {
             self.flow.deepseek_saved = false;
-            self.flow.deepseek_draft.clear();
-            self.flow.key_focused = true;
+            self.flow.deepseek_input = None;
+            self.flow.save_failed = false;
             cx.notify();
-        } else {
-            self.save_deepseek_key(cx);
-        }
-    }
-
-    pub(crate) fn deepseek_field_text(&self) -> String {
-        if self.flow.deepseek_saved {
-            "••••".to_string()
-        } else {
-            self.flow.deepseek_draft.clone()
+        } else if let Some(input) = &self.flow.deepseek_input {
+            let draft = input.read(cx).text(cx);
+            self.save_deepseek_key(&draft, cx);
         }
     }
 
@@ -530,28 +519,6 @@ impl Onboarding {
         self.provider_rows(cx)
             .into_iter()
             .any(|row| show_key_field(&row.id, self.flow.deepseek_saved, &row.availability))
-    }
-
-    fn type_deepseek_key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
-        if !self.flow.key_focused || self.flow.deepseek_saved {
-            return;
-        }
-        let keystroke = &event.keystroke;
-        if keystroke.modifiers.platform || keystroke.modifiers.control || keystroke.modifiers.alt {
-            return;
-        }
-        if keystroke.key == "backspace" {
-            self.flow.deepseek_draft.pop();
-            cx.notify();
-            return;
-        }
-        if let Some(character) = keystroke.key_char.as_deref()
-            && character.chars().count() == 1
-            && !character.chars().any(|character| character.is_control())
-        {
-            self.flow.deepseek_draft.push_str(character);
-            cx.notify();
-        }
     }
 
     pub(crate) fn complete(&mut self, cx: &mut Context<Self>) {
@@ -614,6 +581,7 @@ pub(crate) struct ProviderRow {
 fn show_key_field(id: &str, saved: bool, availability: &ProviderAvailability) -> bool {
     id == "dsh-native"
         && (saved
+            || availability.is_ready()
             || matches!(
                 availability,
                 ProviderAvailability::NeedsKey
@@ -669,7 +637,26 @@ pub(super) fn render(
     let summary = this.agents_summary(cx);
     let continue_label = this.continue_label(cx);
     let rows = this.provider_rows(cx);
-    let deepseek_text = this.deepseek_field_text();
+    let deepseek_input = if step == OnboardingStep::Agents
+        && !this.flow.deepseek_saved
+        && rows
+            .iter()
+            .any(|row| show_key_field(&row.id, false, &row.availability))
+    {
+        Some(
+            this.flow
+                .deepseek_input
+                .get_or_insert_with(|| {
+                    cx.new(|cx| {
+                        ui_input::InputField::new(window, cx, "DeepSeek API key").masked(true)
+                    })
+                })
+                .clone(),
+        )
+    } else {
+        None
+    };
+    let save_failed = this.flow.save_failed;
     let deepseek_action = this.deepseek_action_label();
     let saved = this.flow.deepseek_saved;
     let output_for = this.flow.output_for.clone();
@@ -689,9 +676,6 @@ pub(super) fn render(
         .size_full()
         .bg(cx.theme().colors().editor_background)
         .on_action(cx.listener(|this, _: &Finish, window, cx| this.primary_action(window, cx)))
-        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-            this.type_deepseek_key(event, cx);
-        }))
         .vertical_scrollbar_for(&this.scroll_handle, window, cx)
         .child(
             h_flex()
@@ -712,7 +696,8 @@ pub(super) fn render(
                             &summary,
                             continue_label,
                             &rows,
-                            &deepseek_text,
+                            &deepseek_input,
+                            save_failed,
                             deepseek_action,
                             saved,
                             output_for.as_deref(),
@@ -756,7 +741,8 @@ fn step_body(
     summary: &str,
     continue_label: &'static str,
     rows: &[ProviderRow],
-    deepseek_text: &str,
+    deepseek_input: &Option<Entity<ui_input::InputField>>,
+    save_failed: bool,
     deepseek_action: &'static str,
     saved: bool,
     output_for: Option<&str>,
@@ -773,7 +759,8 @@ fn step_body(
             summary,
             continue_label,
             rows,
-            deepseek_text,
+            deepseek_input,
+            save_failed,
             deepseek_action,
             saved,
             output_for,
@@ -866,7 +853,8 @@ fn agents_step(
     summary: &str,
     continue_label: &'static str,
     rows: &[ProviderRow],
-    deepseek_text: &str,
+    deepseek_input: &Option<Entity<ui_input::InputField>>,
+    save_failed: bool,
     deepseek_action: &'static str,
     saved: bool,
     output_for: Option<&str>,
@@ -882,11 +870,17 @@ fn agents_step(
             .size(HeadlineSize::Medium),
         )
         .child(Label::new(summary.to_string()).size(LabelSize::Small))
-        .children(
-            rows.iter().map(|row| {
-                provider_row(row, deepseek_text, deepseek_action, saved, output_for, cx)
-            }),
-        )
+        .children(rows.iter().map(|row| {
+            provider_row(
+                row,
+                deepseek_input,
+                save_failed,
+                deepseek_action,
+                saved,
+                output_for,
+                cx,
+            )
+        }))
         .child(
             Button::new("continue-setup", continue_label)
                 .style(ButtonStyle::Primary)
@@ -898,7 +892,8 @@ fn agents_step(
 #[allow(clippy::too_many_arguments)]
 fn provider_row(
     row: &ProviderRow,
-    deepseek_text: &str,
+    deepseek_input: &Option<Entity<ui_input::InputField>>,
+    save_failed: bool,
     deepseek_action: &'static str,
     saved: bool,
     output_for: Option<&str>,
@@ -960,31 +955,38 @@ fn provider_row(
         }
     }
     if show_key_field(&row.id, saved, &row.availability) {
-        column = column.child(deepseek_field(deepseek_text, deepseek_action, cx));
+        column = column.child(deepseek_field(
+            deepseek_input,
+            save_failed,
+            deepseek_action,
+            cx,
+        ));
     }
     column.into_any_element()
 }
 
 fn deepseek_field(
-    text: &str,
+    input: &Option<Entity<ui_input::InputField>>,
+    save_failed: bool,
     action: &'static str,
     cx: &mut Context<Onboarding>,
 ) -> impl IntoElement {
     v_flex()
         .gap_1()
         .child(Label::new("DeepSeek key").size(LabelSize::Small))
-        .child(Label::new(text.to_string()).size(LabelSize::Small))
+        .when(save_failed, |column| {
+            column.child(
+                Label::new("Unable to save the key. Check Keychain access and try again.")
+                    .color(Color::Error),
+            )
+        })
         .child(
             h_flex()
                 .gap_2()
-                .child(
-                    Button::new("deepseek-focus", "Enter key").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.flow.key_focused = true;
-                            cx.notify();
-                        },
-                    )),
-                )
+                .child(match input {
+                    Some(input) => input.clone().into_any_element(),
+                    None => Label::new("••••").into_any_element(),
+                })
                 .child(
                     Button::new("deepseek-save", action)
                         .style(ButtonStyle::Primary)
@@ -1257,6 +1259,16 @@ mod tests {
                 }),
             );
         });
+        let skipped = cx.update(|cx| {
+            let page = Onboarding::open_for_test(Arc::new(MemoryStore::default()), None, cx);
+            page.update(cx, |page, cx| {
+                page.begin_setup(cx);
+                page.skip_setup(cx);
+                assert!(page.flow.provider_subscription.is_some());
+                assert_eq!(page.step(), OnboardingStep::FirstLight);
+            });
+            page
+        });
         let page = cx.update(|cx| {
             let page = Onboarding::open_for_test(Arc::new(MemoryStore::default()), None, cx);
             page.update(cx, |page, cx| {
@@ -1277,9 +1289,16 @@ mod tests {
                 saw_two = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            cx.executor().advance_clock(Duration::from_millis(20));
+            std::thread::yield_now();
         }
         assert!(saw_two, "expected 2 agents ready within 3s");
+        cx.update(|cx| {
+            assert_eq!(
+                skipped.read(cx).progress().default_agent.as_deref(),
+                Some("claude-code")
+            )
+        });
         cx.update(|cx| {
             page.update(cx, |page, cx| {
                 assert_eq!(page.step(), OnboardingStep::FirstLight);
@@ -1318,14 +1337,19 @@ mod tests {
             page.update(cx, |page, cx| {
                 page.enter_agents(cx);
                 assert!(page.shows_deepseek_key(cx));
-                page.enter_deepseek_key("sk-test", cx);
-                assert_eq!(page.deepseek_field_text(), "••••");
+                page.save_deepseek_key("sk-test", cx);
+                assert!(page.flow.deepseek_saved && page.flow.deepseek_input.is_none());
                 assert_eq!(page.deepseek_action_label(), "Replace");
                 let json = serde_json::to_string(page.progress()).expect("progress json");
                 assert!(!json.contains("sk-test"));
                 page.activate_deepseek_button(cx);
                 assert_eq!(page.deepseek_action_label(), "Save");
-                assert_eq!(page.deepseek_field_text(), "");
+                assert!(show_key_field(
+                    "dsh-native",
+                    page.flow.deepseek_saved,
+                    &ready("1")
+                ));
+                assert!(page.flow.deepseek_input.is_none());
             });
             page
         });
@@ -1343,7 +1367,8 @@ mod tests {
             if settled {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            cx.executor().advance_clock(Duration::from_millis(20));
+            std::thread::yield_now();
         }
         drop(page);
         let saved = store

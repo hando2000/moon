@@ -8378,6 +8378,7 @@ dependencies = [
  "theme_settings",
  "tokio",
  "ui",
+ "ui_input",
  "ui_text",
  "util",
  "workspace",

@@ -10,7 +10,11 @@ use ui::prelude::*;
 
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &moon_actions::workspace::OpenHome, cx| open_home(cx));
-    cx.bind_keys([gpui::KeyBinding::new("enter", menu::Confirm, Some("Home"))]);
+    cx.bind_keys([
+        gpui::KeyBinding::new("enter", menu::Confirm, Some("Home")),
+        gpui::KeyBinding::new("down", menu::SelectNext, Some("Home")),
+        gpui::KeyBinding::new("up", menu::SelectPrevious, Some("Home")),
+    ]);
 }
 
 fn open_home(cx: &mut App) {
@@ -205,6 +209,17 @@ impl Render for Home {
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(cx.theme().colors().editor_background)
+            .on_action(cx.listener(|this, _: &menu::SelectNext, _, cx| {
+                this.selected = this
+                    .selected
+                    .saturating_add(1)
+                    .min(this.projects.len().saturating_sub(1));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectPrevious, _, cx| {
+                this.selected = this.selected.saturating_sub(1);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &menu::Confirm, _, cx| this.confirm(cx)))
             .child(
                 v_flex()
