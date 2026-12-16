@@ -976,6 +976,9 @@ mod tests {
             workspace::AppState::test(cx);
             editor::init(cx);
             init(cx);
+            // Orbit's actions are registered from the crate init, which this
+            // panel fixture does not call.
+            crate::orbit::init(cx);
             // Tests in one process share the key-value store, so another test may have
             // persisted that chats open in the panel.
             cx.set_global(OpensInPanel(false));
@@ -1226,6 +1229,50 @@ mod tests {
             );
             assert_eq!(active(&setup, cx), Some(chat.clone()));
         }
+    }
+
+    #[gpui::test]
+    async fn close_button_and_toggle_orbit_open_and_close_the_dock(cx: &mut TestAppContext) {
+        let (setup, cx) = setup(cx).await;
+        let chat = open_tab(&setup, cx);
+        dock(&setup, &chat, cx);
+        cx.simulate_resize(gpui::size(px(1512.), px(982.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let close = cx.debug_bounds("orbit-header-close").expect("close button");
+        cx.simulate_click(close.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!panel_open(&setup, cx));
+        assert!(cx.debug_bounds("orbit-header-close").is_none());
+        assert!(dock_is_offscreen(cx));
+
+        setup.workspace.update_in(cx, |workspace, window, cx| {
+            window.focus(&workspace.active_pane().focus_handle(cx), cx)
+        });
+        cx.dispatch_action(moon_actions::agent::ToggleOrbit);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(panel_open(&setup, cx));
+        assert!(cx.debug_bounds("orbit-header-close").is_some());
+        assert!(
+            cx.debug_bounds("right-dock")
+                .is_some_and(|bounds| bounds.size.width > px(0.))
+        );
+
+        setup.workspace.update_in(cx, |workspace, window, cx| {
+            window.focus(&workspace.active_pane().focus_handle(cx), cx)
+        });
+        cx.dispatch_action(moon_actions::agent::ToggleOrbit);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!panel_open(&setup, cx));
+        assert!(cx.debug_bounds("orbit-header-close").is_none());
+        assert!(dock_is_offscreen(cx));
+    }
+
+    /// A closed dock stays in the tree so its focus handle remains mounted, with no width.
+    fn dock_is_offscreen(cx: &mut VisualTestContext) -> bool {
+        cx.debug_bounds("right-dock")
+            .is_none_or(|bounds| bounds.size.width == px(0.))
     }
 
     #[gpui::test]

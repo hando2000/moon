@@ -581,7 +581,7 @@ impl ChatView {
                 let session = self.session.read(cx);
                 (
                     session.kind().clone(),
-                    crate::orbit::avatar_state(session.phase(), 0, false, false),
+                    crate::orbit::avatar_state(session.phase(), 0, false, false).paint_state(),
                 )
             };
             let registry = agent_spi::agent_registry(cx);

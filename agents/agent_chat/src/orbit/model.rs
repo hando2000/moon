@@ -1,4 +1,4 @@
-use agent_spi::{AgentProfileId, SessionHandle, SessionPhase};
+use agent_spi::{AgentProfileId, ContextSnapshot, SessionHandle, SessionPhase};
 use gpui::{App, SharedString};
 use ui::{AgentAvatarState, IconName};
 
@@ -12,6 +12,8 @@ pub(crate) const RAIL_AVATAR_PX: f32 = 28.0;
 pub(crate) const HEADER_AVATAR_PX: f32 = 20.0;
 /// Square slot around a rail avatar.
 pub(crate) const RAIL_SLOT_PX: f32 = 36.0;
+/// Overflow chip hit target (07 §6, at least 24×24).
+pub(crate) const OVERFLOW_CHIP_PX: f32 = 24.0;
 /// Avatars shown before the overflow chip (C.5.6).
 pub(crate) const MAX_RAIL_AVATARS: usize = 8;
 /// Default Orbit panel width (07 §6).
@@ -25,6 +27,8 @@ pub(crate) const DEFAULT_CONCURRENT_SESSIONS: u8 = 4;
 /// How full a usage ring is before it leaves the calm tone (C.9.1).
 const USAGE_WARNING: f32 = 0.75;
 const USAGE_DANGER: f32 = 0.90;
+/// Below this, the rail draws the focused session's context instead of a quota arc (07 §11).
+const QUOTA_ARC_MIN: f32 = 0.5;
 
 #[derive(Clone, Debug)]
 pub(crate) struct RailEntry {
@@ -35,6 +39,7 @@ pub(crate) struct RailEntry {
     pub pending_review: usize,
     pub finished_while_away: bool,
     pub queued: bool,
+    pub updated_at: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +64,7 @@ pub(crate) fn arrange_rail(mut entries: Vec<RailEntry>) -> (Vec<RailEntry>, Vec<
     entries.sort_by(|left, right| {
         activity_rank(&left.phase)
             .cmp(&activity_rank(&right.phase))
+            .then_with(|| right.updated_at.cmp(&left.updated_at))
             .then_with(|| left.title.cmp(&right.title))
     });
     if entries.len() <= MAX_RAIL_AVATARS {
@@ -68,6 +74,25 @@ pub(crate) fn arrange_rail(mut entries: Vec<RailEntry>) -> (Vec<RailEntry>, Vec<
     (entries, overflow)
 }
 
+/// How the rail and header paint a session. Sign-in and unavailable are not [`AgentAvatarState`]:
+/// the avatar component has no triangle or disabled glyph, so the rail draws those itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionMark {
+    Avatar(AgentAvatarState),
+    SignIn,
+    Offline,
+    Restricted,
+}
+
+impl SessionMark {
+    pub(crate) fn paint_state(self) -> AgentAvatarState {
+        match self {
+            Self::Avatar(state) => state,
+            Self::SignIn | Self::Offline | Self::Restricted => AgentAvatarState::Idle,
+        }
+    }
+}
+
 /// Maps a session phase onto the monochrome avatar. Color comes from this state, never from
 /// `brand_rgb` (BR-18). A queued session that is not running uses the static paused mark (Q8).
 pub(crate) fn avatar_state(
@@ -75,16 +100,81 @@ pub(crate) fn avatar_state(
     pending_review: usize,
     finished_while_away: bool,
     queued: bool,
-) -> AgentAvatarState {
+) -> SessionMark {
     match phase {
-        SessionPhase::Working | SessionPhase::WarmingUp => AgentAvatarState::Running,
-        SessionPhase::WaitingInput | SessionPhase::NeedsAuth => AgentAvatarState::NeedsYou,
-        SessionPhase::Crashed { .. } | SessionPhase::RateLimited { .. } => AgentAvatarState::Error,
-        SessionPhase::Offline { .. } | SessionPhase::Restricted => AgentAvatarState::Idle,
-        SessionPhase::Ready if queued => AgentAvatarState::Paused,
-        SessionPhase::Ready if finished_while_away && pending_review == 0 => AgentAvatarState::Done,
-        SessionPhase::Ready => AgentAvatarState::Idle,
+        SessionPhase::Working | SessionPhase::WarmingUp => SessionMark::Avatar(AgentAvatarState::Running),
+        SessionPhase::WaitingInput => SessionMark::Avatar(AgentAvatarState::NeedsYou),
+        SessionPhase::NeedsAuth => SessionMark::SignIn,
+        SessionPhase::Crashed { .. } | SessionPhase::RateLimited { .. } => {
+            SessionMark::Avatar(AgentAvatarState::Error)
+        }
+        SessionPhase::Offline { .. } => SessionMark::Offline,
+        SessionPhase::Restricted => SessionMark::Restricted,
+        SessionPhase::Ready if queued => SessionMark::Avatar(AgentAvatarState::Paused),
+        SessionPhase::Ready if finished_while_away && pending_review == 0 => {
+            SessionMark::Avatar(AgentAvatarState::Done)
+        }
+        SessionPhase::Ready => SessionMark::Avatar(AgentAvatarState::Idle),
     }
+}
+
+/// The arc drawn on the rail. Quota under 50% stays in the tooltip; context is the arc then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum UsageArc {
+    Quota(f32),
+    Context(f32),
+    TrackOnly,
+}
+
+pub(crate) fn displayed_usage_arc(quota: Option<f32>, context: Option<f32>) -> UsageArc {
+    if let Some(quota) = quota.filter(|fraction| *fraction >= QUOTA_ARC_MIN) {
+        return UsageArc::Quota(quota.clamp(0.0, 1.0));
+    }
+    if let Some(context) = context {
+        return UsageArc::Context(context.clamp(0.0, 1.0));
+    }
+    UsageArc::TrackOnly
+}
+
+pub(crate) fn usage_arc_fraction(arc: UsageArc) -> f32 {
+    match arc {
+        UsageArc::Quota(fraction) | UsageArc::Context(fraction) => fraction,
+        UsageArc::TrackOnly => 0.0,
+    }
+}
+
+pub(crate) fn usage_tooltip(
+    context: Option<ContextSnapshot>,
+    quota_fraction: Option<f32>,
+    quota_label: Option<&str>,
+) -> String {
+    let context_clause = match context {
+        Some(ContextSnapshot {
+            tokens: Some(tokens),
+            window: Some(window),
+        }) if window > 0 => {
+            let fraction = (tokens as f32 / window as f32).clamp(0.0, 1.0);
+            format!(
+                "Context {:.0}% · {tokens} / {window} tokens",
+                fraction * 100.0
+            )
+        }
+        Some(snapshot) => match snapshot.fraction() {
+            Some(fraction) => {
+                format!("Context {:.0}%", (fraction as f32).clamp(0.0, 1.0) * 100.0)
+            }
+            None => "Context".to_string(),
+        },
+        None => "Context".to_string(),
+    };
+    let label = quota_label
+        .filter(|label| !label.is_empty())
+        .unwrap_or("5-hour limit");
+    let quota_clause = match quota_fraction {
+        Some(fraction) => format!("{label} {:.0}%", fraction.clamp(0.0, 1.0) * 100.0),
+        None => format!("{label} unavailable"),
+    };
+    format!("{context_clause} · {quota_clause}")
 }
 
 pub(crate) fn usage_tone(fraction: f32) -> UsageTone {
@@ -126,6 +216,7 @@ mod tests {
             pending_review: 0,
             finished_while_away: false,
             queued: false,
+            updated_at: 0,
         }
     }
 
@@ -136,6 +227,7 @@ mod tests {
         assert_eq!(RAIL_AVATAR_PX, 28.0);
         assert_eq!(HEADER_AVATAR_PX, 20.0);
         assert_eq!(RAIL_SLOT_PX, 36.0);
+        assert_eq!(OVERFLOW_CHIP_PX, 24.0);
         assert_eq!(MAX_RAIL_AVATARS, 8);
         assert_eq!(PANEL_WIDTH_PX, 400.0);
         assert_eq!(PANEL_MIN_PX, 320.0);
@@ -167,18 +259,45 @@ mod tests {
     }
 
     #[test]
+    fn same_activity_sorts_newest_first() {
+        let mut older = entry("older", SessionPhase::Ready);
+        older.updated_at = 10;
+        let mut newer = entry("newer", SessionPhase::Ready);
+        newer.updated_at = 40;
+        let (visible, overflow) = arrange_rail(vec![older, newer]);
+        assert!(overflow.is_empty());
+        assert_eq!(visible[0].title.as_ref(), "newer");
+        assert_eq!(visible[1].title.as_ref(), "older");
+    }
+
+    #[test]
     fn avatar_state_follows_phase_and_never_a_brand_color() {
         assert_eq!(
             avatar_state(&SessionPhase::Working, 0, false, false),
-            AgentAvatarState::Running
+            SessionMark::Avatar(AgentAvatarState::Running)
         );
         assert_eq!(
             avatar_state(&SessionPhase::WaitingInput, 0, false, false),
-            AgentAvatarState::NeedsYou
+            SessionMark::Avatar(AgentAvatarState::NeedsYou)
         );
         assert_eq!(
             avatar_state(&SessionPhase::NeedsAuth, 0, false, false),
-            AgentAvatarState::NeedsYou
+            SessionMark::SignIn
+        );
+        assert_eq!(
+            avatar_state(
+                &SessionPhase::Offline {
+                    previous: Box::new(SessionPhase::Ready),
+                },
+                0,
+                false,
+                false
+            ),
+            SessionMark::Offline
+        );
+        assert_eq!(
+            avatar_state(&SessionPhase::Restricted, 0, false, false),
+            SessionMark::Restricted
         );
         assert_eq!(
             avatar_state(
@@ -191,15 +310,15 @@ mod tests {
                 false,
                 false
             ),
-            AgentAvatarState::Error
+            SessionMark::Avatar(AgentAvatarState::Error)
         );
         assert_eq!(
             avatar_state(&SessionPhase::Ready, 0, false, true),
-            AgentAvatarState::Paused
+            SessionMark::Avatar(AgentAvatarState::Paused)
         );
         assert_eq!(
             avatar_state(&SessionPhase::Ready, 0, true, false),
-            AgentAvatarState::Done
+            SessionMark::Avatar(AgentAvatarState::Done)
         );
         assert_eq!(
             monochrome_logo(IconName::AgentClaude, Some(0xD97757)),
@@ -212,6 +331,34 @@ mod tests {
         assert_eq!(usage_tone(0.5), UsageTone::Calm);
         assert_eq!(usage_tone(0.75), UsageTone::Warning);
         assert_eq!(usage_tone(0.9), UsageTone::Danger);
+    }
+
+    #[test]
+    fn quota_under_half_does_not_replace_the_context_arc() {
+        assert_eq!(
+            displayed_usage_arc(Some(0.4), Some(0.25)),
+            UsageArc::Context(0.25)
+        );
+        assert_eq!(displayed_usage_arc(Some(0.4), None), UsageArc::TrackOnly);
+        assert_eq!(
+            displayed_usage_arc(Some(0.8), Some(0.25)),
+            UsageArc::Quota(0.8)
+        );
+    }
+
+    #[test]
+    fn usage_tooltip_names_context_and_the_quota_window() {
+        let text = usage_tooltip(
+            Some(ContextSnapshot {
+                tokens: Some(124_000),
+                window: Some(200_000),
+            }),
+            Some(0.41),
+            None,
+        );
+        assert!(text.contains("Context 62%"), "{text}");
+        assert!(text.contains("124000 / 200000 tokens"), "{text}");
+        assert!(text.contains("5-hour limit 41%"), "{text}");
     }
 
     #[gpui::test]

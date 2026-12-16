@@ -378,6 +378,109 @@ fn subagents_do_not_count_toward_the_concurrent_session_limit(cx: &mut TestAppCo
     );
 }
 
+fn occupy_turn(session: &Entity<AgentSession>, cx: &mut TestAppContext) {
+    session.update(cx, |session, _| {
+        session.working = true;
+        session.phase = agent_spi::SessionPhase::Working;
+    });
+}
+
+fn open_claude(store: &Entity<AgentStore>, directory: &Path, cx: &mut TestAppContext) -> Entity<AgentSession> {
+    store.update(cx, |store, cx| {
+        store.create_session(
+            plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+            directory.to_path_buf(),
+            cx,
+        )
+    })
+}
+
+#[gpui::test]
+fn composer_queues_a_fifth_session_until_a_slot_opens(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = new_store(directory.path(), cx);
+    let mut holding = Vec::new();
+    for _ in 0..4 {
+        let session = open_claude(&store, directory.path(), cx);
+        occupy_turn(&session, cx);
+        holding.push(session);
+    }
+    let fifth = open_claude(&store, directory.path(), cx);
+    fifth.update(cx, |session, cx| session.send_message("fifth prompt", cx));
+    assert_eq!(
+        store.read_with(cx, |store, cx| store.active_turn_count(cx)),
+        4
+    );
+    fifth.read_with(cx, |session, _| {
+        assert!(!session.is_working());
+        assert_eq!(session.runs_started, 0);
+        assert_eq!(session.queue()[0].prompt.text, "fifth prompt");
+        assert!(
+            !session
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry, Entry::User { .. }))
+        );
+    });
+
+    holding[0].update(cx, |session, cx| session.stop(cx));
+    fifth.read_with(cx, |session, _| {
+        assert_eq!(session.runs_started, 1);
+        assert!(session.is_working());
+        assert!(session.queue().is_empty());
+        assert!(session.entries().iter().any(|entry| matches!(
+            entry,
+            Entry::User { text, .. } if text.as_ref() == "fifth prompt"
+        )));
+    });
+}
+
+#[gpui::test]
+fn composer_blocks_a_fifth_session_without_starting_a_run(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = new_store(directory.path(), cx);
+    update_chat_settings(cx, |settings| {
+        settings.when_session_limit_reached =
+            Some(crate::agent_chat_settings::SessionLimitBehavior::Block);
+    });
+    for _ in 0..4 {
+        let session = open_claude(&store, directory.path(), cx);
+        occupy_turn(&session, cx);
+    }
+    let fifth = open_claude(&store, directory.path(), cx);
+    fifth.update(cx, |session, cx| session.send_message("blocked prompt", cx));
+    assert_eq!(
+        store.read_with(cx, |store, cx| store.active_turn_count(cx)),
+        4
+    );
+    fifth.read_with(cx, |session, _| {
+        assert!(!session.is_working());
+        assert_eq!(session.runs_started, 0);
+        assert!(session.queue().is_empty());
+        assert!(matches!(
+            session.entries(),
+            [Entry::Notice { text, is_error: false }]
+                if text.as_ref() == super::active_session::SESSION_LIMIT_NOTICE
+        ));
+    });
+}
+
+#[test]
+fn session_metadata_without_agent_mode_stays_edit() {
+    let metadata = SessionMetadata::new(
+        plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+        PathBuf::from("/tmp"),
+        RunSettings::default(),
+    );
+    let mut value = serde_json::to_value(&metadata).expect("metadata json");
+    value
+        .as_object_mut()
+        .expect("object")
+        .remove("agent_mode");
+    let restored: SessionMetadata = serde_json::from_value(value).expect("old metadata");
+    assert_eq!(restored.agent_mode, agent_spi::AgentMode::Edit);
+}
+
 pub(super) fn assert_saves_in_full(session: &Entity<AgentSession>, cx: &mut TestAppContext) {
     session.update(cx, |session, cx| {
         let incremental =

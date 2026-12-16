@@ -8,7 +8,7 @@ use agent_spi::{AgentProfileId, SessionDirectory};
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Window, px};
 use moon_kernel::EffectScope;
 use settings::Settings as _;
-use workspace::{MultiWorkspace, Workspace};
+use workspace::{MultiWorkspace, Panel, Workspace};
 
 use crate::{AgentChatSettings, session::AgentSession};
 
@@ -29,7 +29,7 @@ pub(crate) fn init(cx: &mut App) {
             .register_action(
                 |workspace, _: &moon_actions::agent::ToggleOrbit, window, cx| {
                     if crate::agent_panel::agent_chat_enabled(cx) {
-                        workspace.toggle_panel_focus::<crate::ChatPanel>(window, cx);
+                        toggle_orbit(workspace, window, cx);
                     }
                 },
             )
@@ -74,6 +74,23 @@ pub(crate) fn register_rail(
             }),
         },
     );
+}
+
+fn chat_dock_is_open(workspace: &Workspace, cx: &App) -> bool {
+    let key = <crate::ChatPanel as Panel>::panel_key();
+    workspace.all_docks().iter().any(|dock| {
+        dock.read(cx)
+            .visible_panel()
+            .is_some_and(|panel| panel.panel_key() == key)
+    })
+}
+
+fn toggle_orbit(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    if chat_dock_is_open(workspace, cx) {
+        workspace.close_panel::<crate::ChatPanel>(window, cx);
+    } else {
+        workspace.reveal_panel::<crate::ChatPanel>(window, cx);
+    }
 }
 
 pub(crate) fn open_new_session(

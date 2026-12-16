@@ -2,11 +2,12 @@ use agent_spi::AgentMode;
 use gpui::{App, Entity, IntoElement, ParentElement, RenderOnce, SharedString, Window, div, px};
 use settings::Settings as _;
 use theme::ActiveTheme as _;
-use ui::{AgentAvatar, AgentAvatarSize, Label, LabelSize, prelude::*};
+use ui::{Label, LabelSize, prelude::*};
 
 use crate::{AgentChatSettings, session::AgentSession};
 
 use super::model::{self, HEADER_AVATAR_PX, HEADER_HEIGHT_PX};
+use super::rail::{review_badge, session_avatar};
 
 #[derive(IntoElement)]
 pub(crate) struct OrbitHeader {
@@ -24,19 +25,30 @@ impl RenderOnce for OrbitHeader {
             .as_ref()
             .map(|session| session.read(cx).agent_mode())
             .unwrap_or_else(|| AgentChatSettings::get_global(cx).default_mode);
-        let (name, logo, state) = match &self.session {
+        let (name, logo, mark, pending) = match &self.session {
             Some(session) => {
                 let session = session.read(cx);
                 let kind = session.kind().clone();
                 let name = agent_spi::agent_registry(cx).display_name(&kind);
                 let logo = model::provider_logo(&kind, cx);
-                let state = model::avatar_state(session.phase(), 0, false, false);
-                (name, Some(logo), state)
+                let pending = crate::session::AgentStore::pending_review_count(
+                    session.metadata().id.as_str(),
+                    cx,
+                );
+                let queued = !session.is_working() && !session.queue().is_empty();
+                let mark = model::avatar_state(
+                    session.phase(),
+                    pending,
+                    session.metadata().unseen,
+                    queued,
+                );
+                (name, Some(logo), mark, pending)
             }
             None => (
                 SharedString::new_static("Orbit"),
                 None,
-                ui::AgentAvatarState::Idle,
+                model::SessionMark::Avatar(ui::AgentAvatarState::Idle),
+                0,
             ),
         };
         let moon = cx.theme().moon().clone();
@@ -54,10 +66,21 @@ impl RenderOnce for OrbitHeader {
             .border_b_1()
             .border_color(colors.border_variant)
             .child(
-                AgentAvatar::new("orbit-header-avatar", name.clone())
-                    .provider_icon(logo)
-                    .size(AgentAvatarSize::Custom(px(HEADER_AVATAR_PX)))
-                    .state(state),
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(session_avatar(
+                        "orbit-header-avatar",
+                        name.clone(),
+                        logo,
+                        px(HEADER_AVATAR_PX),
+                        mark,
+                        false,
+                        cx,
+                    ))
+                    .when(pending > 0, |avatar| {
+                        avatar.child(review_badge(pending, moon.accent_agent_text))
+                    }),
             )
             .child(
                 div().min_w(px(0.)).flex_1().text_color(colors.text).child(
@@ -127,6 +150,7 @@ fn close_button(cx: &App) -> impl IntoElement {
     let colors = cx.theme().colors().clone();
     div()
         .id("orbit-header-close")
+        .debug_selector(|| "orbit-header-close".into())
         .px(px(6.))
         .cursor_pointer()
         .text_size(px(12.))
@@ -134,7 +158,7 @@ fn close_button(cx: &App) -> impl IntoElement {
         .child("✕")
         .on_click(|_event, window, cx| {
             super::with_workspace(window, cx, |workspace, window, cx| {
-                workspace.toggle_panel_focus::<crate::ChatPanel>(window, cx);
+                workspace.close_panel::<crate::ChatPanel>(window, cx);
             });
         })
 }

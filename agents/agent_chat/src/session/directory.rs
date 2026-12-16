@@ -287,7 +287,7 @@ impl AgentSessionDirectory for ChatSessionDirectory {
             session.update(cx, |session, cx| {
                 session.bind_native_project(&project);
                 session.set_agent_mode(mode, cx);
-                session.send_message(prompt, cx);
+                session.send_admitted(prompt, cx);
             });
             session
         });
@@ -323,7 +323,8 @@ impl AgentSessionDirectory for ChatSessionDirectory {
         let Some(store) = self.existing_store(cx) else {
             return;
         };
-        if let Some(loaded) = store.read(cx).loaded_session(session.0.as_ref()) {
+        let loaded = store.read(cx).loaded_session(session.0.as_ref());
+        if let Some(loaded) = loaded {
             loaded.update(cx, |session, cx| session.send_message(text, cx));
             return;
         }

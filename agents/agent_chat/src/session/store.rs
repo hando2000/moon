@@ -219,13 +219,24 @@ pub struct AgentStore {
     idle_sleep_guard: Option<Task<()>>,
 }
 
+fn session_holds_a_turn(session: &AgentSession) -> bool {
+    !session.is_deleted()
+        && (session.is_working()
+            || matches!(
+                session.phase(),
+                agent_spi::SessionPhase::WarmingUp
+                    | agent_spi::SessionPhase::Working
+                    | agent_spi::SessionPhase::WaitingInput
+            ))
+}
+
 impl AgentStore {
     pub(crate) fn try_global(cx: &App) -> Option<Entity<Self>> {
         cx.try_global::<GlobalAgentStore>()
             .map(|store| store.0.clone())
     }
 
-    pub(super) fn pending_review_count(session_id: &str, cx: &App) -> usize {
+    pub(crate) fn pending_review_count(session_id: &str, cx: &App) -> usize {
         agent_changes::agent_changes(cx).map_or(0, |tracker| {
             tracker
                 .read(cx)
@@ -285,17 +296,16 @@ impl AgentStore {
     pub(super) fn active_turn_count(&self, cx: &App) -> usize {
         self.live
             .values()
-            .filter(|session| {
-                let session = session.read(cx);
-                !session.is_deleted()
-                    && (session.is_working()
-                        || matches!(
-                            session.phase(),
-                            agent_spi::SessionPhase::WarmingUp
-                                | agent_spi::SessionPhase::Working
-                                | agent_spi::SessionPhase::WaitingInput
-                        ))
-            })
+            .filter(|session| session_holds_a_turn(&session.read(cx)))
+            .count()
+    }
+
+    /// Active turns other than `except_id`. Callers inside that session's update must skip it:
+    /// reading the entity they already hold would panic.
+    pub(crate) fn active_turn_count_except(&self, except_id: &str, cx: &App) -> usize {
+        self.live
+            .iter()
+            .filter(|(id, session)| id.as_str() != except_id && session_holds_a_turn(&session.read(cx)))
             .count()
     }
 
@@ -996,6 +1006,7 @@ impl AgentStore {
     ) -> Entity<AgentSession> {
         let settings = self.new_chat_settings(&kind, cx);
         let mut metadata = SessionMetadata::new(kind.clone(), cwd, settings);
+        metadata.agent_mode = AgentChatSettings::get_global(cx).default_mode;
         metadata.project_root = project_root.filter(|root| *root != metadata.cwd);
         metadata.branch = branch;
         let languages = self.languages.clone();
@@ -1099,6 +1110,8 @@ impl AgentStore {
     }
 
     fn track(&mut self, session: Entity<AgentSession>, cx: &mut Context<Self>) {
+        let store = cx.weak_entity();
+        session.update(cx, |session, _| session.attach_store(store));
         #[cfg(test)]
         if let Some(project) = &self.test_project {
             session.update(cx, |session, _| session.bind_native_project(project));
