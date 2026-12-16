@@ -121,6 +121,7 @@ members = [
     "agents/plugin_agent_codex",
     "agents/plugin_agent_native_dsh",
     "agents/plugin_agent_opencode",
+    "agents/plugin_agent_review",
     "agents/plugin_extension_agents",
     "agents/plugin_ide_agent_tools",
     "crates/project",
@@ -314,6 +315,7 @@ markdown = { path = "crates/markdown" }
 markdown_preview = { path = "crates/markdown_preview" }
 menu = { path = "crates/menu" }
 mermaid_render = { path = "crates/mermaid_render" }
+moon_metrics = { path = "crates/moon_metrics" }
 multi_buffer = { path = "crates/multi_buffer" }
 net = { path = "crates/net" }
 node_runtime = { path = "crates/node_runtime" }
@@ -336,6 +338,7 @@ plugin_agent_claude = { path = "agents/plugin_agent_claude" }
 plugin_agent_codex = { path = "agents/plugin_agent_codex" }
 plugin_agent_native_dsh = { path = "agents/plugin_agent_native_dsh" }
 plugin_agent_opencode = { path = "agents/plugin_agent_opencode" }
+plugin_agent_review = { path = "agents/plugin_agent_review" }
 plugin_extension_agents = { path = "agents/plugin_extension_agents" }
 plugin_ide_agent_tools = { path = "agents/plugin_ide_agent_tools" }
 project = { path = "crates/project" }

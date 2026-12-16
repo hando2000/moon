@@ -595,6 +595,8 @@ fn start_agents(agent_shell_env_rx: Option<oneshot::Receiver<()>>, cx: &mut App)
             log::error!("{name} failed to start: {error:#}");
         }
     };
+    // The change tracker has to exist before a CLI agent records a write.
+    log_failure("Agent review", plugin_agent_review::init(cx));
     for (name, start) in cli_agents {
         log_failure(name, start(cx));
     }

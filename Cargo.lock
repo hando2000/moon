@@ -7455,6 +7455,7 @@ dependencies = [
  "plugin_agent_grok",
  "plugin_agent_native_dsh",
  "plugin_agent_opencode",
+ "plugin_agent_review",
  "plugin_extension_agents",
  "plugin_ide_agent_tools",
  "pretty_assertions",
@@ -9691,6 +9692,36 @@ dependencies = [
  "util",
  "uuid",
  "zed-reqwest",
+]
+
+[[package]]
+name = "plugin_agent_review"
+version = "0.1.0"
+dependencies = [
+ "agent_changes",
+ "agent_spi",
+ "anyhow",
+ "assets",
+ "editor",
+ "gpui",
+ "language",
+ "log",
+ "moon_actions",
+ "moon_kernel",
+ "moon_metrics",
+ "paths",
+ "plugin_agent_fake",
+ "project",
+ "settings",
+ "smallvec",
+ "tempfile",
+ "text",
+ "theme",
+ "theme_settings",
+ "ui",
+ "util",
+ "util_macros",
+ "workspace_spi",
 ]
 
 [[package]]

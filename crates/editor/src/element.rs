@@ -5664,6 +5664,12 @@ impl EditorElement {
                 };
 
                 self.paint_lines_background(layout, window, cx);
+                let text_bounds = layout.position_map.text_hitbox.bounds;
+                crate::hunk_source::paint_external_hunk_backgrounds(
+                    &layout.external_hunks,
+                    text_bounds,
+                    window,
+                );
                 let invisible_display_ranges = self.paint_highlights(layout, window, cx);
                 self.paint_document_colors(layout, window);
                 self.paint_lines(&invisible_display_ranges, layout, window, cx);
@@ -5674,6 +5680,11 @@ impl EditorElement {
                 self.paint_inline_blame(layout, window, cx);
                 self.paint_inline_code_actions(layout, window, cx);
                 self.paint_diff_hunk_controls(layout, window, cx);
+                crate::hunk_source::paint_external_hunk_controls(
+                    &mut layout.external_hunks,
+                    window,
+                    cx,
+                );
                 window.with_element_namespace("crease_trailers", |window| {
                     for trailer in layout.crease_trailers.iter_mut().flatten() {
                         trailer.element.paint(window, cx);
@@ -9612,6 +9623,18 @@ impl Element for EditorElement {
                         &mut line_layouts,
                     );
 
+                    let external_hunks = crate::hunk_source::layout_external_hunks(
+                        &self.editor,
+                        &snapshot,
+                        start_row..end_row,
+                        line_height,
+                        text_hitbox.bounds,
+                        scroll_pixel_position,
+                        right_margin,
+                        window,
+                        cx,
+                    );
+
                     let position_map = Rc::new(PositionMap {
                         size: bounds.size,
                         visible_row_range,
@@ -9677,6 +9700,7 @@ impl Element for EditorElement {
                         navigation_overlay_paint_commands,
                         selections,
                         diff_hunk_controls,
+                        external_hunks,
                         mouse_context_menu,
                         test_indicators,
                         bookmarks,
@@ -9777,6 +9801,12 @@ impl Element for EditorElement {
                             self.paint_gutter_highlights(layout, window, cx);
                             self.paint_gutter_indicators(layout, window, cx);
                         }
+                        let gutter_bounds = layout.gutter_hitbox.bounds;
+                        crate::hunk_source::paint_external_hunk_rails(
+                            &layout.external_hunks,
+                            gutter_bounds,
+                            window,
+                        );
 
                         if !layout.blocks.is_empty() {
                             window.with_element_namespace("blocks", |window| {
@@ -9893,6 +9923,7 @@ pub struct EditorLayout {
     visible_cursors: Vec<CursorLayout>,
     navigation_overlay_paint_commands: Vec<NavigationOverlayPaintCommand>,
     selections: Vec<(PlayerColor, Vec<SelectionLayout>)>,
+    external_hunks: Vec<crate::hunk_source::ExternalHunkPaint>,
     test_indicators: Vec<AnyElement>,
     bookmarks: Vec<AnyElement>,
     breakpoints: Vec<AnyElement>,
