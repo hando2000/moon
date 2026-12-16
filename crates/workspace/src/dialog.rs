@@ -8,10 +8,10 @@ use std::{
 
 use collections::{HashMap, HashSet};
 use gpui::{
-    App, AppContext as _, Context, Decorations, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement, Pixels, PromptButton, PromptHandle, PromptLevel, PromptResponse,
-    RenderablePromptHandle, ScrollHandle, SharedString, Styled, WeakEntity, Window, div, px,
+    App, AppContext as _, Context, Decorations, DismissEvent, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement,
+    Pixels, PromptButton, PromptHandle, PromptLevel, PromptResponse, RenderablePromptHandle,
+    ScrollHandle, SharedString, Styled, WeakEntity, Window, div, px,
 };
 use project::{
     WorktreeId,
@@ -347,8 +347,10 @@ impl Render for MoonPromptDialog {
         let mut dialog = MoonDialog::new("moon-prompt-dialog", self.title.clone())
             .variant(self.plan.variant)
             .size(self.plan.size)
-            .show_dismiss(self.plan.cancel_action_index.is_some()
-                && self.plan.variant != ModalVariant::EclipseConfirm);
+            .show_dismiss(
+                self.plan.cancel_action_index.is_some()
+                    && self.plan.variant != ModalVariant::EclipseConfirm,
+            );
 
         if let Some(detail) = &self.detail {
             dialog = dialog.body(detail.clone());
@@ -429,22 +431,24 @@ impl Render for MoonPromptDialog {
                 .on_action(cx.listener(Self::cancel))
                 .on_action(cx.listener(Self::select_next))
                 .on_action(cx.listener(Self::select_previous))
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
-                    if event.keystroke.modifiers.modified() {
-                        return;
-                    }
-                    match event.keystroke.key.as_str() {
-                        "tab" | "right" => {
-                            this.select_next(&menu::SelectNext, _window, cx);
-                            cx.stop_propagation();
+                .on_key_down(
+                    cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
+                        if event.keystroke.modifiers.modified() {
+                            return;
                         }
-                        "left" => {
-                            this.select_previous(&menu::SelectPrevious, _window, cx);
-                            cx.stop_propagation();
+                        match event.keystroke.key.as_str() {
+                            "tab" | "right" => {
+                                this.select_next(&menu::SelectNext, _window, cx);
+                                cx.stop_propagation();
+                            }
+                            "left" => {
+                                this.select_previous(&menu::SelectPrevious, _window, cx);
+                                cx.stop_propagation();
+                            }
+                            _ => {}
                         }
-                        _ => {}
-                    }
-                }))
+                    }),
+                )
                 .map(|this| match decorations {
                     Decorations::Server => this,
                     Decorations::Client { tiling } => this
@@ -694,9 +698,7 @@ impl Render for ConfirmDialog {
                     })),
             );
 
-        let scrim = ModalVariant::Confirm
-            .scrim_color(cx)
-            .opacity(scrim_factor);
+        let scrim = ModalVariant::Confirm.scrim_color(cx).opacity(scrim_factor);
 
         v_flex()
             .id("confirm-dialog-scrim")
@@ -715,29 +717,31 @@ impl Render for ConfirmDialog {
             .on_action(cx.listener(|this, _: &menu::SecondaryConfirm, window, cx| {
                 this.trigger_secondary_danger(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
-                match this.focused_action {
+            .on_action(cx.listener(
+                |this, _: &menu::Confirm, window, cx| match this.focused_action {
                     DialogFocus::Primary => this.trigger_confirm(window, cx),
                     DialogFocus::Cancel => this.trigger_cancel(window, cx),
                     DialogFocus::SecondaryDanger => this.trigger_secondary_danger(window, cx),
-                }
-            }))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
-                if event.keystroke.modifiers.modified() {
-                    return;
-                }
-                match event.keystroke.key.as_str() {
-                    "tab" | "right" => {
-                        this.cycle_focus(true, cx);
-                        cx.stop_propagation();
+                },
+            ))
+            .on_key_down(
+                cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
+                    if event.keystroke.modifiers.modified() {
+                        return;
                     }
-                    "left" => {
-                        this.cycle_focus(false, cx);
-                        cx.stop_propagation();
+                    match event.keystroke.key.as_str() {
+                        "tab" | "right" => {
+                            this.cycle_focus(true, cx);
+                            cx.stop_propagation();
+                        }
+                        "left" => {
+                            this.cycle_focus(false, cx);
+                            cx.stop_propagation();
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                }
-            }))
+                }),
+            )
             .child(
                 div()
                     .opacity(scrim_factor)
@@ -984,23 +988,25 @@ impl Render for EclipseDialog {
                     }
                 }
             }))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
-                if event.keystroke.modifiers.modified() {
-                    return;
-                }
-                match event.keystroke.key.as_str() {
-                    "tab" | "right" | "left" => {
-                        this.focused_action = if this.focused_action == DialogFocus::Cancel {
-                            DialogFocus::Primary
-                        } else {
-                            DialogFocus::Cancel
-                        };
-                        cx.notify();
-                        cx.stop_propagation();
+            .on_key_down(
+                cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
+                    if event.keystroke.modifiers.modified() {
+                        return;
                     }
-                    _ => {}
-                }
-            }))
+                    match event.keystroke.key.as_str() {
+                        "tab" | "right" | "left" => {
+                            this.focused_action = if this.focused_action == DialogFocus::Cancel {
+                                DialogFocus::Primary
+                            } else {
+                                DialogFocus::Cancel
+                            };
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
+                }),
+            )
             .child(
                 div()
                     .opacity(scrim_factor)
@@ -1379,7 +1385,11 @@ impl ModalView for TrustDialog {
         true
     }
 
-    fn on_before_dismiss(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> DismissDecision {
+    fn on_before_dismiss(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> DismissDecision {
         match self.trusted {
             Some(_) => DismissDecision::Dismiss(true),
             None => DismissDecision::Dismiss(false),
@@ -1523,11 +1533,7 @@ impl Render for TrustDialog {
                             .bg(moon.surface_sunken)
                             .border(moon_tokens.border_width)
                             .border_color(colors.border_variant)
-                            .vertical_scrollbar_for(
-                                &self.project_list_scroll_handle,
-                                window,
-                                cx,
-                            )
+                            .vertical_scrollbar_for(&self.project_list_scroll_handle, window, cx)
                             .child(
                                 v_flex()
                                     .id("trust-dialog-paths")
@@ -1556,25 +1562,27 @@ impl Render for TrustDialog {
                                 .weight(FontWeight::SEMIBOLD)
                                 .color(Color::Default),
                             )
-                            .child(v_flex().gap(px(5.0)).children(blocked_items.into_iter().map(
-                                |text| {
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .size(px(4.0))
-                                                .rounded_full()
-                                                .bg(colors.text_muted),
-                                        )
-                                        .child(
-                                            Label::new(text)
-                                                .size(LabelSize::Small)
-                                                .color(Color::Muted),
-                                        )
-                                },
-                            ))),
+                            .child(
+                                v_flex()
+                                    .gap(px(5.0))
+                                    .children(blocked_items.into_iter().map(|text| {
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .size(px(4.0))
+                                                    .rounded_full()
+                                                    .bg(colors.text_muted),
+                                            )
+                                            .child(
+                                                Label::new(text)
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Muted),
+                                            )
+                                    })),
+                            ),
                     )
                     .child(
                         Label::new(ui_text::text!(
@@ -1607,12 +1615,12 @@ impl Render for TrustDialog {
                                             ToggleState::from(self.trust_parents),
                                         )
                                         .label(trust_label)
-                                        .on_click(cx.listener(
-                                            |this, state: &ToggleState, _, cx| {
+                                        .on_click(
+                                            cx.listener(|this, state: &ToggleState, _, cx| {
                                                 this.set_trust_parents(state.selected(), cx);
                                                 cx.stop_propagation();
-                                            },
-                                        )),
+                                            }),
+                                        ),
                                     )
                                     .child(
                                         div()
@@ -1663,9 +1671,7 @@ impl Render for TrustDialog {
                     })),
             );
 
-        let scrim = ModalVariant::Confirm
-            .scrim_color(cx)
-            .opacity(scrim_factor);
+        let scrim = ModalVariant::Confirm.scrim_color(cx).opacity(scrim_factor);
 
         v_flex()
             .id("trust-dialog-scrim")
@@ -1681,9 +1687,11 @@ impl Render for TrustDialog {
             .on_action(cx.listener(|this, _: &menu::Cancel, _window, cx| {
                 this.stay_in_restricted_mode(cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleWorktreeSecurity, _window, cx| {
-                this.stay_in_restricted_mode(cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleWorktreeSecurity, _window, cx| {
+                    this.stay_in_restricted_mode(cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &menu::Confirm, _window, cx| {
                 // Safe default (04 C.13.3): Enter triggers whichever button has focus,
                 // starting on "Stay in Restricted mode".
@@ -1692,24 +1700,26 @@ impl Render for TrustDialog {
                     TrustDialogFocus::TrustFolder => this.trust_and_dismiss(cx),
                 }
             }))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
-                if event.keystroke.modifiers.modified() {
-                    return;
-                }
-                match event.keystroke.key.as_str() {
-                    "tab" | "right" | "left" => {
-                        this.focused_action =
-                            if this.focused_action == TrustDialogFocus::StayRestricted {
-                                TrustDialogFocus::TrustFolder
-                            } else {
-                                TrustDialogFocus::StayRestricted
-                            };
-                        cx.notify();
-                        cx.stop_propagation();
+            .on_key_down(
+                cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
+                    if event.keystroke.modifiers.modified() {
+                        return;
                     }
-                    _ => {}
-                }
-            }))
+                    match event.keystroke.key.as_str() {
+                        "tab" | "right" | "left" => {
+                            this.focused_action =
+                                if this.focused_action == TrustDialogFocus::StayRestricted {
+                                    TrustDialogFocus::TrustFolder
+                                } else {
+                                    TrustDialogFocus::StayRestricted
+                                };
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
+                }),
+            )
             .child(
                 div()
                     .opacity(scrim_factor)
@@ -1769,7 +1779,10 @@ mod tests {
 
     impl ui_input::ErasedEditor for TestErasedEditor {
         fn text(&self, _cx: &App) -> String {
-            self.text.lock().map(|guard| guard.clone()).unwrap_or_default()
+            self.text
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default()
         }
         fn set_text(&self, text: &str, _window: &mut Window, _cx: &mut App) {
             if let Ok(mut guard) = self.text.lock() {
@@ -1864,24 +1877,40 @@ mod tests {
     #[test]
     fn scrim_motion_respects_eclipse_400ms_confirm_240ms_and_reduce_motion_120ms() {
         assert!(
-            sample_dialog_scrim_opacity(Duration::from_millis(200), ModalVariant::EclipseConfirm, false)
-                .is_some()
+            sample_dialog_scrim_opacity(
+                Duration::from_millis(200),
+                ModalVariant::EclipseConfirm,
+                false
+            )
+            .is_some()
         );
         assert!(
-            sample_dialog_scrim_opacity(Duration::from_millis(400), ModalVariant::EclipseConfirm, false)
-                .is_none()
+            sample_dialog_scrim_opacity(
+                Duration::from_millis(400),
+                ModalVariant::EclipseConfirm,
+                false
+            )
+            .is_none()
         );
         assert!(
             sample_dialog_scrim_opacity(Duration::from_millis(240), ModalVariant::Confirm, false)
                 .is_none()
         );
         assert!(
-            sample_dialog_scrim_opacity(Duration::from_millis(60), ModalVariant::EclipseConfirm, true)
-                .is_some()
+            sample_dialog_scrim_opacity(
+                Duration::from_millis(60),
+                ModalVariant::EclipseConfirm,
+                true
+            )
+            .is_some()
         );
         assert!(
-            sample_dialog_scrim_opacity(Duration::from_millis(120), ModalVariant::EclipseConfirm, true)
-                .is_none()
+            sample_dialog_scrim_opacity(
+                Duration::from_millis(120),
+                ModalVariant::EclipseConfirm,
+                true
+            )
+            .is_none()
         );
     }
 
@@ -1939,7 +1968,9 @@ mod tests {
             validate_trust_scope("~/dev/moon", project, Some(home), PathStyle::Unix).unwrap(),
             PathBuf::from("/Users/me/dev/moon")
         );
-        assert!(validate_trust_scope("/Users/other", project, Some(home), PathStyle::Unix).is_err());
+        assert!(
+            validate_trust_scope("/Users/other", project, Some(home), PathStyle::Unix).is_err()
+        );
         assert!(validate_trust_scope("relative", project, Some(home), PathStyle::Unix).is_err());
         assert!(validate_trust_scope("  ", project, Some(home), PathStyle::Unix).is_err());
     }
@@ -2054,7 +2085,10 @@ mod tests {
             trusted.update(cx, |trusted, cx| {
                 trusted.restrict(worktree_store.downgrade(), worktree_ids, cx);
             });
-            assert!(TrustedWorktrees::has_restricted_worktrees(&worktree_store, cx));
+            assert!(TrustedWorktrees::has_restricted_worktrees(
+                &worktree_store,
+                cx
+            ));
         });
 
         let (workspace, window_cx) =
@@ -2084,7 +2118,10 @@ mod tests {
             assert_eq!(dialog.trusted_outcome(), Some(true));
         });
         window_cx.update(|_, cx| {
-            assert!(!TrustedWorktrees::has_restricted_worktrees(&worktree_store, cx));
+            assert!(!TrustedWorktrees::has_restricted_worktrees(
+                &worktree_store,
+                cx
+            ));
         });
 
         workspace.update_in(window_cx, |workspace, window, cx| {
