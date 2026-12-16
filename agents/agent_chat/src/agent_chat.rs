@@ -6,6 +6,7 @@ mod chat_view;
 mod commit_message;
 mod model_picker;
 mod notifications;
+mod orbit;
 mod saved_chats;
 mod session;
 mod slash_commands;
@@ -14,13 +15,13 @@ mod usage_rings;
 pub use agent_chat_settings::{AgentChatSettings, CommitMessageSettings};
 pub use agent_panel::AgentPanel;
 pub use agent_spi::AgentProfileId;
-#[cfg(feature = "egress-test")]
-pub use session::AgentStore;
 pub use chat_panel::ChatPanel;
 pub use chat_view::ChatView;
 pub use commit_message::{
     commit_message_agent_label, commit_message_menu, generate_commit_message,
 };
+#[cfg(feature = "egress-test")]
+pub use session::AgentStore;
 pub use session::{
     JSON_FILE_STORAGE_ID, JSON_STORAGE_PLUGIN_ID, JsonFileSessionStorage,
     JsonFileSessionStoragePlugin, SQLEZ_STORAGE_ID, SQLEZ_STORAGE_PLUGIN_ID, SqlezSessionStorage,
@@ -135,7 +136,9 @@ impl Plugin for AgentChatPlugin {
             Arc::new(AgentChatTextGeneration),
         )?;
         let session_directory = session::create_session_directory(plugin_context.effects(), cx);
-        plugin_context.provide_foreground(&agent_spi::AGENT_SESSION_DIRECTORY, session_directory)?;
+        orbit::register_rail(session_directory.clone(), plugin_context.effects(), cx);
+        plugin_context
+            .provide_foreground(&agent_spi::AGENT_SESSION_DIRECTORY, session_directory)?;
         workspace_spi::register_panel(plugin_context.effects(), cx, AgentPanel::load);
         workspace_spi::register_panel(plugin_context.effects(), cx, ChatPanel::load);
         workspace_spi::register_lazy_toolbar_item(
@@ -257,6 +260,7 @@ pub fn init(shell_env_loaded: Option<futures::channel::oneshot::Receiver<()>>, c
     workspace::ensure_agent_activity_changes(cx);
     agent_panel::init(cx);
     chat_panel::init(cx);
+    orbit::init(cx);
     watch_enabled(cx);
 }
 

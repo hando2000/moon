@@ -206,6 +206,7 @@ dependencies = [
  "markdown",
  "menu",
  "mermaid_render",
+ "moon_actions",
  "moon_kernel",
  "parking_lot",
  "paths",

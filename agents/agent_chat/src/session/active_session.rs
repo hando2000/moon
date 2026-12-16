@@ -328,10 +328,23 @@ impl AgentSession {
         &self.phase
     }
 
+    pub fn agent_mode(&self) -> agent_spi::AgentMode {
+        self.agent_mode
+    }
+
     pub fn set_agent_mode(&mut self, mode: agent_spi::AgentMode, cx: &mut Context<Self>) {
         if self.agent_mode != mode {
             self.agent_mode = mode;
             cx.notify();
+        }
+    }
+
+    /// Stops the current turn without clearing the message that [`send_message`] parks on it.
+    /// `stop` drops `prompt_after_stop`, so ⌘↵ must interrupt first and then send (D-31).
+    pub fn interrupt_for_send(&mut self, cx: &mut Context<Self>) {
+        if self.working && self.run.as_ref().is_some_and(|run| !run.stopping()) {
+            self.user_stopped = false;
+            self.interrupt_run(cx);
         }
     }
 
@@ -1097,7 +1110,10 @@ impl AgentSession {
         if let Some(run) = &self.run {
             run.permission.send_replace(permission);
         }
-        if !self.skips_prompts() && self.working && !self.capabilities.applies_permission_limits_mid_turn {
+        if !self.skips_prompts()
+            && self.working
+            && !self.capabilities.applies_permission_limits_mid_turn
+        {
             let notice = ui_text::format(
                 SharedString::new_static(KEEPS_LIMITS_NOTICE),
                 &[("agent", &self.display_name)],
@@ -1357,9 +1373,7 @@ impl AgentSession {
 
     pub(crate) fn fail_run_with_error(&mut self, error: HarnessError, cx: &mut Context<Self>) {
         if self.native_fork_pending() {
-            log::warn!(
-                "native fork failed, sending the conversation as context instead: {error}"
-            );
+            log::warn!("native fork failed, sending the conversation as context instead: {error}");
             self.native_fork_failed = true;
             self.run_ended(cx);
             return;

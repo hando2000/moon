@@ -443,7 +443,7 @@ impl AgentStore {
         store
     }
 
-    pub(super) fn loaded_session(&self, id: &str) -> Option<Entity<AgentSession>> {
+    pub(crate) fn loaded_session(&self, id: &str) -> Option<Entity<AgentSession>> {
         self.live
             .get(id)
             .cloned()

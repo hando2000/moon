@@ -15,7 +15,7 @@ use gpui::{
     IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, PromptButton,
     PromptLevel, Render, RenderOnce, ScrollHandle, SharedString, Styled, Subscription, Svg,
     TextStyleRefinement, Transformation, WeakEntity, Window, anchored, deferred, div, percentage,
-    point, px, rgb, svg,
+    point, px, svg,
 };
 use project::Project;
 pub(crate) use session_list::*;
@@ -725,8 +725,7 @@ impl AgentPanel {
         let new_chat_button = |kind: AgentProfileId| {
             let workspace = self.workspace.clone();
             let label = registry.display_name(&kind);
-            let icon = registry.icon(&kind);
-            let tint = registry.brand_rgb(&kind).map(|hex| rgb(hex).into());
+            let icon = crate::orbit::provider_logo(&kind, cx);
             let button_id = SharedString::from(format!("agent-panel-empty-{}", kind.as_str()));
             h_flex()
                 .id(button_id)
@@ -748,7 +747,7 @@ impl AgentPanel {
                         .update(cx, |workspace, cx| new_chat(workspace, kind, window, cx))
                         .log_err();
                 })
-                .child(glyph(icon, 16., tint.unwrap_or(text)))
+                .child(glyph(icon, 16., text))
                 .child(if only_one {
                     ui_text::text!("New {agent} chat", agent = label)
                 } else {
@@ -995,10 +994,7 @@ impl AgentPanel {
                 .text_color(subline)
                 .child(corner_body),
         );
-        let registry = agent_spi::agent_registry(cx);
-        let harness_icon = registry.icon(&session.kind);
-        let harness_tint: Option<Hsla> =
-            registry.brand_rgb(&session.kind).map(|hex| rgb(hex).into());
+        let harness_icon = crate::orbit::provider_logo(&session.kind, cx);
         let title_content = match renaming {
             Some(field) => self.rename_field(&field.editor, cx),
             None => faded_label(
@@ -1056,11 +1052,7 @@ impl AgentPanel {
                     .w_full()
                     .gap(px(if compact { 4. } else { SPACE_SM }))
                     .children(compact_status)
-                    .child(glyph(
-                        harness_icon,
-                        HARNESS_ICON_SIZE,
-                        harness_tint.map_or(colors.text_muted, |tint| tint.opacity(0.8)),
-                    ))
+                    .child(glyph(harness_icon, HARNESS_ICON_SIZE, colors.text_muted))
                     .child(title_content)
                     .when(!compact || hovered, |this| this.children(corner.take()))
                     .when(compact, |this| {

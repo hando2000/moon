@@ -54,12 +54,7 @@ impl ChatView {
         let effort = selection.reasoning.map(view::reasoning_label);
         let fast = selection.fast_on();
         let colors = cx.theme().colors();
-        let brand = if agent_spi::agent_registry(cx).brand_rgb(kind).is_some() {
-            agent_icon(kind, cx)
-        } else {
-            agent_icon(kind, cx).color(Color::Muted)
-        }
-        .size(icon_size_px(16., window));
+        let brand = agent_icon(kind, cx).size(icon_size_px(16., window));
         let session = self.session.clone();
         let store = self.store.clone();
         PopoverMenu::new(SharedString::from(format!(
@@ -297,6 +292,7 @@ impl ChatView {
             && !self.composer_is_composing(cx);
         let mut key_context = KeyContext::default();
         key_context.add("AgentComposer");
+        key_context.add("OrbitComposer");
         if AgentChatSettings::get_global(cx).send_with == AgentChatSendKey::ModifierEnter {
             key_context.add("send_with_modifier");
         }

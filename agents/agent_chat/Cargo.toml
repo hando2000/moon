@@ -42,6 +42,7 @@ language.workspace = true
 log.workspace = true
 markdown.workspace = true
 menu.workspace = true
+moon_actions.workspace = true
 mermaid_render.workspace = true
 parking_lot.workspace = true
 paths.workspace = true

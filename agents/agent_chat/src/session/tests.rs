@@ -354,6 +354,30 @@ pub(super) fn tool_result(id: &str, output: &str) -> AgentEvent {
         diff: None,
     }
 }
+#[gpui::test]
+fn subagents_do_not_count_toward_the_concurrent_session_limit(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = new_store(directory.path(), cx);
+    let session = store.update(cx, |store, cx| {
+        store.create_session(
+            plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+            directory.path().to_path_buf(),
+            cx,
+        )
+    });
+    session.update(cx, |session, _| {
+        session.working = true;
+        session.phase = agent_spi::SessionPhase::Working;
+        session.subagents.insert("spawn-1".into(), Subagent::new());
+        session.subagents.insert("spawn-2".into(), Subagent::new());
+    });
+    assert_eq!(
+        store.read_with(cx, |store, cx| store.active_turn_count(cx)),
+        1,
+        "a parent session counts once; its subagents are not extra sessions"
+    );
+}
+
 pub(super) fn assert_saves_in_full(session: &Entity<AgentSession>, cx: &mut TestAppContext) {
     session.update(cx, |session, cx| {
         let incremental =

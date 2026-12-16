@@ -11,8 +11,8 @@ use editor::{Editor, EditorEvent};
 use futures::{StreamExt as _, stream::FuturesUnordered};
 use gpui::{
     Action, App, AsyncWindowContext, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, Global, IntoElement, ParentElement, Pixels, Render, Styled, Subscription,
-    WeakEntity, Window, div, px,
+    Focusable, Global, IntoElement, KeyContext, ParentElement, Pixels, Render, Styled,
+    Subscription, WeakEntity, Window, div, px,
 };
 use project::Project;
 use serde::{Deserialize, Serialize};
@@ -851,11 +851,26 @@ impl Focusable for ChatPanel {
 
 impl Render for ChatPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = self
+            .active_chat(cx)
+            .map(|chat| chat.read(cx).session().clone());
+        let mut key_context = KeyContext::default();
+        key_context.add("ChatPanel");
+        key_context.add("AgentChat");
         let root = workspace::wrap_div_with_pane_search_actions(div(), self.pane.clone(), cx);
-        root.key_context("ChatPanel")
+        root.key_context(key_context)
+            .flex()
+            .flex_col()
             .size_full()
             .bg(cx.theme().colors().panel_background)
-            .child(self.pane.clone())
+            .child(crate::orbit::panel_header(session))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .size_full()
+                    .child(self.pane.clone()),
+            )
     }
 }
 
@@ -892,21 +907,21 @@ impl Panel for ChatPanel {
     }
 
     fn default_size(&self, _: &Window, _: &App) -> Pixels {
-        px(420.)
+        px(crate::orbit::PANEL_WIDTH_PX)
     }
 
     fn responsive_default_width(&self, available_width: Pixels) -> Option<Pixels> {
         Some(if available_width >= px(1450.) {
-            px(420.)
+            px(crate::orbit::PANEL_WIDTH_PX)
         } else if available_width >= px(1200.) {
             px(340.)
         } else {
-            px(320.)
+            px(crate::orbit::PANEL_MIN_PX)
         })
     }
 
     fn min_size(&self, window: &Window, _: &App) -> Option<Pixels> {
-        Some(px(300.) * (window.rem_size() / px(16.)).max(1.))
+        Some(px(crate::orbit::PANEL_MIN_PX) * (window.rem_size() / px(16.)).max(1.))
     }
 
     fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
@@ -1198,7 +1213,7 @@ mod tests {
         let chat = open_tab(&setup, cx);
         dock(&setup, &chat, cx);
         for (width, height, chat_width) in [
-            (1512., 982., 420.),
+            (1512., 982., 400.),
             (1280., 800., 340.),
             (1024., 768., 320.),
         ] {
