@@ -71,6 +71,7 @@ url.workspace = true
 util.workspace = true
 uuid.workspace = true
 moon_actions.workspace = true
+moon_notify.workspace = true
 
 [dev-dependencies]
 client = { workspace = true, features = ["test-support"] }
