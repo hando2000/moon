@@ -127,7 +127,8 @@ pub enum ChangeEvent {
     /// A copy Moon kept of a file a decision displaced needs the person's attention. Moon never
     /// removes such a copy by itself.
     KeptFileNeedsAttention {
-        path: ProjectPath,
+        /// The file the copy was displaced from; `None` for a copy Moon never recorded.
+        path: Option<ProjectPath>,
         kept_path: PathBuf,
         issue: KeptFileIssue,
     },
@@ -141,6 +142,10 @@ pub enum KeptFileIssue {
     /// The copy was kept, but its directory could not be synced, so it may not survive a power
     /// loss.
     NotSynced(SharedString),
+    /// The copy could not be recorded in the ledger, so a restart does not know where it is.
+    NotRecorded(SharedString),
+    /// The copy expired, but moving it to the trash failed; it stays where it is.
+    TrashFailed(SharedString),
 }
 
 pub trait ChangeTrackerBackend: 'static {

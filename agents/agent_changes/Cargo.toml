@@ -30,6 +30,7 @@ project.workspace = true
 sha2.workspace = true
 sqlez.workspace = true
 text.workspace = true
+trash.workspace = true
 util.workspace = true
 zstd.workspace = true
 

@@ -11,7 +11,7 @@ use sha2::{Digest as _, Sha256};
 use sqlez::connection::Connection;
 
 use crate::{
-    BaselineSource,
+    BaselineSource, KeptFileIssue,
     layers::{FileLayers, Layer},
     review::{FileReview, LayerId, Origin},
 };
@@ -113,9 +113,10 @@ pub struct Collected {
     pub sessions: Vec<String>,
     pub blobs: usize,
     pub kept_files: usize,
-    /// Expired kept files that hold more than the tracker read, newly marked: someone wrote to
-    /// them after the decision. They are never removed automatically.
-    pub needs_attention: Vec<KeptFile>,
+    /// Kept files newly found to need the person, as (original path, kept path, why): written
+    /// after the decision, or refused by the trash. The original path is empty for a file nobody
+    /// recorded. They are never removed automatically.
+    pub needs_attention: Vec<(PathBuf, PathBuf, KeptFileIssue)>,
 }
 
 /// A file a decision displaced from `abs_path`, kept at `kept_path` instead of unlinked, with the
@@ -526,15 +527,19 @@ impl Ledger {
             .collect()
     }
 
-    /// Remove kept files older than `keep_for_seconds` (`agent_review.retention_days`) that still
-    /// hold exactly the text the tracker read, with their records. A kept file that holds
-    /// anything else was written after the decision; it is marked and never removed
-    /// automatically. Recorded files expire by `kept_at`; only files in the shadows directory
-    /// nobody recorded (a crash between keeping and recording) go by their modification time.
-    fn remove_expired_kept_files(
+    /// Move kept files older than `keep_for_seconds` (`agent_review.retention_days`) to the
+    /// trash, with their records. Nothing is ever unlinked: moving keeps the file's identity,
+    /// so a write through an old descriptor that lands after the check is in the trashed file,
+    /// not lost (review G15-5). A kept file that holds more than the tracker read was written
+    /// after the decision and is never moved; it is marked instead. A file the trash refuses
+    /// stays where it is and is marked too. Recorded files expire by `kept_at`; only files in
+    /// the shadows directory nobody recorded (a crash between keeping and recording) go by
+    /// their modification time.
+    fn trash_expired_kept_files(
         &self,
         now: i64,
         keep_for_seconds: i64,
+        trash: &dyn Fn(&Path) -> Result<()>,
         collected: &mut Collected,
     ) -> Result<()> {
         let recorded = self.kept_files()?;
@@ -547,40 +552,47 @@ impl Ledger {
             )?((keep_for_seconds, now))?;
         for (id, kept_path, read) in expired {
             let read = self.blob(&BlobKey(read))?;
-            match fs::read(&kept_path) {
-                Ok(content) if content == read => {
-                    if let Err(error) = fs::remove_file(&kept_path) {
-                        log::warn!("could not remove kept file {kept_path}: {error}");
-                        continue;
+            let path = PathBuf::from(&kept_path);
+            let issue = match fs::read(&path) {
+                Ok(content) if content == read => match trash(&path) {
+                    Ok(()) => {
+                        collected.kept_files += 1;
+                        None
                     }
-                    collected.kept_files += 1;
-                }
-                Ok(_) => {
-                    self.connection.lock().exec_bound::<i64>(
-                        "UPDATE kept_files SET needs_attention = 1 WHERE id = ?",
-                    )?(id)?;
-                    let path = PathBuf::from(&kept_path);
-                    collected.needs_attention.extend(
-                        recorded
-                            .iter()
-                            .find(|kept| kept.kept_path == path)
-                            .cloned()
-                            .map(|kept| KeptFile {
-                                needs_attention: true,
-                                ..kept
-                            }),
-                    );
-                    continue;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => Some(KeptFileIssue::TrashFailed(format!("{error:#}").into())),
+                },
+                Ok(_) => Some(KeptFileIssue::WrittenAfterDecision),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => {
                     log::warn!("could not read kept file {kept_path}: {error}");
                     continue;
                 }
+            };
+            match issue {
+                Some(issue) => {
+                    self.connection.lock().exec_bound::<i64>(
+                        "UPDATE kept_files SET needs_attention = 1 WHERE id = ?",
+                    )?(id)?;
+                    let kept = recorded
+                        .iter()
+                        .find(|kept| kept.kept_path == path)
+                        .cloned()
+                        .map(|kept| KeptFile {
+                            needs_attention: true,
+                            ..kept
+                        });
+                    collected
+                        .needs_attention
+                        .extend(kept.map(|kept| (kept.abs_path, kept.kept_path, issue)));
+                }
+                None => {
+                    self.connection
+                        .lock()
+                        .exec_bound::<i64>("DELETE FROM kept_files WHERE id = ?")?(
+                        id
+                    )?;
+                }
             }
-            self.connection
-                .lock()
-                .exec_bound::<i64>("DELETE FROM kept_files WHERE id = ?")?(id)?;
         }
 
         let shadows = self.root.join("shadows");
@@ -601,8 +613,16 @@ impl Ledger {
                 let old = fs::metadata(&path)
                     .and_then(|metadata| metadata.modified())
                     .is_ok_and(|modified| modified < cutoff);
-                if old && fs::remove_file(&path).is_ok() {
-                    collected.kept_files += 1;
+                if !old {
+                    continue;
+                }
+                match trash(&path) {
+                    Ok(()) => collected.kept_files += 1,
+                    Err(error) => collected.needs_attention.push((
+                        PathBuf::new(),
+                        path,
+                        KeptFileIssue::TrashFailed(format!("{error:#}").into()),
+                    )),
                 }
             }
             if fs::remove_dir(&session).is_err() {
@@ -621,6 +641,7 @@ impl Ledger {
         now: i64,
         keep_for_seconds: i64,
         max_blob_bytes: u64,
+        trash: &dyn Fn(&Path) -> Result<()>,
     ) -> Result<Collected> {
         let snapshot = self.load()?;
         let mut reviewed: Vec<&StoredSession> = snapshot
@@ -654,7 +675,7 @@ impl Ledger {
             collected.blobs += self.remove_unreferenced_blobs()?;
             blob_bytes = self.blob_bytes()?;
         }
-        self.remove_expired_kept_files(now, keep_for_seconds, &mut collected)?;
+        self.trash_expired_kept_files(now, keep_for_seconds, trash, &mut collected)?;
         collected.blobs += self.remove_unreferenced_blobs()?;
         Ok(collected)
     }
@@ -870,4 +891,10 @@ fn full_sync(file: &File) -> Result<()> {
     }
     file.sync_all()?;
     Ok(())
+}
+
+/// Move a file to the system trash (on macOS, `NSFileManager trashItemAtURL`).
+pub fn move_to_trash(path: &Path) -> Result<()> {
+    let path = std::path::absolute(path)?;
+    trash::delete(&path).with_context(|| format!("moving {} to the trash", path.display()))
 }

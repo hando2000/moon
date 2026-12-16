@@ -171,6 +171,7 @@ dependencies = [
  "sqlez",
  "tempfile",
  "text",
+ "trash",
  "util",
  "zstd",
 ]

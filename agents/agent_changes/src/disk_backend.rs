@@ -302,6 +302,8 @@ pub struct DiskBackend {
     last_agent_write: RefCell<Option<Shared<Task<()>>>>,
     /// Lets tests write a file while a decision is being written to it.
     pub(crate) write_hooks: RefCell<Arc<WriteHooks>>,
+    /// Where garbage collection sends expired kept files; tests swap the system trash out.
+    pub(crate) trash: Arc<dyn Fn(&Path) -> Result<()> + Send + Sync>,
     _writer: Task<()>,
 }
 
@@ -426,6 +428,7 @@ impl DiskBackend {
             writes,
             last_agent_write: RefCell::new(None),
             write_hooks: RefCell::new(Arc::new(WriteHooks::default())),
+            trash: Arc::new(crate::ledger::move_to_trash),
             _writer: writer,
         };
         let paths: Vec<PathBuf> = backend.state.borrow().files.keys().cloned().collect();
@@ -469,21 +472,20 @@ impl DiskBackend {
     ) -> Task<Result<crate::ledger::Collected>> {
         let ledger = self.ledger.clone();
         let resolver = self.resolver.clone();
+        let trash = self.trash.clone();
         cx.spawn(async move |this, cx| {
             let collected = cx
                 .background_spawn(async move {
-                    ledger.collect_garbage(now, keep_for_seconds, max_blob_bytes)
+                    ledger.collect_garbage(now, keep_for_seconds, max_blob_bytes, &*trash)
                 })
                 .await?;
             this.update(cx, |_, cx| {
-                for kept in &collected.needs_attention {
-                    if let Some(project_path) = resolver.project_path(&kept.abs_path, cx) {
-                        cx.emit(ChangeEvent::KeptFileNeedsAttention {
-                            path: project_path,
-                            kept_path: kept.kept_path.clone(),
-                            issue: KeptFileIssue::WrittenAfterDecision,
-                        });
-                    }
+                for (abs_path, kept_path, issue) in &collected.needs_attention {
+                    cx.emit(ChangeEvent::KeptFileNeedsAttention {
+                        path: resolver.project_path(abs_path, cx),
+                        kept_path: kept_path.clone(),
+                        issue: issue.clone(),
+                    });
                 }
             })?;
             Ok(collected)
@@ -729,9 +731,9 @@ impl DiskBackend {
                     async move { write_files(writes, &hooks, &keeper).await }
                 })
                 .await;
-            record_kept_files(&ledger, &session, &written.kept);
+            let unrecorded = record_kept_files(&ledger, &session, &written.kept);
             this.update(cx, |_, cx| {
-                report_unsynced(resolver.as_ref(), &written.kept, cx)
+                report_kept_files(resolver.as_ref(), &written.kept, &unrecorded, cx)
             })?;
             result?;
             let committed =
@@ -748,9 +750,9 @@ impl DiskBackend {
                             write_files(reverse, &WriteHooks::default(), &keeper).await
                         })
                         .await;
-                    record_kept_files(&ledger, &session, &reversed.kept);
+                    let unrecorded = record_kept_files(&ledger, &session, &reversed.kept);
                     this.update(cx, |_, cx| {
-                        report_unsynced(resolver.as_ref(), &reversed.kept, cx)
+                        report_kept_files(resolver.as_ref(), &reversed.kept, &unrecorded, cx)
                     })?;
                     result
                         .context("undoing the disk writes of a decision that could not be saved")
@@ -1914,29 +1916,47 @@ fn report_save_failure(
     }
 }
 
-fn record_kept_files(ledger: &Ledger, session: &str, kept: &[(PathBuf, Kept)]) {
+/// Record each kept file in the ledger; returns the kept paths that could not be recorded, with
+/// the error, so the person hears about them.
+fn record_kept_files(
+    ledger: &Ledger,
+    session: &str,
+    kept: &[(PathBuf, Kept)],
+) -> Vec<(PathBuf, String)> {
     let now = unix_now();
+    let mut failed = Vec::new();
     for (path, kept) in kept {
-        ledger
+        if let Err(error) = ledger
             .record_kept_file(session, path, &kept.path, &kept.read, now)
             .with_context(|| format!("recording the kept copy {}", kept.path.display()))
-            .log_err();
+        {
+            log::error!("{error:#}");
+            failed.push((kept.path.clone(), format!("{error:#}")));
+        }
     }
+    failed
 }
 
-fn report_unsynced(
+fn report_kept_files(
     resolver: &dyn PathResolver,
     kept: &[(PathBuf, Kept)],
+    unrecorded: &[(PathBuf, String)],
     cx: &mut Context<AgentChangeTracker>,
 ) {
     for (path, kept) in kept {
-        if let Some(error) = &kept.unsynced
-            && let Some(project_path) = resolver.project_path(path, cx)
-        {
+        let not_recorded = unrecorded
+            .iter()
+            .find(|(kept_path, _)| *kept_path == kept.path)
+            .map(|(_, error)| KeptFileIssue::NotRecorded(error.clone().into()));
+        let not_synced = kept
+            .unsynced
+            .as_ref()
+            .map(|error| KeptFileIssue::NotSynced(error.clone().into()));
+        for issue in not_recorded.into_iter().chain(not_synced) {
             cx.emit(ChangeEvent::KeptFileNeedsAttention {
-                path: project_path,
+                path: resolver.project_path(path, cx),
                 kept_path: kept.path.clone(),
-                issue: KeptFileIssue::NotSynced(error.clone().into()),
+                issue,
             });
         }
     }

@@ -1087,7 +1087,7 @@ async fn text_written_through_an_old_descriptor_survives_garbage_collection(
     });
     let collected = task.await.expect("collect garbage");
     assert_eq!(collected.needs_attention.len(), 1);
-    let kept = &collected.needs_attention[0].kept_path;
+    let kept = &collected.needs_attention[0].1;
     assert_eq!(fs::read_to_string(kept).expect("kept"), "a\nB\nc\nHUMAN\n");
     assert_eq!(
         events.borrow().as_slice(),
