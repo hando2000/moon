@@ -1,11 +1,16 @@
-use std::time::Duration;
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
-use gpui::{AnyWindowHandle, App, Entity, Global};
+use gpui::{
+    Animation, AnimationExt, AnyElement, AnyWindowHandle, App, ElementId, Entity, Global,
+    IntoElement, Styled, Window, div, px,
+};
 use moon_actions::workspace::ToggleNightMode;
 use moon_notify::{Notice, NoticeId, NoticeKind, NoticeSource, RouteContext};
 use settings::Settings as _;
 use smallvec::SmallVec;
-use ui::MoonDuration;
+use theme::ActiveTheme as _;
+use ui::{MoonDuration, MoonEasing};
 
 use crate::{
     AppState, Workspace,
@@ -82,6 +87,42 @@ pub fn dim_surroundings_opacity(
     }
 }
 
+/// What to do with a window night mode asked to enter fullscreen.
+/// The AppKit mask lags the request, so exit cannot look at the mask alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullscreenExit {
+    /// The mask is already on: toggle it off now.
+    ToggleOff,
+    /// The request is still in flight: toggle once when the mask turns on.
+    WaitUntilMaskOn,
+    /// Night mode did not request this window.
+    Leave,
+}
+
+pub fn fullscreen_exit(requested: bool, mask_on: bool) -> FullscreenExit {
+    if !requested {
+        FullscreenExit::Leave
+    } else if mask_on {
+        FullscreenExit::ToggleOff
+    } else {
+        FullscreenExit::WaitUntilMaskOn
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChromeFade {
+    from: f32,
+    to: f32,
+    started: Instant,
+    duration: Duration,
+    easing_tide: bool,
+}
+
+struct RequestedFullscreen {
+    window: AnyWindowHandle,
+    exit_when_mask_on: bool,
+}
+
 struct NightMode {
     active: bool,
     escape_armed: bool,
@@ -90,7 +131,12 @@ struct NightMode {
     held: Vec<(NoticeId, Notice)>,
     next_held_id: u64,
     satellite: bool,
-    fullscreen_windows: Vec<AnyWindowHandle>,
+    fullscreen_windows: Vec<RequestedFullscreen>,
+    /// Settled chrome opacity. `1` is the day chrome, `0` is fully hidden.
+    chrome_opacity: f32,
+    fade: Option<ChromeFade>,
+    /// Bumps the fade element id so a new transition does not reuse a finished one.
+    fade_generation: u64,
 }
 
 impl Default for NightMode {
@@ -104,6 +150,9 @@ impl Default for NightMode {
             next_held_id: 1,
             satellite: false,
             fullscreen_windows: Vec::new(),
+            chrome_opacity: 1.0,
+            fade: None,
+            fade_generation: 0,
         }
     }
 }
@@ -140,6 +189,119 @@ pub fn escape_armed(cx: &App) -> bool {
 
 pub fn hides_chrome(cx: &App) -> bool {
     is_active(cx)
+}
+
+/// Chrome leaves the layout once the fade has reached hidden. During the fade it stays put and only changes opacity.
+pub fn omits_chrome(cx: &App) -> bool {
+    is_active(cx) && chrome_opacity(cx) <= 0.001
+}
+
+pub fn chrome_is_fading(cx: &App) -> bool {
+    cx.try_global::<NightMode>()
+        .is_some_and(|mode| mode.fade.is_some())
+}
+
+pub fn chrome_opacity(cx: &App) -> f32 {
+    let Some(mode) = cx.try_global::<NightMode>() else {
+        return 1.0;
+    };
+    let Some(fade) = mode.fade else {
+        return mode.chrome_opacity;
+    };
+    let elapsed = cx
+        .background_executor()
+        .now()
+        .saturating_duration_since(fade.started);
+    let raw = if fade.duration.is_zero() {
+        1.0
+    } else {
+        (elapsed.as_secs_f32() / fade.duration.as_secs_f32()).clamp(0.0, 1.0)
+    };
+    let eased = if fade.easing_tide {
+        MoonEasing::Tide.curve()(raw)
+    } else {
+        raw
+    };
+    fade.from + (fade.to - fade.from) * eased
+}
+
+/// Drops a finished fade before the frame that should show the settled chrome.
+pub fn sync_chrome_fade(cx: &mut App) {
+    let Some(fade) = cx.try_global::<NightMode>().and_then(|mode| mode.fade) else {
+        return;
+    };
+    let elapsed = cx
+        .background_executor()
+        .now()
+        .saturating_duration_since(fade.started);
+    let done = fade.duration.is_zero() || elapsed >= fade.duration;
+    if done {
+        let mode = cx.global_mut::<NightMode>();
+        mode.chrome_opacity = fade.to;
+        mode.fade = None;
+    }
+}
+
+/// Invisible clock. GPUI only schedules fade frames from layout, and Reduce Motion never mounts this.
+pub fn chrome_fade_driver(cx: &App) -> AnyElement {
+    let Some(mode) = cx.try_global::<NightMode>() else {
+        return div().into_any_element();
+    };
+    let Some(fade) = mode.fade else {
+        return div().into_any_element();
+    };
+    let generation = mode.fade_generation;
+    let easing_tide = fade.easing_tide;
+    div()
+        .absolute()
+        .w(px(0.))
+        .h(px(0.))
+        .with_animation(
+            ElementId::NamedInteger("night-chrome".into(), generation),
+            Animation::new(fade.duration).with_easing(move |progress| {
+                if easing_tide {
+                    MoonEasing::Tide.curve()(progress)
+                } else {
+                    progress
+                }
+            }),
+            |element, _delta| element,
+        )
+        .into_any_element()
+}
+
+/// Opacity for code outside the current line. `None` keeps every line at full contrast.
+pub fn surroundings_opacity(cx: &App) -> Option<f32> {
+    let mode = cx.try_global::<NightMode>()?;
+    let eclipse = cx.theme().name.as_ref() == theme::MOON_ECLIPSE_THEME;
+    dim_surroundings_opacity(
+        mode.active,
+        mode.settings.dim_surroundings,
+        cx.accessibility_options().increase_contrast,
+        eclipse,
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static PAINTED_DIM_ROWS: RefCell<Vec<(u32, f32)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn note_surroundings_paint(row: u32, opacity: f32) {
+    #[cfg(any(test, feature = "test-support"))]
+    PAINTED_DIM_ROWS.with(|rows| rows.borrow_mut().push((row, opacity)));
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = (row, opacity);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn painted_dim_rows() -> Vec<(u32, f32)> {
+    PAINTED_DIM_ROWS.with(|rows| rows.borrow().clone())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_painted_dim_rows() {
+    PAINTED_DIM_ROWS.with(|rows| rows.borrow_mut().clear());
 }
 
 pub fn center_layout(cx: &App) -> bool {
@@ -228,6 +390,7 @@ fn enter(cx: &mut App) {
     if show_intro {
         cx.global_mut::<NightMode>().intro_shown = true;
     }
+    start_chrome_fade(true, cx);
     sync_chrome(cx);
     if show_intro {
         toast_stack::post_notice_with_context(cx, intro_notice(cx), RouteContext::default());
@@ -238,11 +401,34 @@ fn exit(cx: &mut App) {
     cx.global_mut::<NightMode>().active = false;
     cx.global_mut::<NightMode>().escape_armed = false;
     cx.global_mut::<NightMode>().satellite = false;
+    start_chrome_fade(false, cx);
     sync_chrome(cx);
     let held = std::mem::take(&mut cx.global_mut::<NightMode>().held);
     for (_, notice) in held {
         toast_stack::post_notice(cx, notice);
     }
+}
+
+fn start_chrome_fade(entering: bool, cx: &mut App) {
+    let transition = chrome_transition(entering, cx.reduce_motion());
+    let from = chrome_opacity(cx);
+    let to = if entering { 0.0 } else { 1.0 };
+    let started = cx.background_executor().now();
+    let mode = cx.global_mut::<NightMode>();
+    mode.fade_generation = mode.fade_generation.wrapping_add(1);
+    if !transition.easing_tide {
+        mode.fade = None;
+        mode.chrome_opacity = to;
+        return;
+    }
+    mode.chrome_opacity = from;
+    mode.fade = Some(ChromeFade {
+        from,
+        to,
+        started,
+        duration: transition.duration,
+        easing_tide: true,
+    });
 }
 
 fn refresh_satellite(cx: &mut App) {
@@ -271,6 +457,15 @@ fn intro_notice(cx: &App) -> Notice {
 }
 
 fn sync_chrome(cx: &mut App) {
+    if AppState::try_global(cx).is_none() {
+        return;
+    }
+    // `cancel` is already inside `Workspace::update`. Touching that entity here panics;
+    // the defer runs after the lease is returned.
+    cx.defer(|cx| apply_chrome(cx));
+}
+
+fn apply_chrome(cx: &mut App) {
     let active = is_active(cx);
     let full_screen = cx
         .try_global::<NightMode>()
@@ -292,7 +487,9 @@ fn sync_chrome(cx: &mut App) {
                 let pane = pane.clone();
                 pane.update(cx, |pane, cx| {
                     if active {
-                        pane.set_should_display_tab_bar(|_, _| false);
+                        pane.set_should_display_tab_bar(|_, cx| {
+                            !omits_chrome(cx) && TabBarSettings::get_global(cx).show
+                        });
                     } else {
                         pane.set_should_display_tab_bar(|_, cx| {
                             TabBarSettings::get_global(cx).show
@@ -303,49 +500,129 @@ fn sync_chrome(cx: &mut App) {
             }
             cx.notify();
         });
-        let already_fullscreen = cx
-            .global::<NightMode>()
-            .fullscreen_windows
-            .contains(&window);
-        if full_screen && !already_fullscreen {
-            let turned_on = match window.update(cx, |_, window, _| {
-                if window.is_fullscreen() {
-                    false
-                } else {
-                    window.toggle_fullscreen();
-                    true
+        if full_screen {
+            let already_requested = cx
+                .global::<NightMode>()
+                .fullscreen_windows
+                .iter()
+                .any(|entry| entry.window == window);
+            if already_requested {
+                if let Some(entry) = cx
+                    .global_mut::<NightMode>()
+                    .fullscreen_windows
+                    .iter_mut()
+                    .find(|entry| entry.window == window)
+                {
+                    entry.exit_when_mask_on = false;
                 }
-            }) {
-                Ok(turned_on) => turned_on,
-                Err(error) => {
-                    log::error!("failed to enter night mode full screen: {error:#}");
-                    false
+            } else {
+                let turned_on = match window.update(cx, |_, window, _| {
+                    if window.is_fullscreen() {
+                        false
+                    } else {
+                        window.toggle_fullscreen();
+                        true
+                    }
+                }) {
+                    Ok(turned_on) => turned_on,
+                    Err(error) => {
+                        log::error!("failed to enter night mode full screen: {error:#}");
+                        false
+                    }
+                };
+                if turned_on {
+                    cx.global_mut::<NightMode>()
+                        .fullscreen_windows
+                        .push(RequestedFullscreen {
+                            window,
+                            exit_when_mask_on: false,
+                        });
                 }
-            };
-            if turned_on {
-                cx.global_mut::<NightMode>().fullscreen_windows.push(window);
             }
         }
     }
 
     if !active {
         let windows = std::mem::take(&mut cx.global_mut::<NightMode>().fullscreen_windows);
-        for window in windows {
-            if let Err(error) = window.update(cx, |_, window, _| {
-                if window.is_fullscreen() {
-                    window.toggle_fullscreen();
+        let mut still_waiting = Vec::new();
+        for entry in windows {
+            let mask_on = match entry
+                .window
+                .update(cx, |_, window, _| window.is_fullscreen())
+            {
+                Ok(mask_on) => mask_on,
+                Err(error) => {
+                    log::error!("failed to read night mode full screen: {error:#}");
+                    false
                 }
-            }) {
-                log::error!("failed to leave night mode full screen: {error:#}");
+            };
+            match fullscreen_exit(true, mask_on) {
+                FullscreenExit::ToggleOff => {
+                    if let Err(error) = entry.window.update(cx, |_, window, _| {
+                        window.toggle_fullscreen();
+                    }) {
+                        log::error!("failed to leave night mode full screen: {error:#}");
+                    }
+                }
+                FullscreenExit::WaitUntilMaskOn => {
+                    still_waiting.push(RequestedFullscreen {
+                        window: entry.window,
+                        exit_when_mask_on: true,
+                    });
+                }
+                FullscreenExit::Leave => {}
             }
         }
+        cx.global_mut::<NightMode>().fullscreen_windows = still_waiting;
+        watch_pending_fullscreen(cx);
+    }
+}
+
+fn watch_pending_fullscreen(cx: &mut App) {
+    let pending: Vec<AnyWindowHandle> = cx
+        .try_global::<NightMode>()
+        .map(|mode| {
+            mode.fullscreen_windows
+                .iter()
+                .filter(|entry| entry.exit_when_mask_on)
+                .map(|entry| entry.window)
+                .collect()
+        })
+        .unwrap_or_default();
+    for window in pending {
+        if let Err(error) = window.update(cx, |_, window, _| {
+            let handle = window.window_handle();
+            window.on_next_frame(move |window, cx| settle_fullscreen_exit(handle, window, cx));
+        }) {
+            log::error!("failed to watch night mode full screen: {error:#}");
+        }
+    }
+}
+
+fn settle_fullscreen_exit(handle: AnyWindowHandle, window: &mut Window, cx: &mut App) {
+    let waiting = cx.try_global::<NightMode>().is_some_and(|mode| {
+        mode.fullscreen_windows
+            .iter()
+            .any(|entry| entry.window == handle && entry.exit_when_mask_on)
+    });
+    if !waiting {
+        return;
+    }
+    if window.is_fullscreen() {
+        window.toggle_fullscreen();
+        cx.global_mut::<NightMode>()
+            .fullscreen_windows
+            .retain(|entry| entry.window != handle);
+    } else {
+        window.on_next_frame(move |window, cx| settle_fullscreen_exit(handle, window, cx));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestApp;
+    use gpui::{ParentElement, TestApp};
+    use ui::FluentBuilder as _;
 
     fn sample(kind: NoticeKind) -> Notice {
         Notice {
@@ -466,6 +743,116 @@ mod tests {
             assert!(hub.read(cx).visible_notices().iter().any(|stored| {
                 stored.notice.kind == NoticeKind::Info && stored.notice.title.as_ref() != INTRO_COPY
             }));
+        });
+    }
+
+    #[test]
+    fn exit_waits_for_a_fullscreen_mask_that_is_not_on_yet() {
+        assert_eq!(fullscreen_exit(true, true), FullscreenExit::ToggleOff);
+        assert_eq!(
+            fullscreen_exit(true, false),
+            FullscreenExit::WaitUntilMaskOn
+        );
+        assert_eq!(fullscreen_exit(false, true), FullscreenExit::Leave);
+
+        let mut mask_on = false;
+        let mut requested = true;
+        let mut toggles = 0;
+        assert_eq!(
+            fullscreen_exit(requested, mask_on),
+            FullscreenExit::WaitUntilMaskOn
+        );
+        mask_on = true;
+        assert_eq!(
+            fullscreen_exit(requested, mask_on),
+            FullscreenExit::ToggleOff
+        );
+        toggles += 1;
+        mask_on = false;
+        requested = false;
+        assert_eq!(toggles, 1);
+        assert!(!mask_on);
+        assert_eq!(fullscreen_exit(requested, mask_on), FullscreenExit::Leave);
+    }
+
+    struct ChromeProbe;
+
+    impl gpui::Render for ChromeProbe {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            sync_chrome_fade(cx);
+            div().when(chrome_is_fading(cx), |this| {
+                this.child(chrome_fade_driver(cx))
+            })
+        }
+    }
+
+    #[test]
+    fn reduce_motion_does_not_request_chrome_fade_frames() {
+        let mut app = TestApp::new();
+        app.update(|cx| {
+            init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut window = app.open_window(|_, _| ChromeProbe);
+        window.update(|_, window, cx| {
+            let _ = window.simulate_next_frame(cx);
+        });
+        app.update(|cx| toggle(cx));
+        window.draw();
+        window.update(|_, window, cx| {
+            assert_eq!(window.simulate_next_frame(cx), 0);
+            assert!(omits_chrome(cx));
+            assert!(!chrome_is_fading(cx));
+        });
+
+        app.update(|cx| {
+            toggle(cx);
+            cx.set_reduce_motion(false);
+            toggle(cx);
+        });
+        window.draw();
+        window.update(|_, window, cx| {
+            assert!(window.simulate_next_frame(cx) > 0);
+            assert!(chrome_is_fading(cx));
+        });
+    }
+
+    #[gpui::test]
+    async fn second_escape_does_not_update_the_leased_workspace(cx: &mut gpui::TestAppContext) {
+        use settings::Settings as _;
+
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = project::Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| crate::Workspace::test_new(project, window, cx));
+        workspace.update_in(cx, |workspace, _window, cx| {
+            AppState::set_global(workspace.app_state().clone(), cx);
+            init(cx);
+            toggle(cx);
+            assert!(is_active(cx));
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.cancel(&menu::Cancel, window, cx);
+            workspace.cancel(&menu::Cancel, window, cx);
+            assert!(!is_active(cx));
+            assert!(!hides_chrome(cx));
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            let show = TabBarSettings::get_global(cx).show;
+            let pane = workspace.active_pane().clone();
+            pane.update(cx, |pane, cx| {
+                assert_eq!(pane.displays_tab_bar(window, cx), show);
+            });
         });
     }
 

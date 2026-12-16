@@ -9,10 +9,10 @@ pub mod item;
 pub mod markers;
 mod modal_layer;
 pub mod moon_frame;
-pub mod night_mode;
 mod multi_workspace;
 #[cfg(test)]
 mod multi_workspace_tests;
+pub mod night_mode;
 pub mod notifications;
 pub mod pane;
 pub mod pane_group;
@@ -2711,11 +2711,11 @@ impl Workspace {
     }
 
     pub fn activity_bar_visible(&self, cx: &App) -> bool {
-        ActivityBarSettings::get_global(cx).show && !night_mode::hides_chrome(cx)
+        ActivityBarSettings::get_global(cx).show && !night_mode::omits_chrome(cx)
     }
 
     pub fn status_bar_visible(&self, cx: &App) -> bool {
-        StatusBarSettings::get_global(cx).show && !night_mode::hides_chrome(cx)
+        StatusBarSettings::get_global(cx).show && !night_mode::omits_chrome(cx)
     }
 
     pub fn multi_workspace(&self) -> Option<&WeakEntity<MultiWorkspace>> {
@@ -7624,7 +7624,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Stateful<Div>> {
-        if self.zoomed_position == Some(position) || night_mode::hides_chrome(cx) {
+        if self.zoomed_position == Some(position) || night_mode::omits_chrome(cx) {
             return None;
         }
 
@@ -7649,7 +7649,10 @@ impl Workspace {
                     .id(dock_element_id)
                     .track_focus(&dock.focus_handle(cx))
                     .flex_none()
-                    .w_0(),
+                    .w_0()
+                    .when(night_mode::chrome_is_fading(cx), |this| {
+                        this.opacity(night_mode::chrome_opacity(cx))
+                    }),
             );
         }
         let dock_is_open = dock.read(cx).is_open();
@@ -7657,6 +7660,9 @@ impl Workspace {
 
         let mut container = div()
             .id(dock_element_id)
+            .when(night_mode::chrome_is_fading(cx), |this| {
+                this.opacity(night_mode::chrome_opacity(cx))
+            })
             .debug_selector(|| dock_element_id.into())
             .when(dock_is_open, |this| {
                 this.role(gpui::Role::Complementary)
@@ -8570,7 +8576,11 @@ impl Render for Workspace {
                 div()
                     .h_full()
                     .w(relative(size))
-                    .bg(cx.theme().colors().editor_background)
+                    .bg(if night_mode::is_active(cx) {
+                        cx.theme().moon().surface_sunken
+                    } else {
+                        cx.theme().colors().editor_background
+                    })
                     .border_color(cx.theme().colors().pane_group_border)
             })
         };
@@ -8613,7 +8623,8 @@ impl Render for Workspace {
             });
         }
 
-        let hides_chrome = night_mode::hides_chrome(cx);
+        night_mode::sync_chrome_fade(cx);
+        let hides_chrome = night_mode::omits_chrome(cx);
         let left_edge_rails = if hides_chrome {
             Vec::new()
         } else {
@@ -8626,6 +8637,18 @@ impl Render for Workspace {
             self.edge_rail_host
                 .render_side(edge_rail::EdgeSide::Right, window, cx)
         };
+        let fade_rails = |rails: Vec<gpui::AnyElement>| -> Vec<gpui::AnyElement> {
+            if !night_mode::chrome_is_fading(cx) {
+                return rails;
+            }
+            let opacity = night_mode::chrome_opacity(cx);
+            rails
+                .into_iter()
+                .map(|rail| div().opacity(opacity).child(rail).into_any_element())
+                .collect()
+        };
+        let left_edge_rails = fade_rails(left_edge_rails);
+        let right_edge_rails = fade_rails(right_edge_rails);
         let right_rail_width = if hides_chrome {
             gpui::Pixels::ZERO
         } else {
@@ -8664,10 +8687,13 @@ impl Render for Workspace {
             .size_full()
             .flex()
             .flex_col()
-            .bg(if night_mode::hides_chrome(cx) {
+            .bg(if night_mode::is_active(cx) {
                 cx.theme().moon().surface_sunken
             } else {
                 colors.background
+            })
+            .when(night_mode::chrome_is_fading(cx), |this| {
+                this.child(night_mode::chrome_fade_driver(cx))
             })
             .map(|this| match window.window_decorations() {
                 Decorations::Server => this,
@@ -8688,37 +8714,41 @@ impl Render for Workspace {
             .when_some(
                 self.titlebar_item
                     .clone()
-                    .filter(|_| !night_mode::hides_chrome(cx)),
+                    .filter(|_| !night_mode::omits_chrome(cx)),
                 |this, item| {
-                this.child(
-                    div()
-                        .id("titlebar-region")
-                        .track_focus(&self.titlebar_focus_handle)
-                        .tab_group()
-                        .role(gpui::Role::Toolbar)
-                        .aria_label(ui_text::text!("Title bar"))
-                        .on_key_down(cx.listener(
-                            |workspace, event: &gpui::KeyDownEvent, window, cx| {
-                                if event.keystroke.modifiers.modified() {
-                                    return;
-                                }
-                                match event.keystroke.key.as_str() {
-                                    "right" => {
-                                        workspace.move_titlebar_item_focus(true, window, cx);
-                                        cx.stop_propagation();
+                    this.child(
+                        div()
+                            .id("titlebar-region")
+                            .when(night_mode::chrome_is_fading(cx), |this| {
+                                this.opacity(night_mode::chrome_opacity(cx))
+                            })
+                            .track_focus(&self.titlebar_focus_handle)
+                            .tab_group()
+                            .role(gpui::Role::Toolbar)
+                            .aria_label(ui_text::text!("Title bar"))
+                            .on_key_down(cx.listener(
+                                |workspace, event: &gpui::KeyDownEvent, window, cx| {
+                                    if event.keystroke.modifiers.modified() {
+                                        return;
                                     }
-                                    "left" => {
-                                        workspace.move_titlebar_item_focus(false, window, cx);
-                                        cx.stop_propagation();
+                                    match event.keystroke.key.as_str() {
+                                        "right" => {
+                                            workspace.move_titlebar_item_focus(true, window, cx);
+                                            cx.stop_propagation();
+                                        }
+                                        "left" => {
+                                            workspace.move_titlebar_item_focus(false, window, cx);
+                                            cx.stop_propagation();
+                                        }
+                                        _ => {}
                                     }
-                                    _ => {}
-                                }
-                            },
-                        ))
-                        .w_full()
-                        .child(item),
-                )
-            })
+                                },
+                            ))
+                            .w_full()
+                            .child(item),
+                    )
+                },
+            )
             .on_modifiers_changed(move |_, _, cx| {
                 for &id in &notification_entities {
                     cx.notify(id);
@@ -8828,7 +8858,17 @@ impl Render for Workspace {
                                     .when(
                                         self.activity_bar_side(cx)
                                             == Some(settings::ActivityBarPosition::Left),
-                                        |this| this.child(self.activity_bar.clone()),
+                                        |this| {
+                                            if night_mode::chrome_is_fading(cx) {
+                                                this.child(
+                                                    div()
+                                                        .opacity(night_mode::chrome_opacity(cx))
+                                                        .child(self.activity_bar.clone()),
+                                                )
+                                            } else {
+                                                this.child(self.activity_bar.clone())
+                                            }
+                                        },
                                     )
                                     .child({
                                         match bottom_dock_layout {
@@ -9078,7 +9118,17 @@ impl Render for Workspace {
                                     .when(
                                         self.activity_bar_side(cx)
                                             == Some(settings::ActivityBarPosition::Right),
-                                        |this| this.child(self.activity_bar.clone()),
+                                        |this| {
+                                            if night_mode::chrome_is_fading(cx) {
+                                                this.child(
+                                                    div()
+                                                        .opacity(night_mode::chrome_opacity(cx))
+                                                        .child(self.activity_bar.clone()),
+                                                )
+                                            } else {
+                                                this.child(self.activity_bar.clone())
+                                            }
+                                        },
                                     )
                                     .children(right_edge_rails),
                             )
@@ -9148,7 +9198,16 @@ impl Render for Workspace {
                         )
                     })
                     .when(self.status_bar_visible(cx), |parent| {
-                        parent.child(self.status_bar.clone())
+                        if night_mode::chrome_is_fading(cx) {
+                            parent.child(
+                                div()
+                                    .w_full()
+                                    .opacity(night_mode::chrome_opacity(cx))
+                                    .child(self.status_bar.clone()),
+                            )
+                        } else {
+                            parent.child(self.status_bar.clone())
+                        }
                     })
                     .child(self.toast_layer.clone()),
             )

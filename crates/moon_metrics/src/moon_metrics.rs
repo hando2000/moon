@@ -33,8 +33,10 @@ impl Store {
             .write_all(&line)?;
         Ok(())
     }
-    fn startup_history(&self) -> anyhow::Result<Option<Duration>> {
+    fn read_startup_history(&self) -> anyhow::Result<StartupHistory> {
         let mut values = Vec::new();
+        let mut saw_valid = false;
+        let mut saw_invalid = false;
         for path in [
             self.directory.join("metrics.1.jsonl"),
             self.directory.join("metrics.jsonl"),
@@ -46,9 +48,14 @@ impl Store {
             };
             for line in BufReader::new(file).lines() {
                 let line = line?;
+                if line.trim().is_empty() {
+                    continue;
+                }
                 let Ok(record) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    saw_invalid = true;
                     continue;
                 };
+                saw_valid = true;
                 if record.get("v").and_then(|value| value.as_u64()) == Some(1)
                     && record.get("name").and_then(|value| value.as_str()) == Some("startup.cold")
                 {
@@ -59,13 +66,46 @@ impl Store {
                 }
             }
         }
+        if values.is_empty() {
+            if saw_invalid {
+                anyhow::bail!("startup history had no readable cold start");
+            }
+            if saw_valid {
+                return Ok(StartupHistory::Known(None));
+            }
+            return Ok(StartupHistory::Absent);
+        }
         let start = values.len().saturating_sub(5);
         let recent = &mut values[start..];
         recent.sort_unstable();
-        Ok(recent
-            .get(recent.len() / 2)
-            .copied()
-            .map(Duration::from_nanos))
+        Ok(StartupHistory::Known(
+            recent
+                .get(recent.len() / 2)
+                .copied()
+                .map(Duration::from_nanos),
+        ))
+    }
+
+    fn startup_history(&self) -> anyhow::Result<Option<Duration>> {
+        Ok(match self.read_startup_history()? {
+            StartupHistory::Absent => None,
+            StartupHistory::Known(median) => median,
+        })
+    }
+}
+
+enum StartupHistory {
+    /// No metrics file, or a file with no records. That is a first launch.
+    Absent,
+    /// The file parsed. `None` means it has records, but none are cold starts.
+    Known(Option<Duration>),
+}
+
+fn classify_launch(history: &anyhow::Result<StartupHistory>) -> StartupLaunchKind {
+    match history {
+        Ok(StartupHistory::Absent) => StartupLaunchKind::First,
+        Ok(StartupHistory::Known(_)) => StartupLaunchKind::Returning,
+        Err(_) => StartupLaunchKind::Unreadable,
     }
 }
 fn store() -> &'static Mutex<Store> {
@@ -85,28 +125,41 @@ pub enum Mark {
     WorkspaceUsable,
 }
 fn record_mark(
-    marks: &mut BTreeMap<Mark, (Instant, SystemTime)>,
+    marks: &mut BTreeMap<Mark, Instant>,
     mark: Mark,
-    store: &Store,
+    at: Instant,
+    store: Option<&Store>,
 ) -> anyhow::Result<()> {
-    let now = Instant::now();
-    marks.insert(mark, (now, SystemTime::now()));
-    if mark == Mark::WorkspaceUsable {
-        if let Some((start, _)) = marks.get(&Mark::AppLaunched) {
-            let duration = now.duration_since(*start);
-            store.write("startup.workspace_usable", duration, &[])?;
-            store.write("startup.cold", duration, &[])?;
-        }
+    let launched_at = marks.get(&Mark::AppLaunched).copied();
+    marks.insert(mark, at);
+    if mark != Mark::WorkspaceUsable {
+        return Ok(());
     }
+    let (Some(start), Some(store)) = (launched_at, store) else {
+        return Ok(());
+    };
+    let duration = at.saturating_duration_since(start);
+    store.write("startup.workspace_usable", duration, &[])?;
+    store.write("startup.cold", duration, &[])?;
     Ok(())
 }
 pub fn mark(mark: Mark) {
-    static MARKS: OnceLock<Mutex<BTreeMap<Mark, (Instant, SystemTime)>>> = OnceLock::new();
+    mark_at(mark, Instant::now());
+}
+/// `AppLaunched` stays in memory. Opening the metrics store would freeze `paths::data_dir()`
+/// before `--user-data-dir` can run.
+pub fn mark_at(mark: Mark, at: Instant) {
+    static MARKS: OnceLock<Mutex<BTreeMap<Mark, Instant>>> = OnceLock::new();
     let marks = MARKS.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let result = marks
-        .lock()
-        .map_err(|error| anyhow::anyhow!("metrics marks lock poisoned: {error}"))
-        .and_then(|mut marks| with_store(|store| record_mark(&mut marks, mark, store)));
+    let result = (|| -> anyhow::Result<()> {
+        let mut marks = marks
+            .lock()
+            .map_err(|error| anyhow::anyhow!("metrics marks lock poisoned: {error}"))?;
+        if mark == Mark::AppLaunched {
+            return record_mark(&mut marks, mark, at, None);
+        }
+        with_store(|store| record_mark(&mut marks, mark, at, Some(store)))
+    })();
     if let Err(error) = result {
         log::error!("failed to record mark: {error:#}");
     }
@@ -137,6 +190,24 @@ pub fn record_latency(name: &'static str, duration: Duration, tags: &[(&str, &st
         log::error!("failed to record metric: {error:#}");
     }
 }
+/// How a previous startup file should choose the splash. An empty file is a first launch.
+/// Broken JSON and a poisoned lock are not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupLaunchKind {
+    First,
+    Returning,
+    Unreadable,
+}
+
+pub fn startup_launch_kind() -> StartupLaunchKind {
+    let history = with_store(Store::read_startup_history);
+    let kind = classify_launch(&history);
+    if let Err(error) = history {
+        log::error!("failed to read startup history: {error:#}");
+    }
+    kind
+}
+
 pub fn startup_history() -> Option<Duration> {
     match with_store(Store::startup_history) {
         Ok(history) => history,
@@ -156,19 +227,25 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let store = Store::new(directory.path().to_path_buf());
         let mut marks = BTreeMap::new();
-        record_mark(&mut marks, Mark::AppLaunched, &store)?;
-        record_mark(&mut marks, Mark::WorkspaceUsable, &store)?;
+        let launched = Instant::now();
+        let usable = launched + Duration::from_millis(900);
+        record_mark(&mut marks, Mark::AppLaunched, launched, Some(&store))?;
+        record_mark(&mut marks, Mark::WorkspaceUsable, usable, Some(&store))?;
         let content = std::fs::read_to_string(directory.path().join("metrics.jsonl"))?;
-        let names: Vec<String> = content
+        let records: Vec<serde_json::Value> = content
             .lines()
-            .map(|line| -> anyhow::Result<String> {
-                Ok(serde_json::from_str::<serde_json::Value>(line)?["name"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("missing name"))?
-                    .to_owned())
-            })
-            .collect::<anyhow::Result<_>>()?;
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let names: Vec<&str> = records
+            .iter()
+            .map(|record| record["name"].as_str().unwrap_or_default())
+            .collect();
         assert_eq!(names, ["startup.workspace_usable", "startup.cold"]);
+        assert!(
+            records
+                .iter()
+                .all(|record| record["duration_ns"].as_u64() == Some(900_000_000))
+        );
         assert!(store.startup_history()?.is_some());
         Ok(())
     }
@@ -205,6 +282,50 @@ mod tests {
             store.write("startup.cold", Duration::from_millis(milliseconds), &[])?;
         }
         assert_eq!(store.startup_history()?, Some(Duration::from_millis(30)));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_file_is_a_first_launch_and_broken_json_is_not() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(directory.path().to_path_buf());
+        assert!(matches!(
+            store.read_startup_history()?,
+            StartupHistory::Absent
+        ));
+        assert_eq!(store.startup_history()?, None);
+        assert_eq!(
+            classify_launch(&store.read_startup_history()),
+            StartupLaunchKind::First
+        );
+
+        std::fs::write(directory.path().join("metrics.jsonl"), b"{not-json\n")?;
+        assert!(store.startup_history().is_err());
+        assert_eq!(
+            classify_launch(&store.read_startup_history()),
+            StartupLaunchKind::Unreadable
+        );
+
+        store.write("agent.hunk_latency", Duration::from_millis(12), &[])?;
+        std::fs::write(
+            directory.path().join("metrics.jsonl"),
+            "{\"v\":1,\"name\":\"agent.hunk_latency\",\"duration_ns\":1,\"wall_time_ms\":1,\"tags\":{}}\n",
+        )?;
+        assert_eq!(store.startup_history()?, None);
+        assert_eq!(
+            classify_launch(&store.read_startup_history()),
+            StartupLaunchKind::Returning
+        );
+
+        std::fs::write(
+            directory.path().join("metrics.jsonl"),
+            "{not-json\n{\"v\":1,\"name\":\"startup.cold\",\"duration_ns\":40000000,\"wall_time_ms\":1,\"tags\":{}}\n",
+        )?;
+        assert_eq!(store.startup_history()?, Some(Duration::from_millis(40)));
+        assert_eq!(
+            classify_launch(&store.read_startup_history()),
+            StartupLaunchKind::Returning
+        );
         Ok(())
     }
 }

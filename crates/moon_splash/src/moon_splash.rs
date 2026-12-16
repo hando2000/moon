@@ -18,7 +18,8 @@ pub const REDUCED_DISMISS: Duration = Duration::from_millis(120);
 pub const PHASE_AFTER: Duration = Duration::from_millis(1_200);
 /// Moonrise travel. A ready app before this point keeps the final frame.
 pub const MOONRISE: Duration = Duration::from_millis(480);
-/// Splash bookkeeping must stay inside this budget versus a startup with no splash (NFR-01).
+/// Ceiling for the splash decision microbench. NFR-01 compares `startup.workspace_usable`
+/// across two default-mode runs, with the splash path and without it.
 pub const MAX_STARTUP_OVERHEAD: Duration = Duration::from_millis(50);
 
 const SPLASH_WIDTH: f32 = 560.0;
@@ -129,6 +130,23 @@ pub fn decide(input: DecideInput) -> Decision {
     }
 }
 
+/// A focused frame is usable when the root file tree is drawn, or when there is no
+/// worktree yet (welcome / empty project) so the splash cannot hang.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsableFrame {
+    pub focused: bool,
+    /// `None` means the window has no visible worktree.
+    pub roots_ready: Option<bool>,
+}
+
+pub fn frame_is_usable(frame: UsableFrame) -> bool {
+    frame.focused && frame.roots_ready.unwrap_or(true)
+}
+
+pub fn first_launch_from_kind(kind: moon_metrics::StartupLaunchKind) -> bool {
+    matches!(kind, moon_metrics::StartupLaunchKind::First)
+}
+
 pub fn moonrise_offset(since_show: Duration, presentation: Presentation) -> f32 {
     if presentation != Presentation::Moonrise {
         return 0.0;
@@ -138,14 +156,15 @@ pub fn moonrise_offset(since_show: Duration, presentation: Presentation) -> f32 
     40.0 * (1.0 - eased)
 }
 
-/// Records `Mark::AppLaunched` once paths exist. Later usable timing is measured from here.
-pub fn record_process_launch() {
-    moon_metrics::mark(moon_metrics::Mark::AppLaunched);
+/// Records `Mark::AppLaunched` at the process instant, before the metrics directory exists.
+pub fn record_process_launch(launched_at: Instant) {
+    moon_metrics::mark_at(moon_metrics::Mark::AppLaunched, launched_at);
 }
 
 /// Arms the splash clock from the process launch instant. The window is not opened here.
+/// A broken history file is a warm start: Moonrise only plays on a real first launch.
 pub fn arm(launched_at: Instant, cx: &mut App) {
-    let first_launch = moon_metrics::startup_history().is_none();
+    let first_launch = first_launch_from_kind(moon_metrics::startup_launch_kind());
     begin(launched_at, first_launch, cx);
 }
 
@@ -622,7 +641,46 @@ mod tests {
     }
 
     #[test]
-    fn splash_policy_p95_stays_within_50ms_of_baseline() {
+    fn unreadable_or_returning_history_is_not_moonrise() {
+        for kind in [
+            moon_metrics::StartupLaunchKind::Unreadable,
+            moon_metrics::StartupLaunchKind::Returning,
+        ] {
+            assert!(!first_launch_from_kind(kind));
+            let decision = decide(input(1_000, Some(900), first_launch_from_kind(kind), false));
+            assert_eq!(decision.presentation, Presentation::Abbreviated);
+        }
+        assert!(first_launch_from_kind(
+            moon_metrics::StartupLaunchKind::First
+        ));
+    }
+
+    #[test]
+    fn welcome_focus_is_usable_and_an_unready_tree_is_not() {
+        assert!(frame_is_usable(UsableFrame {
+            focused: true,
+            roots_ready: None,
+        }));
+        assert!(frame_is_usable(UsableFrame {
+            focused: true,
+            roots_ready: Some(true),
+        }));
+        assert!(!frame_is_usable(UsableFrame {
+            focused: true,
+            roots_ready: Some(false),
+        }));
+        assert!(!frame_is_usable(UsableFrame {
+            focused: false,
+            roots_ready: Some(true),
+        }));
+        assert!(!frame_is_usable(UsableFrame {
+            focused: false,
+            roots_ready: None,
+        }));
+    }
+
+    #[test]
+    fn splash_decision_microbench_stays_within_50ms() {
         const SAMPLES: usize = 200;
         let mut with_splash = Vec::with_capacity(SAMPLES);
         let mut baseline = Vec::with_capacity(SAMPLES);
@@ -652,11 +710,11 @@ mod tests {
         let delta = splash_p95.saturating_sub(baseline_p95);
         assert!(
             splash_p95 <= MAX_STARTUP_OVERHEAD,
-            "splash p95 {splash_p95:?} exceeded 50ms"
+            "decision microbench {splash_p95:?} exceeded 50ms"
         );
         assert!(
             delta <= MAX_STARTUP_OVERHEAD,
-            "splash p95 delta {delta:?} exceeded 50ms"
+            "decision microbench delta {delta:?} exceeded 50ms"
         );
     }
 

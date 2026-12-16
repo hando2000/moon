@@ -22,7 +22,10 @@ use fs::{Fs, RealFs};
 use futures::{FutureExt, StreamExt, channel::oneshot};
 use git::GitHostingProviderRegistry;
 use git_ui::clone::clone_and_open;
-use gpui::{App, AppContext, Application, AsyncApp, QuitMode, Task, TaskExt, UpdateGlobal as _};
+use gpui::{
+    App, AppContext, Application, AsyncApp, QuitMode, Task, TaskExt, UpdateGlobal as _, WeakEntity,
+    Window,
+};
 use gpui_platform;
 
 use gpui_tokio::Tokio;
@@ -233,6 +236,9 @@ fn install_panic_hook() {
 
 fn main() {
     let launched_at = std::time::Instant::now();
+    // t0 of startup.workspace_usable. This must not open the metrics store:
+    // that would freeze `paths::data_dir()` before `--user-data-dir`.
+    moon_splash::record_process_launch(launched_at);
     #[cfg(unix)]
     util::prevent_root_execution();
 
@@ -308,8 +314,6 @@ fn main() {
     }
 
     zlog::init();
-    // t0 of startup.workspace_usable. Splash reads this later and does not move it.
-    moon_splash::record_process_launch();
 
     if stdout_is_a_pty() {
         zlog::init_output_stdout();
@@ -571,12 +575,12 @@ fn main() {
                 tx.send(()).ok();
             }
         });
-        let splash_usable = cx.observe_new::<workspace::Workspace>(|_, window, _| {
-            if let Some(window) = window {
-                window.on_next_frame(|_, cx| {
-                    moon_splash::note_workspace_usable(cx);
-                });
-            }
+        let splash_usable = cx.observe_new::<workspace::Workspace>(|_, window, cx| {
+            let Some(window) = window else {
+                return;
+            };
+            let workspace = cx.entity().downgrade();
+            window.on_next_frame(move |window, cx| poll_splash_usable(workspace, window, cx));
         });
 
         let restore_finished = cx.background_spawn(restore_task).shared();
@@ -640,6 +644,34 @@ fn main() {
         })
         .detach();
     });
+}
+
+fn poll_splash_usable(
+    workspace: WeakEntity<workspace::Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let frame = match workspace.read_with(cx, |workspace, cx| {
+        let worktrees: Vec<_> = workspace.project().read(cx).visible_worktrees(cx).collect();
+        let roots_ready = worktrees
+            .iter()
+            .all(|worktree| worktree.read(cx).root_entry().is_some());
+        moon_splash::UsableFrame {
+            focused: window.focused(cx).is_some(),
+            roots_ready: (!worktrees.is_empty()).then_some(roots_ready),
+        }
+    }) {
+        Ok(frame) => frame,
+        Err(error) => {
+            log::error!("stopped waiting for a usable workspace frame: {error:#}");
+            return;
+        }
+    };
+    if moon_splash::frame_is_usable(frame) {
+        moon_splash::note_workspace_usable(cx);
+        return;
+    }
+    window.on_next_frame(move |window, cx| poll_splash_usable(workspace, window, cx));
 }
 
 fn init_paths() -> HashMap<io::ErrorKind, Vec<&'static Path>> {
