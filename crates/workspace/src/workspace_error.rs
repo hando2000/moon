@@ -198,7 +198,7 @@ impl WorkspaceError for PortalError {
     fn primary_action(&self) -> ErrorAction {
         ErrorAction::link(
             ui_text::text!("See docs"),
-            "https://zed.dev/docs/linux#i-cant-open-any-files",
+            "https://github.com/handonn2000/moon",
         )
     }
 }

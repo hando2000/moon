@@ -205,7 +205,7 @@ impl Render for KeyContextView {
                     .child(
                         Button::new("open_documentation", ui_text::text!("Open Documentation"))
                             .style(ButtonStyle::Filled)
-                            .on_click(|_, _, cx| cx.open_url("https://zed.dev/docs/key-bindings")),
+                            .on_click(|_, _, cx| cx.open_url("https://github.com/handonn2000/moon")),
                     )
                     .child(
                         Button::new("view_default_keymap", ui_text::text!("View Default Keymap"))

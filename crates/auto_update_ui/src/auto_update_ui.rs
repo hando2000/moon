@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use agent_spi::SessionPhase;
 use auto_update::{AutoUpdater, release_notes_url};
 use gpui::{
     App, DismissEvent, EventEmitter, FocusHandle, Focusable, TaskExt, Window, actions, prelude::*,
@@ -15,6 +16,41 @@ use workspace::{
         simple_message_notification::MessageNotification,
     },
 };
+
+fn working_session_count<'a>(phases: impl Iterator<Item = &'a SessionPhase>) -> usize {
+    phases
+        .filter(|phase| matches!(phase, SessionPhase::Working))
+        .count()
+}
+
+pub fn restart_to_update(window: &mut Window, cx: &mut App) {
+    let count = agent_spi::session_directory(cx)
+        .map(|directory| {
+            let sessions = directory.read(cx).0.sessions(cx);
+            working_session_count(sessions.iter().map(|session| &session.phase))
+        })
+        .unwrap_or(0);
+    if count == 0 {
+        workspace::reload(cx);
+        return;
+    }
+    let answer = window.prompt(
+        gpui::PromptLevel::Warning,
+        &format!("{count} agent session(s) are working. Restart to install the update?"),
+        None,
+        &[
+            gpui::PromptButton::new("Restart"),
+            gpui::PromptButton::cancel("Cancel"),
+        ],
+        cx,
+    );
+    cx.spawn(async move |cx| {
+        if matches!(answer.await, Ok(0)) {
+            cx.update(workspace::reload);
+        }
+    })
+    .detach();
+}
 
 actions!(
     auto_update,
@@ -210,4 +246,25 @@ pub fn notify_if_app_was_updated(cx: &mut App) {
         anyhow::Ok(())
     })
     .detach();
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    #[test]
+    fn counts_only_working_sessions() {
+        assert_eq!(
+            working_session_count(
+                [
+                    SessionPhase::Ready,
+                    SessionPhase::Working,
+                    SessionPhase::Working
+                ]
+                .iter()
+            ),
+            2
+        );
+        assert_eq!(working_session_count([SessionPhase::Ready].iter()), 0);
+    }
 }
