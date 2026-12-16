@@ -538,6 +538,8 @@ mach2 = "0.5"
 markup5ever_rcdom = "0.39"
 mermaid-rs-renderer = { version = "=0.3.1", default-features = false }
 metal = "0.33"
+minisign = "0.11.0"
+minisign-verify = "0.3.2"
 moka = { version = "0.12.10", features = ["sync"] }
 nix = "0.29"
 notify-rust = "4"

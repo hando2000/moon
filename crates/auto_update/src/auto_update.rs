@@ -30,8 +30,12 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
+use util::ResultExt as _;
 use util::command::new_command;
 use workspace::Workspace;
+
+pub const MOON_UPDATE_PUBLIC_KEY: &str = include_str!("../moon_update.pub");
+const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
 
 const SHOULD_SHOW_UPDATE_NOTIFICATION_KEY: &str = "auto-updater-should-show-updated-notification";
 
@@ -95,45 +99,90 @@ fn verify_digest(hasher: Sha256, expected_digest: Option<&str>, url: &str) -> Re
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn verify_signing_teams(current: &str, update: &str) -> Result<()> {
-    fn team(output: &str) -> Option<&str> {
-        output
-            .lines()
-            .find_map(|line| line.strip_prefix("TeamIdentifier="))
-            .filter(|team| !team.is_empty() && *team != "not set")
-    }
-    let current = team(current).context("running app has no signing Team ID")?;
-    let update = team(update).context("update has no signing Team ID")?;
+fn parse_update_public_key(raw: &str) -> Result<minisign_verify::PublicKey> {
+    let trimmed = raw.trim();
+    let has_key_material = trimmed.lines().any(|line| {
+        let line = line.trim();
+        !line.is_empty() && !line.starts_with('#')
+    });
     anyhow::ensure!(
-        current == update,
-        "update signing Team ID does not match running app"
+        has_key_material,
+        "Moon update signing public key is not configured (run script/release-key and rebuild)"
     );
-    Ok(())
+
+    if let Ok(key) = minisign_verify::PublicKey::decode(trimmed) {
+        return Ok(key);
+    }
+    if !trimmed.contains('\n')
+        && let Ok(key) = minisign_verify::PublicKey::from_base64(trimmed)
+    {
+        return Ok(key);
+    }
+    anyhow::bail!("invalid Moon update signing public key")
 }
 
-#[cfg(target_os = "macos")]
-async fn verify_app_signature(path: &Path) -> Result<String> {
-    let output = new_command("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict"])
-        .arg(path)
-        .output()
-        .await?;
+fn embedded_update_public_key() -> Result<minisign_verify::PublicKey> {
+    if let Some(raw) = option_env!("MOON_UPDATE_PUBLIC_KEY")
+        && !raw.trim().is_empty()
+    {
+        return parse_update_public_key(raw);
+    }
+    parse_update_public_key(MOON_UPDATE_PUBLIC_KEY)
+}
+
+fn format_minisign_error(
+    error: minisign_verify::Error,
+    asset_url: &str,
+    signature_url: &str,
+) -> anyhow::Error {
+    match error {
+        minisign_verify::Error::UnexpectedKeyId => anyhow::anyhow!(
+            "update signature from {signature_url} does not match Moon's embedded signing key"
+        ),
+        minisign_verify::Error::InvalidSignature => {
+            anyhow::anyhow!("update from {asset_url} failed minisign signature verification")
+        }
+        minisign_verify::Error::UnsupportedLegacyMode => anyhow::anyhow!(
+            "update signature from {signature_url} uses unsupported legacy minisign format; pre-hashed Ed25519 is required"
+        ),
+        other => anyhow::anyhow!(
+            "update from {asset_url} failed minisign signature verification ({signature_url}): {other}"
+        ),
+    }
+}
+
+async fn fetch_release_signature(
+    signature_url: Option<&str>,
+    asset_url: &str,
+    client: &HttpClientWithUrl,
+) -> Result<minisign_verify::Signature> {
+    let signature_url = signature_url.with_context(|| {
+        format!("missing minisign signature file (.minisig) for update {asset_url}")
+    })?;
+    let mut response = client.get(signature_url, Default::default(), true).await?;
     anyhow::ensure!(
-        output.status.success(),
-        "invalid app signature for {path:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
+        response.status().is_success(),
+        "failed to download update signature from {signature_url}: {:?}",
+        response.status()
     );
-    let output = new_command("/usr/bin/codesign")
-        .args(["--display", "--verbose=4"])
-        .arg(path)
-        .output()
-        .await?;
-    anyhow::ensure!(
-        output.status.success(),
-        "cannot inspect app signature for {path:?}"
-    );
-    Ok(String::from_utf8_lossy(&output.stderr).into_owned())
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let response_body = response.body_mut();
+    loop {
+        let bytes_read = response_body.read(&mut chunk).await?;
+        if bytes_read == 0 {
+            break;
+        }
+        anyhow::ensure!(
+            body.len().saturating_add(bytes_read) <= MAX_SIGNATURE_BYTES,
+            "update signature from {signature_url} exceeds maximum allowed size"
+        );
+        body.extend_from_slice(&chunk[..bytes_read]);
+    }
+    let text = std::str::from_utf8(&body)
+        .with_context(|| format!("update signature from {signature_url} is not valid UTF-8"))?;
+    minisign_verify::Signature::decode(text)
+        .map_err(|error| anyhow::anyhow!("invalid minisign signature at {signature_url}: {error}"))
 }
 
 #[cfg(target_os = "linux")]
@@ -268,6 +317,8 @@ pub struct ReleaseAsset {
     pub url: String,
     /// Hex SHA-256 of the asset, when the release publishes one.
     pub digest: Option<String>,
+    /// Download URL of the `<asset>.minisig` signature file, when published.
+    pub signature_url: Option<String>,
 }
 
 const GITHUB_RELEASES_API_URL: &str = "https://api.github.com/repos/handonn2000/moon/releases";
@@ -808,6 +859,12 @@ impl AutoUpdater {
             })?;
 
         let asset_name = github_asset_name(asset, os, arch)?;
+        let signature_asset_name = format!("{asset_name}.minisig");
+        let signature_url = release
+            .assets
+            .iter()
+            .find(|release_asset| release_asset.name == signature_asset_name)
+            .map(|release_asset| release_asset.browser_download_url.clone());
         let asset = release
             .assets
             .into_iter()
@@ -832,6 +889,7 @@ impl AutoUpdater {
                     .map(str::to_owned)
                     .unwrap_or(digest)
             }),
+            signature_url,
         })
     }
 
@@ -885,6 +943,17 @@ impl AutoUpdater {
             cx.notify();
         });
 
+        #[cfg(test)]
+        let public_key = match cx
+            .try_read_global::<tests::UpdatePublicKeyOverride, _>(|override_key, _| {
+                override_key.0.clone()
+            }) {
+            Some(raw_key) => parse_update_public_key(&raw_key)?,
+            None => embedded_update_public_key()?,
+        };
+        #[cfg(not(test))]
+        let public_key = embedded_update_public_key()?;
+
         let installer_dir = InstallerDir::new()
             .await
             .context("Failed to create installer dir")?;
@@ -894,6 +963,7 @@ impl AutoUpdater {
         download_release(
             &target_path,
             fetched_release_data,
+            &public_key,
             client,
             move |progress| {
                 progress_entity.update(&mut progress_cx, |this, cx| {
@@ -1196,9 +1266,17 @@ async fn cleanup_remote_server_cache(
 async fn download_release(
     target_path: &Path,
     release: ReleaseAsset,
+    public_key: &minisign_verify::PublicKey,
     client: Arc<HttpClientWithUrl>,
     mut on_progress: impl FnMut(Option<f32>),
 ) -> Result<()> {
+    let signature =
+        fetch_release_signature(release.signature_url.as_deref(), &release.url, &client).await?;
+    let signature_url = release.signature_url.as_deref().unwrap_or("<missing>");
+    let mut verifier = public_key
+        .verify_stream(&signature)
+        .map_err(|error| format_minisign_error(error, &release.url, signature_url))?;
+
     let mut target_file = File::create(&target_path).await?;
 
     let mut response = client.get(&release.url, Default::default(), true).await?;
@@ -1227,6 +1305,7 @@ async fn download_release(
         }
         target_file.write_all(&buffer[..bytes_read]).await?;
         hasher.update(&buffer[..bytes_read]);
+        verifier.update(&buffer[..bytes_read]);
         downloaded_bytes += bytes_read as u64;
 
         if let Some(total_bytes) = total_bytes {
@@ -1240,7 +1319,19 @@ async fn download_release(
         }
     }
     target_file.flush().await?;
-    verify_digest(hasher, release.digest.as_deref(), &release.url)?;
+    drop(target_file);
+
+    if let Err(error) = verify_digest(hasher, release.digest.as_deref(), &release.url) {
+        smol::fs::remove_file(target_path).await.log_err();
+        return Err(error);
+    }
+    if let Err(error) = verifier
+        .finalize()
+        .map_err(|error| format_minisign_error(error, &release.url, signature_url))
+    {
+        smol::fs::remove_file(target_path).await.log_err();
+        return Err(error);
+    }
     if total_bytes.is_some() && last_reported_percent != Some(100) {
         on_progress(Some(1.0));
     }
@@ -1351,20 +1442,6 @@ async fn install_release_macos(
         mount_path: mount_path.clone(),
         background_executor,
     };
-
-    #[cfg(target_os = "macos")]
-    {
-        let verification = async {
-            let current = verify_app_signature(&running_app_path).await?;
-            let update = verify_app_signature(Path::new(&mounted_app_path)).await?;
-            verify_signing_teams(&current, &update)
-        }
-        .await;
-        if let Err(error) = verification {
-            unmounter.unmount().await;
-            return Err(error);
-        }
-    }
 
     let mut cmd = new_command("rsync");
     cmd.args(["-av", "--delete", "--exclude", "Icon?"])
@@ -1532,6 +1609,44 @@ mod tests {
 
     use super::*;
 
+    struct TestSigningKey {
+        public_key_box: String,
+        public_key: minisign_verify::PublicKey,
+        secret_key: minisign::SecretKey,
+    }
+
+    impl TestSigningKey {
+        fn generate() -> Self {
+            let keypair =
+                minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+                    .expect("generate test Ed25519 minisign keypair");
+            let public_key_box = keypair
+                .pk
+                .to_box()
+                .expect("encode test public key")
+                .to_string();
+            let public_key =
+                parse_update_public_key(&public_key_box).expect("parse generated public key");
+            Self {
+                public_key_box,
+                public_key,
+                secret_key: keypair.sk,
+            }
+        }
+
+        fn sign(&self, payload: &[u8]) -> String {
+            minisign::sign(
+                None,
+                &self.secret_key,
+                std::io::Cursor::new(payload),
+                None,
+                None,
+            )
+            .expect("sign test payload")
+            .into_string()
+        }
+    }
+
     #[test]
     fn digest_verification_requires_a_matching_digest() {
         let hasher = Sha256::new();
@@ -1543,13 +1658,361 @@ mod tests {
     }
 
     #[test]
-    fn signing_team_must_be_present_and_match() {
-        assert!(verify_signing_teams("TeamIdentifier=ABC123\n", "TeamIdentifier=ABC123\n").is_ok());
-        assert!(verify_signing_teams("TeamIdentifier=ABC123\n", "TeamIdentifier=OTHER\n").is_err());
+    fn embedded_public_key_placeholder_fails_closed_and_parser_accepts_valid_keys() {
+        let error = parse_update_public_key(MOON_UPDATE_PUBLIC_KEY)
+            .expect_err("placeholder key must be rejected");
         assert!(
-            verify_signing_teams("TeamIdentifier=not set\n", "TeamIdentifier=not set\n").is_err()
+            error.to_string().contains("not configured"),
+            "unexpected error: {error:#}"
         );
-        assert!(verify_signing_teams("", "").is_err());
+
+        let signing_key = TestSigningKey::generate();
+        assert!(parse_update_public_key(&signing_key.public_key_box).is_ok());
+        let base64_line = signing_key
+            .public_key_box
+            .lines()
+            .nth(1)
+            .expect("minisign public key box has two lines");
+        assert!(parse_update_public_key(base64_line).is_ok());
+        assert!(parse_update_public_key("not-a-valid-key").is_err());
+    }
+
+    #[test]
+    fn unencrypted_secret_key_box_round_trips_and_verifies() {
+        let keypair =
+            minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+                .expect("generate Ed25519 keypair");
+        let public_box = keypair
+            .pk
+            .to_box()
+            .expect("encode public key box")
+            .to_string();
+        let secret_box = keypair
+            .sk
+            .to_box(Some("minisign unencrypted secret key"))
+            .expect("encode secret key box")
+            .to_string();
+
+        let reloaded_sk = minisign::SecretKeyBox::from_string(&secret_box)
+            .expect("parse secret key box")
+            .into_unencrypted_secret_key()
+            .expect("decode unencrypted secret key");
+        let payload = b"round-trip signed release archive";
+        let signature_text = minisign::sign(
+            None,
+            &reloaded_sk,
+            std::io::Cursor::new(payload),
+            None,
+            None,
+        )
+        .expect("sign payload with reloaded unencrypted secret key")
+        .into_string();
+
+        let public_key = parse_update_public_key(&public_box).expect("parse public key box");
+        let signature =
+            minisign_verify::Signature::decode(&signature_text).expect("decode signature");
+        let mut verifier = public_key
+            .verify_stream(&signature)
+            .expect("initialize stream verifier");
+        verifier.update(payload);
+        verifier
+            .finalize()
+            .expect("round-tripped signature should verify");
+    }
+
+    #[gpui::test]
+    async fn minisign_verification_accepts_valid_signature(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+
+        let signing_key = TestSigningKey::generate();
+        let payload = b"valid signed moon release payload".to_vec();
+        let signature = signing_key.sign(&payload);
+        let digest = format!("{:x}", Sha256::digest(&payload));
+
+        let client = FakeHttpClient::create({
+            let payload = payload.clone();
+            let signature = signature.clone();
+            move |req| {
+                let payload = payload.clone();
+                let signature = signature.clone();
+                async move {
+                    match req.uri().path() {
+                        "/Moon-aarch64.dmg" => Ok(Response::new(payload.into())),
+                        "/Moon-aarch64.dmg.minisig" => Ok(Response::new(signature.into())),
+                        _ => Ok(Response::builder().status(404).body("".into()).unwrap()),
+                    }
+                }
+            }
+        });
+
+        let temp_dir = tempdir().unwrap();
+        let target_path = temp_dir.path().join("Moon.dmg");
+        let release = ReleaseAsset {
+            version: "0.2.0".to_string(),
+            url: "https://test.example/Moon-aarch64.dmg".to_string(),
+            digest: Some(digest),
+            signature_url: Some("https://test.example/Moon-aarch64.dmg.minisig".to_string()),
+        };
+
+        download_release(&target_path, release, &signing_key.public_key, client, |_| {})
+            .await
+            .expect("valid signature and digest should succeed");
+        assert_eq!(std::fs::read(&target_path).unwrap(), payload);
+    }
+
+    #[gpui::test]
+    async fn minisign_verification_rejects_tampered_content(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+
+        let signing_key = TestSigningKey::generate();
+        let original = b"original signed moon release payload";
+        let tampered = b"tampered moon release payload!!!!!!!".to_vec();
+        let signature = signing_key.sign(original);
+        // Even if the attacker also replaces the SHA-256 digest with the tampered content's hash,
+        // the Ed25519 minisign signature must reject the tampered payload.
+        let tampered_digest = format!("{:x}", Sha256::digest(&tampered));
+
+        let client = FakeHttpClient::create({
+            let tampered = tampered.clone();
+            let signature = signature.clone();
+            move |req| {
+                let tampered = tampered.clone();
+                let signature = signature.clone();
+                async move {
+                    match req.uri().path() {
+                        "/Moon-aarch64.dmg" => Ok(Response::new(tampered.into())),
+                        "/Moon-aarch64.dmg.minisig" => Ok(Response::new(signature.into())),
+                        _ => Ok(Response::builder().status(404).body("".into()).unwrap()),
+                    }
+                }
+            }
+        });
+
+        let temp_dir = tempdir().unwrap();
+        let target_path = temp_dir.path().join("Moon.dmg");
+        let release = ReleaseAsset {
+            version: "0.2.0".to_string(),
+            url: "https://test.example/Moon-aarch64.dmg".to_string(),
+            digest: Some(tampered_digest),
+            signature_url: Some("https://test.example/Moon-aarch64.dmg.minisig".to_string()),
+        };
+
+        let error = download_release(&target_path, release, &signing_key.public_key, client, |_| {})
+            .await
+            .expect_err("tampered payload must fail minisign verification");
+        assert!(
+            error.to_string().contains("failed minisign signature verification"),
+            "unexpected error: {error:#}"
+        );
+        assert!(
+            !target_path.exists(),
+            "rejected download should be removed from disk"
+        );
+    }
+
+    #[gpui::test]
+    async fn minisign_verification_rejects_wrong_public_key(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+
+        let trusted_key = TestSigningKey::generate();
+        let untrusted_key = TestSigningKey::generate();
+        let payload = b"payload signed by an untrusted key".to_vec();
+        let signature = untrusted_key.sign(&payload);
+        let digest = format!("{:x}", Sha256::digest(&payload));
+
+        let client = FakeHttpClient::create({
+            let payload = payload.clone();
+            let signature = signature.clone();
+            move |req| {
+                let payload = payload.clone();
+                let signature = signature.clone();
+                async move {
+                    match req.uri().path() {
+                        "/Moon-aarch64.dmg" => Ok(Response::new(payload.into())),
+                        "/Moon-aarch64.dmg.minisig" => Ok(Response::new(signature.into())),
+                        _ => Ok(Response::builder().status(404).body("".into()).unwrap()),
+                    }
+                }
+            }
+        });
+
+        let temp_dir = tempdir().unwrap();
+        let target_path = temp_dir.path().join("Moon.dmg");
+        let release = ReleaseAsset {
+            version: "0.2.0".to_string(),
+            url: "https://test.example/Moon-aarch64.dmg".to_string(),
+            digest: Some(digest),
+            signature_url: Some("https://test.example/Moon-aarch64.dmg.minisig".to_string()),
+        };
+
+        let error = download_release(&target_path, release, &trusted_key.public_key, client, |_| {})
+            .await
+            .expect_err("wrong signing key must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("does not match Moon's embedded signing key"),
+            "unexpected error: {error:#}"
+        );
+        assert!(
+            !target_path.exists(),
+            "asset should not be written when key ID mismatches"
+        );
+    }
+
+    #[gpui::test]
+    async fn minisign_verification_rejects_missing_signature_file(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+
+        let signing_key = TestSigningKey::generate();
+        let payload = b"unsigned release payload".to_vec();
+        let digest = format!("{:x}", Sha256::digest(&payload));
+
+        let client = FakeHttpClient::create({
+            let payload = payload.clone();
+            move |req| {
+                let payload = payload.clone();
+                async move {
+                    match req.uri().path() {
+                        "/Moon-aarch64.dmg" => Ok(Response::new(payload.into())),
+                        _ => Ok(Response::builder().status(404).body("".into()).unwrap()),
+                    }
+                }
+            }
+        });
+
+        let temp_dir = tempdir().unwrap();
+        let target_path = temp_dir.path().join("Moon.dmg");
+
+        // Case 1: release metadata omits `<asset>.minisig`.
+        let release_without_sig = ReleaseAsset {
+            version: "0.2.0".to_string(),
+            url: "https://test.example/Moon-aarch64.dmg".to_string(),
+            digest: Some(digest.clone()),
+            signature_url: None,
+        };
+        let error = download_release(
+            &target_path,
+            release_without_sig,
+            &signing_key.public_key,
+            client.clone(),
+            |_| {},
+        )
+        .await
+        .expect_err("missing signature_url must be rejected");
+        assert!(
+            error.to_string().contains("missing minisign signature file"),
+            "unexpected error: {error:#}"
+        );
+
+        // Case 2: `.minisig` URL returns 404.
+        let release_with_404_sig = ReleaseAsset {
+            version: "0.2.0".to_string(),
+            url: "https://test.example/Moon-aarch64.dmg".to_string(),
+            digest: Some(digest),
+            signature_url: Some("https://test.example/Moon-aarch64.dmg.minisig".to_string()),
+        };
+        let error = download_release(
+            &target_path,
+            release_with_404_sig,
+            &signing_key.public_key,
+            client,
+            |_| {},
+        )
+        .await
+        .expect_err("404 signature download must be rejected");
+        assert!(
+            error.to_string().contains("failed to download update signature"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[gpui::test]
+    async fn minisign_verification_rejects_corrupt_signature_file(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+
+        let signing_key = TestSigningKey::generate();
+        let payload = b"payload with corrupt signature".to_vec();
+        let digest = format!("{:x}", Sha256::digest(&payload));
+
+        let client = FakeHttpClient::create({
+            let payload = payload.clone();
+            move |req| {
+                let payload = payload.clone();
+                async move {
+                    match req.uri().path() {
+                        "/Moon-aarch64.dmg" => Ok(Response::new(payload.into())),
+                        "/Moon-aarch64.dmg.minisig" => {
+                            Ok(Response::new("not a valid minisign file".into()))
+                        }
+                        _ => Ok(Response::builder().status(404).body("".into()).unwrap()),
+                    }
+                }
+            }
+        });
+
+        let temp_dir = tempdir().unwrap();
+        let target_path = temp_dir.path().join("Moon.dmg");
+        let release = ReleaseAsset {
+            version: "0.2.0".to_string(),
+            url: "https://test.example/Moon-aarch64.dmg".to_string(),
+            digest: Some(digest),
+            signature_url: Some("https://test.example/Moon-aarch64.dmg.minisig".to_string()),
+        };
+
+        let error = download_release(&target_path, release, &signing_key.public_key, client, |_| {})
+            .await
+            .expect_err("corrupt signature file must be rejected");
+        assert!(
+            error.to_string().contains("invalid minisign signature"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[gpui::test]
+    async fn get_release_asset_resolves_minisig_asset_url(cx: &mut TestAppContext) {
+        let updater = cx.update(|cx| {
+            settings::init(cx);
+            let version = Version::new(0, 1, 0);
+            release_channel::init_test(version.clone(), ReleaseChannel::Stable, cx);
+            let http = FakeHttpClient::create(|_request| async move {
+                let release = serde_json::json!({
+                    "tag_name": "v0.2.0",
+                    "assets": [
+                        {
+                            "name": "Moon-aarch64.dmg",
+                            "browser_download_url": "https://test.example/Moon-aarch64.dmg",
+                            "digest": "sha256:abcd"
+                        },
+                        {
+                            "name": "Moon-aarch64.dmg.minisig",
+                            "browser_download_url": "https://test.example/Moon-aarch64.dmg.minisig"
+                        }
+                    ]
+                });
+                Ok(Response::new(release.to_string().into()))
+            });
+            cx.new(|cx| AutoUpdater::new(version, Client::new(http), cx))
+        });
+
+        let asset = AutoUpdater::get_release_asset(
+            &updater,
+            ReleaseChannel::Stable,
+            Some(Version::new(0, 2, 0)),
+            "zed",
+            "macos",
+            "aarch64",
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("asset should resolve");
+
+        assert_eq!(asset.url, "https://test.example/Moon-aarch64.dmg");
+        assert_eq!(
+            asset.signature_url.as_deref(),
+            Some("https://test.example/Moon-aarch64.dmg.minisig")
+        );
+        assert_eq!(asset.digest.as_deref(), Some("abcd"));
     }
 
     #[test]
@@ -1572,6 +2035,9 @@ mod tests {
 
     pub(super) struct InstallOverride(pub Rc<dyn Fn(&Path, &AsyncApp) -> Result<Option<PathBuf>>>);
     impl Global for InstallOverride {}
+
+    pub(super) struct UpdatePublicKeyOverride(pub String);
+    impl Global for UpdatePublicKeyOverride {}
 
     #[gpui::test]
     fn test_auto_update_defaults_to_false(cx: &mut TestAppContext) {
@@ -1647,12 +2113,17 @@ mod tests {
         zlog::init_test();
         let release_available = Arc::new(AtomicBool::new(false));
 
+        let signing_key = TestSigningKey::generate();
+        let update_payload = "<fake-zed-update>";
+        let update_signature = signing_key.sign(update_payload.as_bytes());
+
         let (dmg_tx, dmg_rx) = oneshot::channel::<String>();
 
         cx.update(|cx| {
             settings::init(cx);
 
             cx.set_global(db::AppDatabase::test_new());
+            cx.set_global(UpdatePublicKeyOverride(signing_key.public_key_box.clone()));
             cx.update_global::<SettingsStore, _>(|store, cx| {
                 store.set_user_settings(r#"{"auto_update":true}"#, cx).expect("opt in to mock updates");
             });
@@ -1665,6 +2136,7 @@ mod tests {
             let fake_client_http = FakeHttpClient::create(move |req| {
                 let release_available = release_available.load(atomic::Ordering::Relaxed);
                 let dmg_rx = dmg_rx.clone();
+                let update_signature = update_signature.clone();
                 async move {
                     if req.uri().to_string() == format!("{GITHUB_RELEASES_API_URL}/latest") {
                         let (version, download_path) = if release_available {
@@ -1672,15 +2144,24 @@ mod tests {
                         } else {
                             ("v0.100.0", "old-download")
                         };
+                        let asset_name = github_asset_name("zed", OS, ARCH).unwrap();
                         let release = serde_json::json!({
                             "tag_name": version,
-                            "assets": [{
-                                "name": github_asset_name("zed", OS, ARCH).unwrap(),
-                                "browser_download_url": format!("https://test.example/{download_path}"),
-                                "digest": format!("sha256:{:x}", Sha256::digest(b"<fake-zed-update>")),
-                            }],
+                            "assets": [
+                                {
+                                    "name": asset_name,
+                                    "browser_download_url": format!("https://test.example/{download_path}"),
+                                    "digest": format!("sha256:{:x}", Sha256::digest(update_payload.as_bytes())),
+                                },
+                                {
+                                    "name": format!("{asset_name}.minisig"),
+                                    "browser_download_url": format!("https://test.example/{download_path}.minisig"),
+                                }
+                            ],
                         });
                         Ok(Response::new(release.to_string().into()))
+                    } else if req.uri().path() == "/new-download.minisig" {
+                        Ok(Response::new(update_signature.into()))
                     } else if req.uri().path() == "/new-download" {
                         let dmg_rx = dmg_rx.lock().take().unwrap();
                         Ok(Response::new(dmg_rx.await.unwrap().into()))
@@ -1759,13 +2240,19 @@ mod tests {
     async fn test_download_release_reports_progress(cx: &mut TestAppContext) {
         cx.background_executor.allow_parking();
 
+        let signing_key = TestSigningKey::generate();
         let body = vec![0u8; 20_000];
         let content_length = body.len();
         let digest = format!("{:x}", Sha256::digest(&body));
+        let signature = signing_key.sign(&body);
 
-        let client = FakeHttpClient::create(move |_req| {
+        let client = FakeHttpClient::create(move |req| {
             let body = body.clone();
+            let signature = signature.clone();
             async move {
+                if req.uri().path() == "/download.minisig" {
+                    return Ok(Response::builder().status(200).body(signature.into()).unwrap());
+                }
                 Ok(Response::builder()
                     .status(200)
                     .header(
@@ -1783,10 +2270,11 @@ mod tests {
             version: "1.0.0".to_string(),
             url: "https://test.example/download".to_string(),
             digest: Some(digest),
+            signature_url: Some("https://test.example/download.minisig".to_string()),
         };
 
         let reported = Rc::new(std::cell::RefCell::new(Vec::<f32>::new()));
-        download_release(&target_path, release, client, {
+        download_release(&target_path, release, &signing_key.public_key, client, {
             let reported = reported.clone();
             move |fraction| {
                 if let Some(fraction) = fraction {
@@ -1830,13 +2318,21 @@ mod tests {
     ) {
         cx.background_executor.allow_parking();
 
+        let signing_key = TestSigningKey::generate();
         let body = vec![0u8; 20_000];
         let content_length = body.len();
         let digest = format!("{:x}", Sha256::digest(&body));
+        let signature = signing_key.sign(&body);
 
-        let client = FakeHttpClient::create(move |_req| {
+        let client = FakeHttpClient::create(move |req| {
             let body = body.clone();
-            async move { Ok(Response::builder().status(200).body(body.into()).unwrap()) }
+            let signature = signature.clone();
+            async move {
+                if req.uri().path() == "/download.minisig" {
+                    return Ok(Response::builder().status(200).body(signature.into()).unwrap());
+                }
+                Ok(Response::builder().status(200).body(body.into()).unwrap())
+            }
         });
 
         let temp_dir = tempdir().unwrap();
@@ -1845,10 +2341,11 @@ mod tests {
             version: "1.0.0".to_string(),
             url: "https://test.example/download".to_string(),
             digest: Some(digest),
+            signature_url: Some("https://test.example/download.minisig".to_string()),
         };
 
         let reported = Rc::new(std::cell::RefCell::new(Vec::<Option<f32>>::new()));
-        download_release(&target_path, release, client, {
+        download_release(&target_path, release, &signing_key.public_key, client, {
             let reported = reported.clone();
             move |fraction| {
                 reported.borrow_mut().push(fraction);
