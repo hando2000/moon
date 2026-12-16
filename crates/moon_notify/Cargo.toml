@@ -18,7 +18,10 @@ test-support = []
 [dependencies]
 gpui.workspace = true
 icons.workspace = true
+settings.workspace = true
+settings_content.workspace = true
 smallvec.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+settings = { workspace = true, features = ["test-support"] }

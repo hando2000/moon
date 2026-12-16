@@ -7559,6 +7559,8 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "icons",
+ "settings",
+ "settings_content",
  "smallvec",
 ]
 
@@ -16194,6 +16196,7 @@ dependencies = [
  "markdown",
  "menu",
  "moon_actions",
+ "moon_notify",
  "node_runtime",
  "parking_lot",
  "postage",
