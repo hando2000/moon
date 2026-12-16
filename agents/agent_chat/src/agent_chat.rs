@@ -126,6 +126,7 @@ impl Plugin for AgentChatPlugin {
     fn manifest(&self) -> PluginManifest {
         PluginManifest::new(AGENT_CHAT_PLUGIN_ID, SharedString::new_static("Agent Chat"))
             .provides_shared(&workspace_spi::TEXT_GENERATION_SERVICE)
+            .provides_foreground(&agent_spi::AGENT_SESSION_DIRECTORY)
     }
 
     fn activate(&self, plugin_context: &mut PluginContext<'_>, cx: &mut App) -> anyhow::Result<()> {
@@ -133,6 +134,8 @@ impl Plugin for AgentChatPlugin {
             &workspace_spi::TEXT_GENERATION_SERVICE,
             Arc::new(AgentChatTextGeneration),
         )?;
+        let session_directory = session::create_session_directory(plugin_context.effects(), cx);
+        plugin_context.provide_foreground(&agent_spi::AGENT_SESSION_DIRECTORY, session_directory)?;
         workspace_spi::register_panel(plugin_context.effects(), cx, AgentPanel::load);
         workspace_spi::register_panel(plugin_context.effects(), cx, ChatPanel::load);
         workspace_spi::register_lazy_toolbar_item(

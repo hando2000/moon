@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -194,6 +195,8 @@ pub struct AgentStore {
     pub(super) sessions: Vec<SessionMetadata>,
     pub(super) live: HashMap<String, Entity<AgentSession>>,
     pub(super) released: HashMap<String, WeakEntity<AgentSession>>,
+    queued_session_starts: VecDeque<String>,
+    directory_listeners: Vec<WeakEntity<agent_spi::SessionDirectory>>,
     idle_watch: Option<Task<()>>,
     pub(super) languages: Arc<LanguageRegistry>,
     pub(super) harnesses: HashMap<AgentProfileId, Arc<dyn Harness>>,
@@ -217,27 +220,140 @@ pub struct AgentStore {
 }
 
 impl AgentStore {
+    pub(crate) fn try_global(cx: &App) -> Option<Entity<Self>> {
+        cx.try_global::<GlobalAgentStore>()
+            .map(|store| store.0.clone())
+    }
+
+    pub(super) fn pending_review_count(session_id: &str, cx: &App) -> usize {
+        agent_changes::agent_changes(cx).map_or(0, |tracker| {
+            tracker
+                .read(cx)
+                .hunks(agent_changes::HunkFilter::PendingOnly, cx)
+                .into_iter()
+                .filter(|hunk| {
+                    hunk.session.session_id.as_ref() == session_id
+                        && matches!(hunk.status, agent_changes::HunkStatus::Pending)
+                })
+                .count()
+        })
+    }
+
     pub(crate) fn agent_activity_in(
         &self,
         roots: &[PathBuf],
         cx: &App,
     ) -> Option<workspace::AgentActivity> {
-        self.live
-            .values()
-            .map(|session| session.read(cx))
-            .filter(|session| session.metadata.is_in(roots))
-            .filter_map(|session| session.agent_activity())
-            .max_by_key(|activity| *activity == workspace::AgentActivity::NeedsInput)
+        self.sessions
+            .iter()
+            .filter(|metadata| metadata.is_in(roots))
+            .filter_map(|metadata| {
+                let pending =
+                    Self::pending_review_count(&metadata.id, cx).min(u32::MAX as usize) as u32;
+                if let Some(session) = self.loaded_session(&metadata.id) {
+                    session.read(cx).agent_activity_with_review(pending)
+                } else if pending > 0 {
+                    Some(workspace::AgentActivity::ToReview(pending))
+                } else {
+                    None
+                }
+            })
+            .reduce(workspace::AgentActivity::merge)
     }
 
     fn agent_activities(&self, cx: &App) -> Vec<(String, workspace::AgentActivity)> {
         let mut activities: Vec<_> = self
-            .live
+            .sessions
             .iter()
-            .filter_map(|(id, session)| Some((id.clone(), session.read(cx).agent_activity()?)))
+            .filter_map(|metadata| {
+                let pending =
+                    Self::pending_review_count(&metadata.id, cx).min(u32::MAX as usize) as u32;
+                let activity = if let Some(session) = self.loaded_session(&metadata.id) {
+                    session.read(cx).agent_activity_with_review(pending)?
+                } else if pending > 0 {
+                    workspace::AgentActivity::ToReview(pending)
+                } else {
+                    return None;
+                };
+                Some((metadata.id.clone(), activity))
+            })
             .collect();
         activities.sort_by(|a, b| a.0.cmp(&b.0));
         activities
+    }
+
+    pub(super) fn active_turn_count(&self, cx: &App) -> usize {
+        self.live
+            .values()
+            .filter(|session| {
+                let session = session.read(cx);
+                !session.is_deleted()
+                    && (session.is_working()
+                        || matches!(
+                            session.phase(),
+                            agent_spi::SessionPhase::WarmingUp
+                                | agent_spi::SessionPhase::Working
+                                | agent_spi::SessionPhase::WaitingInput
+                        ))
+            })
+            .count()
+    }
+
+    pub(super) fn attach_directory(&mut self, directory: WeakEntity<agent_spi::SessionDirectory>) {
+        self.directory_listeners
+            .retain(|existing| existing.upgrade().is_some());
+        if !self
+            .directory_listeners
+            .iter()
+            .any(|existing| existing.entity_id() == directory.entity_id())
+        {
+            self.directory_listeners.push(directory);
+        }
+    }
+
+    fn emit_directory_event(
+        &mut self,
+        event: agent_spi::SessionDirectoryEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let mut live = Vec::new();
+        self.directory_listeners.retain(|weak| match weak.upgrade() {
+            Some(entity) => {
+                live.push(entity);
+                true
+            }
+            None => false,
+        });
+        for directory in live {
+            let event = event.clone();
+            directory.update(cx, |_, cx| cx.emit(event));
+        }
+    }
+
+    pub(super) fn enqueue_session_start(&mut self, id: String) {
+        if !self.queued_session_starts.iter().any(|known| known == &id) {
+            self.queued_session_starts.push_back(id);
+        }
+    }
+
+    fn start_next_waiting_session(&mut self, cx: &mut Context<Self>) {
+        let limit = AgentChatSettings::get_global(cx).max_concurrent_sessions as usize;
+        while self.active_turn_count(cx) < limit {
+            let Some(next_id) = self.queued_session_starts.pop_front() else {
+                break;
+            };
+            let Some(session) = self.loaded_session(&next_id) else {
+                continue;
+            };
+            session.update(cx, |session, cx| {
+                if !session.is_deleted()
+                    && *session.phase() == agent_spi::SessionPhase::Ready
+                    && !session.queue().is_empty()
+                {
+                    session.send_next_queued(cx);
+                }
+            });
+        }
     }
 
     fn working_count(&self, cx: &App) -> usize {
@@ -262,6 +378,7 @@ impl AgentStore {
         cx.set_global(GlobalAgentStore(store.clone()));
         crate::notifications::watch(&store, cx);
         announce_activity_changes(&store, cx);
+        super::directory::attach_global_store(&store, cx);
         store
     }
 
@@ -281,6 +398,8 @@ impl AgentStore {
             sessions: Vec::new(),
             live: HashMap::default(),
             released: HashMap::default(),
+            queued_session_starts: VecDeque::new(),
+            directory_listeners: Vec::new(),
             idle_watch: None,
             languages,
             harnesses: HashMap::default(),
@@ -324,7 +443,7 @@ impl AgentStore {
         store
     }
 
-    fn loaded_session(&self, id: &str) -> Option<Entity<AgentSession>> {
+    pub(super) fn loaded_session(&self, id: &str) -> Option<Entity<AgentSession>> {
         self.live
             .get(id)
             .cloned()
@@ -471,6 +590,7 @@ impl AgentStore {
                         }
                     }
                     this.sort();
+                    this.emit_directory_event(agent_spi::SessionDirectoryEvent::SessionsChanged, cx);
                     cx.notify();
                 })
                 .log_err();
@@ -796,6 +916,7 @@ impl AgentStore {
         self.sessions.push(metadata);
         self.sort();
         self.track(session.clone(), cx);
+        self.emit_directory_event(agent_spi::SessionDirectoryEvent::SessionsChanged, cx);
         session
     }
 
@@ -894,6 +1015,7 @@ impl AgentStore {
         self.sessions.push(metadata);
         self.sort();
         self.track(session.clone(), cx);
+        self.emit_directory_event(agent_spi::SessionDirectoryEvent::SessionsChanged, cx);
         session
     }
 
@@ -956,6 +1078,7 @@ impl AgentStore {
             .unwrap_or_default();
         pending_writes.extend(self.metadata_writes.remove(id));
         self.sessions.retain(|metadata| metadata.id != id);
+        self.queued_session_starts.retain(|queued| queued != id);
         if self
             .saved_messages
             .iter()
@@ -970,6 +1093,8 @@ impl AgentStore {
             storage.delete_session(&id).await.log_err();
         })
         .detach();
+        self.start_next_waiting_session(cx);
+        self.emit_directory_event(agent_spi::SessionDirectoryEvent::SessionsChanged, cx);
         cx.notify();
     }
 
@@ -1016,12 +1141,34 @@ impl AgentStore {
                     this.update_session_metadata(&fork, |fork| fork.fork_source = None, cx);
                 }
                 this.sort();
+                this.emit_directory_event(agent_spi::SessionDirectoryEvent::SessionsChanged, cx);
                 cx.notify();
             }
             SessionEvent::SettingsChanged => {
                 let session = session.read(cx);
                 let (kind, settings) = (session.kind().clone(), session.settings().clone());
                 this.remember_settings(kind, settings, cx);
+            }
+            SessionEvent::PhaseChanged(phase) => {
+                let id = session.read(cx).metadata.id.clone();
+                let phase = phase.clone();
+                let active = matches!(
+                    phase,
+                    agent_spi::SessionPhase::WarmingUp
+                        | agent_spi::SessionPhase::Working
+                        | agent_spi::SessionPhase::WaitingInput
+                );
+                this.emit_directory_event(
+                    agent_spi::SessionDirectoryEvent::PhaseChanged {
+                        session: agent_spi::SessionHandle(id.into()),
+                        phase,
+                    },
+                    cx,
+                );
+                if !active {
+                    this.start_next_waiting_session(cx);
+                }
+                cx.notify();
             }
             SessionEvent::Finished { errored } => {
                 let id = session.read(cx).metadata.id.clone();

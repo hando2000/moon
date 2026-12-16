@@ -43,6 +43,7 @@ impl AgentSession {
             self.answer_permission(&id, true, cx);
             return;
         }
+        self.apply_phase_event(super::phase::PhaseEvent::RequestInput, cx);
         cx.emit(SessionEvent::NeedsInput);
         cx.notify();
     }
@@ -51,6 +52,7 @@ impl AgentSession {
         self.active_at = Instant::now();
         match event {
             AgentEvent::SessionStarted { session_id, .. } => {
+                self.apply_phase_event(super::phase::PhaseEvent::Started, cx);
                 if !session_id.is_empty() {
                     self.set_native_session_id(session_id, cx);
                 }
@@ -66,19 +68,23 @@ impl AgentSession {
                 }
             }
             AgentEvent::TextDelta { text } => {
+                self.apply_phase_event(super::phase::PhaseEvent::Started, cx);
                 self.resume_working();
                 self.append_text(&text, false, cx)
             }
             AgentEvent::ReasoningDelta { text } => {
+                self.apply_phase_event(super::phase::PhaseEvent::Started, cx);
                 self.resume_working();
                 self.append_text(&text, true, cx)
             }
             AgentEvent::AssistantMessageCompleted { .. } => self.transcript.text_block_open = false,
             AgentEvent::Steered { .. } => {
+                self.apply_phase_event(super::phase::PhaseEvent::Started, cx);
                 self.transcript.text_block_open = false;
                 self.resume_working();
             }
             AgentEvent::ToolCall { id, call } => {
+                self.apply_phase_event(super::phase::PhaseEvent::Started, cx);
                 self.resume_working();
                 if call.is_subagent_spawn() {
                     self.subagents
@@ -100,7 +106,14 @@ impl AgentSession {
             AgentEvent::Error { message } if self.native_fork_pending() => {
                 self.native_fork_errors.push(message);
             }
-            AgentEvent::Error { message } => self.push_notice(message, true, cx),
+            AgentEvent::Error { message } => {
+                if let Some(phase_event) = super::phase::error_event(
+                    &agent_harness::HarnessError::Protocol(message.clone()),
+                ) {
+                    self.apply_phase_event(phase_event, cx);
+                }
+                self.push_notice(message, true, cx)
+            }
             AgentEvent::Done {
                 status: DoneStatus::Errored,
                 error,
@@ -120,6 +133,16 @@ impl AgentSession {
             } => {
                 if let Some(session_id) = session_id.filter(|id| !id.is_empty()) {
                     self.set_native_session_id(session_id, cx);
+                }
+                let error_transitioned = status == DoneStatus::Errored
+                    && error.as_ref().is_some_and(|message| {
+                        super::phase::error_event(&agent_harness::HarnessError::Protocol(
+                            message.clone(),
+                        ))
+                        .is_some_and(|phase_event| self.apply_phase_event(phase_event, cx))
+                    });
+                if !error_transitioned {
+                    self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
                 }
                 self.working = self.prompt_after_stop.is_some();
                 self.compacting = false;
@@ -269,10 +292,15 @@ impl AgentSession {
             AgentEvent::AvailableCommands { commands } => {
                 cx.emit(SessionEvent::CommandsReported(commands));
             }
-            AgentEvent::Usage { .. }
-            | AgentEvent::InputRequested { .. }
-            | AgentEvent::InputResolved { .. }
-            | AgentEvent::UserMessage { .. } => {}
+            AgentEvent::InputRequested { .. } => {
+                self.apply_phase_event(super::phase::PhaseEvent::RequestInput, cx);
+            }
+            AgentEvent::InputResolved { .. } => {
+                if self.pending_questions.is_empty() {
+                    self.apply_phase_event(super::phase::PhaseEvent::InputResolved, cx);
+                }
+            }
+            AgentEvent::Usage { .. } | AgentEvent::UserMessage { .. } => {}
             AgentEvent::Subagent {
                 parent_tool_use_id,
                 event,

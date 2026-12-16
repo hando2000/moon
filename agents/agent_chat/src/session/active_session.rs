@@ -54,8 +54,9 @@ pub(super) enum IdleCheck {
     Unneeded,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct ListedState {
+    pub(super) phase: agent_spi::SessionPhase,
     pub(super) working: bool,
     pub(super) needs_input: bool,
     pub(super) deleted: bool,
@@ -97,6 +98,7 @@ impl ActiveRun {
 pub enum SessionEvent {
     MetadataChanged,
     SettingsChanged,
+    PhaseChanged(agent_spi::SessionPhase),
     Finished { errored: bool },
     NeedsInput,
     CommandsReported(Vec<SlashCommand>),
@@ -122,6 +124,9 @@ pub struct AgentSession {
     pub(super) metadata: SessionMetadata,
     pub(super) transcript: Transcript,
     pub(super) subagents: HashMap<String, Subagent>,
+    pub(super) phase: agent_spi::SessionPhase,
+    pub(super) agent_mode: agent_spi::AgentMode,
+    rate_limit_timer: Option<Task<()>>,
     pub(super) working: bool,
     pub(super) compacting: bool,
     pub(super) background_tasks: Vec<BackgroundTask>,
@@ -194,6 +199,13 @@ impl AgentSession {
             }
         })
         .detach();
+        if let Some(trusted) = project::trusted_worktrees::TrustedWorktrees::try_get_global(cx) {
+            cx.subscribe(&trusted, |this, _, _, cx| {
+                this.sync_trust(cx);
+            })
+            .detach();
+        }
+        let agent_mode = AgentChatSettings::get_global(cx).default_mode;
         Self {
             storage,
             working_since: None,
@@ -214,6 +226,9 @@ impl AgentSession {
             metadata,
             transcript,
             subagents,
+            phase: agent_spi::SessionPhase::Ready,
+            agent_mode,
+            rate_limit_timer: None,
             working: false,
             compacting: false,
             background_tasks: Vec::new(),
@@ -309,8 +324,163 @@ impl AgentSession {
         self.working
     }
 
+    pub fn phase(&self) -> &agent_spi::SessionPhase {
+        &self.phase
+    }
+
+    pub fn set_agent_mode(&mut self, mode: agent_spi::AgentMode, cx: &mut Context<Self>) {
+        if self.agent_mode != mode {
+            self.agent_mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn apply_phase_event(
+        &mut self,
+        event: super::phase::PhaseEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(next) = super::phase::transition(&self.phase, event) else {
+            return false;
+        };
+        self.set_phase(next, cx);
+        true
+    }
+
+    fn set_phase(&mut self, next: agent_spi::SessionPhase, cx: &mut Context<Self>) {
+        if self.phase == next {
+            return;
+        }
+        self.phase = next.clone();
+        self.rate_limit_timer = None;
+        if let agent_spi::SessionPhase::RateLimited { until: Some(until) } = &self.phase {
+            let delay = (*until - chrono::Utc::now())
+                .to_std()
+                .unwrap_or(Duration::ZERO);
+            self.rate_limit_timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(delay).await;
+                this.update(cx, |this, cx| this.retry_after_rate_limit(cx))
+                    .log_err();
+            }));
+        }
+        cx.emit(SessionEvent::PhaseChanged(next));
+        cx.notify();
+    }
+
+    pub fn sync_trust(&mut self, cx: &mut Context<Self>) {
+        if self.project.is_none() {
+            return;
+        }
+        if self.project_is_trusted(cx) {
+            self.apply_phase_event(super::phase::PhaseEvent::Trust, cx);
+        } else {
+            self.apply_phase_event(super::phase::PhaseEvent::Restrict, cx);
+        }
+    }
+
+    pub fn retry_after_rate_limit(&mut self, cx: &mut Context<Self>) {
+        if self.apply_phase_event(super::phase::PhaseEvent::Retry, cx) {
+            self.send_next_queued(cx);
+        }
+    }
+
+    pub fn mark_authenticated(&mut self, cx: &mut Context<Self>) {
+        if self.apply_phase_event(super::phase::PhaseEvent::Authenticated, cx) {
+            self.send_next_queued(cx);
+        }
+    }
+
+    pub fn mark_offline(&mut self, cx: &mut Context<Self>) {
+        self.apply_phase_event(super::phase::PhaseEvent::Disconnect, cx);
+    }
+
+    pub fn mark_online(&mut self, cx: &mut Context<Self>) {
+        if self.apply_phase_event(super::phase::PhaseEvent::Reconnect, cx) {
+            self.send_next_queued(cx);
+        }
+    }
+
+    pub fn resume_after_crash(
+        &mut self,
+        prompt: impl Into<Prompt>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !matches!(self.phase, agent_spi::SessionPhase::Crashed { .. })
+            || self.deleted
+            || !self.provider_registered(cx)
+        {
+            return false;
+        }
+        let mut prompt = prompt.into();
+        prompt.text = prompt.text.trim().to_string();
+        if prompt.is_empty() {
+            return false;
+        }
+        if !self.project_is_trusted(cx) {
+            self.user_stopped = true;
+            self.fail_run("Agents are paused in Restricted mode".to_string(), cx);
+            return false;
+        }
+        if !self.apply_phase_event(super::phase::PhaseEvent::Resume, cx) {
+            return false;
+        }
+        self.user_stopped = false;
+        self.editable_prompt = None;
+        self.transcript.push_user(
+            prompt.text.clone(),
+            prompt.attachments.clone(),
+            prompt.skills.clone(),
+        );
+        self.working = true;
+        self.working_since = Some(Instant::now());
+        self.run_failed = false;
+        self.metadata.outcome = None;
+        self.touch(cx);
+        self.start_run(prompt, cx);
+        true
+    }
+
+    pub fn start_fresh_with_summary(&mut self, summary: String, cx: &mut Context<Self>) -> bool {
+        let summary = summary.trim().to_string();
+        if !matches!(self.phase, agent_spi::SessionPhase::Crashed { .. })
+            || summary.is_empty()
+            || self.deleted
+            || !self.provider_registered(cx)
+        {
+            return false;
+        }
+        if !self.project_is_trusted(cx) {
+            self.user_stopped = true;
+            self.fail_run("Agents are paused in Restricted mode".to_string(), cx);
+            return false;
+        }
+        if !self.apply_phase_event(super::phase::PhaseEvent::StartFresh, cx) {
+            return false;
+        }
+        self.run = None;
+        self.metadata.native_session_id = None;
+        self.metadata.fork_source = None;
+        self.metadata.fork_context = None;
+        let prompt = Prompt::from(summary);
+        self.user_stopped = false;
+        self.editable_prompt = None;
+        self.transcript.push_user(
+            prompt.text.clone(),
+            prompt.attachments.clone(),
+            prompt.skills.clone(),
+        );
+        self.working = true;
+        self.working_since = Some(Instant::now());
+        self.run_failed = false;
+        self.metadata.outcome = None;
+        self.touch(cx);
+        self.start_run(prompt, cx);
+        true
+    }
+
     pub(super) fn listed_state(&self) -> ListedState {
         ListedState {
+            phase: self.phase.clone(),
             working: self.working,
             needs_input: !self.pending_questions.is_empty(),
             deleted: self.deleted,
@@ -322,7 +492,10 @@ impl AgentSession {
     }
 
     pub(super) fn must_stay_loaded(&self) -> bool {
-        self.run.is_some() || self.working || self.has_unsaved_changes()
+        self.run.is_some()
+            || self.working
+            || self.phase != agent_spi::SessionPhase::Ready
+            || self.has_unsaved_changes()
     }
 
     fn run_is_quiet(&self) -> bool {
@@ -360,12 +533,31 @@ impl AgentSession {
     }
 
     pub(super) fn agent_activity(&self) -> Option<workspace::AgentActivity> {
+        self.agent_activity_with_review(0)
+    }
+
+    pub(super) fn agent_activity_with_review(
+        &self,
+        pending_review: u32,
+    ) -> Option<workspace::AgentActivity> {
         if self.deleted {
             None
-        } else if !self.pending_questions.is_empty() {
+        } else if matches!(self.phase, agent_spi::SessionPhase::WaitingInput)
+            || !self.pending_questions.is_empty()
+        {
             Some(workspace::AgentActivity::NeedsInput)
-        } else if self.working {
+        } else if matches!(self.phase, agent_spi::SessionPhase::Crashed { .. }) {
+            Some(workspace::AgentActivity::Error)
+        } else if matches!(self.phase, agent_spi::SessionPhase::NeedsAuth) {
+            Some(workspace::AgentActivity::SignIn)
+        } else if matches!(
+            self.phase,
+            agent_spi::SessionPhase::WarmingUp | agent_spi::SessionPhase::Working
+        ) || self.working
+        {
             Some(workspace::AgentActivity::Working)
+        } else if pending_review > 0 {
+            Some(workspace::AgentActivity::ToReview(pending_review))
         } else {
             None
         }
@@ -494,6 +686,10 @@ impl AgentSession {
         let mut prompt = prompt.into();
         prompt.text = prompt.text.trim().to_string();
         if prompt.is_empty() || self.deleted || !self.provider_registered(cx) {
+            return;
+        }
+        if matches!(self.phase, agent_spi::SessionPhase::Offline { .. }) {
+            self.enqueue(prompt, cx);
             return;
         }
         let stopping = self.run.as_ref().is_some_and(ActiveRun::stopping);
@@ -732,6 +928,14 @@ impl AgentSession {
         if !self.working {
             self.working_since = Some(Instant::now());
         }
+        if !self.project_is_trusted(cx) {
+            self.apply_phase_event(super::phase::PhaseEvent::Restrict, cx);
+            self.user_stopped = true;
+            self.fail_run("Agents are paused in Restricted mode".to_string(), cx);
+            return;
+        }
+        self.apply_phase_event(super::phase::PhaseEvent::Trust, cx);
+        self.apply_phase_event(super::phase::PhaseEvent::Send, cx);
         self.working = true;
         self.run_failed = false;
         self.metadata.outcome = None;
@@ -752,6 +956,7 @@ impl AgentSession {
         if !self.project_is_trusted(cx) {
             self.user_stopped = true;
             self.fail_run("Agents are paused in Restricted mode".to_string(), cx);
+            self.apply_phase_event(super::phase::PhaseEvent::Restrict, cx);
             return;
         }
         if new_turn && (self.restart_on_next_send || self.metadata.dropped_prompt.is_some()) {
@@ -791,6 +996,7 @@ impl AgentSession {
             self.interrupt_run(cx);
         } else {
             self.working = false;
+            self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
             cx.notify();
         }
     }
@@ -831,6 +1037,7 @@ impl AgentSession {
     }
 
     pub(super) fn turn_stopped_in_place(&mut self, status: DoneStatus, cx: &mut Context<Self>) {
+        self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
         self.pending_questions.clear();
         match self.prompt_after_stop.take() {
             Some(prompt) if !self.deleted => {
@@ -856,6 +1063,9 @@ impl AgentSession {
             return;
         };
         let mut pending = self.pending_questions.remove(index);
+        if self.pending_questions.is_empty() {
+            self.apply_phase_event(super::phase::PhaseEvent::InputResolved, cx);
+        }
         cx.dismiss_system_notification(&self.metadata.id);
         if let Some(responder) = pending.responder.take()
             && responder.send(answers).is_err()
@@ -877,6 +1087,7 @@ impl AgentSession {
             return;
         }
         if self.pending_questions.is_empty() {
+            self.apply_phase_event(super::phase::PhaseEvent::InputResolved, cx);
             cx.dismiss_system_notification(&self.metadata.id);
         }
         cx.notify();
@@ -1080,9 +1291,9 @@ impl AgentSession {
             steering: steering_rx,
             interrupt: interrupt.clone(),
             permission: permission_rx,
-            mode: agent_spi::fixed_agent_mode(Default::default()),
-            permission_gate: None,
-            session_id: Default::default(),
+            mode: agent_spi::fixed_agent_mode(self.agent_mode),
+            permission_gate: agent_spi::permission_gate(cx),
+            session_id: self.metadata.id.clone().into(),
             trusted: self.project_is_trusted(cx),
         };
 
@@ -1096,7 +1307,7 @@ impl AgentSession {
             let stream = match run.await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(error)) => {
-                    this.update(cx, |this, cx| this.fail_run(error.to_string(), cx))
+                    this.update(cx, |this, cx| this.fail_run_with_error(error, cx))
                         .log_err();
                     return;
                 }
@@ -1152,7 +1363,12 @@ impl AgentSession {
         for input in inputs {
             match input {
                 RunInput::Event(Ok(event)) => self.apply_event(event, cx),
-                RunInput::Event(Err(error)) => self.push_notice(error.to_string(), true, cx),
+                RunInput::Event(Err(error)) => {
+                    if let Some(event) = super::phase::error_event(&error) {
+                        self.apply_phase_event(event, cx);
+                    }
+                    self.push_notice(error.to_string(), true, cx);
+                }
                 RunInput::Question {
                     questions,
                     responder,
@@ -1173,6 +1389,26 @@ impl AgentSession {
         ControlFlow::Continue(())
     }
 
+    pub(crate) fn fail_run_with_error(&mut self, error: HarnessError, cx: &mut Context<Self>) {
+        if self.native_fork_pending() {
+            log::warn!(
+                "native fork failed, sending the conversation as context instead: {error}"
+            );
+            self.native_fork_failed = true;
+            self.run_ended(cx);
+            return;
+        }
+        self.run_failed = true;
+        let transitioned = super::phase::error_event(&error)
+            .is_some_and(|event| self.apply_phase_event(event, cx));
+        if !transitioned {
+            self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
+        }
+        self.transcript.mark_last_message_undelivered();
+        self.push_notice(error.to_string(), true, cx);
+        self.run_ended(cx);
+    }
+
     pub(crate) fn fail_run(&mut self, message: String, cx: &mut Context<Self>) {
         if self.native_fork_pending() {
             log::warn!(
@@ -1183,6 +1419,7 @@ impl AgentSession {
             return;
         }
         self.run_failed = true;
+        self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
         self.transcript.mark_last_message_undelivered();
         self.push_notice(message, true, cx);
         self.run_ended(cx);
@@ -1193,6 +1430,9 @@ impl AgentSession {
     }
 
     pub(crate) fn run_ended(&mut self, cx: &mut Context<Self>) {
+        if self.user_stopped {
+            self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
+        }
         self.run = None;
         self.background_tasks.clear();
         self.known_tasks.clear();
@@ -1232,7 +1472,11 @@ impl AgentSession {
     }
 
     pub(super) fn send_next_queued(&mut self, cx: &mut Context<Self>) {
-        if self.working || self.deleted || !self.provider_registered(cx) {
+        if self.working
+            || self.deleted
+            || self.phase != agent_spi::SessionPhase::Ready
+            || !self.provider_registered(cx)
+        {
             return;
         }
         if let Some(next) = self.take_next_queued() {
@@ -1242,6 +1486,7 @@ impl AgentSession {
 
     pub(super) fn close_for_deletion(&mut self, cx: &mut Context<Self>) -> Vec<Task<()>> {
         self.deleted = true;
+        self.rate_limit_timer = None;
         self.run = None;
         self.pending_entries_save = None;
         self.prompt_after_stop = None;
