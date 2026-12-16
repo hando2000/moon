@@ -1,4 +1,10 @@
-use std::{ops::Range, path::Path, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::Instant,
+};
 
 use agent_spi::AgentProfileId;
 use anyhow::Result;
@@ -7,8 +13,12 @@ use moon_kernel::ForegroundServiceKey;
 use project::ProjectPath;
 use text::{Anchor, Point};
 
+pub mod baseline;
 #[cfg(any(test, feature = "test-support"))]
 pub mod contract_tests;
+pub mod disk_backend;
+#[cfg(test)]
+mod disk_backend_tests;
 pub mod in_memory;
 #[cfg(test)]
 mod in_memory_tests;
@@ -108,6 +118,34 @@ pub enum ChangeEvent {
         pending: usize,
         files: usize,
     },
+    /// The review state of a file could not be saved, so a restart could lose it. Decisions on
+    /// the file are refused until a save works again.
+    SaveFailed {
+        path: ProjectPath,
+        error: SharedString,
+    },
+    /// A copy Moon kept of a file a decision displaced needs the person's attention. Moon never
+    /// removes such a copy by itself.
+    KeptFileNeedsAttention {
+        /// The file the copy was displaced from; `None` for a copy Moon never recorded.
+        path: Option<ProjectPath>,
+        kept_path: PathBuf,
+        issue: KeptFileIssue,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KeptFileIssue {
+    /// Something wrote to the file through a descriptor opened before the decision, after Moon
+    /// read it; that text is only in the kept copy.
+    WrittenAfterDecision,
+    /// The copy was kept, but its directory could not be synced, so it may not survive a power
+    /// loss.
+    NotSynced(SharedString),
+    /// The copy could not be recorded in the ledger, so a restart does not know where it is.
+    NotRecorded(SharedString),
+    /// The copy expired, but moving it to the trash failed; it stays where it is.
+    TrashFailed(SharedString),
 }
 
 pub trait ChangeTrackerBackend: 'static {

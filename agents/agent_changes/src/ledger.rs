@@ -2,7 +2,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write as _,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -11,12 +11,13 @@ use sha2::{Digest as _, Sha256};
 use sqlez::connection::Connection;
 
 use crate::{
-    BaselineSource,
+    BaselineSource, KeptFileIssue,
     layers::{FileLayers, Layer},
     review::{FileReview, LayerId, Origin},
 };
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
     CREATE TABLE sessions (
         id TEXT PRIMARY KEY,
         provider TEXT NOT NULL,
@@ -50,7 +51,19 @@ const MIGRATIONS: &[&str] = &[r#"
         removals TEXT,
         UNIQUE(session_id, abs_path)
     ) STRICT;
-    "#];
+    "#,
+    r#"
+    CREATE TABLE kept_files (
+        id INTEGER PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        abs_path TEXT NOT NULL,
+        kept_path TEXT NOT NULL,
+        read_blob TEXT NOT NULL,
+        kept_at INTEGER NOT NULL,
+        needs_attention INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    "#,
+];
 
 /// A blob's address: the SHA-256 of its uncompressed content, in hex.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -99,6 +112,24 @@ pub struct LedgerSnapshot {
 pub struct Collected {
     pub sessions: Vec<String>,
     pub blobs: usize,
+    pub kept_files: usize,
+    /// Kept files newly found to need the person, as (original path, kept path, why): written
+    /// after the decision, or refused by the trash. The original path is empty for a file nobody
+    /// recorded. They are never removed automatically.
+    pub needs_attention: Vec<(PathBuf, PathBuf, KeptFileIssue)>,
+}
+
+/// A file a decision displaced from `abs_path`, kept at `kept_path` instead of unlinked, with the
+/// text the tracker read from it. If the kept file holds more than that now, something wrote to
+/// it through a descriptor opened before the swap.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeptFile {
+    pub session_id: String,
+    pub abs_path: PathBuf,
+    pub kept_path: PathBuf,
+    pub read: String,
+    pub kept_at: i64,
+    pub needs_attention: bool,
 }
 
 /// The durable record behind the tracker (02a §1.6, ADR-04): SQLite for metadata, one
@@ -107,6 +138,9 @@ pub struct Collected {
 pub struct Ledger {
     root: PathBuf,
     connection: Mutex<Connection>,
+    /// Tests make a save fail once this many of its files are written, so they can check a
+    /// failed save leaves nothing half written.
+    pub(crate) fail_after_files: AtomicUsize,
 }
 
 impl Ledger {
@@ -131,6 +165,7 @@ impl Ledger {
         Ok(Self {
             root,
             connection: Mutex::new(connection),
+            fail_after_files: AtomicUsize::new(usize::MAX),
         })
     }
 
@@ -236,52 +271,67 @@ impl Ledger {
     /// Save every layer of a file and its current text in one transaction. Layers the ledger
     /// knows for this path but `layers` no longer holds (collapsed after review) are dropped.
     pub fn save_file(&self, abs_path: &Path, layers: &FileLayers) -> Result<()> {
-        let path = path_text(abs_path)?;
-        let current = self.store_blob(layers.current().as_bytes())?;
-        let mut saved = Vec::with_capacity(layers.layers().len());
-        for (ordinal, layer) in layers.layers().iter().enumerate() {
-            saved.push((
-                ordinal as u64,
-                layer.id,
-                self.store_blob(layer.review.baseline().as_bytes())?,
-                self.store_blob(layer.review.agent().as_bytes())?,
-                encode_origins(layer.review.origins()),
-                encode_removals(layer.review.removals()),
-            ));
+        self.save_files(&[(abs_path, layers)])
+    }
+
+    /// Save several files in one transaction: a decision over many files is in the ledger
+    /// whole or not at all.
+    pub fn save_files(&self, files: &[(&Path, &FileLayers)]) -> Result<()> {
+        let mut prepared = Vec::with_capacity(files.len());
+        for (abs_path, layers) in files {
+            let path = path_text(abs_path)?;
+            let current = self.store_blob(layers.current().as_bytes())?;
+            let mut saved = Vec::with_capacity(layers.layers().len());
+            for (ordinal, layer) in layers.layers().iter().enumerate() {
+                saved.push((
+                    ordinal as u64,
+                    layer.id,
+                    self.store_blob(layer.review.baseline().as_bytes())?,
+                    self.store_blob(layer.review.agent().as_bytes())?,
+                    encode_origins(layer.review.origins()),
+                    encode_removals(layer.review.removals()),
+                ));
+            }
+            prepared.push((path, current, saved));
         }
         let connection = self.connection.lock();
-        connection.with_savepoint("save_file", || {
-            connection.exec_bound::<(&str, &str)>(
-                "INSERT INTO files (abs_path, current_blob) VALUES (?, ?)
-                 ON CONFLICT(abs_path) DO UPDATE SET current_blob = excluded.current_blob",
-            )?((&path, &current.0))?;
-            let known = connection.select_bound::<&str, u64>(
-                "SELECT id FROM file_layers WHERE abs_path = ? AND baseline_blob IS NOT NULL",
-            )?(&path)?;
-            for id in known {
-                if !saved.iter().any(|(_, layer, ..)| layer.0 == id) {
-                    connection.exec_bound::<u64>("DELETE FROM file_layers WHERE id = ?")?(id)?;
+        connection.with_savepoint("save_files", || {
+            for (written, (path, current, saved)) in prepared.iter().enumerate() {
+                if written >= self.fail_after_files.load(Ordering::Relaxed) {
+                    bail!("saving {path} to the review ledger failed (injected by a test)");
                 }
-            }
-            for (ordinal, layer, baseline, agent, origins, removals) in &saved {
-                let updated = connection
-                    .select_row_bound::<(u64, &str, &str, &str, &str, u64, &str), u64>(
-                        "UPDATE file_layers
-                         SET ordinal = ?, baseline_blob = ?, agent_blob = ?, origins = ?,
-                             removals = ?
-                         WHERE id = ? AND abs_path = ?
-                         RETURNING id",
-                    )?((
-                    *ordinal,
-                    &baseline.0,
-                    &agent.0,
-                    origins,
-                    removals,
-                    layer.0,
-                    &path,
-                ))?;
-                if updated.is_none() {
-                    bail!("layer {layer:?} was never added for {path}");
+                connection.exec_bound::<(&str, &str)>(
+                    "INSERT INTO files (abs_path, current_blob) VALUES (?, ?)
+                     ON CONFLICT(abs_path) DO UPDATE SET current_blob = excluded.current_blob",
+                )?((path, &current.0))?;
+                let known = connection.select_bound::<&str, u64>(
+                    "SELECT id FROM file_layers WHERE abs_path = ? AND baseline_blob IS NOT NULL",
+                )?(path)?;
+                for id in known {
+                    if !saved.iter().any(|(_, layer, ..)| layer.0 == id) {
+                        connection.exec_bound::<u64>("DELETE FROM file_layers WHERE id = ?")?(id)?;
+                    }
+                }
+                for (ordinal, layer, baseline, agent, origins, removals) in saved {
+                    let updated = connection
+                        .select_row_bound::<(u64, &str, &str, &str, &str, u64, &str), u64>(
+                            "UPDATE file_layers
+                             SET ordinal = ?, baseline_blob = ?, agent_blob = ?, origins = ?,
+                                 removals = ?
+                             WHERE id = ? AND abs_path = ?
+                             RETURNING id",
+                        )?((
+                        *ordinal,
+                        &baseline.0,
+                        &agent.0,
+                        origins,
+                        removals,
+                        layer.0,
+                        path,
+                    ))?;
+                    if updated.is_none() {
+                        bail!("layer {layer:?} was never added for {path}");
+                    }
                 }
             }
             Ok(())
@@ -415,6 +465,173 @@ impl Ledger {
         })
     }
 
+    /// The directory where a session's displaced files are kept.
+    pub fn kept_directory(&self, session_id: &str) -> PathBuf {
+        let name: String = session_id
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || character == '-' {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.root.join("shadows").join(name)
+    }
+
+    pub fn record_kept_file(
+        &self,
+        session_id: &str,
+        abs_path: &Path,
+        kept_path: &Path,
+        read: &str,
+        kept_at: i64,
+    ) -> Result<()> {
+        let read = self.store_blob(read.as_bytes())?;
+        self.connection
+            .lock()
+            .exec_bound::<(&str, &str, &str, &str, i64)>(
+                "INSERT INTO kept_files (session_id, abs_path, kept_path, read_blob, kept_at)
+                 VALUES (?, ?, ?, ?, ?)",
+            )?((
+            session_id,
+            &path_text(abs_path)?,
+            &path_text(kept_path)?,
+            &read.0,
+            kept_at,
+        ))
+    }
+
+    pub fn kept_files(&self) -> Result<Vec<KeptFile>> {
+        let rows = self
+            .connection
+            .lock()
+            .select::<(String, String, String, String, i64, bool)>(
+                "SELECT session_id, abs_path, kept_path, read_blob, kept_at, needs_attention
+                 FROM kept_files ORDER BY id",
+            )?()?;
+        rows.into_iter()
+            .map(
+                |(session_id, abs_path, kept_path, read, kept_at, needs_attention)| {
+                    Ok(KeptFile {
+                        session_id,
+                        abs_path: PathBuf::from(abs_path),
+                        kept_path: PathBuf::from(kept_path),
+                        read: String::from_utf8(self.blob(&BlobKey(read))?)?,
+                        kept_at,
+                        needs_attention,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    /// Move kept files older than `keep_for_seconds` (`agent_review.retention_days`) to the
+    /// trash, with their records. Nothing is ever unlinked: moving keeps the file's identity,
+    /// so a write through an old descriptor that lands after the check is in the trashed file,
+    /// not lost (review G15-5). A kept file that holds more than the tracker read was written
+    /// after the decision and is never moved; it is marked instead. A file the trash refuses
+    /// stays where it is and is marked too. Recorded files expire by `kept_at`; only files in
+    /// the shadows directory nobody recorded (a crash between keeping and recording) go by
+    /// their modification time.
+    fn trash_expired_kept_files(
+        &self,
+        now: i64,
+        keep_for_seconds: i64,
+        trash: &dyn Fn(&Path) -> Result<()>,
+        collected: &mut Collected,
+    ) -> Result<()> {
+        let recorded = self.kept_files()?;
+        let expired = self
+            .connection
+            .lock()
+            .select_bound::<(i64, i64), (i64, String, String)>(
+                "SELECT id, kept_path, read_blob FROM kept_files
+                 WHERE needs_attention = 0 AND kept_at + ? < ?",
+            )?((keep_for_seconds, now))?;
+        for (id, kept_path, read) in expired {
+            let read = self.blob(&BlobKey(read))?;
+            let path = PathBuf::from(&kept_path);
+            let issue = match fs::read(&path) {
+                Ok(content) if content == read => match trash(&path) {
+                    Ok(()) => {
+                        collected.kept_files += 1;
+                        None
+                    }
+                    Err(error) => Some(KeptFileIssue::TrashFailed(format!("{error:#}").into())),
+                },
+                Ok(_) => Some(KeptFileIssue::WrittenAfterDecision),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    log::warn!("could not read kept file {kept_path}: {error}");
+                    continue;
+                }
+            };
+            match issue {
+                Some(issue) => {
+                    self.connection.lock().exec_bound::<i64>(
+                        "UPDATE kept_files SET needs_attention = 1 WHERE id = ?",
+                    )?(id)?;
+                    let kept = recorded
+                        .iter()
+                        .find(|kept| kept.kept_path == path)
+                        .cloned()
+                        .map(|kept| KeptFile {
+                            needs_attention: true,
+                            ..kept
+                        });
+                    collected
+                        .needs_attention
+                        .extend(kept.map(|kept| (kept.abs_path, kept.kept_path, issue)));
+                }
+                None => {
+                    self.connection
+                        .lock()
+                        .exec_bound::<i64>("DELETE FROM kept_files WHERE id = ?")?(
+                        id
+                    )?;
+                }
+            }
+        }
+
+        let shadows = self.root.join("shadows");
+        let Ok(sessions) = fs::read_dir(&shadows) else {
+            return Ok(());
+        };
+        let known: collections::HashSet<PathBuf> =
+            recorded.into_iter().map(|kept| kept.kept_path).collect();
+        let cutoff = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs((now - keep_for_seconds).max(0) as u64);
+        for session in sessions {
+            let session = session?.path();
+            for entry in fs::read_dir(&session)? {
+                let path = entry?.path();
+                if known.contains(&path) {
+                    continue;
+                }
+                let old = fs::metadata(&path)
+                    .and_then(|metadata| metadata.modified())
+                    .is_ok_and(|modified| modified < cutoff);
+                if !old {
+                    continue;
+                }
+                match trash(&path) {
+                    Ok(()) => collected.kept_files += 1,
+                    Err(error) => collected.needs_attention.push((
+                        PathBuf::new(),
+                        path,
+                        KeptFileIssue::TrashFailed(format!("{error:#}").into()),
+                    )),
+                }
+            }
+            if fs::remove_dir(&session).is_err() {
+                // Not empty yet; it goes once its files expire.
+            }
+        }
+        Ok(())
+    }
+
     /// Drop sessions that ended more than `keep_for_seconds` before `now` and have nothing left
     /// to review, then the oldest such sessions of any age while the blobs take more than
     /// `max_blob_bytes`, then every blob nothing refers to (Q11). A session with a pending or
@@ -424,6 +641,7 @@ impl Ledger {
         now: i64,
         keep_for_seconds: i64,
         max_blob_bytes: u64,
+        trash: &dyn Fn(&Path) -> Result<()>,
     ) -> Result<Collected> {
         let snapshot = self.load()?;
         let mut reviewed: Vec<&StoredSession> = snapshot
@@ -457,6 +675,7 @@ impl Ledger {
             collected.blobs += self.remove_unreferenced_blobs()?;
             blob_bytes = self.blob_bytes()?;
         }
+        self.trash_expired_kept_files(now, keep_for_seconds, trash, &mut collected)?;
         collected.blobs += self.remove_unreferenced_blobs()?;
         Ok(collected)
     }
@@ -472,6 +691,7 @@ impl Ledger {
             "SELECT captured_blob FROM file_layers",
             "SELECT baseline_blob FROM file_layers",
             "SELECT agent_blob FROM file_layers",
+            "SELECT read_blob FROM kept_files",
         ] {
             referenced.extend(
                 connection.select::<Option<String>>(query)?()?
@@ -671,4 +891,10 @@ fn full_sync(file: &File) -> Result<()> {
     }
     file.sync_all()?;
     Ok(())
+}
+
+/// Move a file to the system trash (on macOS, `NSFileManager trashItemAtURL`).
+pub fn move_to_trash(path: &Path) -> Result<()> {
+    let path = std::path::absolute(path)?;
+    trash::delete(&path).with_context(|| format!("moving {} to the trash", path.display()))
 }

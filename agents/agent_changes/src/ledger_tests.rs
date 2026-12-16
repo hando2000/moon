@@ -19,6 +19,19 @@ fn session(id: &str, started_at: i64) -> StoredSession {
     }
 }
 
+/// Stands in for the system trash: moves files into `Trash` under `root`.
+fn trash_into(root: &Path) -> impl Fn(&Path) -> anyhow::Result<()> {
+    let trash = root.join("Trash");
+    move |path: &Path| {
+        std::fs::create_dir_all(&trash)?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("no file name"))?;
+        std::fs::rename(path, trash.join(name))?;
+        Ok(())
+    }
+}
+
 fn hunks_of(file: &FileLayers) -> Vec<(LayerId, Vec<crate::review::ReviewHunk>)> {
     file.layers()
         .iter()
@@ -279,7 +292,7 @@ fn garbage_collection_keeps_anything_left_to_review() {
         .expect("end");
 
     let collected = ledger
-        .collect_garbage(10 * day, 7 * day, u64::MAX)
+        .collect_garbage(10 * day, 7 * day, u64::MAX, &trash_into(directory.path()))
         .expect("collect");
     assert_eq!(collected.sessions, ["old-reviewed"]);
     assert!(collected.blobs > 0);
@@ -300,7 +313,7 @@ fn garbage_collection_keeps_anything_left_to_review() {
 
     // Over the size cap, reviewed sessions go whatever their age; pending ones never do.
     let collected = ledger
-        .collect_garbage(10 * day, 7 * day, 0)
+        .collect_garbage(10 * day, 7 * day, 0, &trash_into(directory.path()))
         .expect("collect");
     assert_eq!(collected.sessions, ["recent-reviewed"]);
     let snapshot = ledger.load().expect("load");
@@ -403,4 +416,223 @@ proptest! {
         prop_assert_eq!(&file.layers, &run.file);
         prop_assert_eq!(hunks_of(&file.layers), hunks_of(&run.file));
     }
+}
+
+#[test]
+fn a_decision_over_many_files_is_saved_whole_or_not_at_all() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let first = Path::new("/project/a.rs");
+    let second = Path::new("/project/b.rs");
+    let (mut a, mut b) = {
+        let ledger = Ledger::open(directory.path()).expect("open ledger");
+        ledger
+            .record_session(&session("claude", 1))
+            .expect("session");
+        let mut files = Vec::new();
+        for path in [first, second] {
+            let layer = ledger
+                .add_layer(
+                    "claude",
+                    path,
+                    Some(b"a\nb\n"),
+                    BaselineSource::PreWrite,
+                    false,
+                )
+                .expect("layer");
+            let mut file = FileLayers::new("a\nb\n");
+            file.agent_write(layer, "a\nB\n");
+            ledger.save_file(path, &file).expect("save");
+            files.push((layer, file));
+        }
+        let (b, a) = (files.pop().expect("b"), files.pop().expect("a"));
+        (a, b)
+    };
+
+    let ledger = Ledger::open(directory.path()).expect("reopen ledger");
+    a.1.reject(a.0, &[0]).expect("reject a");
+    b.1.reject(b.0, &[0]).expect("reject b");
+    ledger
+        .fail_after_files
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    assert!(ledger.save_files(&[(first, &a.1), (second, &b.1)]).is_err());
+    drop(ledger);
+
+    let snapshot = Ledger::open(directory.path())
+        .expect("reopen after the failed save")
+        .load()
+        .expect("load");
+    assert_eq!(snapshot.files.len(), 2);
+    for file in &snapshot.files {
+        assert_eq!(
+            file.layers.current(),
+            "a\nB\n",
+            "{}",
+            file.abs_path.display()
+        );
+        assert_eq!(file.layers.layers().len(), 1);
+    }
+}
+
+#[test]
+fn kept_files_go_after_the_retention_period() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let day = 24 * 60 * 60;
+    let kept = ledger.kept_directory("test/claude");
+    std::fs::create_dir_all(&kept).expect("kept directory");
+    let old = kept.join("old");
+    let recent = kept.join("recent");
+    std::fs::write(&old, "old\n").expect("old");
+    std::fs::write(&recent, "recent\n").expect("recent");
+    let project = Path::new("/project/a.rs");
+    ledger
+        .record_kept_file("test/claude", project, &old, "old\n", 0)
+        .expect("record old");
+    ledger
+        .record_kept_file("test/claude", project, &recent, "recent\n", 9 * day)
+        .expect("record recent");
+
+    let collected = ledger
+        .collect_garbage(10 * day, 7 * day, u64::MAX, &trash_into(directory.path()))
+        .expect("collect");
+    assert_eq!(collected.kept_files, 1);
+    assert!(!old.exists());
+    assert!(recent.exists());
+    let left = ledger.kept_files().expect("kept files");
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].kept_path, recent);
+    assert_eq!(left[0].read, "recent\n");
+}
+
+#[test]
+fn a_kept_file_written_after_the_decision_is_never_removed() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let day = 24 * 60 * 60;
+    let kept = ledger.kept_directory("test/claude");
+    std::fs::create_dir_all(&kept).expect("kept directory");
+    let grown = kept.join("grown");
+    std::fs::write(&grown, "agent\nHUMAN\n").expect("grown");
+    ledger
+        .record_kept_file(
+            "test/claude",
+            Path::new("/project/a.rs"),
+            &grown,
+            "agent\n",
+            0,
+        )
+        .expect("record");
+
+    let collected = ledger
+        .collect_garbage(100 * day, 7 * day, u64::MAX, &trash_into(directory.path()))
+        .expect("collect");
+    assert_eq!(collected.kept_files, 0);
+    assert_eq!(collected.needs_attention.len(), 1);
+    assert_eq!(collected.needs_attention[0].1, grown);
+    assert_eq!(
+        collected.needs_attention[0].2,
+        crate::KeptFileIssue::WrittenAfterDecision
+    );
+    assert_eq!(
+        std::fs::read_to_string(&grown).expect("kept"),
+        "agent\nHUMAN\n"
+    );
+
+    let again = ledger
+        .collect_garbage(200 * day, 7 * day, 0, &trash_into(directory.path()))
+        .expect("collect again");
+    assert!(again.needs_attention.is_empty(), "reported once");
+    assert!(grown.exists());
+    assert!(ledger.kept_files().expect("kept files")[0].needs_attention);
+}
+
+#[test]
+fn a_recorded_kept_file_expires_by_when_it_was_kept_not_its_modification_time() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let day = 24 * 60 * 60;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64;
+    let month_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * day as u64);
+    let kept = ledger.kept_directory("test/claude");
+    std::fs::create_dir_all(&kept).expect("kept directory");
+    let recorded = kept.join("recorded");
+    let orphan = kept.join("orphan");
+    for path in [&recorded, &orphan] {
+        std::fs::write(path, "agent\n").expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(month_ago))
+            .expect("age the file");
+    }
+    ledger
+        .record_kept_file(
+            "test/claude",
+            Path::new("/project/a.rs"),
+            &recorded,
+            "agent\n",
+            now,
+        )
+        .expect("record");
+
+    let collected = ledger
+        .collect_garbage(now, 7 * day, u64::MAX, &trash_into(directory.path()))
+        .expect("collect");
+    assert!(recorded.exists(), "kept today, whatever its mtime says");
+    assert!(!orphan.exists(), "nobody recorded it, and it is old");
+    assert_eq!(collected.kept_files, 1);
+}
+
+#[test]
+fn expired_kept_files_go_to_the_trash_and_stay_when_it_refuses() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let day = 24 * 60 * 60;
+    let kept = ledger.kept_directory("test/claude");
+    std::fs::create_dir_all(&kept).expect("kept directory");
+    let first = kept.join("first");
+    std::fs::write(&first, "agent\n").expect("first");
+    ledger
+        .record_kept_file(
+            "test/claude",
+            Path::new("/project/a.rs"),
+            &first,
+            "agent\n",
+            0,
+        )
+        .expect("record");
+
+    let refuse = |_: &Path| -> anyhow::Result<()> { anyhow::bail!("trash unavailable") };
+    let collected = ledger
+        .collect_garbage(100 * day, 7 * day, u64::MAX, &refuse)
+        .expect("collect");
+    assert!(first.exists(), "kept where it is when the trash refuses");
+    assert!(matches!(
+        collected.needs_attention.as_slice(),
+        [(_, path, crate::KeptFileIssue::TrashFailed(_))] if *path == first
+    ));
+
+    let second = kept.join("second");
+    std::fs::write(&second, "agent\n").expect("second");
+    ledger
+        .record_kept_file(
+            "test/claude",
+            Path::new("/project/b.rs"),
+            &second,
+            "agent\n",
+            0,
+        )
+        .expect("record");
+    let collected = ledger
+        .collect_garbage(100 * day, 7 * day, u64::MAX, &trash_into(directory.path()))
+        .expect("collect");
+    assert_eq!(collected.kept_files, 1);
+    assert!(!second.exists());
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("Trash").join("second")).expect("trashed"),
+        "agent\n"
+    );
 }
