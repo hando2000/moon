@@ -2,8 +2,7 @@ use crate::component_prelude::*;
 use gpui::{AnyElement, AnyView, DefiniteLength};
 use ui_macros::RegisterComponent;
 
-use crate::traits::animation_ext::CommonAnimationExt;
-use crate::{ButtonCommon, ButtonLike, ButtonSize, ButtonStyle, Icon, Label};
+use crate::{ButtonCommon, ButtonLike, ButtonSize, ButtonStyle, Icon, Label, PhaseLoader, PhaseLoaderVariant};
 use crate::{
     Color, DynamicSpacing, ElevationIndex, KeyBinding, KeybindingPosition, TintColor, prelude::*,
 };
@@ -425,8 +424,18 @@ impl RenderOnce for Button {
             .filter(|_| is_selected)
             .unwrap_or(self.label);
 
+        let effective_style = self
+            .base
+            .selected_style
+            .filter(|_| is_selected)
+            .unwrap_or(self.base.style);
+
         if self.base.aria_label.is_none() {
-            self.base.aria_label = Some(label.clone());
+            self.base.aria_label = Some(if effective_style == ButtonStyle::PrimaryAgent {
+                format!("{label}, runs agent").into()
+            } else {
+                label.clone()
+            });
         }
 
         // Announce the displayed keybinding to assistive technology via
@@ -451,7 +460,7 @@ impl RenderOnce for Button {
         }
 
         let style_default_color = if !is_disabled && !is_selected && self.label_color.is_none() {
-            match self.base.style {
+            match effective_style {
                 ButtonStyle::Primary => {
                     let inverse_ink = if cx.theme().appearance.is_light() {
                         gpui::rgb(0xFAFAF7).into()
@@ -460,7 +469,12 @@ impl RenderOnce for Button {
                     };
                     Some(Color::Custom(inverse_ink))
                 }
-                ButtonStyle::Destructive => Some(Color::Error),
+                ButtonStyle::PrimaryHuman => Some(Color::Custom(cx.theme().moon().text_on_accent)),
+                ButtonStyle::PrimaryAgent | ButtonStyle::DangerSolid => {
+                    Some(Color::Custom(cx.theme().moon().text_on_agent))
+                }
+                ButtonStyle::Secondary => Some(Color::Default),
+                ButtonStyle::Danger | ButtonStyle::Destructive => Some(Color::Error),
                 _ => None,
             }
         } else {
@@ -475,6 +489,11 @@ impl RenderOnce for Button {
             self.label_color.or(style_default_color).unwrap_or_default()
         };
         let loading_icon_id = (self.base.id().clone(), "loading");
+        let loading_color = style_default_color.unwrap_or(Color::Muted).color(cx);
+        let start_icon = self.start_icon.or_else(|| {
+            (effective_style == ButtonStyle::PrimaryAgent)
+                .then(|| Icon::new(IconName::ActivityAgent).size(IconSize::Small))
+        });
 
         self.base.child(
             h_flex()
@@ -484,14 +503,13 @@ impl RenderOnce for Button {
                     self.loading,
                     |this| {
                         this.child(
-                            Icon::new(IconName::LoadCircle)
-                                .size(IconSize::Small)
-                                .color(style_default_color.unwrap_or(Color::Muted))
-                                .with_keyed_rotate_animation(loading_icon_id, 2),
+                            PhaseLoader::new(loading_icon_id)
+                                .size(px(14.0))
+                                .variant(PhaseLoaderVariant::Custom(loading_color)),
                         )
                     },
                     |this| {
-                        this.when_some(self.start_icon, |this, icon| {
+                        this.when_some(start_icon, |this, icon| {
                             this.child(if is_disabled {
                                 icon.color(Color::Disabled)
                             } else if let Some(default_color) = style_default_color {
