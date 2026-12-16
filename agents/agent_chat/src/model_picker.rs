@@ -13,8 +13,7 @@ use gpui::{
     Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
     SharedString, Stateful, Styled, Subscription, Svg, TextStyleRefinement, Transformation, Window,
-    canvas, div, hsla, linear_color_stop, linear_gradient, point, px, radians, relative, rgb, size,
-    svg,
+    canvas, div, hsla, linear_color_stop, linear_gradient, point, px, radians, relative, size, svg,
 };
 use settings::Settings as _;
 use std::{cell::Cell, rc::Rc};

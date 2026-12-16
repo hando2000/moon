@@ -1,12 +1,7 @@
 use super::*;
 
 pub(crate) fn agent_icon(kind: &AgentProfileId, cx: &App) -> Icon {
-    let registry = agent_spi::agent_registry(cx);
-    let icon = Icon::new(registry.icon(kind));
-    match registry.brand_rgb(kind) {
-        Some(hex) => icon.color(Color::Custom(rgb(hex).into())),
-        None => icon,
-    }
+    Icon::new(crate::orbit::provider_logo(kind, cx))
 }
 
 pub(super) fn glyph(name: IconName, size: f32, color: Hsla) -> Svg {
@@ -18,15 +13,7 @@ pub(super) fn glyph(name: IconName, size: f32, color: Hsla) -> Svg {
 }
 
 pub(super) fn brand_glyph(kind: &AgentProfileId, size: f32, untinted: Hsla, cx: &App) -> Svg {
-    let registry = agent_spi::agent_registry(cx);
-    glyph(
-        registry.icon(kind),
-        size,
-        registry
-            .brand_rgb(kind)
-            .map(|hex| rgb(hex).into())
-            .unwrap_or(untinted),
-    )
+    glyph(crate::orbit::provider_logo(kind, cx), size, untinted)
 }
 
 pub(super) fn back_glyph(size: f32, color: Hsla) -> Svg {

@@ -126,6 +126,7 @@ pub struct AgentSession {
     pub(super) subagents: HashMap<String, Subagent>,
     pub(super) phase: agent_spi::SessionPhase,
     pub(super) agent_mode: agent_spi::AgentMode,
+    store: Option<gpui::WeakEntity<super::store::AgentStore>>,
     rate_limit_timer: Option<Task<()>>,
     pub(super) working: bool,
     pub(super) compacting: bool,
@@ -151,6 +152,9 @@ pub struct AgentSession {
 }
 
 impl EventEmitter<SessionEvent> for AgentSession {}
+
+pub(super) const SESSION_LIMIT_NOTICE: &str =
+    "The session limit is full, so this message was not sent.";
 
 impl AgentSession {
     pub(super) fn new(
@@ -205,7 +209,7 @@ impl AgentSession {
             })
             .detach();
         }
-        let agent_mode = AgentChatSettings::get_global(cx).default_mode;
+        let agent_mode = metadata.agent_mode;
         Self {
             storage,
             working_since: None,
@@ -228,6 +232,7 @@ impl AgentSession {
             subagents,
             phase: agent_spi::SessionPhase::Ready,
             agent_mode,
+            store: None,
             rate_limit_timer: None,
             working: false,
             compacting: false,
@@ -328,10 +333,30 @@ impl AgentSession {
         &self.phase
     }
 
+    pub fn agent_mode(&self) -> agent_spi::AgentMode {
+        self.agent_mode
+    }
+
     pub fn set_agent_mode(&mut self, mode: agent_spi::AgentMode, cx: &mut Context<Self>) {
-        if self.agent_mode != mode {
-            self.agent_mode = mode;
-            cx.notify();
+        if self.agent_mode == mode && self.metadata.agent_mode == mode {
+            return;
+        }
+        self.agent_mode = mode;
+        self.metadata.agent_mode = mode;
+        self.save_metadata(cx);
+        cx.notify();
+    }
+
+    pub(super) fn attach_store(&mut self, store: gpui::WeakEntity<super::store::AgentStore>) {
+        self.store = Some(store);
+    }
+
+    /// Stops the current turn without clearing the message that [`send_message`] parks on it.
+    /// `stop` drops `prompt_after_stop`, so ⌘↵ must interrupt first and then send (D-31).
+    pub fn interrupt_for_send(&mut self, cx: &mut Context<Self>) {
+        if self.working && self.run.as_ref().is_some_and(|run| !run.stopping()) {
+            self.user_stopped = false;
+            self.interrupt_run(cx);
         }
     }
 
@@ -692,7 +717,15 @@ impl AgentSession {
     }
 
     pub fn send_message(&mut self, prompt: impl Into<Prompt>, cx: &mut Context<Self>) {
-        let mut prompt = prompt.into();
+        self.dispatch_prompt(prompt.into(), true, cx);
+    }
+
+    /// A turn [`crate::session::directory`] already admitted under the concurrent-session cap.
+    pub(super) fn send_admitted(&mut self, prompt: impl Into<Prompt>, cx: &mut Context<Self>) {
+        self.dispatch_prompt(prompt.into(), false, cx);
+    }
+
+    fn dispatch_prompt(&mut self, mut prompt: Prompt, enforce_limit: bool, cx: &mut Context<Self>) {
         prompt.text = prompt.text.trim().to_string();
         if prompt.is_empty() || self.deleted || !self.provider_registered(cx) {
             return;
@@ -702,13 +735,27 @@ impl AgentSession {
             return;
         }
         let stopping = self.run.as_ref().is_some_and(ActiveRun::stopping);
-        if self.working && self.run.is_some() && !stopping {
+        if self.counts_as_active_turn() && self.working && self.run.is_some() && !stopping {
             if AgentChatSettings::get_global(cx).steer_while_working {
                 self.deliver(prompt, cx);
             } else {
                 self.enqueue(prompt, cx);
             }
             return;
+        }
+        if enforce_limit && !self.counts_as_active_turn() {
+            match self.limit_when_full(cx) {
+                Some(crate::agent_chat_settings::SessionLimitBehavior::Queue) => {
+                    self.enqueue(prompt, cx);
+                    self.queue_session_start(cx);
+                    return;
+                }
+                Some(crate::agent_chat_settings::SessionLimitBehavior::Block) => {
+                    self.push_notice(SESSION_LIMIT_NOTICE.to_string(), false, cx);
+                    return;
+                }
+                None => {}
+            }
         }
         if !stopping && self.has_sendable_queued() {
             self.enqueue(prompt, cx);
@@ -718,6 +765,43 @@ impl AgentSession {
             return;
         }
         self.deliver(prompt, cx);
+    }
+
+    fn counts_as_active_turn(&self) -> bool {
+        !self.is_deleted()
+            && (self.is_working()
+                || matches!(
+                    self.phase,
+                    agent_spi::SessionPhase::WarmingUp
+                        | agent_spi::SessionPhase::Working
+                        | agent_spi::SessionPhase::WaitingInput
+                ))
+    }
+
+    /// `None` when this session may start a turn. The store read skips this session: `send_message`
+    /// already holds it, and a session that is not an active turn is not part of the count.
+    fn limit_when_full(
+        &self,
+        cx: &App,
+    ) -> Option<crate::agent_chat_settings::SessionLimitBehavior> {
+        let store = self.store.as_ref().and_then(|store| store.upgrade())?;
+        let settings = AgentChatSettings::get_global(cx);
+        let limit = settings.max_concurrent_sessions as usize;
+        let active = store
+            .read(cx)
+            .active_turn_count_except(&self.metadata.id, cx);
+        if active < limit {
+            return None;
+        }
+        Some(settings.when_session_limit_reached.clone())
+    }
+
+    fn queue_session_start(&self, cx: &mut App) {
+        let Some(store) = self.store.as_ref().and_then(|store| store.upgrade()) else {
+            return;
+        };
+        let id = self.metadata.id.clone();
+        store.update(cx, |store, _| store.enqueue_session_start(id));
     }
 
     fn has_sendable_queued(&self) -> bool {
