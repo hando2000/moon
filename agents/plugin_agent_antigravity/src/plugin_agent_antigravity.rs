@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use agent_harness::acp::AcpAgent;
 use agent_harness::{AgentProfileId, PermissionMode, ReasoningLevel};
 
+mod probe;
 mod profile;
 
 pub use profile::{ANTIGRAVITY_PLUGIN_ID, init};

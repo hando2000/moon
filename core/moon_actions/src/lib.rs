@@ -825,6 +825,14 @@ pub mod agent {
         agent,
         [
             InlineAsk,
+            /// Select the next ghost suggestion.
+            NextGhostSuggestion,
+            /// Select the previous ghost suggestion.
+            PrevGhostSuggestion,
+            /// Read the ghost suggestion aloud.
+            ReadGhostSuggestion,
+            /// Send the composer message and interrupt the current turn.
+            SendAndInterrupt,
             SendToOrbit,
             NewSession,
             NextSession,

@@ -51,8 +51,10 @@ pub(crate) fn descriptor() -> HarnessDescriptor {
     HarnessDescriptor::new(ANTIGRAVITY_PROFILE_ID, "Antigravity", || {
         Arc::new(AcpHarness::new(&ANTIGRAVITY))
     })
-    .with_priority(3)
+    .with_probe(crate::probe::probe())
+    .with_priority(agent_harness::provider_priority::ANTIGRAVITY)
     .with_icon(IconName::AgentAntigravity)
+    .with_logo_mono(IconName::AgentAntigravity)
     .with_brand_rgb(0xA9BCFF)
     .with_install_hint(
         "Install the Antigravity CLI (`agy`) or set `AGY_EXECUTABLE`, then run `agy` to sign in.",
@@ -89,6 +91,7 @@ mod tests {
     #[test]
     fn antigravity_keeps_its_identity_and_permissions() {
         let descriptor = descriptor();
+        assert!(descriptor.probe.is_some());
         assert_eq!(descriptor.id.as_str(), "antigravity");
         assert_eq!((descriptor.harness_factory)().id(), ANTIGRAVITY_PROFILE_ID);
         assert_eq!(

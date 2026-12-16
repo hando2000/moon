@@ -3,6 +3,7 @@ pub mod catalog;
 mod discovery;
 mod history;
 mod normalize;
+mod probe;
 mod profile;
 mod session;
 mod wire;
