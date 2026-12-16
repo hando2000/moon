@@ -9,6 +9,9 @@ use settings::{Settings, SettingsStore};
 use settings_content::NotificationSettingsContent;
 use smallvec::{SmallVec, smallvec};
 
+mod router;
+pub use router::{ApprovalReminders, DefaultChannelRouter};
+
 #[cfg(any(test, feature = "test-support"))]
 pub mod contract_tests;
 
@@ -220,62 +223,6 @@ pub struct Route {
 
 pub trait ChannelRouter {
     fn route(&self, notice: &Notice, ctx: &RouteContext) -> Route;
-}
-
-pub struct DefaultChannelRouter;
-
-impl ChannelRouter for DefaultChannelRouter {
-    fn route(&self, notice: &Notice, ctx: &RouteContext) -> Route {
-        let agent = notice.kind.is_agent_kind();
-        let channels = if agent {
-            if !ctx.app_focused {
-                smallvec![Channel::System]
-            } else if ctx.orbit_visible && ctx.session_visible {
-                if notice.kind == NoticeKind::AgentError {
-                    smallvec![Channel::Inline, Channel::Toast]
-                } else {
-                    smallvec![Channel::Inline]
-                }
-            } else {
-                smallvec![Channel::Toast]
-            }
-        } else if !ctx.app_focused {
-            smallvec![Channel::CenterOnly]
-        } else {
-            smallvec![Channel::Toast]
-        };
-        let sound = if agent
-            && (!ctx.app_focused
-                || ctx
-                    .run_duration
-                    .is_some_and(|duration| duration > Duration::from_secs(20)))
-        {
-            match notice.kind {
-                NoticeKind::AgentNeedsYou => Some(Sound::AgentInput),
-                NoticeKind::AgentDone => Some(Sound::AgentDone),
-                NoticeKind::AgentError => Some(Sound::AgentError),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let auto_dismiss = match (&notice.source, notice.kind) {
-            (NoticeSource::Update, _) => None,
-            (_, NoticeKind::AgentDone | NoticeKind::Info | NoticeKind::Success) => {
-                Some(Duration::from_secs(if notice.actions.is_empty() {
-                    5
-                } else {
-                    8
-                }))
-            }
-            _ => None,
-        };
-        Route {
-            channels,
-            sound,
-            auto_dismiss,
-        }
-    }
 }
 
 pub struct StoredNotice {
@@ -553,10 +500,7 @@ impl NotificationHub {
                 .map(|meta| meta.route_context)
                 .unwrap_or_default();
             let auto_dismiss = self.router.route(&stored.notice, &ctx).auto_dismiss;
-            let had_timer = self
-                .meta
-                .get(&id)
-                .is_some_and(|meta| meta.timer.is_some());
+            let had_timer = self.meta.get(&id).is_some_and(|meta| meta.timer.is_some());
             match (had_timer, auto_dismiss) {
                 (false, Some(duration)) => self.arm_timer(id, Some(duration), cx),
                 (true, None) => {
@@ -1064,7 +1008,10 @@ mod tests {
         cx.executor().run_until_parked();
         hub.read_with(cx, |hub, _| {
             assert!(hub.is_visible(id));
-            assert_eq!(hub.notice(id).unwrap().notice.title.as_ref(), "Rust is ready");
+            assert_eq!(
+                hub.notice(id).unwrap().notice.title.as_ref(),
+                "Rust is ready"
+            );
         });
 
         cx.executor().advance_clock(Duration::from_secs(2));

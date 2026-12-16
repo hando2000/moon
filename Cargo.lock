@@ -206,7 +206,9 @@ dependencies = [
  "markdown",
  "menu",
  "mermaid_render",
+ "moon_audio",
  "moon_kernel",
+ "moon_notify",
  "parking_lot",
  "paths",
  "picker",
@@ -7515,6 +7517,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "moon_audio"
+version = "0.1.0"
+dependencies = [
+ "objc2 0.6.3",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "moon_credentials"
 version = "0.1.0"
 dependencies = [
@@ -7559,6 +7570,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "icons",
+ "log",
  "settings",
  "settings_content",
  "smallvec",

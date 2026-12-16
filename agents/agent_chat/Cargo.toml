@@ -21,6 +21,8 @@ agent_changes.workspace = true
 agent_chat_settings_content.workspace = true
 agent_harness.workspace = true
 agent_spi.workspace = true
+moon_audio = { path = "../../crates/moon_audio" }
+moon_notify.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true

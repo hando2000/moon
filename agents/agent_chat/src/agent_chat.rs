@@ -5,7 +5,7 @@ mod chat_style;
 mod chat_view;
 mod commit_message;
 mod model_picker;
-mod notifications;
+pub mod notifications;
 mod saved_chats;
 mod session;
 mod slash_commands;
