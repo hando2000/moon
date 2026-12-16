@@ -26,11 +26,13 @@ cask "moon" do
 
   zap trash: [
     "~/Library/Application Support/Moon",
+    "~/Library/Caches/Moon",
     "~/Library/Caches/io.github.handonn2000.Moon",
     "~/Library/HTTPStorages/io.github.handonn2000.Moon",
     "~/Library/Logs/Moon",
     "~/Library/Preferences/io.github.handonn2000.Moon.plist",
     "~/Library/Saved Application State/io.github.handonn2000.Moon.savedState",
     "~/.config/moon",
+    "~/.local/state/Moon",
   ]
 end
