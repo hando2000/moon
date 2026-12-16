@@ -5,6 +5,7 @@ members = [
     "crates/moon_metrics",
     "crates/moon_credentials",
     "crates/moon_notify",
+    "crates/moon_splash",
     "crates/moon_audio",
     "crates/activity_indicator",
     "agents/agent_chat",
@@ -235,7 +236,9 @@ agent_harness = { path = "agents/agent_harness" }
 agent_spi = { path = "agents/agent_spi" }
 agent_changes = { path = "agents/agent_changes" }
 agent_ui = { path = "agents/agent_ui" }
+moon_metrics = { path = "crates/moon_metrics" }
 moon_notify = { path = "crates/moon_notify" }
+moon_splash = { path = "crates/moon_splash" }
 askpass = { path = "crates/askpass" }
 assets = { path = "crates/assets" }
 auto_update = { path = "crates/auto_update" }
