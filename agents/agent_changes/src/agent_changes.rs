@@ -1,4 +1,10 @@
-use std::{ops::Range, path::Path, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::Instant,
+};
 
 use agent_spi::AgentProfileId;
 use anyhow::Result;
@@ -118,6 +124,23 @@ pub enum ChangeEvent {
         path: ProjectPath,
         error: SharedString,
     },
+    /// A copy Moon kept of a file a decision displaced needs the person's attention. Moon never
+    /// removes such a copy by itself.
+    KeptFileNeedsAttention {
+        path: ProjectPath,
+        kept_path: PathBuf,
+        issue: KeptFileIssue,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KeptFileIssue {
+    /// Something wrote to the file through a descriptor opened before the decision, after Moon
+    /// read it; that text is only in the kept copy.
+    WrittenAfterDecision,
+    /// The copy was kept, but its directory could not be synced, so it may not survive a power
+    /// loss.
+    NotSynced(SharedString),
 }
 
 pub trait ChangeTrackerBackend: 'static {

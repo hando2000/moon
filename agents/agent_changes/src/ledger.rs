@@ -59,7 +59,8 @@ const MIGRATIONS: &[&str] = &[
         abs_path TEXT NOT NULL,
         kept_path TEXT NOT NULL,
         read_blob TEXT NOT NULL,
-        kept_at INTEGER NOT NULL
+        kept_at INTEGER NOT NULL,
+        needs_attention INTEGER NOT NULL DEFAULT 0
     ) STRICT;
     "#,
 ];
@@ -112,6 +113,9 @@ pub struct Collected {
     pub sessions: Vec<String>,
     pub blobs: usize,
     pub kept_files: usize,
+    /// Expired kept files that hold more than the tracker read, newly marked: someone wrote to
+    /// them after the decision. They are never removed automatically.
+    pub needs_attention: Vec<KeptFile>,
 }
 
 /// A file a decision displaced from `abs_path`, kept at `kept_path` instead of unlinked, with the
@@ -124,6 +128,7 @@ pub struct KeptFile {
     pub kept_path: PathBuf,
     pub read: String,
     pub kept_at: i64,
+    pub needs_attention: bool,
 }
 
 /// The durable record behind the tracker (02a §1.6, ADR-04): SQLite for metadata, one
@@ -501,40 +506,75 @@ impl Ledger {
         let rows = self
             .connection
             .lock()
-            .select::<(String, String, String, String, i64)>(
-                "SELECT session_id, abs_path, kept_path, read_blob, kept_at
+            .select::<(String, String, String, String, i64, bool)>(
+                "SELECT session_id, abs_path, kept_path, read_blob, kept_at, needs_attention
                  FROM kept_files ORDER BY id",
             )?()?;
         rows.into_iter()
-            .map(|(session_id, abs_path, kept_path, read, kept_at)| {
-                Ok(KeptFile {
-                    session_id,
-                    abs_path: PathBuf::from(abs_path),
-                    kept_path: PathBuf::from(kept_path),
-                    read: String::from_utf8(self.blob(&BlobKey(read))?)?,
-                    kept_at,
-                })
-            })
+            .map(
+                |(session_id, abs_path, kept_path, read, kept_at, needs_attention)| {
+                    Ok(KeptFile {
+                        session_id,
+                        abs_path: PathBuf::from(abs_path),
+                        kept_path: PathBuf::from(kept_path),
+                        read: String::from_utf8(self.blob(&BlobKey(read))?)?,
+                        kept_at,
+                        needs_attention,
+                    })
+                },
+            )
             .collect()
     }
 
-    /// Remove kept files older than `keep_for_seconds` (`agent_review.retention_days`), with
-    /// their records. Files in the shadows directory nobody recorded (a crash between keeping
-    /// and recording) go by their modification time.
-    fn remove_expired_kept_files(&self, now: i64, keep_for_seconds: i64) -> Result<usize> {
+    /// Remove kept files older than `keep_for_seconds` (`agent_review.retention_days`) that still
+    /// hold exactly the text the tracker read, with their records. A kept file that holds
+    /// anything else was written after the decision; it is marked and never removed
+    /// automatically. Recorded files expire by `kept_at`; only files in the shadows directory
+    /// nobody recorded (a crash between keeping and recording) go by their modification time.
+    fn remove_expired_kept_files(
+        &self,
+        now: i64,
+        keep_for_seconds: i64,
+        collected: &mut Collected,
+    ) -> Result<()> {
+        let recorded = self.kept_files()?;
         let expired = self
             .connection
             .lock()
-            .select_bound::<(i64, i64), (i64, String)>(
-                "SELECT id, kept_path FROM kept_files WHERE kept_at + ? < ?",
+            .select_bound::<(i64, i64), (i64, String, String)>(
+                "SELECT id, kept_path, read_blob FROM kept_files
+                 WHERE needs_attention = 0 AND kept_at + ? < ?",
             )?((keep_for_seconds, now))?;
-        let mut removed = 0;
-        for (id, kept_path) in expired {
-            match fs::remove_file(&kept_path) {
-                Ok(()) => removed += 1,
+        for (id, kept_path, read) in expired {
+            let read = self.blob(&BlobKey(read))?;
+            match fs::read(&kept_path) {
+                Ok(content) if content == read => {
+                    if let Err(error) = fs::remove_file(&kept_path) {
+                        log::warn!("could not remove kept file {kept_path}: {error}");
+                        continue;
+                    }
+                    collected.kept_files += 1;
+                }
+                Ok(_) => {
+                    self.connection.lock().exec_bound::<i64>(
+                        "UPDATE kept_files SET needs_attention = 1 WHERE id = ?",
+                    )?(id)?;
+                    let path = PathBuf::from(&kept_path);
+                    collected.needs_attention.extend(
+                        recorded
+                            .iter()
+                            .find(|kept| kept.kept_path == path)
+                            .cloned()
+                            .map(|kept| KeptFile {
+                                needs_attention: true,
+                                ..kept
+                            }),
+                    );
+                    continue;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    log::warn!("could not remove kept file {kept_path}: {error}");
+                    log::warn!("could not read kept file {kept_path}: {error}");
                     continue;
                 }
             }
@@ -542,28 +582,34 @@ impl Ledger {
                 .lock()
                 .exec_bound::<i64>("DELETE FROM kept_files WHERE id = ?")?(id)?;
         }
+
         let shadows = self.root.join("shadows");
         let Ok(sessions) = fs::read_dir(&shadows) else {
-            return Ok(removed);
+            return Ok(());
         };
+        let known: collections::HashSet<PathBuf> =
+            recorded.into_iter().map(|kept| kept.kept_path).collect();
         let cutoff = std::time::UNIX_EPOCH
             + std::time::Duration::from_secs((now - keep_for_seconds).max(0) as u64);
         for session in sessions {
             let session = session?.path();
             for entry in fs::read_dir(&session)? {
                 let path = entry?.path();
+                if known.contains(&path) {
+                    continue;
+                }
                 let old = fs::metadata(&path)
                     .and_then(|metadata| metadata.modified())
                     .is_ok_and(|modified| modified < cutoff);
                 if old && fs::remove_file(&path).is_ok() {
-                    removed += 1;
+                    collected.kept_files += 1;
                 }
             }
             if fs::remove_dir(&session).is_err() {
                 // Not empty yet; it goes once its files expire.
             }
         }
-        Ok(removed)
+        Ok(())
     }
 
     /// Drop sessions that ended more than `keep_for_seconds` before `now` and have nothing left
@@ -608,7 +654,7 @@ impl Ledger {
             collected.blobs += self.remove_unreferenced_blobs()?;
             blob_bytes = self.blob_bytes()?;
         }
-        collected.kept_files = self.remove_expired_kept_files(now, keep_for_seconds)?;
+        self.remove_expired_kept_files(now, keep_for_seconds, &mut collected)?;
         collected.blobs += self.remove_unreferenced_blobs()?;
         Ok(collected)
     }

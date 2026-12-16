@@ -22,8 +22,8 @@ use util::ResultExt as _;
 
 use crate::{
     AgentChangeTracker, AgentHunk, BaselineSource, ChangeEvent, ChangeTrackerBackend,
-    ConflictSource, DecisionId, HunkFilter, HunkId, HunkStatus, Resolution, ReviewEpoch,
-    SessionKey, TurnEnd, TurnId,
+    ConflictSource, DecisionId, HunkFilter, HunkId, HunkStatus, KeptFileIssue, Resolution,
+    ReviewEpoch, SessionKey, TurnEnd, TurnId,
     baseline::TurnBaselines,
     layers::{FileDecision, FileLayers},
     ledger::{Ledger, LedgerSnapshot, StoredSession},
@@ -458,6 +458,38 @@ impl DiskBackend {
     }
 
     /// A person changed a file (the plugin reports buffer edits and saves).
+    /// Clean the ledger up (Q11) and tell the person about kept files that hold text written
+    /// after a decision, which are never removed automatically.
+    pub fn collect_garbage(
+        &self,
+        now: i64,
+        keep_for_seconds: i64,
+        max_blob_bytes: u64,
+        cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<crate::ledger::Collected>> {
+        let ledger = self.ledger.clone();
+        let resolver = self.resolver.clone();
+        cx.spawn(async move |this, cx| {
+            let collected = cx
+                .background_spawn(async move {
+                    ledger.collect_garbage(now, keep_for_seconds, max_blob_bytes)
+                })
+                .await?;
+            this.update(cx, |_, cx| {
+                for kept in &collected.needs_attention {
+                    if let Some(project_path) = resolver.project_path(&kept.abs_path, cx) {
+                        cx.emit(ChangeEvent::KeptFileNeedsAttention {
+                            path: project_path,
+                            kept_path: kept.kept_path.clone(),
+                            issue: KeptFileIssue::WrittenAfterDecision,
+                        });
+                    }
+                }
+            })?;
+            Ok(collected)
+        })
+    }
+
     pub fn note_human_edit(
         &self,
         abs_path: &Path,
@@ -698,6 +730,9 @@ impl DiskBackend {
                 })
                 .await;
             record_kept_files(&ledger, &session, &written.kept);
+            this.update(cx, |_, cx| {
+                report_unsynced(resolver.as_ref(), &written.kept, cx)
+            })?;
             result?;
             let committed =
                 state
@@ -714,6 +749,9 @@ impl DiskBackend {
                         })
                         .await;
                     record_kept_files(&ledger, &session, &reversed.kept);
+                    this.update(cx, |_, cx| {
+                        report_unsynced(resolver.as_ref(), &reversed.kept, cx)
+                    })?;
                     result
                         .context("undoing the disk writes of a decision that could not be saved")
                         .log_err();
@@ -1357,6 +1395,8 @@ pub(crate) struct WriteHooks {
     pub after_file: Option<Box<dyn Fn(&Path) + Send + Sync>>,
     /// Act as if the file system had no atomic exchange.
     pub no_exchange: bool,
+    /// Make syncing the directory of a kept file fail.
+    pub fail_kept_sync: bool,
 }
 
 /// Where a decision keeps the files it displaced. A displaced file is never unlinked: a process
@@ -1371,6 +1411,9 @@ pub(crate) struct Keeper {
 pub(crate) struct Kept {
     pub path: PathBuf,
     pub read: String,
+    /// Set when the kept file was moved but its directory could not be synced, so the move may
+    /// not survive a power loss.
+    pub unsynced: Option<String>,
 }
 
 impl Keeper {
@@ -1380,8 +1423,10 @@ impl Keeper {
 
     /// Move the displaced file into the keeper's directory. A rename keeps the file's identity,
     /// so writes through an open descriptor still land in it. Where the rename cannot happen
-    /// (another volume), the file stays where it is, next to the original.
-    fn keep(&self, aside: &Path, read: String) -> Kept {
+    /// (another volume), the file stays where it is, next to the original. Once the rename
+    /// happened, the kept path is the new one even if syncing its directory then fails; that
+    /// failure is reported on its own.
+    fn keep(&self, aside: &Path, read: String, hooks: &WriteHooks) -> Kept {
         let moved = (|| {
             std::fs::create_dir_all(&self.directory)?;
             let name = aside
@@ -1392,21 +1437,41 @@ impl Keeper {
                 .to_owned();
             let target = self.directory.join(name);
             std::fs::rename(aside, &target)?;
-            sync_parent(&target)?;
             anyhow::Ok(target)
         })();
-        match moved {
-            Ok(path) => Kept { path, read },
+        let target = match moved {
+            Ok(target) => target,
             Err(error) => {
                 log::warn!(
                     "keeping the displaced {} where it is: {error:#}",
                     aside.display()
                 );
-                Kept {
+                return Kept {
                     path: aside.to_path_buf(),
                     read,
-                }
+                    unsynced: None,
+                };
             }
+        };
+        let synced = if hooks.fail_kept_sync {
+            Err(anyhow!(
+                "syncing {} failed (injected by a test)",
+                self.directory.display()
+            ))
+        } else {
+            sync_parent(&target)
+        };
+        let unsynced = synced.err().map(|error| {
+            log::error!(
+                "kept {} but could not sync its directory: {error:#}",
+                target.display()
+            );
+            format!("{error:#}")
+        });
+        Kept {
+            path: target,
+            read,
+            unsynced,
         }
     }
 }
@@ -1563,7 +1628,7 @@ pub(crate) fn replace_if_unchanged(
             let moved = read_text(&aside).log_err().flatten();
             if moved.as_deref() == Some(expected) {
                 after_read();
-                let kept = keeper.keep(&aside, expected.to_owned());
+                let kept = keeper.keep(&aside, expected.to_owned(), hooks);
                 sync_parent(path)?;
                 return Ok(Some(kept));
             }
@@ -1608,7 +1673,7 @@ pub(crate) fn replace_if_unchanged(
             let replaced = read_text(&temporary).log_err().flatten();
             if replaced.as_deref() == Some(expected) {
                 after_read();
-                let kept = keeper.keep(&temporary, expected.to_owned());
+                let kept = keeper.keep(&temporary, expected.to_owned(), hooks);
                 sync_parent(path)?;
                 return Ok(Some(kept));
             }
@@ -1619,7 +1684,7 @@ pub(crate) fn replace_if_unchanged(
             if pushed_aside.as_deref() == Some(content) {
                 // Our text sat at the path between the two swaps, so something may have opened
                 // it; keep it like any displaced file rather than unlink it.
-                keeper.keep(&temporary, content.to_owned());
+                keeper.keep(&temporary, content.to_owned(), hooks);
             } else {
                 // A second write landed on our text in the instant before it was swapped back.
                 // Both of their versions survive: the newest here, the older in the file.
@@ -1856,5 +1921,23 @@ fn record_kept_files(ledger: &Ledger, session: &str, kept: &[(PathBuf, Kept)]) {
             .record_kept_file(session, path, &kept.path, &kept.read, now)
             .with_context(|| format!("recording the kept copy {}", kept.path.display()))
             .log_err();
+    }
+}
+
+fn report_unsynced(
+    resolver: &dyn PathResolver,
+    kept: &[(PathBuf, Kept)],
+    cx: &mut Context<AgentChangeTracker>,
+) {
+    for (path, kept) in kept {
+        if let Some(error) = &kept.unsynced
+            && let Some(project_path) = resolver.project_path(path, cx)
+        {
+            cx.emit(ChangeEvent::KeptFileNeedsAttention {
+                path: project_path,
+                kept_path: kept.path.clone(),
+                issue: KeptFileIssue::NotSynced(error.clone().into()),
+            });
+        }
     }
 }

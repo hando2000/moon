@@ -490,3 +490,82 @@ fn kept_files_go_after_the_retention_period() {
     assert_eq!(left[0].kept_path, recent);
     assert_eq!(left[0].read, "recent\n");
 }
+
+#[test]
+fn a_kept_file_written_after_the_decision_is_never_removed() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let day = 24 * 60 * 60;
+    let kept = ledger.kept_directory("test/claude");
+    std::fs::create_dir_all(&kept).expect("kept directory");
+    let grown = kept.join("grown");
+    std::fs::write(&grown, "agent\nHUMAN\n").expect("grown");
+    ledger
+        .record_kept_file(
+            "test/claude",
+            Path::new("/project/a.rs"),
+            &grown,
+            "agent\n",
+            0,
+        )
+        .expect("record");
+
+    let collected = ledger
+        .collect_garbage(100 * day, 7 * day, u64::MAX)
+        .expect("collect");
+    assert_eq!(collected.kept_files, 0);
+    assert_eq!(collected.needs_attention.len(), 1);
+    assert_eq!(collected.needs_attention[0].kept_path, grown);
+    assert!(collected.needs_attention[0].needs_attention);
+    assert_eq!(
+        std::fs::read_to_string(&grown).expect("kept"),
+        "agent\nHUMAN\n"
+    );
+
+    let again = ledger
+        .collect_garbage(200 * day, 7 * day, 0)
+        .expect("collect again");
+    assert!(again.needs_attention.is_empty(), "reported once");
+    assert!(grown.exists());
+    assert!(ledger.kept_files().expect("kept files")[0].needs_attention);
+}
+
+#[test]
+fn a_recorded_kept_file_expires_by_when_it_was_kept_not_its_modification_time() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let day = 24 * 60 * 60;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64;
+    let month_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * day as u64);
+    let kept = ledger.kept_directory("test/claude");
+    std::fs::create_dir_all(&kept).expect("kept directory");
+    let recorded = kept.join("recorded");
+    let orphan = kept.join("orphan");
+    for path in [&recorded, &orphan] {
+        std::fs::write(path, "agent\n").expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(month_ago))
+            .expect("age the file");
+    }
+    ledger
+        .record_kept_file(
+            "test/claude",
+            Path::new("/project/a.rs"),
+            &recorded,
+            "agent\n",
+            now,
+        )
+        .expect("record");
+
+    let collected = ledger
+        .collect_garbage(now, 7 * day, u64::MAX)
+        .expect("collect");
+    assert!(recorded.exists(), "kept today, whatever its mtime says");
+    assert!(!orphan.exists(), "nobody recorded it, and it is old");
+    assert_eq!(collected.kept_files, 1);
+}

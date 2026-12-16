@@ -543,6 +543,7 @@ fn a_person_s_write_right_before_the_swap_survives() {
         after_read: None,
         after_file: None,
         no_exchange: false,
+        fail_kept_sync: false,
     };
     let result = replace_if_unchanged(
         &path,
@@ -565,6 +566,7 @@ fn a_person_s_write_right_before_a_delete_survives() {
         after_read: None,
         after_file: None,
         no_exchange: false,
+        fail_kept_sync: false,
     };
     assert!(replace_if_unchanged(&path, Some("agent\n"), None, &hooks, &keeper(&root)).is_err());
     assert_eq!(fs::read_to_string(&path).expect("read"), "person\n");
@@ -580,6 +582,7 @@ fn a_person_s_file_created_right_before_ours_survives() {
         after_read: None,
         after_file: None,
         no_exchange: false,
+        fail_kept_sync: false,
     };
     assert!(replace_if_unchanged(&path, None, Some("baseline\n"), &hooks, &keeper(&root)).is_err());
     assert_eq!(fs::read_to_string(&path).expect("read"), "person\n");
@@ -620,6 +623,7 @@ fn a_failed_decision_puts_back_only_files_still_holding_its_text() {
         after_read: None,
         after_file: person_writes(&a, "person a\n"),
         no_exchange: false,
+        fail_kept_sync: false,
     };
     let (_, result) = futures::executor::block_on(write_files(writes, &hooks, &keeper(&root)));
     assert!(result.is_err());
@@ -648,6 +652,7 @@ async fn reject_never_overwrites_a_person_s_concurrent_edit(cx: &mut TestAppCont
         after_read: None,
         after_file: None,
         no_exchange: false,
+        fail_kept_sync: false,
     }));
 
     assert!(harness.reject_all(&claude, cx).await.is_err());
@@ -718,6 +723,7 @@ fn without_an_atomic_exchange_a_file_is_never_overwritten() {
         after_read: None,
         after_file: None,
         no_exchange: true,
+        fail_kept_sync: false,
     };
     let error = replace_if_unchanged(
         &path,
@@ -750,6 +756,7 @@ async fn reject_fails_closed_without_an_atomic_exchange(cx: &mut TestAppContext)
         after_read: None,
         after_file: None,
         no_exchange: true,
+        fail_kept_sync: false,
     }));
 
     assert!(harness.reject_all(&claude, cx).await.is_err());
@@ -998,4 +1005,139 @@ async fn undoing_a_reject_brings_back_text_written_through_an_old_descriptor(
         harness.hunks(HunkFilter::Session(claude.clone()), cx).len(),
         1
     );
+}
+
+fn kept_file_events(
+    harness: &Harness,
+    cx: &mut TestAppContext,
+) -> (
+    Rc<std::cell::RefCell<Vec<crate::KeptFileIssue>>>,
+    gpui::Subscription,
+) {
+    let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let subscription = cx.update({
+        let events = events.clone();
+        |cx| {
+            cx.subscribe(&harness.tracker, move |_, event, _| {
+                if let crate::ChangeEvent::KeptFileNeedsAttention { issue, .. } = event {
+                    events.borrow_mut().push(issue.clone());
+                }
+            })
+        }
+    });
+    (events, subscription)
+}
+
+async fn reject_with_hooks(
+    harness: &Harness,
+    session: &SessionKey,
+    hooks: WriteHooks,
+    cx: &mut TestAppContext,
+) -> crate::ReviewEpoch {
+    harness.backend.write_hooks.replace(Arc::new(hooks));
+    let ids: Vec<_> = harness
+        .hunks(HunkFilter::Session(session.clone()), cx)
+        .iter()
+        .map(|hunk| hunk.id)
+        .collect();
+    let epoch = harness.tracker.update(cx, |tracker, cx| {
+        tracker.open_review_epoch(session.clone(), cx)
+    });
+    let task = harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.reject(epoch, &ids, cx));
+    task.await.expect("reject");
+    harness
+        .backend
+        .write_hooks
+        .replace(Arc::new(WriteHooks::default()));
+    epoch
+}
+
+#[gpui::test]
+async fn text_written_through_an_old_descriptor_survives_garbage_collection(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    let (events, _subscription) = kept_file_events(&harness, cx);
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "a\nB\nc\n", cx)
+        .await;
+    let path = harness.path("a.txt");
+    let hooks = WriteHooks {
+        after_read: append_through_open_descriptor(&path, "HUMAN\n"),
+        ..WriteHooks::default()
+    };
+    reject_with_hooks(&harness, &claude, hooks, cx).await;
+
+    let day = 24 * 60 * 60;
+    let far_future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64
+        + 365 * day;
+    let task = harness.tracker.update(cx, |_, cx| {
+        harness
+            .backend
+            .collect_garbage(far_future, 7 * day, u64::MAX, cx)
+    });
+    let collected = task.await.expect("collect garbage");
+    assert_eq!(collected.needs_attention.len(), 1);
+    let kept = &collected.needs_attention[0].kept_path;
+    assert_eq!(fs::read_to_string(kept).expect("kept"), "a\nB\nc\nHUMAN\n");
+    assert_eq!(
+        events.borrow().as_slice(),
+        [crate::KeptFileIssue::WrittenAfterDecision]
+    );
+}
+
+#[gpui::test]
+async fn a_kept_file_whose_directory_cannot_be_synced_is_reported_and_undo_still_works(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    let (events, _subscription) = kept_file_events(&harness, cx);
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "a\nB\nc\n", cx)
+        .await;
+    let hooks = WriteHooks {
+        fail_kept_sync: true,
+        ..WriteHooks::default()
+    };
+    let epoch = reject_with_hooks(&harness, &claude, hooks, cx).await;
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nb\nc\n"));
+    assert!(matches!(
+        events.borrow().as_slice(),
+        [crate::KeptFileIssue::NotSynced(_)]
+    ));
+
+    // The record names where the file really is: in the shadows directory, not the temporary
+    // path it was moved from.
+    let kept = harness.backend.ledger.kept_files().expect("kept files");
+    let [kept] = kept.as_slice() else {
+        panic!("expected one kept file, got {kept:?}");
+    };
+    assert!(
+        kept.kept_path
+            .components()
+            .any(|part| part.as_os_str() == "shadows")
+    );
+    assert_eq!(
+        fs::read_to_string(&kept.kept_path).expect("kept"),
+        "a\nB\nc\n"
+    );
+
+    let task = harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.undo_last(epoch, cx));
+    task.await.expect("undo").expect("a decision to undo");
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nB\nc\n"));
 }
