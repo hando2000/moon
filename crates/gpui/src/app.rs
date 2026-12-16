@@ -758,7 +758,7 @@ pub struct App {
     pub(crate) window_update_stack: Vec<WindowId>,
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
-    pub(crate) reduce_motion: bool,
+    pub(crate) reduce_motion: Option<bool>,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
     /// Whether the app was created by [`Application::new_inaccessible`]. No
@@ -862,7 +862,7 @@ impl App {
                 quit_mode: QuitMode::default(),
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
-                reduce_motion: false,
+                reduce_motion: None,
                 synced_animation_epoch,
                 accessibility_force_disabled: false,
 
@@ -1096,12 +1096,18 @@ impl App {
     /// Returns whether non-essential animations (e.g. loading spinners) should
     /// be rendered in a static state instead of animating.
     pub fn reduce_motion(&self) -> bool {
-        self.reduce_motion || self.platform.accessibility_options().reduce_motion
+        self.reduce_motion
+            .unwrap_or_else(|| self.platform.accessibility_options().reduce_motion)
     }
 
     /// Sets whether non-essential animations (e.g. loading spinners) should be
     /// rendered in a static state instead of animating.
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
+        self.set_reduce_motion_override(Some(reduce_motion));
+    }
+
+    /// Override the system setting, or follow it when the override is absent.
+    pub fn set_reduce_motion_override(&mut self, reduce_motion: Option<bool>) {
         if self.reduce_motion != reduce_motion {
             self.reduce_motion = reduce_motion;
             self.refresh_windows();
@@ -3194,6 +3200,31 @@ mod test {
             cx.set_reduce_motion(true);
         });
         assert!(observed.get());
+    }
+
+    #[gpui::test]
+    fn system_motion_tracks_accessibility_changes(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion_override(None));
+        for reduce_motion in [true, false] {
+            cx.set_accessibility_options(crate::AccessibilityOptions {
+                reduce_motion,
+                ..Default::default()
+            });
+            cx.read(|cx| assert_eq!(cx.reduce_motion(), reduce_motion));
+        }
+    }
+
+    #[gpui::test]
+    fn reduce_motion_override_can_follow_system_again(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let system = cx.accessibility_options().reduce_motion;
+            cx.set_reduce_motion_override(Some(true));
+            assert!(cx.reduce_motion());
+            cx.set_reduce_motion_override(Some(false));
+            assert!(!cx.reduce_motion());
+            cx.set_reduce_motion_override(None);
+            assert_eq!(cx.reduce_motion(), system);
+        });
     }
 
     struct RenderCounter(Rc<Cell<usize>>);

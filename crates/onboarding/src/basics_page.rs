@@ -209,6 +209,7 @@ fn render_theme_section(tab_index: &mut isize, cx: &mut App) -> impl IntoElement
                     mode: ThemeAppearanceMode::System,
                     light: ThemeName(light_theme.into()),
                     dark: ThemeName(dark_theme.into()),
+                    follow_increase_contrast: true,
                 });
             }
             ThemeAppearanceMode::Light => theme_settings::set_theme(

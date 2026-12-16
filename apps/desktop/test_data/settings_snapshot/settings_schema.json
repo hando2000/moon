@@ -3772,6 +3772,10 @@
             "dark": {
               "$ref": "#/$defs/ThemeName",
               "description": "The theme to use for dark mode."
+            },
+            "follow_increase_contrast": {
+              "type": "boolean",
+              "default": true
             }
           },
           "required": [
@@ -9291,6 +9295,11 @@
     },
     "ReduceMotionMode": {
       "oneOf": [
+        {
+          "type": "string",
+          "const": "system",
+          "description": "Follow the system accessibility setting"
+        },
         {
           "type": "string",
           "const": "on",

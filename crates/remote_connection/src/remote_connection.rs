@@ -257,6 +257,10 @@ impl RemoteConnectionModal {
             RemoteConnectionOptions::Mock(options) => {
                 (format!("mock-{}", options.id), None, false, false)
             }
+            // `remote` can be built with its mock variant while this crate's test-support
+            // feature is off, when another crate in the same build enables it.
+            #[allow(unreachable_patterns)]
+            _ => (String::new(), None, false, false),
         };
         Self {
             prompt: cx.new(|cx| {

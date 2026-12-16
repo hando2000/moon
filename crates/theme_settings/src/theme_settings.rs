@@ -16,9 +16,10 @@ use gpui::{App, Font, HighlightStyle, Pixels, Refineable, px};
 use gpui_util::ResultExt;
 use theme::{
     AccentColors, Appearance, AppearanceContent, DEFAULT_ICON_THEME_NAME, GlobalTheme,
-    LEGACY_DEFAULT_ICON_THEME_NAME, LoadThemes, MoonColors, PlayerColor, PlayerColors, StatusColors,
-    SyntaxTheme, SystemAppearance, SystemColors, Theme, ThemeColors, ThemeFamily, ThemeRegistry,
-    ThemeSettingsProvider, ThemeStyles, default_color_scales, default_icon_theme, try_parse_color,
+    LEGACY_DEFAULT_ICON_THEME_NAME, LoadThemes, MoonColors, PlayerColor, PlayerColors,
+    StatusColors, SyntaxTheme, SystemAppearance, SystemColors, Theme, ThemeColors, ThemeFamily,
+    ThemeRegistry, ThemeSettingsProvider, ThemeStyles, default_color_scales, default_icon_theme,
+    try_parse_color,
 };
 
 pub use crate::schema::{
@@ -84,6 +85,7 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
     GlobalTheme::update_icon_theme(cx, icon_theme);
 
     let settings = ThemeSettings::get_global(cx);
+    let reduce_motion = settings.reduce_motion;
 
     let mut prev_buffer_font_size_settings = settings.buffer_font_size_settings();
     let mut prev_ui_font_size_settings = settings.ui_font_size_settings();
@@ -92,24 +94,30 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
     let mut prev_markdown_preview_font_size_settings =
         settings.markdown_preview_font_size_settings();
     let mut prev_theme_name = settings.theme.name(SystemAppearance::global(cx).0);
+    let mut prev_theme_selection = settings.theme.clone();
     let mut prev_icon_theme_name = settings.icon_theme.name(GlobalTheme::theme(cx).appearance);
     let mut prev_theme_overrides = (
         settings.experimental_theme_overrides.clone(),
         settings.theme_overrides.clone(),
     );
 
+    set_reduce_motion(reduce_motion, cx);
+
     cx.observe_global::<SettingsStore>(move |cx| {
         let settings = ThemeSettings::get_global(cx);
+        let reduce_motion = settings.reduce_motion;
 
         let buffer_font_size_settings = settings.buffer_font_size_settings();
         let ui_font_size_settings = settings.ui_font_size_settings();
         let git_commit_buffer_font_size_settings = settings.git_commit_buffer_font_size_settings();
         let markdown_preview_font_size_settings = settings.markdown_preview_font_size_settings();
         let theme_name = settings.theme.name(SystemAppearance::global(cx).0);
+        let theme_selection = settings.theme.clone();
         let theme_overrides = (
             settings.experimental_theme_overrides.clone(),
             settings.theme_overrides.clone(),
         );
+        set_reduce_motion(reduce_motion, cx);
 
         if buffer_font_size_settings != prev_buffer_font_size_settings {
             prev_buffer_font_size_settings = buffer_font_size_settings;
@@ -131,7 +139,11 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
             reset_markdown_preview_font_size(cx);
         }
 
-        if theme_name != prev_theme_name || theme_overrides != prev_theme_overrides {
+        if theme_name != prev_theme_name
+            || theme_selection != prev_theme_selection
+            || theme_overrides != prev_theme_overrides
+        {
+            prev_theme_selection = theme_selection;
             prev_theme_name = theme_name;
             prev_theme_overrides = theme_overrides;
             reload_theme(cx);
@@ -151,6 +163,15 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
         reload_theme(cx);
     })
     .detach();
+}
+
+fn set_reduce_motion(mode: ::settings::ReduceMotionMode, cx: &mut App) {
+    let value = match mode {
+        ::settings::ReduceMotionMode::System => None,
+        ::settings::ReduceMotionMode::On => Some(true),
+        ::settings::ReduceMotionMode::Off => Some(false),
+    };
+    cx.set_reduce_motion_override(value);
 }
 
 /// Applies macOS Increase Contrast seam rules (Q21): keeps the selected theme active
@@ -185,7 +206,17 @@ fn configured_theme(cx: &mut App) -> Arc<Theme> {
         }
     };
     let theme = theme_settings.apply_theme_overrides(theme);
-    apply_increase_contrast(theme, cx.accessibility_options().increase_contrast)
+    apply_increase_contrast(
+        theme,
+        cx.accessibility_options().increase_contrast
+            && match &theme_settings.theme {
+                ThemeSelection::Static(_) => true,
+                ThemeSelection::Dynamic {
+                    follow_increase_contrast,
+                    ..
+                } => *follow_increase_contrast,
+            },
+    )
 }
 
 fn configured_icon_theme(cx: &mut App) -> Arc<theme::IconTheme> {
@@ -505,10 +536,7 @@ fn moon_themes_keep_editor_and_panel_colors_distinct() -> anyhow::Result<()> {
         );
         assert_eq!(colors.panel_background, gpui::Hsla::from(gpui::rgb(panel)));
         if name == "Moon Nocturne Translucent" {
-            assert_eq!(
-                colors.surface_background,
-                try_parse_color("#161a26e6")?
-            );
+            assert_eq!(colors.surface_background, try_parse_color("#161a26e6")?);
             assert_eq!(
                 theme.window_background_appearance(),
                 gpui::WindowBackgroundAppearance::Transparent
@@ -532,18 +560,9 @@ fn moon_themes_refine_moon_colors_and_tokens_and_third_party_fallback() -> anyho
         .iter()
         .find(|t| t.name.as_ref() == theme::MOON_NOCTURNE_THEME)
         .context("missing Moon Nocturne")?;
-    assert_eq!(
-        nocturne.moon().accent_human,
-        try_parse_color("#9fb4ff")?
-    );
-    assert_eq!(
-        nocturne.moon().accent_agent,
-        try_parse_color("#f5c46b")?
-    );
-    assert_eq!(
-        nocturne.moon().border_control,
-        try_parse_color("#6c7490")?
-    );
+    assert_eq!(nocturne.moon().accent_human, try_parse_color("#9fb4ff")?);
+    assert_eq!(nocturne.moon().accent_agent, try_parse_color("#f5c46b")?);
+    assert_eq!(nocturne.moon().border_control, try_parse_color("#6c7490")?);
     assert_eq!(nocturne.moon_tokens().border_width, px(1.0));
     assert_eq!(nocturne.moon_tokens().focus_glow_blur, px(8.0));
     assert!(!nocturne.moon_tokens().high_contrast);
@@ -559,10 +578,7 @@ fn moon_themes_refine_moon_colors_and_tokens_and_third_party_fallback() -> anyho
         eclipse.moon().syntax_predictive,
         try_parse_color("#ffe2a8")?
     );
-    assert_eq!(
-        eclipse.moon().border_control,
-        try_parse_color("#d9d6cc")?
-    );
+    assert_eq!(eclipse.moon().border_control, try_parse_color("#d9d6cc")?);
     assert_eq!(eclipse.moon_tokens().border_width, px(1.5));
     assert_eq!(eclipse.moon_tokens().focus_glow_blur, px(0.0));
     assert!(eclipse.moon_tokens().high_contrast);
@@ -685,9 +701,9 @@ async fn saved_legacy_theme_names_and_overrides_load_canonical_themes(
     cx.update(|cx| {
         SettingsStore::update_global(cx, |store, cx| {
             store.update_user_settings(cx, |settings| {
-                settings.theme.theme = Some(::settings::ThemeSelection::Static(
-                    ThemeName("Moon Dark".into()),
-                ));
+                settings.theme.theme = Some(::settings::ThemeSelection::Static(ThemeName(
+                    "Moon Dark".into(),
+                )));
                 settings.theme.theme_overrides.insert(
                     "Moon Dark".to_string(),
                     ThemeStyleContent {
@@ -721,6 +737,7 @@ async fn saved_legacy_theme_names_and_overrides_load_canonical_themes(
                     mode: ThemeAppearanceMode::Light,
                     light: ThemeName("Moon Light".into()),
                     dark: ThemeName("Moon Dark".into()),
+                    follow_increase_contrast: true,
                 });
             });
         });
@@ -738,6 +755,34 @@ async fn saved_legacy_theme_names_and_overrides_load_canonical_themes(
         cx.set_reduce_motion(true);
     });
     cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn dynamic_theme_can_ignore_system_contrast(cx: &mut gpui::TestAppContext) {
+    use gpui::UpdateGlobal as _;
+
+    cx.update(|cx| {
+        let settings_store = SettingsStore::test(cx);
+        cx.set_global(settings_store);
+        init(theme::LoadThemes::JustBase, cx);
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.theme.theme = Some(::settings::ThemeSelection::Dynamic {
+                    mode: ThemeAppearanceMode::Dark,
+                    light: ThemeName("One Light".into()),
+                    dark: ThemeName("One Dark".into()),
+                    follow_increase_contrast: false,
+                });
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.set_accessibility_options(gpui::AccessibilityOptions {
+        increase_contrast: true,
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    cx.read(|cx| assert!(!GlobalTheme::theme(cx).styles.moon_tokens.high_contrast));
 }
 
 #[gpui::test]
@@ -760,8 +805,10 @@ async fn activates_each_registered_moon_theme(cx: &mut gpui::TestAppContext) {
     ] {
         cx.update(|cx| {
             let selected_theme = ThemeRegistry::global(cx).get(theme_name).unwrap();
-            let selected_theme =
-                apply_increase_contrast(selected_theme, cx.accessibility_options().increase_contrast);
+            let selected_theme = apply_increase_contrast(
+                selected_theme,
+                cx.accessibility_options().increase_contrast,
+            );
             GlobalTheme::update_theme(cx, selected_theme);
         });
         cx.run_until_parked();
