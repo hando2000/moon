@@ -168,13 +168,24 @@ pub fn register_toast_anchor(
 
 pub fn toast_anchors(cx: &App) -> Vec<ToastAnchor> {
     cx.try_global::<ToastAnchorRegistry>()
-        .map(|registry| registry.entries.borrow().anchors.values().cloned().collect())
+        .map(|registry| {
+            registry
+                .entries
+                .borrow()
+                .anchors
+                .values()
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 pub fn resolve_toast_anchor(window: &Window, cx: &App) -> Option<Bounds<Pixels>> {
     let anchors = toast_anchors(cx);
-    anchors.into_iter().rev().find_map(|anchor| anchor(window, cx))
+    anchors
+        .into_iter()
+        .rev()
+        .find_map(|anchor| anchor(window, cx))
 }
 
 pub type ToastOverlayFactory = Rc<dyn Fn(&mut Window, &mut App) -> AnyView>;
@@ -378,9 +389,15 @@ pub(crate) fn toggle_moon_bar(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let handler = cx
-        .try_global::<MoonBarRegistry>()
-        .and_then(|registry| registry.entries.borrow().handlers.values().next_back().cloned());
+    let handler = cx.try_global::<MoonBarRegistry>().and_then(|registry| {
+        registry
+            .entries
+            .borrow()
+            .handlers
+            .values()
+            .next_back()
+            .cloned()
+    });
     if let Some(handler) = handler {
         handler(action, workspace, window, cx);
         return;

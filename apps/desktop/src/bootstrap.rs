@@ -583,11 +583,12 @@ pub(crate) fn start_feature_groups(
 
 fn start_agents(agent_shell_env_rx: Option<oneshot::Receiver<()>>, cx: &mut App) {
     type StartAgent = fn(&mut App) -> anyhow::Result<()>;
-    let cli_agents: [(&str, StartAgent); 4] = [
+    let cli_agents: [(&str, StartAgent); 5] = [
         ("Claude Code", |cx| Ok(plugin_agent_claude::init(cx)?)),
         ("Codex", |cx| Ok(plugin_agent_codex::init(cx)?)),
         ("OpenCode", |cx| Ok(plugin_agent_opencode::init(cx)?)),
         ("Antigravity", |cx| Ok(plugin_agent_antigravity::init(cx)?)),
+        ("Grok", |cx| Ok(plugin_agent_grok::init(cx)?)),
     ];
     let log_failure = |name: &str, result: anyhow::Result<()>| {
         if let Err(error) = result {

@@ -101,7 +101,9 @@ pub fn edge_rails_on(side: EdgeSide, cx: &App) -> Vec<(usize, Rc<EdgeRailSpec>)>
 pub fn total_width_on(side: EdgeSide, cx: &App) -> Pixels {
     edge_rails_on(side, cx)
         .into_iter()
-        .fold(Pixels::ZERO, |acc, (_, spec)| acc + spec.width.max(Pixels::ZERO))
+        .fold(Pixels::ZERO, |acc, (_, spec)| {
+            acc + spec.width.max(Pixels::ZERO)
+        })
 }
 
 #[derive(Default)]
@@ -226,8 +228,8 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
-            cx.add_window_view(|window, cx| crate::Workspace::test_new(project.clone(), window, cx));
+        let (workspace, cx) = cx
+            .add_window_view(|window, cx| crate::Workspace::test_new(project.clone(), window, cx));
 
         let build_count = Rc::new(RefCell::new(0usize));
         let subscription = cx.update(|_, cx| {
@@ -263,6 +265,9 @@ mod tests {
         drop(subscription);
         cx.update(|_, cx| notify_edge_rails_changed(cx));
         cx.run_until_parked();
-        assert_eq!(cx.read(|cx| total_width_on(EdgeSide::Right, cx)), Pixels::ZERO);
+        assert_eq!(
+            cx.read(|cx| total_width_on(EdgeSide::Right, cx)),
+            Pixels::ZERO
+        );
     }
 }

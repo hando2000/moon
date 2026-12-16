@@ -607,12 +607,14 @@
       "antigravity": "auto",
       "claude_code": "auto",
       "codex": "auto",
+      "grok": "ask",
       "opencode": "auto"
     },
     "agents": {
       "antigravity": true,
       "claude_code": true,
       "codex": true,
+      "grok": true,
       "opencode": true
     },
     "while_working": "queue",

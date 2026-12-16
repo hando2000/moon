@@ -71,7 +71,13 @@ pub fn file_markers(path: &ProjectPath, cx: &App) -> SmallVec<[FileMarker; 2]> {
     let Some(registry) = cx.try_global::<FileMarkerRegistry>() else {
         return SmallVec::new();
     };
-    let providers: Vec<_> = registry.entries.borrow().providers.values().cloned().collect();
+    let providers: Vec<_> = registry
+        .entries
+        .borrow()
+        .providers
+        .values()
+        .cloned()
+        .collect();
     providers
         .into_iter()
         .filter_map(|provider| provider(path, cx))
@@ -168,7 +174,8 @@ mod tests {
             let first = register_file_marker_provider(cx, |_, _| {
                 Some(FileMarker::AgentUnreviewed { count: 2 })
             });
-            let second = register_file_marker_provider(cx, |_, _| Some(FileMarker::AgentConflicted));
+            let second =
+                register_file_marker_provider(cx, |_, _| Some(FileMarker::AgentConflicted));
 
             assert_eq!(
                 file_markers(&path, cx).as_slice(),

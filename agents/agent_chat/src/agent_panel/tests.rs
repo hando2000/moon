@@ -305,8 +305,8 @@ async fn restricted_project_does_not_create_agent_session(cx: &mut gpui::TestApp
         });
         let session_id = session.read(cx).metadata().id.clone();
         let workspace = cx.entity();
-        let panel = cx
-            .new(|cx| AgentPanel::new(store.clone(), project.clone(), workspace, window, cx));
+        let panel =
+            cx.new(|cx| AgentPanel::new(store.clone(), project.clone(), workspace, window, cx));
         (panel, store, session_id)
     });
     let count = store.read_with(cx, |store, _| store.sessions_metadata().count());

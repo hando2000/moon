@@ -129,7 +129,9 @@ impl Harness for ScriptedFakeHarness {
 
         match turn {
             FakeTurn::Script(script) => {
-                FakeHarness::from_script(script).run(request, controls).await
+                FakeHarness::from_script(script)
+                    .run(request, controls)
+                    .await
             }
             FakeTurn::FailStart(error) => Err(error),
             FakeTurn::Gated { initial, release } => {
@@ -238,16 +240,11 @@ fn done_event(status: DoneStatus, error: Option<&str>) -> AgentEvent {
     }
 }
 
-fn register_fake_provider(
-    harness: ScriptedFakeHarness,
-    scope: &mut EffectScope,
-    cx: &mut App,
-) {
+fn register_fake_provider(harness: ScriptedFakeHarness, scope: &mut EffectScope, cx: &mut App) {
     let registry = agent_spi::ensure_agent_registry(cx);
-    let descriptor = HarnessDescriptor::new(FAKE_PROFILE_ID, "Fake", move || {
-        Arc::new(harness.clone())
-    })
-    .with_priority(1);
+    let descriptor =
+        HarnessDescriptor::new(FAKE_PROFILE_ID, "Fake", move || Arc::new(harness.clone()))
+            .with_priority(1);
     agent_spi::register_agent_profile_in(&registry, scope, cx, descriptor);
 }
 
@@ -356,9 +353,8 @@ async fn fake_agent_walks_happy_and_input_edges_and_emits_directory_events(
     let mut scope = EffectScope::default();
     cx.update(|cx| register_fake_provider(fake.clone(), &mut scope, cx));
 
-    let session_dir = cx.update(|cx| {
-        session_directory_for_store(store.clone(), Some(project.downgrade()), cx)
-    });
+    let session_dir =
+        cx.update(|cx| session_directory_for_store(store.clone(), Some(project.downgrade()), cx));
     let events: Rc<RefCell<Vec<SessionDirectoryEvent>>> = Rc::new(RefCell::new(Vec::new()));
     let _sub = cx.update(|cx| {
         let events = events.clone();
@@ -557,7 +553,10 @@ async fn fake_agent_crash_resume_and_start_fresh_edges(cx: &mut TestAppContext) 
         "start_fresh_with_summary clears the native session id"
     );
     assert_eq!(
-        session.read_with(cx, |session, _| session.metadata().native_session_id.clone()),
+        session.read_with(cx, |session, _| session
+            .metadata()
+            .native_session_id
+            .clone()),
         Some("native-session-fresh".into())
     );
 
@@ -604,14 +603,20 @@ async fn fake_agent_rate_limit_auth_stop_and_offline_queue_edges(cx: &mut TestAp
             Step::Emit(session_started_event("rate-limited")),
             Step::Emit(done_event(
                 DoneStatus::Errored,
-                Some(&format!("HTTP 429 rate limit resets at {}", until.to_rfc3339())),
+                Some(&format!(
+                    "HTTP 429 rate limit resets at {}",
+                    until.to_rfc3339()
+                )),
             )),
         ],
     }));
     session.update(cx, |session, cx| session.send_message("hit limit", cx));
     run_until(cx, |cx| {
         session.read_with(cx, |session, _| {
-            matches!(session.phase(), SessionPhase::RateLimited { until: Some(_) })
+            matches!(
+                session.phase(),
+                SessionPhase::RateLimited { until: Some(_) }
+            )
         })
     });
     cx.executor().advance_clock(Duration::from_secs(31));
@@ -745,9 +750,8 @@ async fn session_directory_passes_contract_and_checks_provider_review_and_limits
     let (project, worktree, worktrees) = project_with_worktree(directory.path(), false, cx).await;
     let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
 
-    let session_dir = cx.update(|cx| {
-        session_directory_for_store(store.clone(), Some(project.downgrade()), cx)
-    });
+    let session_dir =
+        cx.update(|cx| session_directory_for_store(store.clone(), Some(project.downgrade()), cx));
     let window_handle = cx.add_empty_window().window_handle();
 
     // D1: untrusted worktree refused with Restricted, creates no session.
@@ -767,7 +771,6 @@ async fn session_directory_passes_contract_and_checks_provider_review_and_limits
             cx,
         );
     });
-
 
     cx.update_window(window_handle, |_, window, cx| {
         let dir = session_dir.read(cx).0.clone();
@@ -814,13 +817,16 @@ async fn session_directory_passes_contract_and_checks_provider_review_and_limits
     let first_handle = cx
         .update_window(window_handle, |_, window, cx| {
             let dir = session_dir.read(cx).0.clone();
-            dir.start_turn(TurnRequest::new("first slot", TurnOrigin::Orbit), window, cx)
-                .expect("first turn starts")
+            dir.start_turn(
+                TurnRequest::new("first slot", TurnOrigin::Orbit),
+                window,
+                cx,
+            )
+            .expect("first turn starts")
         })
         .expect("window update");
     run_until(cx, |cx| {
-        cx.read(|cx| session_dir.read(cx).0.phase(&first_handle, cx))
-            == Some(SessionPhase::Working)
+        cx.read(|cx| session_dir.read(cx).0.phase(&first_handle, cx)) == Some(SessionPhase::Working)
     });
 
     // Block mode: refused with queued: false, no 2nd session created.
@@ -832,7 +838,10 @@ async fn session_directory_passes_contract_and_checks_provider_review_and_limits
             window,
             cx,
         );
-        assert_eq!(result, Err(StartRefused::ConcurrencyLimit { queued: false }));
+        assert_eq!(
+            result,
+            Err(StartRefused::ConcurrencyLimit { queued: false })
+        );
     })
     .expect("window update");
     assert_eq!(
@@ -1001,9 +1010,7 @@ async fn agent_activity_merges_by_priority_and_sums_pending_reviews(cx: &mut Tes
             workspace::project_agent_activity(std::slice::from_ref(&root), cx),
             Some(AgentActivity::ToReview(5))
         );
-        let s3 = workspace::register_agent_activity_provider(cx, |_, _| {
-            Some(AgentActivity::Error)
-        });
+        let s3 = workspace::register_agent_activity_provider(cx, |_, _| Some(AgentActivity::Error));
         assert_eq!(
             workspace::project_agent_activity(std::slice::from_ref(&root), cx),
             Some(AgentActivity::Error)
@@ -1013,9 +1020,7 @@ async fn agent_activity_merges_by_priority_and_sums_pending_reviews(cx: &mut Tes
 }
 
 #[gpui::test]
-async fn session_directory_service_registers_with_plugin_and_focuses_chat(
-    cx: &mut TestAppContext,
-) {
+async fn session_directory_service_registers_with_plugin_and_focuses_chat(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_tokio::init(cx);
@@ -1079,4 +1084,81 @@ async fn session_directory_service_registers_with_plugin_and_focuses_chat(
     });
     cx.run_until_parked();
     assert!(cx.read(|cx| agent_spi::session_directory(cx).is_none()));
+}
+
+#[gpui::test]
+async fn approval_notification_response_focuses_tool_row(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_tokio::init(cx);
+        workspace::AppState::test(cx);
+        editor::init(cx);
+        command_palette_hooks::init(cx);
+        crate::init(None, cx);
+    });
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (project, _, _) = project_with_worktree(directory.path(), true, cx).await;
+    let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+    });
+
+    let fake = ScriptedFakeHarness::new([FakeTurn::Script(Script {
+        steps: vec![
+            Step::Emit(session_started_event("focused")),
+            Step::Emit(done_event(DoneStatus::Completed, None)),
+        ],
+    })]);
+    let mut scope = EffectScope::default();
+    cx.update(|_, cx| register_fake_provider(fake, &mut scope, cx));
+
+    let handle = cx.update(|window, cx| {
+        let dir = agent_spi::session_directory(cx).expect("registered session directory");
+        let implementation = dir.read(cx).0.clone();
+        implementation
+            .start_turn(
+                TurnRequest::new("hello workspace", TurnOrigin::Home).provider(FAKE_PROFILE_ID),
+                window,
+                cx,
+            )
+            .expect("start turn in workspace")
+    });
+    let focused = Rc::new(RefCell::new(None));
+    cx.update(|_, cx| {
+        let focused = focused.clone();
+        cx.on_action(move |action: &moon_actions::agent::FocusToolRow, _| {
+            *focused.borrow_mut() = Some(action.clone());
+        });
+    });
+    let tag = crate::notifications::approval_tag(handle.0.as_ref(), "tool-9");
+    cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
+        tag: tag.into(),
+        action_id: None,
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        focused.borrow().as_ref(),
+        Some(&moon_actions::agent::FocusToolRow {
+            session_id: handle.0.to_string(),
+            tool_use_id: "tool-9".into(),
+        })
+    );
+    multi_workspace.read_with(cx, |multi, cx| {
+        let workspace = multi.workspace();
+        let chats: Vec<_> = workspace
+            .read(cx)
+            .items_of_type::<crate::ChatView>(cx)
+            .collect();
+        let docked = workspace
+            .read(cx)
+            .panel::<crate::ChatPanel>(cx)
+            .and_then(|panel| panel.read(cx).active_chat(cx));
+        let opened_id = chats
+            .first()
+            .or(docked.as_ref())
+            .map(|chat| chat.read(cx).session().read(cx).metadata().id.clone());
+        assert_eq!(opened_id.as_deref(), Some(handle.0.as_ref()));
+    });
+    cx.update(|_, cx| scope.dispose(cx));
 }

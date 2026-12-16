@@ -503,6 +503,14 @@ impl SettingsStore {
         self.user_settings.as_ref()
     }
 
+    /// The user settings document last passed to `set_user_settings`.
+    ///
+    /// Explicit nulls survive here. Merging drops `None`, so the merged
+    /// content cannot tell a missing key from a null that disables a default.
+    pub fn user_settings_text(&self) -> Option<&str> {
+        self.last_user_settings_content.as_deref()
+    }
+
     /// Get the default settings content as a raw JSON value.
     pub fn raw_default_settings(&self) -> &SettingsContent {
         &self.default_settings

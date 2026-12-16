@@ -225,6 +225,11 @@ impl AgentStore {
             .map(|store| store.0.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn install_as_global_for_test(store: Entity<Self>, cx: &mut App) {
+        cx.set_global(GlobalAgentStore(store));
+    }
+
     pub(super) fn pending_review_count(session_id: &str, cx: &App) -> usize {
         agent_changes::agent_changes(cx).map_or(0, |tracker| {
             tracker
@@ -317,13 +322,14 @@ impl AgentStore {
         cx: &mut Context<Self>,
     ) {
         let mut live = Vec::new();
-        self.directory_listeners.retain(|weak| match weak.upgrade() {
-            Some(entity) => {
-                live.push(entity);
-                true
-            }
-            None => false,
-        });
+        self.directory_listeners
+            .retain(|weak| match weak.upgrade() {
+                Some(entity) => {
+                    live.push(entity);
+                    true
+                }
+                None => false,
+            });
         for directory in live {
             let event = event.clone();
             directory.update(cx, |_, cx| cx.emit(event));
@@ -356,7 +362,7 @@ impl AgentStore {
         }
     }
 
-    fn working_count(&self, cx: &App) -> usize {
+    pub(super) fn working_count(&self, cx: &App) -> usize {
         self.live
             .values()
             .filter(|session| {
@@ -443,7 +449,7 @@ impl AgentStore {
         store
     }
 
-    pub(super) fn loaded_session(&self, id: &str) -> Option<Entity<AgentSession>> {
+    pub(crate) fn loaded_session(&self, id: &str) -> Option<Entity<AgentSession>> {
         self.live
             .get(id)
             .cloned()
@@ -590,7 +596,10 @@ impl AgentStore {
                         }
                     }
                     this.sort();
-                    this.emit_directory_event(agent_spi::SessionDirectoryEvent::SessionsChanged, cx);
+                    this.emit_directory_event(
+                        agent_spi::SessionDirectoryEvent::SessionsChanged,
+                        cx,
+                    );
                     cx.notify();
                 })
                 .log_err();

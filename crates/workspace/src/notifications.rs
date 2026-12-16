@@ -1376,10 +1376,7 @@ pub mod simple_message_notification {
                     ErrorSeverity::Critical
                 }
                 fn primary_action(&self) -> ErrorAction {
-                    ErrorAction::link(
-                        "See Docs",
-                        "https://zed.dev/docs/linux#i-cant-open-any-files",
-                    )
+                    ErrorAction::link("See Docs", "https://github.com/handonn2000/moon")
                 }
             }
 
