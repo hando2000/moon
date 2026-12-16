@@ -242,7 +242,7 @@ pub fn sync_chrome_fade(cx: &mut App) {
     }
 }
 
-/// Invisible clock. GPUI only schedules fade frames from layout, and Reduce Motion never mounts this.
+/// Invisible clock. GPUI only schedules fade frames from layout, including linear reduced-motion crossfades.
 pub fn chrome_fade_driver(cx: &App) -> AnyElement {
     let Some(mode) = cx.try_global::<NightMode>() else {
         return div().into_any_element();
@@ -416,18 +416,13 @@ fn start_chrome_fade(entering: bool, cx: &mut App) {
     let started = cx.background_executor().now();
     let mode = cx.global_mut::<NightMode>();
     mode.fade_generation = mode.fade_generation.wrapping_add(1);
-    if !transition.easing_tide {
-        mode.fade = None;
-        mode.chrome_opacity = to;
-        return;
-    }
     mode.chrome_opacity = from;
     mode.fade = Some(ChromeFade {
         from,
         to,
         started,
         duration: transition.duration,
-        easing_tide: true,
+        easing_tide: transition.easing_tide,
     });
 }
 
@@ -590,16 +585,24 @@ fn watch_pending_fullscreen(cx: &mut App) {
         })
         .unwrap_or_default();
     for window in pending {
-        if let Err(error) = window.update(cx, |_, window, _| {
+        if let Err(error) = window.update(cx, |_, window, cx| {
             let handle = window.window_handle();
-            window.on_next_frame(move |window, cx| settle_fullscreen_exit(handle, window, cx));
+            let deadline = cx.background_executor().now() + Duration::from_secs(5);
+            window.on_next_frame(move |window, cx| {
+                settle_fullscreen_exit(handle, deadline, window, cx)
+            });
         }) {
             log::error!("failed to watch night mode full screen: {error:#}");
         }
     }
 }
 
-fn settle_fullscreen_exit(handle: AnyWindowHandle, window: &mut Window, cx: &mut App) {
+fn settle_fullscreen_exit(
+    handle: AnyWindowHandle,
+    deadline: Instant,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let waiting = cx.try_global::<NightMode>().is_some_and(|mode| {
         mode.fullscreen_windows
             .iter()
@@ -608,13 +611,18 @@ fn settle_fullscreen_exit(handle: AnyWindowHandle, window: &mut Window, cx: &mut
     if !waiting {
         return;
     }
-    if window.is_fullscreen() {
-        window.toggle_fullscreen();
+    if window.is_fullscreen() || cx.background_executor().now() >= deadline {
+        if window.is_fullscreen() {
+            window.toggle_fullscreen();
+        } else {
+            log::warn!("Timed out waiting for night mode fullscreen");
+        }
         cx.global_mut::<NightMode>()
             .fullscreen_windows
             .retain(|entry| entry.window != handle);
     } else {
-        window.on_next_frame(move |window, cx| settle_fullscreen_exit(handle, window, cx));
+        window
+            .on_next_frame(move |window, cx| settle_fullscreen_exit(handle, deadline, window, cx));
     }
 }
 
@@ -791,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn reduce_motion_does_not_request_chrome_fade_frames() {
+    fn reduce_motion_crossfades_chrome_linearly() {
         let mut app = TestApp::new();
         app.update(|cx| {
             init(cx);
@@ -802,23 +810,21 @@ mod tests {
             let _ = window.simulate_next_frame(cx);
         });
         app.update(|cx| toggle(cx));
-        window.draw();
-        window.update(|_, window, cx| {
-            assert_eq!(window.simulate_next_frame(cx), 0);
-            assert!(omits_chrome(cx));
-            assert!(!chrome_is_fading(cx));
-        });
-
-        app.update(|cx| {
-            toggle(cx);
-            cx.set_reduce_motion(false);
-            toggle(cx);
-        });
-        window.draw();
-        window.update(|_, window, cx| {
-            assert!(window.simulate_next_frame(cx) > 0);
-            assert!(chrome_is_fading(cx));
-        });
+        for entering in [true, false] {
+            window.draw();
+            app.advance_clock(Duration::from_millis(60));
+            app.update(|cx| assert!((chrome_opacity(cx) - 0.5).abs() < 0.01));
+            app.advance_clock(Duration::from_millis(60));
+            window.draw();
+            app.update(|cx| {
+                assert_eq!(omits_chrome(cx), entering);
+                assert!(!chrome_is_fading(cx));
+                assert_eq!(chrome_opacity(cx), if entering { 0.0 } else { 1.0 });
+                if entering {
+                    toggle(cx);
+                }
+            });
+        }
     }
 
     #[gpui::test]
@@ -841,13 +847,17 @@ mod tests {
             toggle(cx);
             assert!(is_active(cx));
         });
+        cx.executor().advance_clock(Duration::from_millis(400));
         workspace.update_in(cx, |workspace, window, cx| {
+            assert!(omits_chrome(cx));
             workspace.cancel(&menu::Cancel, window, cx);
             workspace.cancel(&menu::Cancel, window, cx);
             assert!(!is_active(cx));
             assert!(!hides_chrome(cx));
         });
+        cx.executor().advance_clock(Duration::from_millis(240));
         workspace.update_in(cx, |workspace, window, cx| {
+            assert_eq!(chrome_opacity(cx), 1.0);
             let show = TabBarSettings::get_global(cx).show;
             let pane = workspace.active_pane().clone();
             pane.update(cx, |pane, cx| {

@@ -4552,6 +4552,10 @@ impl Focusable for Pane {
 
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // PaneGroup caches each pane independently of Workspace's animation driver.
+        if crate::night_mode::chrome_is_fading(cx) {
+            window.request_animation_frame();
+        }
         let mut key_context = KeyContext::new_with_defaults();
         key_context.add("Pane");
         if self.active_item().is_none() {
