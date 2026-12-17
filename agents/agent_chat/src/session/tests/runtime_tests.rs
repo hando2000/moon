@@ -252,6 +252,81 @@ async fn claude_reply_streams_into_the_transcript_and_is_saved(cx: &mut TestAppC
 }
 
 #[gpui::test]
+async fn approval_gate_routes_to_session_and_waits_for_user(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_tokio::init(cx);
+        workspace::AppState::test(cx);
+        editor::init(cx);
+        command_palette_hooks::init(cx);
+        crate::init(None, cx);
+    });
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    cx.update(|cx| AgentStore::install_as_global_for_test(store.clone(), cx));
+    let session = store.update(cx, |store, cx| {
+        store.create_session(
+            plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+            directory.path().to_path_buf(),
+            cx,
+        )
+    });
+    session.update(cx, |session, cx| {
+        session.send_message("scenario:askuser", cx)
+    });
+    run_until(cx, |cx| {
+        session.read_with(cx, |session, _| !session.approvals.is_empty())
+    });
+    let (tool, session_id) = session.read_with(cx, |session, _| {
+        (
+            session.approvals.first().expect("queued approval").tool(),
+            session.metadata().id.clone(),
+        )
+    });
+    feed_events(
+        &session,
+        vec![AgentEvent::InputResolved {
+            request_id: "unrelated".into(),
+        }],
+        cx,
+    );
+    assert_eq!(
+        session.read_with(cx, |session, _| session.phase().clone()),
+        agent_spi::SessionPhase::WaitingInput
+    );
+    let approval_tag = crate::notifications::approval_tag(&session_id, &tool);
+    let actions = cx.update(|cx| {
+        let mut notice = moon_notify::Notice {
+            source: moon_notify::NoticeSource::Moon,
+            kind: moon_notify::NoticeKind::AgentNeedsYou,
+            title: "Claude".into(),
+            body: None,
+            actions: Default::default(),
+            dedupe_key: Some(approval_tag.clone().into()),
+            target: None,
+            created_at: std::time::Instant::now(),
+        };
+        crate::session::approval::decorate(&mut notice, &session_id, &tool, cx);
+        notice
+            .actions
+            .iter()
+            .map(|action| action.label.to_string())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(actions, vec!["Allow".to_string(), "Deny".to_string()]);
+    session.update(cx, |session, cx| {
+        assert_eq!(session.phase(), &agent_spi::SessionPhase::WaitingInput);
+        let approval = session.approvals.first().expect("queued approval");
+        assert_eq!(approval.description(), "ls");
+        let id = approval.id.clone();
+        session.respond(&id, true, false, cx);
+        assert!(session.approvals.is_empty());
+    });
+    run_until(cx, |cx| {
+        session.read_with(cx, |session, _| !session.pending_questions().is_empty())
+    });
+}
+
+#[gpui::test]
 async fn permissions_and_questions_wait_for_the_user(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().expect("temporary directory");
     let store = new_store(directory.path(), cx);

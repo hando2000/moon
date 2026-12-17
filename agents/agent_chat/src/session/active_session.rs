@@ -142,6 +142,7 @@ pub struct AgentSession {
     pub(super) next_queue_id: u64,
     pub(super) editing_queued: Option<u64>,
     pub(super) deleted: bool,
+    pub(crate) approvals: Vec<super::approval::Approval>,
     pub(super) pending_questions: Vec<PendingQuestion>,
     pub(super) noticed_auto_unavailable: bool,
     pub(super) languages: Arc<LanguageRegistry>,
@@ -255,6 +256,7 @@ impl AgentSession {
             next_queue_id: u64::MAX / 2,
             editing_queued: None,
             deleted: false,
+            approvals: Vec::new(),
             pending_questions: Vec::new(),
             noticed_auto_unavailable: false,
             languages,
@@ -507,7 +509,7 @@ impl AgentSession {
         ListedState {
             phase: self.phase.clone(),
             working: self.working,
-            needs_input: !self.pending_questions.is_empty(),
+            needs_input: !self.pending_questions.is_empty() || !self.approvals.is_empty(),
             deleted: self.deleted,
         }
     }
@@ -1131,6 +1133,7 @@ impl AgentSession {
 
     pub(super) fn turn_stopped_in_place(&mut self, status: DoneStatus, cx: &mut Context<Self>) {
         self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
+        self.cancel_approvals(cx);
         self.pending_questions.clear();
         match self.prompt_after_stop.take() {
             Some(prompt) if !self.deleted => {
@@ -1156,7 +1159,7 @@ impl AgentSession {
             return;
         };
         let mut pending = self.pending_questions.remove(index);
-        if self.pending_questions.is_empty() {
+        if self.pending_questions.is_empty() && self.approvals.is_empty() {
             self.apply_phase_event(super::phase::PhaseEvent::InputResolved, cx);
         }
         cx.dismiss_system_notification(&self.metadata.id);
@@ -1179,7 +1182,7 @@ impl AgentSession {
         if self.pending_questions.len() == before {
             return;
         }
-        if self.pending_questions.is_empty() {
+        if self.pending_questions.is_empty() && self.approvals.is_empty() {
             self.apply_phase_event(super::phase::PhaseEvent::InputResolved, cx);
             cx.dismiss_system_notification(&self.metadata.id);
         }
@@ -1354,7 +1357,9 @@ impl AgentSession {
             interrupt: interrupt.clone(),
             permission: permission_rx,
             mode: agent_spi::fixed_agent_mode(self.agent_mode),
-            permission_gate: agent_spi::permission_gate(cx),
+            permission_gate: Some(
+                agent_spi::permission_gate(cx).unwrap_or_else(|| self.approval_gate(cx)),
+            ),
             session_id: self.metadata.id.clone().into(),
             trusted: self.project_is_trusted(cx),
         };
@@ -1496,6 +1501,7 @@ impl AgentSession {
         self.run = None;
         self.background_tasks.clear();
         self.known_tasks.clear();
+        self.cancel_approvals(cx);
         self.pending_questions.clear();
         self.cancel_running_tools();
         for subagent in self.subagents.values_mut() {
@@ -1550,6 +1556,7 @@ impl AgentSession {
         self.run = None;
         self.pending_entries_save = None;
         self.prompt_after_stop = None;
+        self.cancel_approvals(cx);
         self.pending_questions.clear();
         self.working = false;
         cx.notify();

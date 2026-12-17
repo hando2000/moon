@@ -17,6 +17,8 @@ test-support = []
 egress-test = []
 
 [dependencies]
+agent_permissions.workspace = true
+shlex.workspace = true
 agent_changes.workspace = true
 agent_chat_settings_content.workspace = true
 agent_harness.workspace = true
@@ -68,7 +70,6 @@ workspace_spi.workspace = true
 moon_kernel.workspace = true
 
 [dev-dependencies]
-agent_permissions.workspace = true
 agent_spi = { workspace = true, features = ["test-support"] }
 editor = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
