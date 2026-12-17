@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use agent_changes::{
-    AgentHunk, ConflictSource, HunkFilter, HunkId, HunkStatus, Resolution, ReviewEpoch, SessionKey,
-    agent_changes,
+    AgentHunk, ConflictSource, DecisionId, HunkFilter, HunkId, HunkStatus, Resolution, ReviewEpoch,
+    SessionKey, agent_changes,
 };
 use agent_spi::{SessionHandle, session_directory};
 use editor::Editor;
@@ -44,6 +44,49 @@ pub(crate) fn register(effects: &mut moon_kernel::EffectScope, cx: &mut App) {
     effects.retain_subscription(workspaces);
 }
 
+#[derive(Default)]
+struct ReviewUndoHistory {
+    next_action_id: u64,
+    latest_action_id: u64,
+    latest_action: Option<(u64, Vec<DecisionId>)>,
+}
+
+impl ReviewUndoHistory {
+    fn begin_action(&mut self) -> u64 {
+        self.next_action_id += 1;
+        self.next_action_id
+    }
+
+    fn record(&mut self, action_id: u64, decision: DecisionId) {
+        if action_id < self.latest_action_id {
+            return;
+        }
+        if action_id > self.latest_action_id {
+            self.latest_action_id = action_id;
+            self.latest_action = Some((action_id, Vec::new()));
+        }
+        match &mut self.latest_action {
+            Some((latest_action_id, decisions)) if *latest_action_id == action_id => {
+                if !decisions.contains(&decision) {
+                    decisions.push(decision);
+                }
+            }
+            Some((latest_action_id, _)) if *latest_action_id > action_id => {}
+            _ => self.latest_action = Some((action_id, vec![decision])),
+        }
+    }
+
+    fn record_all(&mut self, action_id: u64, decisions: impl IntoIterator<Item = DecisionId>) {
+        for decision in decisions {
+            self.record(action_id, decision);
+        }
+    }
+
+    fn take_latest(&mut self) -> Option<(u64, Vec<DecisionId>)> {
+        self.latest_action.take()
+    }
+}
+
 pub(crate) struct ReviewPanel {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
@@ -51,6 +94,7 @@ pub(crate) struct ReviewPanel {
     selected_hunk: Option<HunkId>,
     session_filter: Option<String>,
     epochs: HashMap<SessionKey, ReviewEpoch>,
+    undo_history: ReviewUndoHistory,
     feedback_editor: Entity<Editor>,
     feedback_hunk: Option<HunkId>,
     tracker_subscription: Option<Subscription>,
@@ -75,6 +119,7 @@ impl ReviewPanel {
                 selected_hunk: None,
                 session_filter: None,
                 epochs: HashMap::new(),
+                undo_history: ReviewUndoHistory::default(),
                 feedback_editor,
                 feedback_hunk: None,
                 tracker_subscription: None,
@@ -153,18 +198,22 @@ impl ReviewPanel {
                 grouped.push((hunk.session.clone(), vec![hunk.id]));
             }
         }
+        let action_id = self.undo_history.begin_action();
+        let mut decisions = Vec::new();
         for (session, ids) in grouped {
             let Some(epoch) = self.epochs.get(&session).copied() else {
                 continue;
             };
-            if let Err(error) = tracker.update(cx, |tracker, cx| tracker.accept(epoch, &ids, cx)) {
-                log::error!("accept all review hunks failed: {error:#}");
+            match tracker.update(cx, |tracker, cx| tracker.accept(epoch, &ids, cx)) {
+                Ok(decision) => decisions.push(decision),
+                Err(error) => log::error!("accept all review hunks failed: {error:#}"),
             }
         }
+        self.undo_history.record_all(action_id, decisions);
         crate::schedule_editor_notify(cx);
     }
 
-    fn reject_all(&mut self, hunks: &[AgentHunk], cx: &mut App) {
+    fn reject_all(&mut self, hunks: &[AgentHunk], cx: &mut Context<Self>) {
         self.ensure_epochs(hunks, cx);
         let Some(tracker) = agent_changes(cx) else {
             return;
@@ -184,13 +233,41 @@ impl ReviewPanel {
             }
         }
 
+        let action_id = self.undo_history.begin_action();
+        let mut tasks = Vec::new();
         for (session, ids) in grouped {
             let Some(epoch) = self.epochs.get(&session).copied() else {
                 continue;
             };
-            let task = tracker.update(cx, |tracker, cx| tracker.reject(epoch, &ids, cx));
-            super::watch_reject(task, cx);
+            tasks.push(tracker.update(cx, |tracker, cx| tracker.reject(epoch, &ids, cx)));
         }
+        if tasks.is_empty() {
+            return;
+        }
+        let panel = cx.weak_entity();
+        let follow = cx.spawn(async move |_, cx| {
+            let mut decisions = Vec::new();
+            for task in tasks {
+                match task.await {
+                    Ok(decision) => {
+                        decisions.push(decision);
+                        cx.update(|cx| super::offer_undo(decision, cx));
+                    }
+                    Err(error) => {
+                        log::error!("reject all review hunks failed: {error:#}");
+                    }
+                }
+            }
+            cx.update(|cx| {
+                if let Err(error) = panel.update(cx, |panel, _| {
+                    panel.undo_history.record_all(action_id, decisions)
+                }) {
+                    log::error!("record reject all undo state failed: {error:#}");
+                }
+                crate::schedule_editor_notify(cx);
+            });
+        });
+        super::remember_task(follow);
     }
 
     fn confirm_reject_all(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -234,20 +311,41 @@ impl ReviewPanel {
         super::remember_task(task);
     }
 
-    fn undo_review(&self, cx: &mut App) {
+    fn undo_review(&mut self, cx: &mut Context<Self>) {
         let Some(tracker) = agent_changes(cx) else {
             return;
         };
-        for epoch in self.epochs.values().copied() {
-            let task = tracker.update(cx, |tracker, cx| tracker.undo_last(epoch, cx));
-            let follow = cx.spawn(async move |cx| {
+        let Some((action_id, decisions)) = self.undo_history.take_latest() else {
+            return;
+        };
+        let tasks: Vec<_> = decisions
+            .into_iter()
+            .map(|decision| {
+                let task = tracker.update(cx, |tracker, cx| tracker.undo(decision, cx));
+                (decision, task)
+            })
+            .collect();
+        let panel = cx.weak_entity();
+        let follow = cx.spawn(async move |_, cx| {
+            let mut failed_decisions = Vec::new();
+            for (decision, task) in tasks {
                 if let Err(error) = task.await {
                     log::error!("undo review decision failed: {error:#}");
+                    failed_decisions.push(decision);
                 }
-                cx.update(|cx| crate::schedule_editor_notify(cx));
+            }
+            cx.update(|cx| {
+                if !failed_decisions.is_empty()
+                    && let Err(error) = panel.update(cx, |panel, _| {
+                        panel.undo_history.record_all(action_id, failed_decisions)
+                    })
+                {
+                    log::error!("restore review undo state failed: {error:#}");
+                }
+                crate::schedule_editor_notify(cx);
             });
-            super::remember_task(follow);
-        }
+        });
+        super::remember_task(follow);
     }
 
     fn send_feedback(&mut self, window: &mut Window, cx: &mut App) {
@@ -349,7 +447,7 @@ impl ReviewPanel {
             .or_else(|| preferred_hunk(&hunks).cloned())
     }
 
-    fn decide(&mut self, id: HunkId, accept: bool, cx: &mut App) {
+    fn decide(&mut self, id: HunkId, accept: bool, cx: &mut Context<Self>) {
         let Some(hunk) = self.hunks(cx).into_iter().find(|hunk| hunk.id == id) else {
             return;
         };
@@ -363,19 +461,27 @@ impl ReviewPanel {
             return;
         };
         if accept {
-            if let Err(error) =
-                tracker.update(cx, |tracker, cx| tracker.accept(epoch, &[hunk.id], cx))
-            {
-                log::error!("accept review hunk failed: {error:#}");
+            let action_id = self.undo_history.begin_action();
+            match tracker.update(cx, |tracker, cx| tracker.accept(epoch, &[hunk.id], cx)) {
+                Ok(decision) => self.undo_history.record(action_id, decision),
+                Err(error) => log::error!("accept review hunk failed: {error:#}"),
             }
             crate::schedule_editor_notify(cx);
         } else {
+            let action_id = self.undo_history.begin_action();
             let task = tracker.update(cx, |tracker, cx| tracker.reject(epoch, &[hunk.id], cx));
-            super::watch_reject(task, cx);
+            let panel = cx.weak_entity();
+            super::watch_reject_with(task, cx, move |decision, cx| {
+                panel
+                    .update(cx, |panel, _| {
+                        panel.undo_history.record(action_id, decision)
+                    })
+                    .log_err();
+            });
         }
     }
 
-    fn resolve(&self, id: HunkId, resolution: Resolution, cx: &mut App) {
+    fn resolve(&mut self, id: HunkId, resolution: Resolution, cx: &mut Context<Self>) {
         let Some(hunk) = self.hunks(cx).into_iter().find(|hunk| hunk.id == id) else {
             return;
         };
@@ -383,10 +489,18 @@ impl ReviewPanel {
             && let Some(epoch) = self.epochs.get(&hunk.session).copied()
             && let Some(tracker) = agent_changes(cx)
         {
+            let action_id = self.undo_history.begin_action();
             let task = tracker.update(cx, |tracker, cx| {
                 tracker.resolve(epoch, hunk.id, resolution, cx)
             });
-            super::watch_resolve(task, cx);
+            let panel = cx.weak_entity();
+            super::watch_resolve_with(task, cx, move |decision, cx| {
+                panel
+                    .update(cx, |panel, _| {
+                        panel.undo_history.record(action_id, decision)
+                    })
+                    .log_err();
+            });
         }
     }
 }
@@ -913,5 +1027,36 @@ mod tests {
             .as_ref(),
             "Edited since"
         );
+    }
+
+    #[test]
+    fn undo_history_undoes_only_the_latest_logical_review_action() {
+        let mut history = ReviewUndoHistory::default();
+        let first_action = history.begin_action();
+        history.record_all(first_action, [DecisionId(1), DecisionId(2)]);
+        let latest_action = history.begin_action();
+        history.record(latest_action, DecisionId(3));
+
+        assert_eq!(
+            history.take_latest(),
+            Some((latest_action, vec![DecisionId(3)]))
+        );
+        assert_eq!(history.take_latest(), None);
+    }
+
+    #[test]
+    fn late_decisions_from_an_older_action_do_not_replace_the_latest_action() {
+        let mut history = ReviewUndoHistory::default();
+        let older_action = history.begin_action();
+        let latest_action = history.begin_action();
+        history.record(latest_action, DecisionId(2));
+        history.record(older_action, DecisionId(1));
+        assert_eq!(
+            history.take_latest(),
+            Some((latest_action, vec![DecisionId(2)]))
+        );
+        history.record(older_action, DecisionId(3));
+
+        assert_eq!(history.take_latest(), None);
     }
 }

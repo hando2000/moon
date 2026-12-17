@@ -328,11 +328,22 @@ fn remember_task(task: Task<()>) {
 }
 
 pub(crate) fn watch_reject(task: Task<Result<DecisionId>>, cx: &mut App) {
+    watch_reject_with(task, cx, |_, _| {});
+}
+
+pub(crate) fn watch_reject_with(
+    task: Task<Result<DecisionId>>,
+    cx: &mut App,
+    on_success: impl FnOnce(DecisionId, &mut App) + 'static,
+) {
     let follow = cx.spawn(async move |cx| {
         let result = task.await;
         cx.update(|cx| {
             match result {
-                Ok(id) => offer_undo(id, cx),
+                Ok(id) => {
+                    offer_undo(id, cx);
+                    on_success(id, cx);
+                }
                 Err(error) => log::error!("reject hunk failed: {error:#}"),
             }
             schedule_editor_notify(cx);
@@ -342,11 +353,20 @@ pub(crate) fn watch_reject(task: Task<Result<DecisionId>>, cx: &mut App) {
 }
 
 pub(crate) fn watch_resolve(task: Task<Result<DecisionId>>, cx: &mut App) {
+    watch_resolve_with(task, cx, |_, _| {});
+}
+
+pub(crate) fn watch_resolve_with(
+    task: Task<Result<DecisionId>>,
+    cx: &mut App,
+    on_success: impl FnOnce(DecisionId, &mut App) + 'static,
+) {
     let follow = cx.spawn(async move |cx| {
         let result = task.await;
-        if let Err(error) = &result {
-            log::error!("resolve hunk failed: {error:#}");
-        }
+        cx.update(|cx| match result {
+            Ok(id) => on_success(id, cx),
+            Err(error) => log::error!("resolve hunk failed: {error:#}"),
+        });
         cx.update(schedule_editor_notify);
     });
     remember_task(follow);
