@@ -5756,6 +5756,14 @@ impl EditorElement {
             .read(cx)
             .language_settings(cx)
             .show_whitespaces;
+        // `with_element_opacity` is crate-private in gpui. A scrim of the editor
+        // background over the text is the same composite as lowering the text alpha.
+        let surroundings = workspace::night_mode::surroundings_opacity(cx);
+        let cursor_rows = layout
+            .cursors
+            .iter()
+            .map(|(cursor, _)| cursor.row().0)
+            .collect::<HashSet<_>>();
 
         for (ix, line_with_invisibles) in layout.position_map.line_layouts.iter().enumerate() {
             let row = DisplayRow(layout.visible_display_row_range.start.0 + ix as u32);
@@ -5767,7 +5775,22 @@ impl EditorElement {
                 invisible_display_ranges,
                 window,
                 cx,
-            )
+            );
+            if let Some(opacity) = surroundings
+                && !cursor_rows.is_empty()
+                && !cursor_rows.contains(&row.0)
+            {
+                let text_bounds = layout.position_map.text_hitbox.bounds;
+                let line_y = layout.position_map.line_height
+                    * (row.as_f64() - layout.position_map.scroll_position.y) as f32;
+                let bounds = Bounds {
+                    origin: point(text_bounds.left(), layout.content_origin.y + line_y),
+                    size: size(text_bounds.size.width, layout.position_map.line_height),
+                };
+                let scrim = cx.theme().colors().editor_background.opacity(1.0 - opacity);
+                window.paint_quad(fill(bounds, scrim));
+                workspace::night_mode::note_surroundings_paint(row.0, opacity);
+            }
         }
 
         for line_element in &mut layout.line_elements {
@@ -12137,6 +12160,37 @@ mod tests {
         assert!(
             state.position_map.scroll_max.x < scroll_max_with_inline_blame,
             "Blame in the status bar should not reserve horizontal scroll room"
+        );
+    }
+
+    #[gpui::test]
+    async fn night_mode_dims_non_current_lines(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        workspace::night_mode::reset_painted_dim_rows();
+
+        let window = cx.add_window(|window, cx| {
+            let buffer = MultiBuffer::build_simple("alpha\nbeta\n", cx);
+            Editor::new(EditorMode::full(), buffer, None, window, cx)
+        });
+        let cx = &mut VisualTestContext::from_window(*window, cx);
+        let editor = window.root(cx).unwrap();
+        cx.update(|_, cx| workspace::night_mode::toggle(cx));
+        let style = editor.update(cx, |editor, cx| editor.style(cx).clone());
+
+        cx.draw(Default::default(), size(px(500.), px(500.)), |_, _| {
+            EditorElement::new(&editor, style)
+        });
+
+        let painted = workspace::night_mode::painted_dim_rows();
+        assert!(
+            painted
+                .iter()
+                .any(|(row, opacity)| *row == 1 && (*opacity - 0.45).abs() < f32::EPSILON),
+            "the line under the cursor should paint at 45% opacity, got {painted:?}"
+        );
+        assert!(
+            painted.iter().all(|(row, _)| *row != 0),
+            "the current line stays at full opacity, got {painted:?}"
         );
     }
 

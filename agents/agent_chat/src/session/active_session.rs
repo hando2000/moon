@@ -20,6 +20,9 @@ use language::LanguageRegistry;
 use settings::Settings as _;
 use util::ResultExt as _;
 
+#[cfg(all(target_os = "macos", not(test)))]
+use gpui::AppContext as _;
+
 use crate::AgentChatSettings;
 
 use super::{
@@ -126,7 +129,13 @@ pub struct AgentSession {
     pub(super) subagents: HashMap<String, Subagent>,
     pub(super) phase: agent_spi::SessionPhase,
     pub(super) agent_mode: agent_spi::AgentMode,
+    store: Option<gpui::WeakEntity<super::store::AgentStore>>,
     rate_limit_timer: Option<Task<()>>,
+    pub(super) tracked_turn: Option<(
+        gpui::Entity<agent_changes::AgentChangeTracker>,
+        agent_changes::TurnId,
+        agent_changes::SessionKey,
+    )>,
     pub(super) working: bool,
     pub(super) compacting: bool,
     pub(super) background_tasks: Vec<BackgroundTask>,
@@ -151,6 +160,9 @@ pub struct AgentSession {
 }
 
 impl EventEmitter<SessionEvent> for AgentSession {}
+
+pub(super) const SESSION_LIMIT_NOTICE: &str =
+    "The session limit is full, so this message was not sent.";
 
 impl AgentSession {
     pub(super) fn new(
@@ -205,7 +217,7 @@ impl AgentSession {
             })
             .detach();
         }
-        let agent_mode = AgentChatSettings::get_global(cx).default_mode;
+        let agent_mode = metadata.agent_mode;
         Self {
             storage,
             working_since: None,
@@ -228,7 +240,9 @@ impl AgentSession {
             subagents,
             phase: agent_spi::SessionPhase::Ready,
             agent_mode,
+            store: None,
             rate_limit_timer: None,
+            tracked_turn: None,
             working: false,
             compacting: false,
             background_tasks: Vec::new(),
@@ -328,10 +342,30 @@ impl AgentSession {
         &self.phase
     }
 
+    pub fn agent_mode(&self) -> agent_spi::AgentMode {
+        self.agent_mode
+    }
+
     pub fn set_agent_mode(&mut self, mode: agent_spi::AgentMode, cx: &mut Context<Self>) {
-        if self.agent_mode != mode {
-            self.agent_mode = mode;
-            cx.notify();
+        if self.agent_mode == mode && self.metadata.agent_mode == mode {
+            return;
+        }
+        self.agent_mode = mode;
+        self.metadata.agent_mode = mode;
+        self.save_metadata(cx);
+        cx.notify();
+    }
+
+    pub(super) fn attach_store(&mut self, store: gpui::WeakEntity<super::store::AgentStore>) {
+        self.store = Some(store);
+    }
+
+    /// Stops the current turn without clearing the message that [`send_message`] parks on it.
+    /// `stop` drops `prompt_after_stop`, so ⌘↵ must interrupt first and then send (D-31).
+    pub fn interrupt_for_send(&mut self, cx: &mut Context<Self>) {
+        if self.working && self.run.as_ref().is_some_and(|run| !run.stopping()) {
+            self.user_stopped = false;
+            self.interrupt_run(cx);
         }
     }
 
@@ -361,6 +395,36 @@ impl AgentSession {
                 cx.background_executor().timer(delay).await;
                 this.update(cx, |this, cx| this.retry_after_rate_limit(cx))
                     .log_err();
+            }));
+        }
+        #[cfg(all(target_os = "macos", not(test)))]
+        if matches!(next, agent_spi::SessionPhase::Offline { .. }) {
+            self.rate_limit_timer = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    // Check the local routing table without sending a probe or replaying a failed turn.
+                    let reachable = cx
+                        .background_spawn(async {
+                            smol::process::Command::new("/usr/sbin/scutil")
+                                .args(["-r", "0.0.0.0"])
+                                .output()
+                                .await
+                                .map(|output| {
+                                    output.status.success()
+                                        && output.stdout.starts_with(b"Reachable")
+                                })
+                        })
+                        .await;
+                    match reachable {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            this.update(cx, |session, cx| session.mark_online(cx))
+                                .log_err();
+                        }
+                        Err(error) => log::warn!("Failed to check network route: {error}"),
+                    }
+                    break;
+                }
             }));
         }
         cx.emit(SessionEvent::PhaseChanged(next));
@@ -440,6 +504,24 @@ impl AgentSession {
         true
     }
 
+    pub(crate) fn restart_from_last_request(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.entries().iter().rev().find_map(|entry| match entry {
+            Entry::User { text, .. } => Some(text.to_string()),
+            _ => None,
+        }) else {
+            self.push_notice(
+                "No previous request was found. Resume the session instead.".into(),
+                true,
+                cx,
+            );
+            return;
+        };
+        let summary = format!(
+            "The previous session stopped unexpectedly. Review partial changes in the working directory before continuing the last request:\n{request}"
+        );
+        self.start_fresh_with_summary(summary, cx);
+    }
+
     pub fn start_fresh_with_summary(&mut self, summary: String, cx: &mut Context<Self>) -> bool {
         let summary = summary.trim().to_string();
         if !matches!(self.phase, agent_spi::SessionPhase::Crashed { .. })
@@ -457,6 +539,7 @@ impl AgentSession {
         if !self.apply_phase_event(super::phase::PhaseEvent::StartFresh, cx) {
             return false;
         }
+        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
         self.run = None;
         self.metadata.native_session_id = None;
         self.metadata.fork_source = None;
@@ -522,6 +605,7 @@ impl AgentSession {
             return IdleCheck::Wait(remaining);
         }
         if self.run_is_quiet() {
+            self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
             self.run = None;
             cx.notify();
         }
@@ -692,7 +776,15 @@ impl AgentSession {
     }
 
     pub fn send_message(&mut self, prompt: impl Into<Prompt>, cx: &mut Context<Self>) {
-        let mut prompt = prompt.into();
+        self.dispatch_prompt(prompt.into(), true, cx);
+    }
+
+    /// A turn [`crate::session::directory`] already admitted under the concurrent-session cap.
+    pub(super) fn send_admitted(&mut self, prompt: impl Into<Prompt>, cx: &mut Context<Self>) {
+        self.dispatch_prompt(prompt.into(), false, cx);
+    }
+
+    fn dispatch_prompt(&mut self, mut prompt: Prompt, enforce_limit: bool, cx: &mut Context<Self>) {
         prompt.text = prompt.text.trim().to_string();
         if prompt.is_empty() || self.deleted || !self.provider_registered(cx) {
             return;
@@ -702,13 +794,27 @@ impl AgentSession {
             return;
         }
         let stopping = self.run.as_ref().is_some_and(ActiveRun::stopping);
-        if self.working && self.run.is_some() && !stopping {
+        if self.counts_as_active_turn() && self.working && self.run.is_some() && !stopping {
             if AgentChatSettings::get_global(cx).steer_while_working {
                 self.deliver(prompt, cx);
             } else {
                 self.enqueue(prompt, cx);
             }
             return;
+        }
+        if enforce_limit && !self.counts_as_active_turn() {
+            match self.limit_when_full(cx) {
+                Some(crate::agent_chat_settings::SessionLimitBehavior::Queue) => {
+                    self.enqueue(prompt, cx);
+                    self.queue_session_start(cx);
+                    return;
+                }
+                Some(crate::agent_chat_settings::SessionLimitBehavior::Block) => {
+                    self.push_notice(SESSION_LIMIT_NOTICE.to_string(), false, cx);
+                    return;
+                }
+                None => {}
+            }
         }
         if !stopping && self.has_sendable_queued() {
             self.enqueue(prompt, cx);
@@ -718,6 +824,43 @@ impl AgentSession {
             return;
         }
         self.deliver(prompt, cx);
+    }
+
+    fn counts_as_active_turn(&self) -> bool {
+        !self.is_deleted()
+            && (self.is_working()
+                || matches!(
+                    self.phase,
+                    agent_spi::SessionPhase::WarmingUp
+                        | agent_spi::SessionPhase::Working
+                        | agent_spi::SessionPhase::WaitingInput
+                ))
+    }
+
+    /// `None` when this session may start a turn. The store read skips this session: `send_message`
+    /// already holds it, and a session that is not an active turn is not part of the count.
+    fn limit_when_full(
+        &self,
+        cx: &App,
+    ) -> Option<crate::agent_chat_settings::SessionLimitBehavior> {
+        let store = self.store.as_ref().and_then(|store| store.upgrade())?;
+        let settings = AgentChatSettings::get_global(cx);
+        let limit = settings.max_concurrent_sessions as usize;
+        let active = store
+            .read(cx)
+            .active_turn_count_except(&self.metadata.id, cx);
+        if active < limit {
+            return None;
+        }
+        Some(settings.when_session_limit_reached.clone())
+    }
+
+    fn queue_session_start(&self, cx: &mut App) {
+        let Some(store) = self.store.as_ref().and_then(|store| store.upgrade()) else {
+            return;
+        };
+        let id = self.metadata.id.clone();
+        store.update(cx, |store, _| store.enqueue_session_start(id));
     }
 
     fn has_sendable_queued(&self) -> bool {
@@ -969,6 +1112,7 @@ impl AgentSession {
             return;
         }
         if new_turn && (self.restart_on_next_send || self.metadata.dropped_prompt.is_some()) {
+            self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
             self.run = None;
             self.restart_on_next_send = false;
         }
@@ -993,6 +1137,7 @@ impl AgentSession {
                 cx.notify();
                 return;
             }
+            self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
             self.run = None;
         }
         self.start_run(prompt, cx);
@@ -1156,6 +1301,16 @@ impl AgentSession {
             })
     }
 
+    pub(super) fn finish_tracked_turn(
+        &mut self,
+        end: agent_changes::TurnEnd,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((tracker, turn, _)) = self.tracked_turn.take() {
+            tracker.update(cx, |tracker, cx| tracker.end_turn(turn, end, cx));
+        }
+    }
+
     pub(super) fn start_run(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
         if !self.project_is_trusted(cx) {
             self.user_stopped = true;
@@ -1275,13 +1430,44 @@ impl AgentSession {
             trusted: self.project_is_trusted(cx),
         };
 
-        let run = spawn_agent_work(cx, async move {
-            agent_loop
-                .execute_run(profile_id, request, environment, controls)
-                .await
+        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
+        let interrupt_for_start = interrupt.clone();
+        let baseline = agent_changes::agent_changes(cx).map(|tracker| {
+            let key = agent_changes::SessionKey {
+                session_id: self.metadata.id.clone().into(),
+                provider: profile_id.clone(),
+                label: self.display_name.clone(),
+            };
+            let task = tracker.update(cx, |tracker, cx| {
+                tracker.begin_turn(key.clone(), &[self.metadata.cwd.clone().into()], cx)
+            });
+            (tracker, key, task)
         });
         let events = cx.spawn(async move |this, cx| {
             let _ide_tools = ide_tools;
+            if let Some((tracker,key,task)) = baseline {
+                let turn = match task.await {
+                    Ok(turn) => turn,
+                    Err(error) => {
+                        this.update(cx, |session,cx| session.fail_run(format!("Could not save the pre-edit snapshot. Check disk space and retry. {error}"),cx)).log_err();
+                        return;
+                    }
+                };
+                let started = this.update(cx, |session,cx| {
+                    session.tracked_turn=Some((tracker,turn,key));
+                    if !session.project_is_trusted(cx) || interrupt_for_start.is_cancelled() {
+                        session.fail_run("Session stopped before launch. Check folder trust and retry.".into(),cx);
+                        return false;
+                    }
+                    true
+                });
+                if !matches!(started,Ok(true)) { return; }
+            }
+            let Ok(run) = this.update(cx, |_,cx| spawn_agent_work(cx, async move {
+            agent_loop
+                .execute_run(profile_id, request, environment, controls)
+                .await
+        })) else {return;};
             let stream = match run.await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(error)) => {
@@ -1380,7 +1566,11 @@ impl AgentSession {
         if !transitioned {
             self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
         }
-        self.transcript.mark_last_message_undelivered();
+        if let agent_spi::SessionPhase::Crashed { exit_code, .. } = self.phase {
+            self.finish_tracked_turn(agent_changes::TurnEnd::Crashed { exit_code }, cx);
+        } else {
+            self.transcript.mark_last_message_undelivered();
+        }
         self.push_notice(error.to_string(), true, cx);
         self.run_ended(cx);
     }
@@ -1409,6 +1599,7 @@ impl AgentSession {
         if self.user_stopped {
             self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
         }
+        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
         self.run = None;
         self.background_tasks.clear();
         self.known_tasks.clear();
@@ -1463,6 +1654,7 @@ impl AgentSession {
     pub(super) fn close_for_deletion(&mut self, cx: &mut Context<Self>) -> Vec<Task<()>> {
         self.deleted = true;
         self.rate_limit_timer = None;
+        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
         self.run = None;
         self.pending_entries_save = None;
         self.prompt_after_stop = None;

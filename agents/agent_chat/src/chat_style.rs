@@ -1,7 +1,6 @@
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, ClickEvent, CursorStyle, ElementId, Hsla,
-    IntoElement, ParentElement, Pixels, Rems, RenderOnce, Styled, Window, div, hsla, px, rems, rgb,
-    svg,
+    IntoElement, ParentElement, Pixels, Rems, RenderOnce, Styled, Window, div, px, rems, svg,
 };
 use std::time::Duration;
 use theme::ActiveTheme as _;
@@ -19,35 +18,23 @@ pub(crate) fn ui(pixels_at_default: f32) -> Rems {
     rems(pixels_at_default / 16.0)
 }
 
-const INK_HAIRLINE_SCALE: f32 = 1.35;
-
 fn is_dark(cx: &App) -> bool {
     !cx.theme().appearance.is_light()
 }
 
+/// `text` at the caller's alpha (C.9: no hand-mixed ink).
 pub(crate) fn ink(alpha: f32, cx: &App) -> Hsla {
-    if is_dark(cx) {
-        hsla(0.0, 0.0, 1.0, alpha)
-    } else {
-        hsla(0.0, 0.0, 0.0, alpha)
-    }
+    cx.theme().colors().text.opacity(alpha)
 }
 
-/// Hairline ink, scaled up on light so 1px edges stay legible.
+/// `border.subtle` (`border_variant`) at the caller's alpha.
 pub(crate) fn hairline(alpha: f32, cx: &App) -> Hsla {
-    if is_dark(cx) {
-        hsla(0.0, 0.0, 1.0, alpha)
-    } else {
-        hsla(0.0, 0.0, 0.0, (alpha * INK_HAIRLINE_SCALE).min(0.5))
-    }
+    cx.theme().colors().border_variant.opacity(alpha)
 }
 
+/// Harvest wash. Callers pass the strength.
 pub(crate) fn wash(alpha: f32, cx: &App) -> Hsla {
-    if is_dark(cx) {
-        hsla(0.0, 0.0, 0.92, alpha)
-    } else {
-        hsla(0.0, 0.0, 0.10, alpha)
-    }
+    cx.theme().moon().accent_agent.opacity(alpha)
 }
 
 pub(crate) fn page(cx: &App) -> Hsla {
@@ -76,11 +63,8 @@ pub(crate) fn accent(cx: &App) -> Hsla {
 }
 
 pub(crate) fn primary_accent(cx: &App) -> (Hsla, Hsla) {
-    if is_dark(cx) {
-        (rgb(0x819EFF).into(), rgb(0x0E0F13).into())
-    } else {
-        (rgb(0x3552C8).into(), rgb(0xFAFAF7).into())
-    }
+    let moon = cx.theme().moon();
+    (moon.accent_human, moon.text_on_accent)
 }
 
 pub(crate) fn tinted_surface(base: Hsla, raw_bg: Hsla, raw_border: Hsla, cx: &App) -> (Hsla, Hsla) {
@@ -98,11 +82,7 @@ pub(crate) fn tinted_surface(base: Hsla, raw_bg: Hsla, raw_border: Hsla, cx: &Ap
 }
 
 pub(crate) fn selected_row(cx: &App) -> Hsla {
-    if is_dark(cx) {
-        wash(0.11, cx)
-    } else {
-        wash(0.06, cx)
-    }
+    cx.theme().colors().element_selected
 }
 
 pub(crate) fn icon(name: IconName, size: Pixels, color: Hsla) -> gpui::Svg {
@@ -258,9 +238,6 @@ impl RenderOnce for Chip {
     }
 }
 
-const GSPIN_TOP_TINT: u32 = 0xB6D3EF;
-const GSPIN_MIDDLE_TINT: u32 = 0xEDB185;
-const GSPIN_BOTTOM_TINT: u32 = 0xF888A0;
 const GSPIN_DIM: f32 = 0.3;
 const GRADIENT_SPIN_MS: u64 = 900;
 const LOGO_ASPECT: f32 = 628. / 644.;
@@ -285,25 +262,21 @@ fn logo_band_phase(band: usize) -> f32 {
     (LOGO_BANDS - 1 - band) as f32 / LOGO_BANDS as f32
 }
 
-fn logo_band_tint(band: usize) -> Hsla {
+fn logo_band_tint(band: usize, start: Hsla, end: Hsla) -> Hsla {
     let depth = band as f32 / (LOGO_BANDS - 1) as f32;
-    if depth < 0.5 {
-        mix(
-            rgb(GSPIN_TOP_TINT).into(),
-            rgb(GSPIN_MIDDLE_TINT).into(),
-            depth * 2.,
-        )
+    if depth <= 0.0 {
+        start
+    } else if depth >= 1.0 {
+        end
     } else {
-        mix(
-            rgb(GSPIN_MIDDLE_TINT).into(),
-            rgb(GSPIN_BOTTOM_TINT).into(),
-            depth * 2. - 1.,
-        )
+        mix(start, end, depth)
     }
 }
 
-pub(crate) fn gradient_spinner(id: SharedString, height: f32) -> impl IntoElement {
-    logo_spinner(id, height, logo_band_tint)
+pub(crate) fn gradient_spinner(id: SharedString, height: f32, cx: &App) -> impl IntoElement {
+    let start = cx.theme().colors().text_muted;
+    let end = cx.theme().moon().accent_agent;
+    logo_spinner(id, height, move |band| logo_band_tint(band, start, end))
 }
 
 pub(crate) fn mono_spinner(id: SharedString, height: f32, tint: Hsla) -> impl IntoElement {
@@ -416,6 +389,7 @@ pub(crate) fn format_elapsed(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::hsla;
 
     #[test]
     fn elapsed_uses_two_units() {
@@ -429,11 +403,10 @@ mod tests {
     fn spinner_wave_rises_from_the_chin_to_the_antler_tips() {
         assert_eq!(logo_band_phase(LOGO_BANDS - 1), 0.0);
         assert!(logo_band_phase(LOGO_BANDS - 1) < logo_band_phase(0));
-        assert_eq!(logo_band_tint(0), rgb(GSPIN_TOP_TINT).into());
-        assert_eq!(
-            logo_band_tint(LOGO_BANDS - 1),
-            rgb(GSPIN_BOTTOM_TINT).into()
-        );
+        let start = hsla(0.6, 0.2, 0.7, 1.0);
+        let end = hsla(0.1, 0.5, 0.4, 1.0);
+        assert_eq!(logo_band_tint(0, start, end), start);
+        assert_eq!(logo_band_tint(LOGO_BANDS - 1, start, end), end);
         assert_eq!(gspin_opacity(0.0, GSPIN_DIM), 1.0);
         assert_eq!(gspin_opacity(0.6, GSPIN_DIM), GSPIN_DIM);
     }

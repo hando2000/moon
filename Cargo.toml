@@ -5,6 +5,7 @@ members = [
     "crates/moon_metrics",
     "crates/moon_credentials",
     "crates/moon_notify",
+    "crates/moon_splash",
     "crates/moon_audio",
     "crates/activity_indicator",
     "agents/agent_chat",
@@ -114,6 +115,7 @@ members = [
     "crates/picker",
     "crates/picker_preview",
     "crates/platform_title_bar",
+    "crates/plugin_home",
     "crates/plugin_moon_bar",
     "crates/prettier",
     "agents/plugin_agent_antigravity",
@@ -234,7 +236,9 @@ agent_harness = { path = "agents/agent_harness" }
 agent_spi = { path = "agents/agent_spi" }
 agent_changes = { path = "agents/agent_changes" }
 agent_ui = { path = "agents/agent_ui" }
+moon_metrics = { path = "crates/moon_metrics" }
 moon_notify = { path = "crates/moon_notify" }
+moon_splash = { path = "crates/moon_splash" }
 askpass = { path = "crates/askpass" }
 assets = { path = "crates/assets" }
 auto_update = { path = "crates/auto_update" }
@@ -316,7 +320,6 @@ markdown = { path = "crates/markdown" }
 markdown_preview = { path = "crates/markdown_preview" }
 menu = { path = "crates/menu" }
 mermaid_render = { path = "crates/mermaid_render" }
-moon_metrics = { path = "crates/moon_metrics" }
 multi_buffer = { path = "crates/multi_buffer" }
 net = { path = "crates/net" }
 node_runtime = { path = "crates/node_runtime" }
@@ -332,6 +335,7 @@ perf = { path = "tooling/perf" }
 picker = { path = "crates/picker" }
 picker_preview = { path = "crates/picker_preview" }
 platform_title_bar = { path = "crates/platform_title_bar" }
+plugin_home = { path = "crates/plugin_home" }
 prettier = { path = "crates/prettier" }
 plugin_agent_antigravity = { path = "agents/plugin_agent_antigravity" }
 plugin_agent_grok = { path = "agents/plugin_agent_grok" }

@@ -13,7 +13,7 @@ use agent_changes::{
 };
 use agent_harness::{
     AgentEvent, AgentProfileId, DoneStatus, Harness, HarnessDescriptor, HarnessError, Model,
-    ReasoningLevel, RunControls, RunRequest, SteeringMode, UserInputQuestion,
+    ReasoningLevel, RunControls, RunRequest, SteeringMode, ToolCall, ToolDiff, UserInputQuestion,
 };
 use agent_spi::{
     ContextChip, FakeProviderStatus, PROVIDER_STATUS_SERVICE, ProviderAvailability,
@@ -32,7 +32,7 @@ use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
 use settings::SettingsStore;
 use workspace::AgentActivity;
 
-use super::{new_store, run_until};
+use super::{new_store, run_until, session_id};
 use crate::{
     agent_chat_settings::{AgentChatSettingsContent, SessionLimitBehavior},
     session::session_directory_for_store,
@@ -56,6 +56,7 @@ enum FakeTurn {
 struct ScriptedFakeHarness {
     turns: Arc<Mutex<VecDeque<FakeTurn>>>,
     requests: Arc<Mutex<Vec<RunRequest>>>,
+    modes: Arc<Mutex<Vec<agent_spi::AgentMode>>>,
 }
 
 impl ScriptedFakeHarness {
@@ -63,6 +64,7 @@ impl ScriptedFakeHarness {
         Self {
             turns: Arc::new(Mutex::new(turns.into_iter().collect())),
             requests: Arc::new(Mutex::new(Vec::new())),
+            modes: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -72,6 +74,10 @@ impl ScriptedFakeHarness {
 
     fn requests(&self) -> Vec<RunRequest> {
         self.requests.lock().expect("lock fake requests").clone()
+    }
+
+    fn recorded_modes(&self) -> Vec<agent_spi::AgentMode> {
+        self.modes.lock().expect("lock fake modes").clone()
     }
 }
 
@@ -106,6 +112,10 @@ impl Harness for ScriptedFakeHarness {
         request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        self.modes
+            .lock()
+            .expect("lock fake modes")
+            .push(*controls.mode.borrow());
         if !controls.trusted {
             return Err(HarnessError::Protocol("workspace is not trusted".into()));
         }
@@ -442,11 +452,78 @@ async fn fake_agent_walks_happy_and_input_edges_and_emits_directory_events(
     cx.update(|cx| scope.dispose(cx));
 }
 
+struct TestChangesPlugin {
+    path: PathBuf,
+    second: bool,
+    label: SharedString,
+    session_id: SharedString,
+    worktree_id: project::WorktreeId,
+}
+impl Plugin for TestChangesPlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest::new(
+            PluginId::new_static("test.changes"),
+            SharedString::new_static("Test Changes"),
+        )
+        .provides_foreground(&AGENT_CHANGES_SERVICE)
+    }
+    fn activate(&self, plugin_context: &mut PluginContext<'_>, cx: &mut App) -> anyhow::Result<()> {
+        let backend = Rc::new(InMemoryBackend::default());
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|file_name| file_name.to_str())
+            .expect("test file name");
+        let hunk = AgentHunk {
+            id: HunkId(1),
+            session: SessionKey {
+                session_id: self.session_id.clone(),
+                provider: FAKE_PROFILE_ID,
+                label: self.label.clone(),
+            },
+            path: project::ProjectPath {
+                worktree_id: self.worktree_id,
+                path: util::rel_path::rel_path(file_name).into(),
+            },
+            status: HunkStatus::Pending,
+            baseline_range: language::Point::zero()..language::Point::zero(),
+            current_range: language::Anchor::min_max_range_for_buffer(
+                language::BufferId::new(1).expect("buffer id"),
+            ),
+            additions: 1,
+            deletions: 0,
+            baseline_source: BaselineSource::PreWrite,
+            partial: false,
+        };
+        if self.second {
+            let mut second = hunk.clone();
+            second.id = HunkId(2);
+            second.path.path = util::rel_path::rel_path("second.txt").into();
+            backend.insert_hunk(
+                self.path.with_file_name("second.txt"),
+                second,
+                String::new(),
+                "two".into(),
+                "two".into(),
+            )?;
+        }
+        backend.insert_hunk(
+            self.path.clone(),
+            hunk,
+            "old".into(),
+            "new".into(),
+            "new".into(),
+        )?;
+        let tracker = cx.new(|_| AgentChangeTracker::new(backend));
+        plugin_context.provide_foreground(&AGENT_CHANGES_SERVICE, tracker)?;
+        Ok(())
+    }
+}
 #[gpui::test]
 async fn fake_agent_crash_resume_and_start_fresh_edges(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().expect("tempdir");
     let store = new_store(directory.path(), cx);
-    let (project, _, _) = project_with_worktree(directory.path(), true, cx).await;
+    let (project, worktree, _) = project_with_worktree(directory.path(), true, cx).await;
 
     let fake = ScriptedFakeHarness::new([
         FakeTurn::Script(Script {
@@ -456,7 +533,43 @@ async fn fake_agent_crash_resume_and_start_fresh_edges(cx: &mut TestAppContext) 
                     path: PathBuf::from("partial.txt"),
                     contents: "written before crash".into(),
                 },
-                Step::Crash(42),
+                Step::Emit(AgentEvent::ToolCall {
+                    id: "partial-write".into(),
+                    call: ToolCall::ApplyPatch {
+                        path: Some("partial.txt".into()),
+                    },
+                }),
+                Step::Emit(AgentEvent::ToolResult {
+                    id: "partial-write".into(),
+                    is_error: false,
+                    output: None,
+                    diff: Some(ToolDiff {
+                        path: "partial.txt".into(),
+                        old_text: Some("before".into()),
+                        new_text: "written before crash".into(),
+                    }),
+                }),
+                Step::Write {
+                    path: PathBuf::from("second.txt"),
+                    contents: "two".into(),
+                },
+                Step::Emit(AgentEvent::ToolCall {
+                    id: "second-write".into(),
+                    call: ToolCall::ApplyPatch {
+                        path: Some("second.txt".into()),
+                    },
+                }),
+                Step::Emit(AgentEvent::ToolResult {
+                    id: "second-write".into(),
+                    is_error: false,
+                    output: None,
+                    diff: Some(ToolDiff {
+                        path: "second.txt".into(),
+                        old_text: Some("before".into()),
+                        new_text: "two".into(),
+                    }),
+                }),
+                Step::Crash(1),
             ],
         }),
         FakeTurn::Script(Script {
@@ -487,6 +600,36 @@ async fn fake_agent_crash_resume_and_start_fresh_edges(cx: &mut TestAppContext) 
         session
     });
 
+    cx.update(|cx| {
+        let kernel = moon_kernel::init(cx);
+        let active = session.read(cx);
+        kernel
+            .register(TestChangesPlugin {
+                path: directory.path().join("partial.txt"),
+                session_id: active.metadata.id.clone().into(),
+                label: active.display_name.clone(),
+                second: true,
+                worktree_id: worktree.read(cx).id(),
+            })
+            .expect("register tracker");
+        kernel
+            .activate_plugin(&PluginId::new_static("test.changes"), cx)
+            .expect("activate tracker");
+    });
+    let tracker = cx.read(|cx| agent_changes::agent_changes(cx).expect("tracker"));
+    let write_observations = Rc::new(RefCell::new(Vec::new()));
+    let _write_subscription = cx.update({
+        let write_observations = write_observations.clone();
+        |cx| {
+            cx.subscribe(&tracker, move |_, event, _| {
+                if let agent_changes::ChangeEvent::WriteObserved { path, .. } = event {
+                    write_observations
+                        .borrow_mut()
+                        .push(path.path.as_unix_str().to_owned());
+                }
+            })
+        }
+    });
     session.update(cx, |session, cx| session.send_message("do work", cx));
     run_until(cx, |cx| {
         session.read_with(cx, |session, _| {
@@ -498,6 +641,9 @@ async fn fake_agent_crash_resume_and_start_fresh_edges(cx: &mut TestAppContext) 
         std::fs::read_to_string(directory.path().join("partial.txt")).expect("partial file kept"),
         "written before crash"
     );
+    let mut observed_writes = write_observations.borrow().clone();
+    observed_writes.sort();
+    assert_eq!(observed_writes, ["partial.txt", "second.txt"]);
     session.read_with(cx, |session, _| {
         match session.phase() {
             SessionPhase::Crashed {
@@ -505,7 +651,7 @@ async fn fake_agent_crash_resume_and_start_fresh_edges(cx: &mut TestAppContext) 
                 output_tail,
                 ..
             } => {
-                assert_eq!(*exit_code, Some(42));
+                assert_eq!(*exit_code, Some(1));
                 assert!(!output_tail.is_empty());
             }
             other => panic!("expected Crashed, got {other:?}"),
@@ -513,6 +659,46 @@ async fn fake_agent_crash_resume_and_start_fresh_edges(cx: &mut TestAppContext) 
         assert_eq!(session.agent_activity(), Some(AgentActivity::Error));
     });
 
+    let (session_key, mut partial_hunks) = tracker.read_with(cx, |tracker, cx| {
+        let changes = tracker.hunks(agent_changes::HunkFilter::PendingOnly, cx);
+        assert_eq!(changes.len(), 2);
+        assert!(
+            changes.iter().all(|change| change.partial),
+            "both changes from the crashed turn need partial-review status"
+        );
+        assert!(
+            changes
+                .iter()
+                .all(|change| matches!(change.status, HunkStatus::Pending)),
+            "a crash must not make either change unreviewable"
+        );
+        (changes[0].session.clone(), changes)
+    });
+    partial_hunks.sort_by_key(|hunk| hunk.id.0);
+    let first_hunk = partial_hunks[0].id;
+    let second_hunk = partial_hunks[1].id;
+    let first_review = cx.update(|cx| {
+        tracker.update(cx, |tracker, cx| {
+            let epoch = tracker.open_review_epoch(session_key.clone(), cx);
+            tracker.accept(epoch, &[first_hunk], cx)
+        })
+    });
+    assert!(first_review.is_ok(), "partial hunks remain reviewable");
+    tracker.read_with(cx, |tracker, cx| {
+        let reviewed = tracker.hunks(agent_changes::HunkFilter::Project, cx);
+        let accepted = reviewed
+            .iter()
+            .find(|hunk| hunk.id == first_hunk)
+            .expect("first hunk remains in the review ledger");
+        assert_eq!(accepted.status, HunkStatus::Accepted);
+        assert!(accepted.partial);
+        let remaining = reviewed
+            .iter()
+            .find(|hunk| hunk.id == second_hunk)
+            .expect("second hunk remains in the review ledger");
+        assert_eq!(remaining.status, HunkStatus::Pending);
+        assert!(remaining.partial);
+    });
     assert!(session.update(cx, |session, cx| {
         session.resume_after_crash("continue work", cx)
     }));
@@ -531,11 +717,44 @@ async fn fake_agent_crash_resume_and_start_fresh_edges(cx: &mut TestAppContext) 
             )
         })
     });
+    tracker.read_with(cx, |tracker, cx| {
+        let hunks = tracker.hunks(agent_changes::HunkFilter::Project, cx);
+        let remaining = hunks
+            .iter()
+            .find(|hunk| hunk.id == second_hunk)
+            .expect("unreviewed partial hunk survives recovery");
+        assert_eq!(remaining.status, HunkStatus::Pending);
+        assert!(remaining.partial);
+        assert_eq!(
+            hunks
+                .iter()
+                .find(|hunk| hunk.id == first_hunk)
+                .map(|hunk| &hunk.status),
+            Some(&HunkStatus::Accepted)
+        );
+    });
     assert_eq!(
         fake.requests()[1].resume.as_deref(),
         Some("native-session-1"),
         "resume_after_crash keeps the native session id"
     );
+    let rejected = cx.update(|cx| {
+        tracker.update(cx, |tracker, cx| {
+            let epoch = tracker.open_review_epoch(session_key.clone(), cx);
+            tracker.reject(epoch, &[second_hunk], cx)
+        })
+    });
+    assert!(
+        rejected.await.is_ok(),
+        "partial changes can still be rejected"
+    );
+    tracker.read_with(cx, |tracker, cx| {
+        assert!(
+            tracker
+                .hunks(agent_changes::HunkFilter::PendingOnly, cx)
+                .is_empty()
+        );
+    });
 
     assert!(session.update(cx, |session, cx| {
         session.start_fresh_with_summary("Summary: partial.txt written".into(), cx)
@@ -890,64 +1109,14 @@ async fn session_directory_passes_contract_and_checks_provider_review_and_limits
     assert_eq!(fake.requests()[1].prompt, "queued slot");
 
     // D3: pending_review from agent_changes flows into SessionSummary and AgentActivity::ToReview.
-    struct TestChangesPlugin {
-        path: PathBuf,
-        session_id: SharedString,
-        worktree_id: project::WorktreeId,
-    }
-    impl Plugin for TestChangesPlugin {
-        fn manifest(&self) -> PluginManifest {
-            PluginManifest::new(
-                PluginId::new_static("test.changes"),
-                SharedString::new_static("Test Changes"),
-            )
-            .provides_foreground(&AGENT_CHANGES_SERVICE)
-        }
-        fn activate(
-            &self,
-            plugin_context: &mut PluginContext<'_>,
-            cx: &mut App,
-        ) -> anyhow::Result<()> {
-            let backend = Rc::new(InMemoryBackend::default());
-            let hunk = AgentHunk {
-                id: HunkId(1),
-                session: SessionKey {
-                    session_id: self.session_id.clone(),
-                    provider: FAKE_PROFILE_ID,
-                    label: "Fake".into(),
-                },
-                path: project::ProjectPath {
-                    worktree_id: self.worktree_id,
-                    path: util::rel_path::rel_path("lib.rs").into(),
-                },
-                status: HunkStatus::Pending,
-                baseline_range: language::Point::zero()..language::Point::zero(),
-                current_range: language::Anchor::min_max_range_for_buffer(
-                    language::BufferId::new(1).expect("buffer id"),
-                ),
-                additions: 1,
-                deletions: 0,
-                baseline_source: BaselineSource::PreWrite,
-                partial: false,
-            };
-            backend.insert_hunk(
-                self.path.clone(),
-                hunk,
-                "old".into(),
-                "new".into(),
-                "new".into(),
-            )?;
-            let tracker = cx.new(|_| AgentChangeTracker::new(backend));
-            plugin_context.provide_foreground(&AGENT_CHANGES_SERVICE, tracker)?;
-            Ok(())
-        }
-    }
     cx.update(|cx| {
         let kernel = moon_kernel::init(cx);
         kernel
             .register(TestChangesPlugin {
                 path: directory.path().join("lib.rs"),
                 session_id: first_handle.0.clone(),
+                second: false,
+                label: "Fake".into(),
                 worktree_id,
             })
             .expect("register changes");
@@ -1084,6 +1253,61 @@ async fn session_directory_service_registers_with_plugin_and_focuses_chat(cx: &m
     });
     cx.run_until_parked();
     assert!(cx.read(|cx| agent_spi::session_directory(cx).is_none()));
+}
+
+#[gpui::test]
+async fn a_saved_ask_mode_is_the_mode_of_the_next_run(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = new_store(directory.path(), cx);
+    let fake = ScriptedFakeHarness::new([]);
+    let mut scope = EffectScope::default();
+    cx.update(|cx| register_fake_provider(fake.clone(), &mut scope, cx));
+
+    let ask = store.update(cx, |store, cx| {
+        store.create_session(FAKE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    let edit = store.update(cx, |store, cx| {
+        store.create_session(FAKE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    ask.update(cx, |session, cx| {
+        session.set_agent_mode(agent_spi::AgentMode::Ask, cx)
+    });
+    edit.update(cx, |session, cx| session.update_metadata(|_| {}, cx));
+    let ask_id = session_id(&ask, cx);
+    let edit_id = session_id(&edit, cx);
+    store.update(cx, |store, cx| store.finish_saving(cx)).await;
+    drop(ask);
+    drop(edit);
+    drop(store);
+
+    let store = new_store(directory.path(), cx);
+    let ask = store
+        .update(cx, |store, cx| store.open_saved_session(ask_id.into(), cx))
+        .await
+        .expect("ask session reopens");
+    let edit = store
+        .update(cx, |store, cx| store.open_saved_session(edit_id.into(), cx))
+        .await
+        .expect("edit session reopens");
+    cx.run_until_parked();
+    ask.read_with(cx, |session, _| {
+        assert_eq!(session.agent_mode(), agent_spi::AgentMode::Ask)
+    });
+    edit.read_with(cx, |session, _| {
+        assert_eq!(session.agent_mode(), agent_spi::AgentMode::Edit)
+    });
+
+    ask.update(cx, |session, cx| session.send_message("ask again", cx));
+    run_until(cx, |_| {
+        fake.recorded_modes().contains(&agent_spi::AgentMode::Ask)
+    });
+    assert_eq!(fake.recorded_modes(), vec![agent_spi::AgentMode::Ask]);
+    ask.read_with(cx, |session, _| assert_eq!(session.runs_started, 1));
+    edit.read_with(cx, |session, _| {
+        assert_eq!(session.agent_mode(), agent_spi::AgentMode::Edit);
+        assert_eq!(session.runs_started, 0);
+    });
+    cx.update(|cx| scope.dispose(cx));
 }
 
 #[gpui::test]

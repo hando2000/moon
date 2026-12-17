@@ -224,6 +224,7 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
+ "smol",
  "tempfile",
  "theme",
  "theme_settings",
@@ -7378,6 +7379,7 @@ dependencies = [
  "ashpd",
  "askpass",
  "assets",
+ "async-trait",
  "auto_update",
  "auto_update_ui",
  "breadcrumbs",
@@ -7440,6 +7442,7 @@ dependencies = [
  "moon_actions",
  "moon_env_vars",
  "moon_kernel",
+ "moon_splash",
  "node_runtime",
  "objc",
  "onboarding",
@@ -7457,6 +7460,7 @@ dependencies = [
  "plugin_agent_opencode",
  "plugin_agent_review",
  "plugin_extension_agents",
+ "plugin_home",
  "plugin_ide_agent_tools",
  "plugin_moon_bar",
  "pretty_assertions",
@@ -7586,6 +7590,17 @@ dependencies = [
  "settings",
  "settings_content",
  "smallvec",
+]
+
+[[package]]
+name = "moon_splash"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "log",
+ "moon_metrics",
+ "theme",
+ "ui",
 ]
 
 [[package]]
@@ -8373,25 +8388,34 @@ dependencies = [
 name = "onboarding"
 version = "0.1.0"
 dependencies = [
+ "agent_harness",
+ "agent_spi",
  "anyhow",
+ "async-trait",
  "component",
  "db",
  "documented",
  "fs",
  "fuzzy",
+ "git",
  "gpui",
  "install_cli",
  "menu",
  "moon_actions",
+ "moon_credentials",
  "notifications",
+ "paths",
  "picker",
  "project",
  "schemars",
  "serde",
+ "serde_json",
  "settings",
  "theme",
  "theme_settings",
+ "tokio",
  "ui",
+ "ui_input",
  "ui_text",
  "util",
  "workspace",
@@ -9745,6 +9769,25 @@ dependencies = [
  "smol",
  "tempfile",
  "util",
+]
+
+[[package]]
+name = "plugin_home"
+version = "0.1.0"
+dependencies = [
+ "agent_harness",
+ "agent_spi",
+ "chrono",
+ "gpui",
+ "menu",
+ "moon_actions",
+ "settings",
+ "theme",
+ "theme_settings",
+ "ui",
+ "ui_text",
+ "workspace",
+ "zlog",
 ]
 
 [[package]]
