@@ -91,10 +91,6 @@ pub(crate) fn decorate(notice: &mut moon_notify::Notice, session_id: &str, tool:
 }
 
 impl AgentSession {
-    pub(crate) fn agent_mode(&self) -> agent_spi::AgentMode {
-        self.agent_mode
-    }
-
     pub(super) fn approval_gate(
         &self,
         cx: &mut Context<Self>,

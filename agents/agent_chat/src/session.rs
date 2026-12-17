@@ -1,5 +1,5 @@
-pub(crate) mod approval;
 mod active_session;
+pub(crate) mod approval;
 mod directory;
 mod events;
 mod phase;

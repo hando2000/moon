@@ -577,11 +577,16 @@ impl ChatView {
             .unwrap_or_default();
         let provider_issue = self.render_provider_issue(cx);
         let welcome = provider_issue.is_none().then(|| {
-            let kind = self.session.read(cx).kind();
+            let (kind, state) = {
+                let session = self.session.read(cx);
+                (
+                    session.kind().clone(),
+                    crate::orbit::avatar_state(session.phase(), 0, false, false).paint_state(),
+                )
+            };
             let registry = agent_spi::agent_registry(cx);
-            let display_name = registry.display_name(kind);
-            let icon = registry.icon(kind);
-            let brand_rgb = registry.brand_rgb(kind);
+            let display_name = registry.display_name(&kind);
+            let icon = crate::orbit::provider_logo(&kind, cx);
             let colors = cx.theme().colors();
             let starters = [
                 (
@@ -607,10 +612,10 @@ impl ChatView {
                 .gap(px(8.))
                 .pb(px(12.))
                 .child(
-                    ui::AgentBadge::new(display_name.clone())
-                        .icon(icon)
-                        .brand_rgb(brand_rgb)
-                        .size(px(36.)),
+                    ui::AgentAvatar::new("orbit-welcome-avatar", display_name.clone())
+                        .provider_icon(Some(icon))
+                        .size(ui::AgentAvatarSize::Custom(px(36.)))
+                        .state(state),
                 )
                 .child(
                     Label::new(display_name.clone())

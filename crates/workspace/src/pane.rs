@@ -841,6 +841,10 @@ impl Pane {
         self.should_display_tab_bar = Rc::new(should_display_tab_bar);
     }
 
+    pub fn displays_tab_bar(&self, window: &Window, cx: &mut Context<Self>) -> bool {
+        (self.should_display_tab_bar)(window, cx)
+    }
+
     pub fn set_should_display_welcome_page(&mut self, should_display_welcome_page: bool) {
         self.should_display_welcome_page = should_display_welcome_page;
     }
@@ -4548,6 +4552,10 @@ impl Focusable for Pane {
 
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // PaneGroup caches each pane independently of Workspace's animation driver.
+        if crate::night_mode::chrome_is_fading(cx) {
+            window.request_animation_frame();
+        }
         let mut key_context = KeyContext::new_with_defaults();
         key_context.add("Pane");
         if self.active_item().is_none() {
@@ -4731,7 +4739,16 @@ impl Render for Pane {
                 }
             }))
             .when(self.active_item().is_some() && display_tab_bar, |pane| {
-                pane.child((self.render_tab_bar.clone())(self, window, cx))
+                let tab_bar = (self.render_tab_bar.clone())(self, window, cx);
+                if crate::night_mode::chrome_is_fading(cx) {
+                    pane.child(
+                        div()
+                            .opacity(crate::night_mode::chrome_opacity(cx))
+                            .child(tab_bar),
+                    )
+                } else {
+                    pane.child(tab_bar)
+                }
             })
             .child({
                 let has_worktrees = project.read(cx).visible_worktrees(cx).next().is_some();
@@ -4748,11 +4765,22 @@ impl Render for Pane {
                     })
                     .map(|div| {
                         if let Some(item) = self.active_item() {
+                            let show_toolbar = !crate::night_mode::omits_chrome(cx);
                             div.id("pane_placeholder")
                                 .v_flex()
                                 .size_full()
                                 .overflow_hidden()
-                                .child(self.toolbar.clone())
+                                .when(show_toolbar, |pane| {
+                                    if crate::night_mode::chrome_is_fading(cx) {
+                                        pane.child(
+                                            gpui::div()
+                                                .opacity(crate::night_mode::chrome_opacity(cx))
+                                                .child(self.toolbar.clone()),
+                                        )
+                                    } else {
+                                        pane.child(self.toolbar.clone())
+                                    }
+                                })
                                 .child(item.to_any_view())
                         } else {
                             let placeholder = div

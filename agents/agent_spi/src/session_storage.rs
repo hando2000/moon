@@ -64,6 +64,9 @@ pub struct SessionMetadata {
     pub native_session_id: Option<String>,
     #[serde(default)]
     pub settings: RunSettings,
+    /// Ask / Edit / Agent for this session. Older files omit it and stay Edit.
+    #[serde(default, skip_serializing_if = "agent_mode_is_edit")]
+    pub agent_mode: crate::AgentMode,
     #[serde(default)]
     pub context: Option<ContextSnapshot>,
     #[serde(default)]
@@ -90,6 +93,10 @@ pub struct SessionMetadata {
     pub dropped_prompt: Option<String>,
 }
 
+fn agent_mode_is_edit(mode: &crate::AgentMode) -> bool {
+    *mode == crate::AgentMode::Edit
+}
+
 impl SessionMetadata {
     pub fn new(kind: AgentProfileId, cwd: PathBuf, settings: RunSettings) -> Self {
         let created_at = Utc::now().timestamp();
@@ -102,6 +109,7 @@ impl SessionMetadata {
             updated_at: created_at,
             native_session_id: None,
             settings,
+            agent_mode: crate::AgentMode::default(),
             context: None,
             pinned: false,
             parent_id: None,

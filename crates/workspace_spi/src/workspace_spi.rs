@@ -1155,6 +1155,47 @@ pub struct MoonBarItem {
     pub trailing: Option<MoonBarTrailing>,
     pub group: Option<SharedString>,
 }
+
+impl MoonBarItem {
+    /// Builds an item. `MoonBarItem` is `non_exhaustive`, so other crates use this
+    /// constructor instead of a struct literal.
+    pub fn new(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            icon: None,
+            label: label.into(),
+            label_highlights: Vec::new(),
+            detail: None,
+            trailing: None,
+            group: None,
+        }
+    }
+
+    pub fn with_highlights(mut self, highlights: Vec<std::ops::Range<usize>>) -> Self {
+        self.label_highlights = highlights;
+        self
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn with_group(mut self, group: impl Into<SharedString>) -> Self {
+        self.group = Some(group.into());
+        self
+    }
+
+    pub fn with_icon(mut self, icon: ui::IconName) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn with_trailing(mut self, trailing: MoonBarTrailing) -> Self {
+        self.trailing = Some(trailing);
+        self
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfirmKind {

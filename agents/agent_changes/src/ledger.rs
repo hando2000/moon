@@ -2,7 +2,8 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write as _,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -12,7 +13,7 @@ use sqlez::connection::Connection;
 
 use crate::{
     BaselineSource, KeptFileIssue,
-    layers::{FileLayers, Layer},
+    layers::{FileDecision, FileLayers, Layer},
     review::{FileReview, LayerId, Origin},
 };
 
@@ -61,6 +62,16 @@ const MIGRATIONS: &[&str] = &[
         read_blob TEXT NOT NULL,
         kept_at INTEGER NOT NULL,
         needs_attention INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    "#,
+    r#"
+    CREATE TABLE decisions (
+        id INTEGER PRIMARY KEY,
+        review_epoch INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        state TEXT NOT NULL,
+        files_blob TEXT NOT NULL,
+        at INTEGER NOT NULL
     ) STRICT;
     "#,
 ];
@@ -141,6 +152,9 @@ pub struct Ledger {
     /// Tests make a save fail once this many of its files are written, so they can check a
     /// failed save leaves nothing half written.
     pub(crate) fail_after_files: AtomicUsize,
+    /// Tests return from [`Ledger::add_layer`] after the blob and the intent are durable and
+    /// before the `file_layers` row exists.
+    pub(crate) stop_after_intent: AtomicBool,
 }
 
 impl Ledger {
@@ -166,6 +180,7 @@ impl Ledger {
             root,
             connection: Mutex::new(connection),
             fail_after_files: AtomicUsize::new(usize::MAX),
+            stop_after_intent: AtomicBool::new(false),
         })
     }
 
@@ -251,6 +266,34 @@ impl Ledger {
         let captured = baseline
             .map(|content| self.store_blob(content))
             .transpose()?;
+        let path = path_text(abs_path)?;
+        // The blob is durable before the row exists. The intent file is what a kill between
+        // those two steps leaves behind, so reopening can still insert the layer (NFR-08).
+        let intent = BaselineIntent {
+            session_id: session_id.to_owned(),
+            path: path.clone(),
+            source,
+            created,
+            blob: captured.clone(),
+        };
+        self.write_intent(&intent)?;
+        if self.stop_after_intent.load(Ordering::Relaxed) {
+            bail!("baseline intent left in place (injected by a test)");
+        }
+        crash_point("baseline");
+        let id = self.insert_layer(session_id, &path, source, created, captured.as_ref())?;
+        self.remove_intent(&intent)?;
+        Ok(id)
+    }
+
+    fn insert_layer(
+        &self,
+        session_id: &str,
+        path: &str,
+        source: BaselineSource,
+        created: bool,
+        captured: Option<&BlobKey>,
+    ) -> Result<LayerId> {
         let connection = self.connection.lock();
         let id = connection
             .select_row_bound::<(&str, &str, &str, bool, Option<&str>), u64>(
@@ -259,13 +302,49 @@ impl Ledger {
                  RETURNING id",
             )?((
                 session_id,
-                &path_text(abs_path)?,
+                path,
                 source_name(source),
                 created,
-                captured.as_ref().map(|key| key.0.as_str()),
+                captured.map(|key| key.0.as_str()),
             ))?
             .context("inserting a file layer returned no id")?;
         Ok(LayerId(id))
+    }
+
+    /// Record a decision before its files are written. `load` finishes or drops it by comparing
+    /// each file with the two snapshots, so a kill between the write and the ledger update still
+    /// leaves a review that can put the file back.
+    pub(crate) fn begin_applying(
+        &self,
+        epoch: u64,
+        kind: &str,
+        files: &[(PathBuf, FileDecision)],
+    ) -> Result<i64> {
+        let encoded = encode_decision_files(files)?;
+        let blob = self.store_blob(&encoded)?;
+        let connection = self.connection.lock();
+        connection.select_row_bound::<(u64, &str, &str, i64), i64>(
+            "INSERT INTO decisions (review_epoch, kind, state, files_blob, at)
+                 VALUES (?, ?, 'applying', ?, ?)
+                 RETURNING id",
+        )?((epoch, kind, &blob.0, unix_now()))?
+        .context("inserting a decision returned no id")
+    }
+
+    pub(crate) fn finish_decision(&self, id: i64) -> Result<()> {
+        self.set_decision_state(id, "applied")
+    }
+
+    pub(crate) fn cancel_decision(&self, id: i64) -> Result<()> {
+        self.set_decision_state(id, "cancelled")
+    }
+
+    fn set_decision_state(&self, id: i64, state: &str) -> Result<()> {
+        self.connection
+            .lock()
+            .exec_bound::<(&str, i64)>("UPDATE decisions SET state = ? WHERE id = ?")?((
+            state, id,
+        ))
     }
 
     /// Save every layer of a file and its current text in one transaction. Layers the ledger
@@ -339,6 +418,8 @@ impl Ledger {
     }
 
     pub fn load(&self) -> Result<LedgerSnapshot> {
+        self.replay_intents()?;
+        self.recover_decisions()?;
         let connection = self.connection.lock();
         let sessions = connection
             .select::<(String, String, String, i64, Option<i64>, Option<String>)>(
@@ -643,6 +724,11 @@ impl Ledger {
         max_blob_bytes: u64,
         trash: &dyn Fn(&Path) -> Result<()>,
     ) -> Result<Collected> {
+        let mut collected = Collected::default();
+        // Before reload. An applying decision, and a baseline that only has an intent file,
+        // name blobs no `file_layers` row points at yet. Sweeping them after `load` is too
+        // late: `load` is what needs those blobs.
+        collected.blobs += self.remove_unreferenced_blobs()?;
         let snapshot = self.load()?;
         let mut reviewed: Vec<&StoredSession> = snapshot
             .sessions
@@ -659,7 +745,6 @@ impl Ledger {
             .collect();
         reviewed.sort_by_key(|session| session.ended_at);
 
-        let mut collected = Collected::default();
         let mut blob_bytes = self.blob_bytes()?;
         for session in reviewed {
             let expired = session
@@ -680,7 +765,7 @@ impl Ledger {
         Ok(collected)
     }
 
-    fn remove_unreferenced_blobs(&self) -> Result<usize> {
+    pub(crate) fn remove_unreferenced_blobs(&self) -> Result<usize> {
         let connection = self.connection.lock();
         connection
             .exec("DELETE FROM files WHERE abs_path NOT IN (SELECT abs_path FROM file_layers)")?(
@@ -692,6 +777,9 @@ impl Ledger {
             "SELECT baseline_blob FROM file_layers",
             "SELECT agent_blob FROM file_layers",
             "SELECT read_blob FROM kept_files",
+            // The before/after snapshots of a decision still in progress. The row is the only
+            // reference until `load` finishes or drops it.
+            "SELECT files_blob FROM decisions WHERE state = 'applying'",
         ] {
             referenced.extend(
                 connection.select::<Option<String>>(query)?()?
@@ -700,6 +788,9 @@ impl Ledger {
             );
         }
         drop(connection);
+        // A baseline blob is durable before its `file_layers` row. The intent written in
+        // between is what keeps the blob until that row exists.
+        referenced.extend(self.intent_blob_keys()?);
         let mut removed = 0;
         for (key, path) in self.blob_files()? {
             if !referenced.contains(&key) {
@@ -745,6 +836,505 @@ impl Ledger {
             .join("blobs")
             .join(shard)
             .join(format!("{}.zst", key.0))
+    }
+
+    fn intent_path(&self, session_id: &str, path: &str) -> PathBuf {
+        let mut hasher = Sha256::new();
+        hasher.update(session_id.as_bytes());
+        hasher.update([0]);
+        hasher.update(path.as_bytes());
+        self.root
+            .join("intents")
+            .join(format!("{:x}", hasher.finalize()))
+    }
+
+    fn write_intent(&self, intent: &BaselineIntent) -> Result<()> {
+        let directory = self.root.join("intents");
+        fs::create_dir_all(&directory)
+            .with_context(|| format!("creating {}", directory.display()))?;
+        write_atomically(
+            &self.intent_path(&intent.session_id, &intent.path),
+            &encode_intent(intent),
+        )
+    }
+
+    fn remove_intent(&self, intent: &BaselineIntent) -> Result<()> {
+        let path = self.intent_path(&intent.session_id, &intent.path);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
+        }
+    }
+
+    /// Insert any baseline whose row never landed. The intent is written only after its blob is
+    /// durable, and removed only after the row commits.
+    fn replay_intents(&self) -> Result<()> {
+        let directory = self.root.join("intents");
+        if !directory.exists() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let intent = decode_intent(&fs::read(entry.path())?)?;
+            let existing = self
+                .connection
+                .lock()
+                .select_row_bound::<(&str, &str), u64>(
+                    "SELECT id FROM file_layers WHERE session_id = ? AND abs_path = ?",
+                )?((&intent.session_id, &intent.path))?;
+            if existing.is_none() {
+                self.insert_layer(
+                    &intent.session_id,
+                    &intent.path,
+                    intent.source,
+                    intent.created,
+                    intent.blob.as_ref(),
+                )?;
+            }
+            fs::remove_file(entry.path())?;
+        }
+        Ok(())
+    }
+
+    /// Layer ids whose file did not exist before the session wrote it.
+    fn created_layer_ids(&self) -> Result<collections::HashSet<u64>> {
+        let rows = self
+            .connection
+            .lock()
+            .select::<(u64, bool)>("SELECT id, created FROM file_layers")?()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, created)| created.then_some(id))
+            .collect())
+    }
+
+    /// Finish or drop decisions a kill left in `applying`. Files of one decision are written one
+    /// at a time, so a kill can leave them on different sides (02a §1.6: apply again or cancel,
+    /// and either result has to be idempotent).
+    ///
+    /// Every file on `after` commits that review. Every file on `before` drops it. A mix, where
+    /// each file still matches one side, is finished: the files still on `before` are written to
+    /// `after`. A file that matches neither side is not overwritten. Files already on `after` are
+    /// then put back, so the ledger and the disk stay on `before` and a later open does not treat
+    /// the swapped text as an outside edit.
+    ///
+    /// An empty side of a file the agent created is a deletion. Only a missing file is on that
+    /// side: an empty file that is still there is not, and it is left alone when it also does not
+    /// hold the other side's text. Finishing or putting back removes the file instead of writing
+    /// an empty one.
+    fn recover_decisions(&self) -> Result<()> {
+        let created = self.created_layer_ids()?;
+        let pending = self.connection.lock().select::<(i64, String)>(
+            "SELECT id, files_blob FROM decisions WHERE state = 'applying' ORDER BY id",
+        )?()?;
+        for (id, blob) in pending {
+            let files = decode_decision_files(&self.blob(&BlobKey(blob))?)?;
+            let mut sides = Vec::with_capacity(files.len());
+            for (path, decision) in &files {
+                sides.push((
+                    side_matches(path, &decision.after, &created)?,
+                    side_matches(path, &decision.before, &created)?,
+                ));
+            }
+            let all_after = sides.iter().all(|(on_after, _)| *on_after);
+            let all_before = sides.iter().all(|(_, on_before)| *on_before);
+            let every_file_matches_a_side = sides
+                .iter()
+                .all(|(on_after, on_before)| *on_after || *on_before);
+            if all_after {
+                self.commit_recovered_decision(id, &files)?;
+            } else if all_before {
+                self.cancel_decision(id)?;
+            } else if every_file_matches_a_side {
+                self.rewrite_decision_files(&files, &sides, true, &created)?;
+                self.commit_recovered_decision(id, &files)?;
+            } else {
+                log::warn!(
+                    "decision {id} was in progress when Moon stopped and a file matched neither side; files already swapped were put back and the decision was dropped"
+                );
+                self.rewrite_decision_files(&files, &sides, false, &created)?;
+                self.cancel_decision(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_recovered_decision(&self, id: i64, files: &[(PathBuf, FileDecision)]) -> Result<()> {
+        let saving: Vec<(&Path, &FileLayers)> = files
+            .iter()
+            .map(|(path, decision)| (path.as_path(), &decision.after))
+            .collect();
+        self.save_files(&saving)?;
+        self.finish_decision(id)
+    }
+
+    /// `to_after` writes every file still on `before` to the `after` text. Otherwise every file
+    /// sitting only on `after` is written back to `before`. The exchange is the one `write_files`
+    /// uses, so a file that no longer holds the expected text is left alone.
+    ///
+    /// A destination that deletes a file the agent created passes `None` to that exchange, the
+    /// same as `apply`. A file already gone is already on that side. Putting a step back recreates
+    /// a file the step removed, and removes a file the step recreated.
+    fn rewrite_decision_files(
+        &self,
+        files: &[(PathBuf, FileDecision)],
+        sides: &[(bool, bool)],
+        to_after: bool,
+        created: &collections::HashSet<u64>,
+    ) -> Result<()> {
+        let keeper = crate::disk_backend::Keeper::new(self.kept_directory("recover"));
+        let hooks = crate::disk_backend::WriteHooks::default();
+        let mut wrote = Vec::new();
+        for ((path, decision), (on_after, on_before)) in files.iter().zip(sides.iter().copied()) {
+            let (source, destination, needed) = if to_after {
+                (&decision.before, &decision.after, !on_after)
+            } else {
+                (&decision.after, &decision.before, on_after && !on_before)
+            };
+            let removing = side_deletes(destination, created);
+            let source_removes = side_deletes(source, created);
+            if !needed || (source.current() == destination.current() && removing == source_removes)
+            {
+                continue;
+            }
+            if removing && file_is_missing(path)? {
+                continue;
+            }
+            let content = if removing {
+                None
+            } else {
+                Some(destination.current())
+            };
+            match crate::disk_backend::replace_if_unchanged(
+                path,
+                Some(source.current()),
+                content,
+                &hooks,
+                &keeper,
+            ) {
+                Ok(kept) => {
+                    if let Some(kept) = kept
+                        && let Err(error) = self.record_kept_file(
+                            "recover",
+                            path,
+                            &kept.path,
+                            &kept.read,
+                            unix_now(),
+                        )
+                    {
+                        log::error!(
+                            "recording the text displaced from {} failed: {error:#}",
+                            path.display()
+                        );
+                    }
+                    wrote.push(RewrittenFile {
+                        path: path.clone(),
+                        now: content.map(str::to_owned),
+                        previous: if source_removes {
+                            None
+                        } else {
+                            Some(source.current().to_owned())
+                        },
+                    });
+                }
+                Err(error) => {
+                    for step in wrote.into_iter().rev() {
+                        let keeper =
+                            crate::disk_backend::Keeper::new(self.kept_directory("recover"));
+                        if let Err(back) = crate::disk_backend::replace_if_unchanged(
+                            &step.path,
+                            step.now.as_deref(),
+                            step.previous.as_deref(),
+                            &crate::disk_backend::WriteHooks::default(),
+                            &keeper,
+                        ) {
+                            log::error!("putting back {} failed: {back:#}", step.path.display());
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Blob keys named by baseline intents that do not yet have a `file_layers` row.
+    fn intent_blob_keys(&self) -> Result<Vec<String>> {
+        let directory = self.root.join("intents");
+        if !directory.exists() {
+            return Ok(Vec::new());
+        }
+        let mut keys = Vec::new();
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let intent = decode_intent(&fs::read(entry.path())?)?;
+            if let Some(blob) = intent.blob {
+                keys.push(blob.0);
+            }
+        }
+        Ok(keys)
+    }
+}
+
+struct BaselineIntent {
+    session_id: String,
+    path: String,
+    source: BaselineSource,
+    created: bool,
+    blob: Option<BlobKey>,
+}
+
+/// Where a test kills the process: both variables are set only on the child. The app build
+/// ignores them.
+pub(crate) fn crash_point(name: &str) {
+    #[cfg(not(test))]
+    {
+        let _ = name;
+    }
+    #[cfg(test)]
+    {
+        let Ok(point) = std::env::var("MOON_G22_CRASH_POINT") else {
+            return;
+        };
+        let Ok(root) = std::env::var("MOON_G22_CRASH_ROOT") else {
+            return;
+        };
+        if point != name {
+            return;
+        }
+        let ready = Path::new(&root).join("ready");
+        if let Err(error) = fs::write(&ready, name) {
+            log::error!("could not mark crash point {name}: {error}");
+        } else if let Ok(file) = File::open(&ready)
+            && let Err(error) = file.sync_all()
+        {
+            log::error!("could not sync crash point {name}: {error}");
+        }
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+fn disk_matches(path: &Path, expected: &str) -> Result<bool> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes == expected.as_bytes()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(expected.is_empty()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// `None` is a missing file. `Some("")` is an empty file that still exists: rejecting a file the
+/// agent created must remove it, while a file that already existed can be left empty.
+struct RewrittenFile {
+    path: PathBuf,
+    now: Option<String>,
+    previous: Option<String>,
+}
+
+/// The same deletion `apply` uses: every layer of this side was created by the agent, its
+/// baseline is empty, and the side's text is empty. A side with no layers is not a deletion, so a
+/// pre-existing file written empty still matches through [`disk_matches`].
+fn side_deletes(layers: &FileLayers, created: &collections::HashSet<u64>) -> bool {
+    let stored = layers.layers();
+    !stored.is_empty()
+        && layers.current().is_empty()
+        && stored
+            .iter()
+            .all(|layer| created.contains(&layer.id.0) && layer.review.baseline().is_empty())
+}
+
+fn side_matches(
+    path: &Path,
+    layers: &FileLayers,
+    created: &collections::HashSet<u64>,
+) -> Result<bool> {
+    if side_deletes(layers, created) {
+        file_is_missing(path)
+    } else {
+        disk_matches(path, layers.current())
+    }
+}
+
+fn file_is_missing(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn encode_intent(intent: &BaselineIntent) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in [
+        intent.session_id.as_str(),
+        intent.path.as_str(),
+        source_name(intent.source),
+        if intent.created { "1" } else { "0" },
+        intent.blob.as_ref().map(|key| key.0.as_str()).unwrap_or(""),
+    ] {
+        push_str(&mut out, part);
+    }
+    out
+}
+
+fn decode_intent(bytes: &[u8]) -> Result<BaselineIntent> {
+    let mut reader = Reader { bytes };
+    let session_id = reader.string()?;
+    let path = reader.string()?;
+    let source = parse_source(&reader.string()?)?;
+    let created = match reader.string()?.as_str() {
+        "1" => true,
+        "0" => false,
+        other => bail!("bad baseline intent flag {other:?}"),
+    };
+    let blob = reader.string()?;
+    let blob = (!blob.is_empty()).then_some(BlobKey(blob));
+    ensure_consumed(&reader)?;
+    Ok(BaselineIntent {
+        session_id,
+        path,
+        source,
+        created,
+        blob,
+    })
+}
+
+fn encode_decision_files(files: &[(PathBuf, FileDecision)]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    for (path, decision) in files {
+        push_str(&mut out, &path_text(path)?);
+        let before = encode_layers(&decision.before);
+        let after = encode_layers(&decision.after);
+        push_bytes(&mut out, &before);
+        push_bytes(&mut out, &after);
+    }
+    Ok(out)
+}
+
+fn decode_decision_files(bytes: &[u8]) -> Result<Vec<(PathBuf, FileDecision)>> {
+    let mut reader = Reader { bytes };
+    let count = reader.u32()? as usize;
+    let mut files = Vec::with_capacity(count);
+    for _ in 0..count {
+        let path = PathBuf::from(reader.string()?);
+        let before = decode_layers(&reader.owned_bytes()?)?;
+        let after = decode_layers(&reader.owned_bytes()?)?;
+        files.push((path, FileDecision { before, after }));
+    }
+    ensure_consumed(&reader)?;
+    Ok(files)
+}
+
+fn encode_layers(layers: &FileLayers) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_str(&mut out, layers.current());
+    let stored = layers.layers();
+    out.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+    for layer in stored {
+        out.extend_from_slice(&layer.id.0.to_le_bytes());
+        push_str(&mut out, layer.review.baseline());
+        push_str(&mut out, layer.review.agent());
+        push_str(&mut out, &encode_origins(layer.review.origins()));
+        push_str(&mut out, &encode_removals(layer.review.removals()));
+    }
+    out
+}
+
+fn decode_layers(bytes: &[u8]) -> Result<FileLayers> {
+    let mut reader = Reader { bytes };
+    let current = reader.string()?;
+    let count = reader.u32()? as usize;
+    let mut layers = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = LayerId(reader.u64()?);
+        let baseline = reader.string()?;
+        let agent = reader.string()?;
+        let origins = decode_origins(&reader.string()?)?;
+        let removals = decode_removals(&reader.string()?)?;
+        layers.push(Layer {
+            id,
+            review: FileReview::restore(baseline, agent, current.clone(), origins, removals)?,
+        });
+    }
+    ensure_consumed(&reader)?;
+    FileLayers::restore(current, layers)
+}
+
+fn push_str(out: &mut Vec<u8>, text: &str) {
+    push_bytes(out, text.as_bytes());
+}
+
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+}
+
+impl Reader<'_> {
+    fn u32(&mut self) -> Result<u32> {
+        let bytes = self.take(4)?;
+        let mut buffer = [0; 4];
+        buffer.copy_from_slice(&bytes);
+        Ok(u32::from_le_bytes(buffer))
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        let bytes = self.take(8)?;
+        let mut buffer = [0; 8];
+        buffer.copy_from_slice(&bytes);
+        Ok(u64::from_le_bytes(buffer))
+    }
+
+    fn string(&mut self) -> Result<String> {
+        String::from_utf8(self.owned_bytes()?).context("review record is not text")
+    }
+
+    fn owned_bytes(&mut self) -> Result<Vec<u8>> {
+        let length = self.u32()? as usize;
+        self.take(length)
+    }
+
+    fn take(&mut self, length: usize) -> Result<Vec<u8>> {
+        if self.bytes.len() < length {
+            bail!("review record is truncated");
+        }
+        let (taken, rest) = self.bytes.split_at(length);
+        let taken = taken.to_vec();
+        self.bytes = rest;
+        Ok(taken)
+    }
+}
+
+fn ensure_consumed(reader: &Reader<'_>) -> Result<()> {
+    if reader.bytes.is_empty() {
+        Ok(())
+    } else {
+        bail!("review record has trailing bytes")
     }
 }
 

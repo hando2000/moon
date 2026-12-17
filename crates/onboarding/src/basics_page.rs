@@ -1,3 +1,5 @@
+// The five-step first-run flow replaced this page. Import actions still live beside it.
+
 use std::sync::Arc;
 
 use fs::Fs;

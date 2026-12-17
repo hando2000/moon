@@ -26,7 +26,7 @@ use crate::{
     ReviewEpoch, SessionKey, TurnEnd, TurnId,
     baseline::TurnBaselines,
     layers::{FileDecision, FileLayers},
-    ledger::{Ledger, LedgerSnapshot, StoredSession},
+    ledger::{Ledger, LedgerSnapshot, StoredSession, crash_point},
     review::{LayerId, Origin, ReviewStatus},
 };
 
@@ -679,6 +679,7 @@ impl DiskBackend {
         epoch: Option<ReviewEpoch>,
         files: Vec<(PathBuf, FileDecision)>,
         undo_of: Option<DecisionId>,
+        kind: &'static str,
         cx: &mut Context<AgentChangeTracker>,
     ) -> Task<Result<DecisionId>> {
         let writes: Vec<(PathBuf, String, Option<String>)> = {
@@ -708,15 +709,16 @@ impl DiskBackend {
                 return Task::ready(Err(error));
             }
         }
-        let session = {
+        let (session, epoch_number) = {
             let state = self.state.borrow();
             let epoch = epoch.or_else(|| {
                 undo_of.and_then(|id| state.decisions.get(&id).map(|decision| decision.epoch))
             });
-            epoch
+            let session = epoch
                 .and_then(|epoch| state.epochs.get(&epoch))
                 .map(session_id)
-                .unwrap_or_default()
+                .unwrap_or_default();
+            (session, epoch.map(|epoch| epoch.0).unwrap_or(0))
         };
         let keeper = Arc::new(Keeper::new(self.ledger.kept_directory(&session)));
         let state = self.state.clone();
@@ -725,25 +727,54 @@ impl DiskBackend {
         let resolver = self.resolver.clone();
         let hooks = self.write_hooks.borrow().clone();
         cx.spawn(async move |this, cx| {
-            let (written, result) = cx
+            let files_for_record = files.clone();
+            let (decision_row, written, result) = cx
                 .background_spawn({
                     let keeper = keeper.clone();
-                    async move { write_files(writes, &hooks, &keeper).await }
+                    let ledger = ledger.clone();
+                    async move {
+                        // Durable before the swap, so a kill while the new text is being put in
+                        // place can still be finished or dropped from these two snapshots.
+                        let decision_row =
+                            ledger.begin_applying(epoch_number, kind, &files_for_record)?;
+                        let (written, result) = write_files(writes, &hooks, &keeper).await;
+                        if result.is_ok() {
+                            let point = match kind {
+                                "undo" => "undo",
+                                "reject" => "reject",
+                                _ => "",
+                            };
+                            if !point.is_empty() {
+                                crash_point(point);
+                            }
+                        }
+                        anyhow::Ok((decision_row, written, result))
+                    }
                 })
-                .await;
+                .await?;
             let unrecorded = record_kept_files(&ledger, &session, &written.kept);
             this.update(cx, |_, cx| {
                 report_kept_files(resolver.as_ref(), &written.kept, &unrecorded, cx)
             })?;
-            result?;
+            if let Err(error) = result {
+                ledger.cancel_decision(decision_row).log_err();
+                return Err(error);
+            }
             let committed =
                 state
                     .borrow_mut()
                     .commit(&saver, epoch, &files, written.kept.clone(), undo_of);
             let id = match committed {
-                Ok(id) => id,
+                Ok(id) => {
+                    if let Err(error) = ledger.finish_decision(decision_row) {
+                        log::error!("marking decision {decision_row} applied failed: {error:#}");
+                    }
+                    id
+                }
                 Err(error) => {
                     // The decision is not recorded, so its text must not stay on disk either.
+                    // Leave the applying row if the reverse fails: reopening compares the file
+                    // with the snapshots and finishes or drops it.
                     let reverse = reverse_writes(written.written);
                     let (reversed, result) = cx
                         .background_spawn(async move {
@@ -754,6 +785,9 @@ impl DiskBackend {
                     this.update(cx, |_, cx| {
                         report_kept_files(resolver.as_ref(), &reversed.kept, &unrecorded, cx)
                     })?;
+                    if result.is_ok() {
+                        ledger.cancel_decision(decision_row).log_err();
+                    }
                     result
                         .context("undoing the disk writes of a decision that could not be saved")
                         .log_err();
@@ -1297,7 +1331,7 @@ impl ChangeTrackerBackend for DiskBackend {
             })
         })();
         match planned {
-            Ok(files) => self.apply(Some(epoch), files, None, cx),
+            Ok(files) => self.apply(Some(epoch), files, None, "reject", cx),
             Err(error) => Task::ready(Err(error)),
         }
     }
@@ -1321,7 +1355,7 @@ impl ChangeTrackerBackend for DiskBackend {
             })
         })();
         match planned {
-            Ok(files) => self.apply(Some(epoch), files, None, cx),
+            Ok(files) => self.apply(Some(epoch), files, None, "resolve", cx),
             Err(error) => Task::ready(Err(error)),
         }
     }
@@ -1329,7 +1363,7 @@ impl ChangeTrackerBackend for DiskBackend {
     fn undo(&self, id: DecisionId, cx: &mut Context<AgentChangeTracker>) -> Task<Result<()>> {
         match self.undo_files(id) {
             Ok(files) => {
-                let task = self.apply(None, files, Some(id), cx);
+                let task = self.apply(None, files, Some(id), "undo", cx);
                 cx.background_spawn(async move { task.await.map(|_| ()) })
             }
             Err(error) => Task::ready(Err(error)),
