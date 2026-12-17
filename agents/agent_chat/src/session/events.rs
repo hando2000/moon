@@ -326,7 +326,7 @@ impl AgentSession {
                 self.apply_phase_event(super::phase::PhaseEvent::RequestInput, cx);
             }
             AgentEvent::InputResolved { .. } => {
-                if self.pending_questions.is_empty() {
+                if self.pending_questions.is_empty() && self.approvals.is_empty() {
                     self.apply_phase_event(super::phase::PhaseEvent::InputResolved, cx);
                 }
             }
