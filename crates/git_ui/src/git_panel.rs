@@ -4339,7 +4339,7 @@ impl GitPanel {
                 &guard.title,
                 Some(&guard.detail),
                 &[
-                    PromptButton::new(ui_text::text!("Review changes")),
+                    PromptButton::new(ui_text::text!(id = "review.commit_guard.action", "Review changes")),
                     PromptButton::cancel(ui_text::text!("Cancel")),
                 ],
                 cx,

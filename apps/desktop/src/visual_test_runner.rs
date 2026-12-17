@@ -571,7 +571,7 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     }
 
     ui_text::set_locale(ui_text::Locale::Vi);
-    match run_vietnamese_visual_test(&mut cx, std::env::var("UPDATE_VI_BASELINE").is_ok()) {
+    match run_vietnamese_visual_test(&mut cx, update_baseline || std::env::var("UPDATE_VI_BASELINE").is_ok()) {
         Ok(TestResult::Passed) => passed += 1,
         Ok(TestResult::BaselineUpdated(_)) => updated += 1,
         Err(error) => {
