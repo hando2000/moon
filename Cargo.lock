@@ -3317,6 +3317,7 @@ dependencies = [
  "markdown",
  "menu",
  "moon_actions",
+ "moon_kernel",
  "multi_buffer",
  "ordered-float 2.10.1",
  "parking_lot",
@@ -3363,6 +3364,7 @@ dependencies = [
  "util",
  "uuid",
  "workspace",
+ "workspace_spi",
  "zlog",
  "ztracing",
 ]
@@ -4561,6 +4563,7 @@ dependencies = [
  "markdown",
  "menu",
  "moon_actions",
+ "moon_kernel",
  "multi_buffer",
  "notifications",
  "panel",
@@ -9744,8 +9747,10 @@ dependencies = [
  "theme",
  "theme_settings",
  "ui",
+ "ui_text",
  "util",
  "util_macros",
+ "workspace",
  "workspace_spi",
 ]
 

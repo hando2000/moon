@@ -8,8 +8,10 @@ pub(crate) fn marker_for(hunks: &[AgentHunk]) -> Option<FileMarker> {
         match hunk.status {
             HunkStatus::Pending => pending = pending.saturating_add(1),
             HunkStatus::Conflicted { .. } => conflicted = true,
-            HunkStatus::Accepted | HunkStatus::Rejected | HunkStatus::Stale | HunkStatus::Applying => {
-            }
+            HunkStatus::Accepted
+            | HunkStatus::Rejected
+            | HunkStatus::Stale
+            | HunkStatus::Applying => {}
         }
     }
     if conflicted {

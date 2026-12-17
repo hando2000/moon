@@ -1,5 +1,6 @@
 mod editor_hunks;
 mod markers;
+mod review_panel;
 
 use std::{
     cell::RefCell,
@@ -28,7 +29,9 @@ use moon_kernel::{KernelError, Plugin, PluginContext, PluginId, PluginManifest};
 use project::ProjectPath;
 use smallvec::SmallVec;
 use text::Anchor;
-use workspace_spi::{Notice, NoticeAction, NoticeActionStyle, NoticeKind, NoticeSource};
+use workspace_spi::{
+    FormatDecision, GuardBlock, Notice, NoticeAction, NoticeActionStyle, NoticeKind, NoticeSource,
+};
 
 use crate::markers::marker_for;
 
@@ -198,6 +201,37 @@ impl Plugin for ReviewPlugin {
         });
         context.effects().retain_subscription(events);
         context.provide_foreground(&AGENT_CHANGES_SERVICE, tracker)?;
+        review_panel::register(context.effects(), cx);
+
+        workspace_spi::register_commit_guard(context.effects(), cx, |paths, cx| {
+            let hunks = unreviewed_hunks(paths, cx);
+            if hunks.is_empty() {
+                return None;
+            }
+            let files = hunks
+                .iter()
+                .map(|hunk| hunk.path.clone())
+                .collect::<HashSet<_>>()
+                .len();
+            Some(GuardBlock {
+                title: ui_text::text!("Review agent changes before committing"),
+                detail: ui_text::text!(
+                    "{count} unreviewed agent changes across {files} files.",
+                    count = hunks.len(),
+                    files = files
+                ),
+                primary: Box::new(OpenReview { session_id: None }),
+            })
+        });
+        workspace_spi::register_format_guard(context.effects(), cx, |path, cx| {
+            if unreviewed_hunks(std::slice::from_ref(path), cx).is_empty() {
+                FormatDecision::Allow
+            } else {
+                FormatDecision::Skip {
+                    reason: ui_text::text!("Agent changes are pending review."),
+                }
+            }
+        });
 
         workspace_spi::register_file_marker_provider(context.effects(), cx, |path, cx| {
             let tracker = agent_changes(cx)?;
@@ -214,6 +248,24 @@ impl Plugin for ReviewPlugin {
         set_hunk_presented_hook(Some(Rc::new(|range| record_presented(range))));
         Ok(())
     }
+}
+
+fn unreviewed_hunks(paths: &[ProjectPath], cx: &App) -> Vec<AgentHunk> {
+    let Some(tracker) = agent_changes(cx) else {
+        return Vec::new();
+    };
+    let tracker = tracker.read(cx);
+    let mut seen = HashSet::new();
+    paths
+        .iter()
+        .flat_map(|path| tracker.hunks(HunkFilter::Path(path.clone()), cx))
+        .filter(|hunk| {
+            matches!(
+                hunk.status,
+                HunkStatus::Pending | HunkStatus::Conflicted { .. }
+            ) && seen.insert(hunk.id)
+        })
+        .collect()
 }
 
 fn seed_known_hunks(cx: &App) {
@@ -276,11 +328,22 @@ fn remember_task(task: Task<()>) {
 }
 
 pub(crate) fn watch_reject(task: Task<Result<DecisionId>>, cx: &mut App) {
+    watch_reject_with(task, cx, |_, _| {});
+}
+
+pub(crate) fn watch_reject_with(
+    task: Task<Result<DecisionId>>,
+    cx: &mut App,
+    on_success: impl FnOnce(DecisionId, &mut App) + 'static,
+) {
     let follow = cx.spawn(async move |cx| {
         let result = task.await;
         cx.update(|cx| {
             match result {
-                Ok(id) => offer_undo(id, cx),
+                Ok(id) => {
+                    offer_undo(id, cx);
+                    on_success(id, cx);
+                }
                 Err(error) => log::error!("reject hunk failed: {error:#}"),
             }
             schedule_editor_notify(cx);
@@ -290,11 +353,20 @@ pub(crate) fn watch_reject(task: Task<Result<DecisionId>>, cx: &mut App) {
 }
 
 pub(crate) fn watch_resolve(task: Task<Result<DecisionId>>, cx: &mut App) {
+    watch_resolve_with(task, cx, |_, _| {});
+}
+
+pub(crate) fn watch_resolve_with(
+    task: Task<Result<DecisionId>>,
+    cx: &mut App,
+    on_success: impl FnOnce(DecisionId, &mut App) + 'static,
+) {
     let follow = cx.spawn(async move |cx| {
         let result = task.await;
-        if let Err(error) = &result {
-            log::error!("resolve hunk failed: {error:#}");
-        }
+        cx.update(|cx| match result {
+            Ok(id) => on_success(id, cx),
+            Err(error) => log::error!("resolve hunk failed: {error:#}"),
+        });
         cx.update(schedule_editor_notify);
     });
     remember_task(follow);
@@ -623,6 +695,23 @@ mod tests {
                         )),
                         "expected an unreviewed marker, got {markers:?}"
                     );
+                    anyhow::ensure!(
+                        workspace_spi::commit_guards(std::slice::from_ref(&path), cx).is_some(),
+                        "expected pending agent changes to block commits"
+                    );
+                    anyhow::ensure!(
+                        matches!(
+                            workspace_spi::format_guards(&path, cx),
+                            workspace_spi::FormatDecision::Skip { .. }
+                        ),
+                        "expected pending agent changes to skip formatting"
+                    );
+                    let unrelated_path = ProjectPath::root_path(WorktreeId::from_usize(8));
+                    anyhow::ensure!(
+                        workspace_spi::commit_guards(std::slice::from_ref(&unrelated_path), cx)
+                            .is_none(),
+                        "unrelated paths must not block commits"
+                    );
                     Ok(())
                 },
                 cx,
@@ -630,6 +719,11 @@ mod tests {
             .expect("review plugin reverses");
             assert!(review_state().is_none());
             assert!(workspace_spi::file_markers(&path, cx).is_empty());
+            assert!(workspace_spi::commit_guards(std::slice::from_ref(&path), cx).is_none());
+            assert!(matches!(
+                workspace_spi::format_guards(&path, cx),
+                workspace_spi::FormatDecision::Allow
+            ));
         });
     }
 
@@ -641,7 +735,7 @@ mod tests {
         let second = hunk(2, &session, path);
         let mut state = ReviewState::default();
         let first_write = Instant::now();
-        note_new_hunks(&mut state, &[first.clone()], first_write);
+        note_new_hunks(&mut state, std::slice::from_ref(&first), first_write);
         let second_write = first_write + Duration::from_millis(50);
         note_new_hunks(&mut state, &[first.clone(), second.clone()], second_write);
         assert_eq!(state.glow_started.get(&first.id), Some(&first_write));

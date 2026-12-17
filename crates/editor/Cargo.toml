@@ -98,12 +98,14 @@ urlencoding.workspace = true
 util.workspace = true
 uuid.workspace = true
 workspace.workspace = true
+workspace_spi.workspace = true
 moon_actions.workspace = true
 zlog.workspace = true
 
 [dev-dependencies]
 ctor.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
+moon_kernel.workspace = true
 language = { workspace = true, features = ["test-support"] }
 languages = {workspace = true, features = ["test-support"] }
 lsp = { workspace = true, features = ["test-support"] }
