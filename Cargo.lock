@@ -11999,6 +11999,7 @@ name = "settings_ui"
 version = "0.1.0"
 dependencies = [
  "agent_chat_settings_content",
+ "agent_permissions",
  "anyhow",
  "component",
  "dap",

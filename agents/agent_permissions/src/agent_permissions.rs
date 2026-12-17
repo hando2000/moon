@@ -41,8 +41,19 @@ mod tests {
         futures::executor::block_on(futures::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx).is_pending())));
         approvals.try_recv().expect("approval").respond(PermissionDecision::AllowAlways(CommandPattern { argv_prefix: vec!["cargo".into(), "test".into()] })).expect("receiver");
         assert!(futures::executor::block_on(future).allows());
-        assert!(futures::executor::block_on(broker.decide(request, AgentMode::Agent, CancellationToken::new())).allows());
+        assert!(futures::executor::block_on(broker.decide(request.clone(), AgentMode::Agent, CancellationToken::new())).allows());
         assert!(approvals.try_recv().is_err());
+
+        let database = data.path().join("allowlist.db");
+        let rules = allowlist::project_rules(project.path(), &database, None).expect("list");
+        let rule = rules.first().expect("approved rule");
+        assert_eq!(rule.label(), "cargo test");
+        let other = tempfile::tempdir().expect("other project");
+        assert!(allowlist::project_rules(other.path(), &database, Some(rule)).is_err());
+        assert!(allowlist::project_rules(project.path(), &database, Some(rule)).expect("revoke").is_empty());
+        let mut next = broker.decide(request, AgentMode::Agent, CancellationToken::new());
+        assert!(futures::executor::block_on(futures::future::poll_fn(|cx| std::task::Poll::Ready(next.as_mut().poll(cx).is_pending()))));
+        assert!(approvals.try_recv().is_ok());
     }
 
     #[test]
@@ -438,13 +449,7 @@ impl PermissionBroker {
     }
 
     pub fn with_allowlist(mut self, project_root: &std::path::Path, database: &std::path::Path) -> anyhow::Result<Self> {
-        let root = project_root.canonicalize()?;
-        let database_parent = database.parent().ok_or_else(|| anyhow::anyhow!("Database has no parent"))?.canonicalize()?;
-        anyhow::ensure!(!database_parent.starts_with(&root), "Allowlist database must be outside the project");
-        if database.exists() {
-            anyhow::ensure!(!database.canonicalize()?.starts_with(&root), "Allowlist database must be outside the project");
-        }
-        self.allowlist = Some((root, allowlist::AllowlistStore::open(database)?));
+        self.allowlist = Some(allowlist::AllowlistStore::for_project(project_root, database)?);
         Ok(self)
     }
 

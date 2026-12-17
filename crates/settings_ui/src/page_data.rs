@@ -8010,6 +8010,7 @@ fn agent_chat_page() -> SettingsPage {
         let mut items = vec![
             SettingsPageItem::SectionHeader("Agents"),
             SettingsPageItem::RuntimeInfo(RuntimeInfo::AgentProviders),
+            SettingsPageItem::RuntimeInfo(RuntimeInfo::AgentAllowlist),
         ];
         items.extend(crate::agent_settings::option_items());
         items.extend(crate::agent_settings::shown_items());

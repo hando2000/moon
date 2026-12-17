@@ -1258,6 +1258,143 @@ pub(crate) fn shown_items() -> Vec<SettingsPageItem> {
         .collect()
 }
 
+#[derive(Default)]
+pub(super) struct Allowlist {
+    project: Option<std::path::PathBuf>,
+    pending: Option<Task<()>>,
+    rules: Vec<agent_permissions::allowlist::SavedRule>,
+    error: Option<String>,
+}
+
+impl crate::SettingsWindow {
+    pub(super) fn allowlist_roots(&self, cx: &App) -> Vec<std::path::PathBuf> {
+        let Some(window) = self
+            .original_window
+            .as_ref()
+            .and_then(|window| window.read(cx).ok())
+        else {
+            return Vec::new();
+        };
+        let project = window.workspace().read(cx).project().read(cx);
+        if !project.is_local() {
+            return Vec::new();
+        }
+        project
+            .visible_worktrees(cx)
+            .map(|tree| tree.read(cx).abs_path().to_path_buf())
+            .collect()
+    }
+
+    fn update_allowlist(
+        &mut self,
+        root: std::path::PathBuf,
+        revoke: Option<agent_permissions::allowlist::SavedRule>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.allowlist.pending.is_some() || !self.allowlist_roots(cx).contains(&root) {
+            return;
+        }
+        self.allowlist.project = Some(root.clone());
+        self.allowlist.rules.clear();
+        self.allowlist.error = None;
+        let task = cx.background_spawn(async move {
+            let database = agent_permissions::allowlist::database_path(paths::data_dir());
+            agent_permissions::allowlist::project_rules(&root, &database, revoke.as_ref())
+        });
+        self.allowlist.pending = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update(cx, |this, cx| {
+                this.allowlist.pending = None;
+                match result {
+                    Ok(rules) => this.allowlist.rules = rules,
+                    Err(error) => {
+                        this.allowlist.error =
+                            Some(format!("Could not update command permissions. {error}"))
+                    }
+                }
+                cx.notify();
+            }) {
+                log::debug!("Settings closed while updating command permissions: {error}");
+            }
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn render_allowlist(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let roots = self.allowlist_roots(cx);
+        let pending = self.allowlist.pending.is_some();
+        let mut content = v_flex()
+            .gap_2()
+            .child(Label::new("Agent Command Allowlist"))
+            .child(
+                Label::new("Review command prefixes allowed without asking in each project.")
+                    .color(Color::Muted),
+            )
+            .when(roots.is_empty(), |this| {
+                this.child(
+                    Label::new("Open a local project to manage command permissions.")
+                        .color(Color::Muted),
+                )
+            });
+        for (index, root) in roots.into_iter().enumerate() {
+            let current = self.allowlist.project.as_ref() == Some(&root);
+            let project = root.clone();
+            content = content.child(
+                h_flex()
+                    .gap_2()
+                    .justify_between()
+                    .child(Label::new(root.display().to_string()).truncate())
+                    .child(
+                        Button::new(
+                            ("show-allowlist", index),
+                            if current { "Refresh" } else { "Show rules" },
+                        )
+                        .disabled(pending)
+                        .tab_index(0_isize)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_allowlist(project.clone(), None, cx)
+                        })),
+                    ),
+            );
+            if !current {
+                continue;
+            }
+            if pending {
+                content =
+                    content.child(Label::new("Updating command permissions…").color(Color::Muted));
+            } else if let Some(error) = &self.allowlist.error {
+                content = content.child(Label::new(error.clone()).color(Color::Error));
+            } else if self.allowlist.rules.is_empty() {
+                content = content.child(
+                    Label::new("No commands are allowed automatically.").color(Color::Muted),
+                );
+            } else {
+                for (index, rule) in self.allowlist.rules.iter().cloned().enumerate() {
+                    let project = root.clone();
+                    content = content.child(
+                        h_flex()
+                            .gap_2()
+                            .justify_between()
+                            .child(Label::new(rule.label()))
+                            .child(
+                                Button::new(("revoke-command", index), "Revoke")
+                                    .tab_index(0_isize)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.update_allowlist(
+                                            project.clone(),
+                                            Some(rule.clone()),
+                                            cx,
+                                        )
+                                    })),
+                            ),
+                    );
+                }
+            }
+        }
+        content
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

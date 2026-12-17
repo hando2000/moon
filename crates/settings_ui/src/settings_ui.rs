@@ -976,6 +976,7 @@ pub struct SettingsWindow {
     original_window: Option<WindowHandle<MultiWorkspace>>,
     files: Vec<(SettingsUiFile, FocusHandle)>,
     worktree_root_dirs: HashMap<WorktreeId, String>,
+    allowlist: agent_settings::Allowlist,
     current_file: SettingsUiFile,
     pages: Vec<SettingsPage>,
     sub_page_stack: Vec<SubPage>,
@@ -1291,6 +1292,7 @@ enum SettingsPageItem {
 enum RuntimeInfo {
     Profile,
     AgentProviders,
+    AgentAllowlist,
 }
 
 impl RuntimeInfo {
@@ -1298,6 +1300,7 @@ impl RuntimeInfo {
         match self {
             Self::Profile => "Runtime Profile",
             Self::AgentProviders => "Provider Availability",
+            Self::AgentAllowlist => "Agent Command Allowlist",
         }
     }
 }
@@ -1419,6 +1422,9 @@ impl SettingsPageItem {
                     RuntimeInfo::Profile => cx
                         .try_global::<SettingsRuntimeProfile>()
                         .map(|profile| profile.render().into_any_element()),
+                    RuntimeInfo::AgentAllowlist => {
+                        Some(settings_window.render_allowlist(cx).into_any_element())
+                    }
                     RuntimeInfo::AgentProviders => {
                         Some(agent_settings::render_agents_overview(cx).into_any_element())
                     }
@@ -2170,6 +2176,7 @@ impl SettingsWindow {
             original_window,
 
             worktree_root_dirs: HashMap::default(),
+            allowlist: Default::default(),
             files: vec![],
 
             current_file: current_file,
@@ -2576,8 +2583,10 @@ impl SettingsWindow {
                         }
                     }
                     SettingsPageItem::RuntimeInfo(info) => {
-                        if matches!(info, RuntimeInfo::AgentProviders)
-                            && !USER.contains(current_file)
+                        if matches!(
+                            info,
+                            RuntimeInfo::AgentProviders | RuntimeInfo::AgentAllowlist
+                        ) && !USER.contains(current_file)
                         {
                             page_filter[index] = false;
                         } else {
@@ -5608,6 +5617,7 @@ pub mod test {
                 title_bar: None,
                 original_window: None,
                 worktree_root_dirs: HashMap::default(),
+                allowlist: Default::default(),
                 files: Vec::default(),
                 current_file: SettingsUiFile::User,
                 project_setting_file_buffers: HashMap::default(),
@@ -5738,6 +5748,7 @@ pub mod test {
             title_bar: None,
             original_window: None,
             worktree_root_dirs: HashMap::default(),
+            allowlist: Default::default(),
             files: Vec::default(),
             current_file: crate::SettingsUiFile::User,
             project_setting_file_buffers: HashMap::default(),
@@ -6273,7 +6284,11 @@ pub mod test {
 
         cx.run_until_parked();
 
-        settings_window.read_with(cx, |settings_window, _| {
+        settings_window.read_with(cx, |settings_window, cx| {
+            assert_eq!(
+                settings_window.allowlist_roots(cx),
+                [std::path::PathBuf::from("/workspace2/worktree_c")]
+            );
             let worktree_names: Vec<_> = settings_window
                 .worktree_root_dirs
                 .values()
@@ -7025,6 +7040,15 @@ mod settings_page_tests {
                 assert_eq!(settings_window.current_page().title, page_title);
             }
 
+            assert!(
+                settings_window
+                    .visible_page_items()
+                    .any(|(_, item)| matches!(
+                        item,
+                        SettingsPageItem::RuntimeInfo(RuntimeInfo::AgentAllowlist)
+                    ))
+            );
+            assert!(settings_window.allowlist_roots(cx).is_empty());
             assert!(!settings_window.navigate_to_setting("unknown.setting", window, cx));
         });
     }

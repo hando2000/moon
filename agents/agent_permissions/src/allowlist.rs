@@ -1,15 +1,72 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use agent_spi::CommandPattern;
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
 use sqlez::connection::Connection;
 
+pub fn database_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("agent-allowlist.db")
+}
+
+#[derive(Clone, Debug)]
+pub struct SavedRule {
+    root: PathBuf,
+    pattern: CommandPattern,
+}
+
+impl SavedRule {
+    pub fn label(&self) -> String {
+        shlex::try_join(self.pattern.argv_prefix.iter().map(String::as_str))
+            .unwrap_or_else(|_| format!("{:?}", self.pattern.argv_prefix))
+    }
+}
+
+pub fn project_rules(
+    project: &Path,
+    database: &Path,
+    revoke: Option<&SavedRule>,
+) -> Result<Vec<SavedRule>> {
+    let (root, store) = AllowlistStore::for_project(project, database)?;
+    if let Some(rule) = revoke {
+        // A symlink may have been retargeted since the list was displayed.
+        anyhow::ensure!(root == rule.root, "Project changed. Refresh the allowlist.");
+        store.remove(&root, &rule.pattern)?;
+    }
+    Ok(store
+        .list(&root)?
+        .into_iter()
+        .map(|pattern| SavedRule {
+            root: root.clone(),
+            pattern,
+        })
+        .collect())
+}
+
 pub struct AllowlistStore {
     connection: Mutex<Connection>,
 }
 
 impl AllowlistStore {
+    pub(super) fn for_project(project_root: &Path, database: &Path) -> Result<(PathBuf, Self)> {
+        let root = project_root.canonicalize()?;
+        let database_parent = database
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("Database has no parent"))?
+            .canonicalize()?;
+        anyhow::ensure!(
+            !database_parent.starts_with(&root),
+            "Allowlist database must be outside the project"
+        );
+        if database.exists() {
+            anyhow::ensure!(
+                !database.canonicalize()?.starts_with(&root),
+                "Allowlist database must be outside the project"
+            );
+        }
+        Ok((root, Self::open(database)?))
+    }
+
     pub fn open(database: &Path) -> Result<Self> {
         let connection = Connection::open_file(&database.to_string_lossy())?;
         if !connection.can_write() {
@@ -91,7 +148,9 @@ mod tests {
         };
         let store = AllowlistStore::open(&database).expect("open");
         store.add(&first, &pattern, "session").expect("add");
-        store.add(&first, &retained_pattern, "session").expect("add");
+        store
+            .add(&first, &retained_pattern, "session")
+            .expect("add");
         store.add(&second, &pattern, "session").expect("add");
         drop(store);
         let store = AllowlistStore::open(&database).expect("reopen");
@@ -115,18 +174,12 @@ mod tests {
             [retained_pattern.clone()]
         );
         assert_eq!(store.list(&second).expect("list rules"), [pattern]);
-        assert!(
-            store.matches(&second, "cargo test").expect("other project")
-        );
+        assert!(store.matches(&second, "cargo test").expect("other project"));
         assert!(
             !store
                 .matches(&first, "cargo test -p agent_permissions")
                 .expect("removed rule")
         );
-        assert!(
-            store
-                .matches(&first, "cargo check")
-                .expect("retained rule")
-        );
+        assert!(store.matches(&first, "cargo check").expect("retained rule"));
     }
 }
