@@ -224,6 +224,7 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
+ "smol",
  "tempfile",
  "theme",
  "theme_settings",
