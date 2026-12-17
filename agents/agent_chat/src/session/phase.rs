@@ -43,7 +43,7 @@ pub(super) fn transition(phase: &SessionPhase, event: PhaseEvent) -> Option<Sess
         | (SessionPhase::NeedsAuth, Authenticated)
         | (SessionPhase::Offline { .. }, Reconnect) => SessionPhase::Ready,
         (
-            SessionPhase::Working,
+            SessionPhase::WarmingUp | SessionPhase::Working | SessionPhase::WaitingInput,
             Crash {
                 exit_code,
                 at,
@@ -56,9 +56,11 @@ pub(super) fn transition(phase: &SessionPhase, event: PhaseEvent) -> Option<Sess
         },
         (SessionPhase::Working, RateLimited { until }) => SessionPhase::RateLimited { until },
         (SessionPhase::WarmingUp, AuthRequired) => SessionPhase::NeedsAuth,
-        (SessionPhase::Ready | SessionPhase::Working, Disconnect) => SessionPhase::Offline {
-            previous: Box::new(phase.clone()),
-        },
+        (SessionPhase::Ready | SessionPhase::Working | SessionPhase::WarmingUp, Disconnect) => {
+            SessionPhase::Offline {
+                previous: Box::new(phase.clone()),
+            }
+        }
         _ => return None,
     })
 }
