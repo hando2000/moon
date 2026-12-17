@@ -14,8 +14,8 @@ use gpui::{
 use picker::{Picker, PickerDelegate, PickerEditorPosition};
 use project::{Project, git_store::RepositoryEvent, repo_identity_path_if_local};
 use ui::{
-    Button, CommonAnimationExt as _, Divider, HighlightedLabel, IconButton, KeyBinding, ListItem,
-    ListItemSpacing, ListSubHeader, Tooltip, prelude::*,
+    Button, Divider, HighlightedLabel, IconButton, KeyBinding, ListItem, ListItemSpacing,
+    ListSubHeader, Tooltip, prelude::*,
 };
 use util::{ResultExt as _, paths::PathExt};
 use workspace::{
@@ -1237,12 +1237,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                             this.end_slot(
                                 h_flex()
                                     .gap_1()
-                                    .child(
-                                        Icon::new(IconName::LoadCircle)
-                                            .size(IconSize::Small)
-                                            .color(Color::Muted)
-                                            .with_rotate_animation(2),
-                                    )
+                                    .child(ui::PhaseLoader::new(("worktree-progress", ix)))
                                     .child(
                                         Label::new(ui_text::text!("Deleting…"))
                                             .size(LabelSize::Small)

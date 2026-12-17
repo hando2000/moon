@@ -1,13 +1,13 @@
 use super::ChatView;
 use crate::{
     ToggleDictation,
-    chat_style::{Chip, accent, icon, ink, mix, mono_spinner, text_faint},
+    chat_style::{Chip, icon, ink, mix, text_faint},
 };
 use dictation::{DictationEvent, DictationSession, ModelStatus};
 use futures::StreamExt as _;
 use gpui::{
     AnyElement, App, BoxShadow, Context, Hsla, IntoElement, KeyUpEvent, ParentElement,
-    SharedString, Styled, Task, Window, div, hsla, linear_color_stop, linear_gradient, point, px,
+    SharedString, Styled, Task, Window, div, linear_color_stop, linear_gradient, point, px,
 };
 use settings::Settings as _;
 use std::{
@@ -24,12 +24,6 @@ const DOWNLOAD_POLL: Duration = Duration::from_millis(250);
 const HOLD_TO_TALK: Duration = Duration::from_millis(400);
 const DICTATION_BUTTON_SIZE: f32 = 28.;
 const STOP_SQUARE_SIZE: f32 = 9.;
-const ON_ACCENT: Hsla = Hsla {
-    h: 0.,
-    s: 0.,
-    l: 0.985,
-    a: 1.,
-};
 const WAVEFORM_BAR_WIDTH: f32 = 3.;
 const WAVEFORM_BAR_GAP: f32 = 3.;
 const WAVEFORM_HEIGHT: f32 = 16.;
@@ -307,15 +301,21 @@ impl ChatView {
                 let level = levels.back().copied().unwrap_or(0.).clamp(0., 1.);
                 let glow = level * level.sqrt();
                 let side = STOP_SQUARE_SIZE * (1. + 0.08 * glow);
-                glass_accent(content, glow, cx)
-                    .child(div().size(px(side)).rounded(px(2.5)).bg(ON_ACCENT))
+                glass_accent(content, glow, cx).child(
+                    div()
+                        .size(px(side))
+                        .rounded(px(2.5))
+                        .bg(cx.theme().moon().text_on_accent),
+                )
             }
             DictationState::Transcribing(_) | DictationState::Downloading(_) => {
-                glass_accent(content, 0., cx).child(mono_spinner(
-                    "agent-dictation-progress".into(),
-                    11.,
-                    ON_ACCENT,
-                ))
+                glass_accent(content, 0., cx).child(
+                    ui::PhaseLoader::new("agent-dictation-progress")
+                        .size(px(11.))
+                        .variant(ui::PhaseLoaderVariant::Custom(
+                            cx.theme().moon().text_on_accent,
+                        )),
+                )
             }
             DictationState::Idle | DictationState::Failed(_) => content.child(icon(
                 IconName::AgentMicrophone,
@@ -552,23 +552,12 @@ fn is_dark(cx: &App) -> bool {
 }
 
 fn glass_light(element: gpui::Div, cx: &App) -> gpui::Div {
-    let (top, bottom, rim, highlight, drop) = if is_dark(cx) {
-        (
-            hsla(0., 0., 1., 0.09),
-            hsla(0., 0., 1., 0.04),
-            hsla(0., 0., 1., 0.10),
-            hsla(0., 0., 1., 0.10),
-            hsla(0., 0., 0., 0.35),
-        )
-    } else {
-        (
-            hsla(0., 0., 0.985, 1.),
-            hsla(0., 0., 0.925, 1.),
-            hsla(0., 0., 0., 0.10),
-            hsla(0., 0., 1., 0.95),
-            hsla(0., 0., 0., 0.08),
-        )
-    };
+    let moon = cx.theme().moon();
+    let top = moon.surface_elevated;
+    let bottom = moon.surface_panel;
+    let rim = cx.theme().colors().border;
+    let highlight = moon.rim_light_start;
+    let drop = moon.shadow_color;
     element
         .bg(vertical_gradient(top, bottom))
         .border_1()
@@ -581,10 +570,11 @@ fn glass_light(element: gpui::Div, cx: &App) -> gpui::Div {
 
 fn glass_accent(element: gpui::Div, glow: f32, cx: &App) -> gpui::Div {
     let dark = is_dark(cx);
-    let base = accent(cx);
-    let lift = |amount: f32| mix(base, hsla(0., 0., 1., base.a), amount);
+    let moon = cx.theme().moon();
+    let base = moon.accent_human;
+    let lift = |amount: f32| mix(base, moon.accent_human_hover, amount);
     let rim = lift(0.45).opacity(if dark { 0.45 } else { 0.7 });
-    let highlight = hsla(0., 0., 1., if dark { 0.22 } else { 0.38 });
+    let highlight = moon.rim_light_start;
     let halo = base.opacity(0.22 + 0.4 * glow);
     element
         .bg(vertical_gradient(
@@ -595,7 +585,7 @@ fn glass_accent(element: gpui::Div, glow: f32, cx: &App) -> gpui::Div {
         .border_color(rim)
         .shadow(vec![
             shadow(highlight, 1., 0., 0., true),
-            shadow(hsla(0., 0., 1., 0.12), 0., 0., 1., true),
+            shadow(moon.rim_light_start.opacity(0.12), 0., 0., 1., true),
             shadow(halo, 2. + 2. * glow, 6. + 14. * glow, 0., false),
         ])
 }

@@ -918,9 +918,9 @@ impl ChatView {
                 .items_center()
                 .justify_center()
                 .rounded_full()
-                .bg(gpui::hsla(0., 0., 0., 0.55))
+                .bg(cx.theme().moon().surface_overlay)
                 .cursor_pointer()
-                .hover(|style| style.bg(gpui::hsla(0., 0., 0., 0.75)))
+                .hover(|style| style.bg(cx.theme().colors().element_hover))
                 .when(!downloaded, |this| this.visible_on_hover(group.clone()))
                 .tooltip(Tooltip::text(if downloaded {
                     ui_text::text!("Saved to Downloads")
@@ -934,7 +934,7 @@ impl ChatView {
                         IconName::Download
                     })
                     .size(ui::IconSize::Small)
-                    .color(Color::Custom(gpui::white())),
+                    .color(Color::Default),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
@@ -1034,11 +1034,7 @@ impl ChatView {
             .gap(px(SPACE_SM))
             .pt(px(SPACE_LG))
             .text_size(ui(11.))
-            .child(gradient_spinner(
-                format!("agent-working-{}", cx.entity_id()).into(),
-                14.,
-                cx,
-            ))
+            .child(agent_loader(("agent-working", cx.entity_id()), 14.))
             .child(
                 div()
                     .text_size(ui(12.))

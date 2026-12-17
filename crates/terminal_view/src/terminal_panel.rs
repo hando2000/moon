@@ -22,8 +22,8 @@ use settings::{Settings, TerminalDockPosition};
 use task::{RevealStrategy, RevealTarget, Shell, ShellBuilder, SpawnInTerminal, TaskId};
 use terminal::{Terminal, terminal_settings::TerminalSettings};
 use ui::{
-    ButtonLike, Clickable, CommonAnimationExt, ContextMenu, FluentBuilder, PopoverMenu,
-    SplitButton, Toggleable, Tooltip, prelude::*,
+    ButtonLike, Clickable, ContextMenu, FluentBuilder, PopoverMenu, SplitButton, Toggleable,
+    Tooltip, prelude::*,
 };
 use util::{ResultExt, TryFutureExt, defer};
 use workspace::{
@@ -1511,12 +1511,7 @@ impl Render for TerminalPanel {
                 .inset_0()
                 .justify_center()
                 .gap_2()
-                .child(
-                    Icon::new(IconName::ArrowCircle)
-                        .color(Color::Muted)
-                        .size(IconSize::Small)
-                        .with_rotate_animation(2),
-                )
+                .child(ui::PhaseLoader::new("terminal-start-progress"))
                 .child(Label::new(label).color(Color::Muted))
         });
         self.workspace

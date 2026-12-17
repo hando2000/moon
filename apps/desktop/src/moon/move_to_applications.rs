@@ -8,8 +8,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use ui::{
-    ActiveTheme, Color, CommonAnimationExt, Icon, IconName, IconSize, IntoElement, Label,
-    LabelCommon, LabelSize, ParentElement, Styled, StyledExt, div, h_flex, v_flex,
+    ActiveTheme, Color, IntoElement, Label, LabelCommon, LabelSize, ParentElement, Styled,
+    StyledExt, div, h_flex, v_flex,
 };
 use util::ResultExt;
 use util::command::new_command;
@@ -191,12 +191,7 @@ impl Render for InstallingZedModal {
                     .px_4()
                     .py_3()
                     .bg(theme.colors().editor_background)
-                    .child(
-                        Icon::new(IconName::ArrowCircle)
-                            .size(IconSize::Medium)
-                            .color(Color::Accent)
-                            .with_rotate_animation(3),
-                    )
+                    .child(ui::PhaseLoader::new("move-application-progress").size(gpui::px(16.)))
                     .child(
                         v_flex()
                             .gap_1()

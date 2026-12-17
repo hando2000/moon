@@ -1248,8 +1248,8 @@ mod remote_button {
     use crate::git_panel::RemoteOperationKind;
     use gpui::{Action, Anchor, AnyView, ClickEvent, FocusHandle};
     use ui::{
-        ButtonLike, CommonAnimationExt, ContextMenu, ElevationIndex, PopoverMenu,
-        PopoverMenuHandle, SplitButton, Tooltip, prelude::*,
+        ButtonLike, ContextMenu, ElevationIndex, PopoverMenu, PopoverMenuHandle, SplitButton,
+        Tooltip, prelude::*,
     };
 
     pub fn render_fetch_button(
@@ -1521,10 +1521,7 @@ mod remote_button {
                 this.map(|this| {
                     if is_in_progress {
                         this.child(
-                            Icon::new(IconName::LoadCircle)
-                                .size(IconSize::XSmall)
-                                .color(Color::Disabled)
-                                .with_rotate_animation(2),
+                            ui::PhaseLoader::new("git-operation-progress").size(gpui::px(12.)),
                         )
                     } else {
                         this.child(Icon::new(left_icon).size(IconSize::XSmall))

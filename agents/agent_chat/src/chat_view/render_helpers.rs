@@ -345,54 +345,6 @@ pub(super) fn plain_code_block_renderer() -> CodeBlockRenderer {
     }
 }
 
-pub(super) fn spinner_opacity(t: f32) -> f32 {
-    let t = t.rem_euclid(1.);
-    if t < 0.45 {
-        1. + (SUBAGENT_SPINNER_DIM - 1.) * (t / 0.45)
-    } else if t < 0.92 {
-        SUBAGENT_SPINNER_DIM
-    } else {
-        SUBAGENT_SPINNER_DIM + (1. - SUBAGENT_SPINNER_DIM) * ((t - 0.92) / 0.08)
-    }
-}
-
-pub(super) fn subagent_spinner(id: SharedString, accent: Hsla, is_light: bool) -> impl IntoElement {
-    const RING: [[usize; 2]; 3] = [[0, 1], [5, 2], [4, 3]];
-    let mut light = accent;
-    let mut deep = accent;
-    if is_light {
-        light.l = (light.l + 0.11).min(0.76);
-        light.s *= 0.78;
-        deep.l = (deep.l - 0.09).max(0.22);
-    } else {
-        light.l = (light.l + 0.14).min(0.9);
-        light.s *= 0.72;
-        deep.l = (deep.l - 0.08).max(0.22);
-    }
-    let tints = [light, accent, deep];
-    let cell = SUBAGENT_SPINNER_CELL;
-    v_flex()
-        .flex_none()
-        .gap(px(cell / 2.))
-        .children(tints.into_iter().enumerate().map(move |(row, tint)| {
-            let id = id.clone();
-            h_flex()
-                .gap(px(cell / 2.))
-                .children((0..2).map(move |column| {
-                    let phase = RING[row][column] as f32 / 6.;
-                    div()
-                        .size(px(cell))
-                        .rounded(px(cell / 2.))
-                        .bg(tint)
-                        .with_animation(
-                            ElementId::Name(format!("{id}-{row}-{column}").into()),
-                            working_animation(SUBAGENT_SPINNER_PERIOD),
-                            move |cell, delta| cell.opacity(spinner_opacity(delta + phase)),
-                        )
-                }))
-        }))
-}
-
 pub(super) fn tool_icon(call: &ToolCall) -> IconName {
     match call {
         ToolCall::Exec { .. } => IconName::AgentTerminal,

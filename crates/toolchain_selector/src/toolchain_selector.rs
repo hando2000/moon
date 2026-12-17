@@ -7,9 +7,8 @@ use editor::Editor;
 use futures::channel::oneshot;
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
-    Action, Animation, AnimationExt, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, KeyContext, ParentElement, Render, Styled, Subscription, Task, WeakEntity, Window,
-    actions, pulsating_between,
+    Action, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, KeyContext,
+    ParentElement, Render, Styled, Subscription, Task, WeakEntity, Window, actions,
 };
 use language::{Language, LanguageName, Toolchain, ToolchainScope};
 use open_path_prompt::OpenPathDelegate;
@@ -18,7 +17,6 @@ use project::{DirectoryLister, Project, ProjectPath, Toolchains, WorktreeId};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 use ui::{
     Divider, HighlightedLabel, KeyBinding, List, ListItem, ListItemSpacing, Navigable,
@@ -215,22 +213,11 @@ impl AddToolchainState {
                                 .gap_2()
                                 .child(
                                     Label::new(ui_text::text!("Select Toolchain Path"))
-                                        .color(Color::Muted)
-                                        .map(|this| {
-                                            if is_loading {
-                                                this.with_animation(
-                                                    "select-toolchain-label",
-                                                    Animation::new(Duration::from_secs(2))
-                                                        .repeat()
-                                                        .with_easing(pulsating_between(0.4, 0.8)),
-                                                    |label, delta| label.alpha(delta),
-                                                )
-                                                .into_any()
-                                            } else {
-                                                this.into_any_element()
-                                            }
-                                        }),
+                                        .color(Color::Muted),
                                 )
+                                .when(is_loading, |row| {
+                                    row.child(ui::PhaseLoader::new("toolchain-progress"))
+                                })
                                 .when_some(error, |this, error| {
                                     this.child(Label::new(error).color(Color::Error))
                                 }),
@@ -549,25 +536,7 @@ impl Render for AddToolchainState {
                                                         window,
                                                         cx,
                                                     );
-                                                }))
-                                                .map(|this| {
-                                                    if false {
-                                                        this.with_animation(
-                                                            "inspecting-user-toolchain",
-                                                            Animation::new(Duration::from_millis(
-                                                                500,
-                                                            ))
-                                                            .repeat()
-                                                            .with_easing(pulsating_between(
-                                                                0.4, 0.8,
-                                                            )),
-                                                            |label, delta| label.alpha(delta),
-                                                        )
-                                                        .into_any()
-                                                    } else {
-                                                        this.into_any_element()
-                                                    }
-                                                }),
+                                                })),
                                         )
                                     })),
                             )

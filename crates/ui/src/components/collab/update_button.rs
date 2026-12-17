@@ -1,10 +1,6 @@
 use gpui::{AnyElement, AnyView, ClickEvent, prelude::*};
 
-use crate::{ButtonLike, CircularProgress, CommonAnimationExt, Tooltip, prelude::*};
-
-const LOAD_CIRCLE_GLYPH_VIEWBOX: f32 = 16.0;
-const LOAD_CIRCLE_GLYPH_STROKE_WIDTH: f32 = 1.2;
-const LOAD_CIRCLE_GLYPH_RADIUS: f32 = 5.0;
+use crate::{ButtonLike, PhaseLoader, PhaseLoaderMode, Tooltip, prelude::*};
 
 /// A button component displayed in the title bar to show auto-update status.
 #[derive(IntoElement, RegisterComponent)]
@@ -37,7 +33,7 @@ impl UpdateButton {
         }
     }
 
-    /// Sets whether the icon should have a rotation animation (for progress states).
+    /// Shows indeterminate progress in place of the icon.
     pub fn icon_animate(mut self, animate: bool) -> Self {
         self.icon_animate = animate;
         self
@@ -99,9 +95,17 @@ impl UpdateButton {
         self
     }
 
+    fn loader_mode(&self) -> Option<PhaseLoaderMode> {
+        match self.progress {
+            Some(value) => Some(PhaseLoaderMode::Determinate(value.clamp(0., 1.))),
+            None if self.icon_animate => Some(PhaseLoaderMode::Indeterminate),
+            None => None,
+        }
+    }
+
     pub fn checking() -> Self {
         Self::new(
-            IconName::LoadCircle,
+            IconName::Download,
             ui_text::text!("Checking for Moon Updates…"),
         )
         .icon_animate(true)
@@ -113,13 +117,14 @@ impl UpdateButton {
             IconName::Download,
             ui_text::text!("Downloading Moon Update…"),
         )
+        .icon_animate(progress.is_none())
         .progress(progress)
         .disabled(true)
     }
 
     pub fn installing(version: impl Into<SharedString>) -> Self {
         Self::new(
-            IconName::LoadCircle,
+            IconName::Download,
             ui_text::text!("Installing Moon Update…"),
         )
         .icon_animate(true)
@@ -168,27 +173,16 @@ impl RenderOnce for UpdateButton {
             cx.theme().colors().text.opacity(0.15)
         };
 
-        let icon_element = if let Some(progress) = self.progress {
-            let progress = progress.clamp(0.0, 1.0);
-            let icon_box = IconSize::XSmall.rems().to_pixels(window.rem_size());
-            let progress_color = Color::Default.color(cx);
-            CircularProgress::new(progress, 1.0, icon_box, cx)
-                .stroke_width(
-                    icon_box * (LOAD_CIRCLE_GLYPH_STROKE_WIDTH / LOAD_CIRCLE_GLYPH_VIEWBOX),
-                )
-                .radius(icon_box * (LOAD_CIRCLE_GLYPH_RADIUS / LOAD_CIRCLE_GLYPH_VIEWBOX))
-                .bg_color(progress_color.opacity(0.2))
-                .progress_color(progress_color)
+        let icon_element = if let Some(mode) = self.loader_mode() {
+            PhaseLoader::new("update-progress")
+                .mode(mode)
+                .size(IconSize::XSmall.rems().to_pixels(window.rem_size()))
                 .into_any_element()
         } else {
-            let icon = Icon::new(self.icon)
+            Icon::new(self.icon)
                 .size(IconSize::XSmall)
-                .when_some(self.icon_color, |this, color| this.color(color));
-            if self.icon_animate {
-                icon.with_rotate_animation(2).into_any_element()
-            } else {
-                icon.into_any_element()
-            }
+                .when_some(self.icon_color, |this, color| this.color(color))
+                .into_any_element()
         };
 
         let tooltip = self.tooltip;
@@ -291,6 +285,23 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
     use std::time::Duration;
+
+    #[test]
+    fn update_loader_tracks_known_progress_and_stops_on_completion_or_failure() {
+        for button in [
+            UpdateButton::checking(),
+            UpdateButton::installing("1.0"),
+            UpdateButton::downloading(None),
+        ] {
+            assert_eq!(button.loader_mode(), Some(PhaseLoaderMode::Indeterminate));
+        }
+        assert_eq!(
+            UpdateButton::downloading(Some(0.45)).loader_mode(),
+            Some(PhaseLoaderMode::Determinate(0.45))
+        );
+        assert_eq!(UpdateButton::updated("1.0").loader_mode(), None);
+        assert_eq!(UpdateButton::errored("offline").loader_mode(), None);
+    }
 
     struct TestTooltip {
         rendered: Rc<Cell<u32>>,

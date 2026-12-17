@@ -3,7 +3,6 @@ use crate::{
     agent_panel::open_agent_chat_settings,
     chat_style::{
         composer_surface, icon, icon_size_px, primary_accent, tinted_surface, tracked_upper,
-        working_animation,
     },
     session::AgentUpdateStatus,
 };
@@ -415,17 +414,7 @@ impl ChatView {
         let status_icon = |icon_name| icon(icon_name, px(12.), color).into_any_element();
         Some(match status {
             AgentUpdateStatus::Updating => label(
-                icon(IconName::LoadCircle, px(12.), color)
-                    .with_animation(
-                        "agent-update-spinner",
-                        working_animation(Duration::from_secs(1)),
-                        |this, delta| {
-                            this.with_transformation(Transformation::rotate(gpui::percentage(
-                                delta,
-                            )))
-                        },
-                    )
-                    .into_any_element(),
+                agent_loader("agent-update-progress", 12.).into_any_element(),
                 ui_text::text!("Updating {agent}…", agent = label_text),
             )
             .into_any_element(),

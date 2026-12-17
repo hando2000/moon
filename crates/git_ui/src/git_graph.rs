@@ -51,12 +51,12 @@ use std::{
 use theme::AccentColors;
 use time::{OffsetDateTime, UtcOffset, format_description::BorrowedFormatItem};
 use ui::{
-    Chip, ColumnWidthConfig, CommonAnimationExt as _, ContextMenu, DiffStat, Divider,
-    HeaderResizeInfo, HighlightedLabel, IndentGuideColors, ListItem, ListItemSpacing,
-    RedistributableColumnsState, ScrollableHandle, Table, TableInteractionState,
-    TableRenderContext, TableResizeBehavior, Tooltip, WithScrollbar, bind_redistributable_columns,
-    prelude::*, redistribute_hidden_fractions, redistribute_hidden_widths,
-    render_redistributable_columns_resize_handles, render_table_header, table_row::TableRow,
+    Chip, ColumnWidthConfig, ContextMenu, DiffStat, Divider, HeaderResizeInfo, HighlightedLabel,
+    IndentGuideColors, ListItem, ListItemSpacing, RedistributableColumnsState, ScrollableHandle,
+    Table, TableInteractionState, TableRenderContext, TableResizeBehavior, Tooltip, WithScrollbar,
+    bind_redistributable_columns, prelude::*, redistribute_hidden_fractions,
+    redistribute_hidden_widths, render_redistributable_columns_resize_handles, render_table_header,
+    table_row::TableRow,
 };
 use util::{ResultExt, debug_panic};
 use workspace::{
@@ -2901,25 +2901,13 @@ impl GitGraph {
                                 ),
                                 |this| {
                                     this.child(
-                                        Icon::new(IconName::ArrowCircle)
-                                            .color(Color::Accent)
-                                            .size(IconSize::Small)
-                                            .with_rotate_animation(2)
+                                        ui::PhaseLoader::new("git-graph-fetch-progress")
                                             .into_any_element(),
                                     )
                                 },
                             ),
                     ),
             )
-    }
-
-    fn render_loading_spinner(&self, cx: &App) -> AnyElement {
-        let rems = TextSize::Large.rems(cx);
-        Icon::new(IconName::LoadCircle)
-            .size(IconSize::Custom(rems))
-            .color(Color::Accent)
-            .with_rotate_animation(3)
-            .into_any_element()
     }
 
     fn render_commit_detail_panel(
@@ -3835,7 +3823,10 @@ impl Render for GitGraph {
                 .justify_center()
                 .child(label)
                 .when(is_loading && error.is_none(), |this| {
-                    this.child(self.render_loading_spinner(cx))
+                    this.child(
+                        ui::PhaseLoader::new("git-graph-details-progress")
+                            .size(TextSize::Large.rems(cx).to_pixels(window.rem_size())),
+                    )
                 })
         } else {
             let is_path_history = matches!(self.log_source, LogSource::Path(_));

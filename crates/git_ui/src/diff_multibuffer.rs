@@ -30,7 +30,7 @@ use project::{
 use settings::{Settings, SettingsStore};
 use std::{collections::BTreeMap, sync::Arc};
 use theme::ActiveTheme;
-use ui::{CommonAnimationExt as _, KeyBinding, prelude::*};
+use ui::{KeyBinding, prelude::*};
 use util::{ResultExt as _, rel_path::RelPath};
 use workspace::{
     CloseActiveItem, ItemNavHistory, Workspace,
@@ -880,7 +880,7 @@ impl Focusable for DiffMultibuffer {
 }
 
 impl Render for DiffMultibuffer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_empty = self.multibuffer.read(cx).is_empty();
         let is_loading = self.branch_diff.read(cx).is_tree_base_loading() || !self._task.is_ready();
         let empty_label = self.empty_label.clone();
@@ -894,13 +894,9 @@ impl Render for DiffMultibuffer {
             .justify_center()
             .size_full()
             .when(is_empty && is_loading, |el| {
-                let rems = TextSize::Large.rems(cx);
                 el.child(
-                    Icon::new(IconName::LoadCircle)
-                        .size(IconSize::Custom(rems))
-                        .color(Color::Accent)
-                        .with_rotate_animation(3)
-                        .into_any_element(),
+                    ui::PhaseLoader::new("git-diff-progress")
+                        .size(TextSize::Large.rems(cx).to_pixels(window.rem_size())),
                 )
             })
             .when(is_empty && !is_loading, |el| {
