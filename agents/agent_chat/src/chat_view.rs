@@ -1075,7 +1075,7 @@ impl ChatView {
         crate::session::display_title(&self.session.read(cx).metadata().title)
     }
 
-    fn editor_is_composing(editor: &Editor, cx: &App) -> bool {
+    pub(crate) fn editor_is_composing(editor: &Editor, cx: &App) -> bool {
         editor
             .text_highlights(HighlightKey::InputComposition, cx)
             .is_some_and(|(_, ranges)| !ranges.is_empty())
@@ -1083,6 +1083,11 @@ impl ChatView {
 
     fn composer_is_composing(&self, cx: &App) -> bool {
         Self::editor_is_composing(self.composer.read(cx), cx)
+    }
+
+    pub(crate) fn set_inline_prompt(&self, prompt: String, window: &mut Window, cx: &mut App) {
+        self.composer
+            .update(cx, |input, cx| input.set_text(prompt, window, cx));
     }
 
     pub(crate) fn composer_focus_handle(&self, cx: &App) -> FocusHandle {

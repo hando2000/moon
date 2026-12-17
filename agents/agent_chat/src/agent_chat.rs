@@ -4,6 +4,7 @@ mod chat_panel;
 mod chat_style;
 mod chat_view;
 mod commit_message;
+mod inline_ask;
 mod model_picker;
 pub mod notifications;
 mod orbit;
@@ -135,6 +136,11 @@ impl Plugin for AgentChatPlugin {
             &workspace_spi::TEXT_GENERATION_SERVICE,
             Arc::new(AgentChatTextGeneration),
         )?;
+        workspace_spi::register_moon_bar_provider(
+            plugin_context.effects(),
+            cx,
+            std::rc::Rc::new(inline_ask::AskProvider),
+        );
         let session_directory = session::create_session_directory(plugin_context.effects(), cx);
         orbit::register_rail(session_directory.clone(), plugin_context.effects(), cx);
         plugin_context

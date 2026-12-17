@@ -89,6 +89,7 @@ pub(crate) fn should_open_in_panel(workspace: &Workspace, cx: &App) -> bool {
 }
 
 pub fn init(cx: &mut App) {
+    crate::inline_ask::init(cx);
     let saved = KeyValueStore::global(cx)
         .read_kvp(OPENS_IN_PANEL_KEY)
         .log_err()
@@ -235,7 +236,7 @@ fn new_chat_in_panel(
     open_new_chat_in_panel(workspace, kind, window, cx);
 }
 
-fn open_new_chat_in_panel(
+pub(crate) fn open_new_chat_in_panel(
     workspace: &mut Workspace,
     kind: AgentProfileId,
     window: &mut Window,
