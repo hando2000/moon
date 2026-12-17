@@ -5664,6 +5664,12 @@ impl EditorElement {
                 };
 
                 self.paint_lines_background(layout, window, cx);
+                let text_bounds = layout.position_map.text_hitbox.bounds;
+                crate::hunk_source::paint_external_hunk_backgrounds(
+                    &layout.external_hunks,
+                    text_bounds,
+                    window,
+                );
                 let invisible_display_ranges = self.paint_highlights(layout, window, cx);
                 self.paint_document_colors(layout, window);
                 self.paint_lines(&invisible_display_ranges, layout, window, cx);
@@ -5674,6 +5680,11 @@ impl EditorElement {
                 self.paint_inline_blame(layout, window, cx);
                 self.paint_inline_code_actions(layout, window, cx);
                 self.paint_diff_hunk_controls(layout, window, cx);
+                crate::hunk_source::paint_external_hunk_controls(
+                    &mut layout.external_hunks,
+                    window,
+                    cx,
+                );
                 window.with_element_namespace("crease_trailers", |window| {
                     for trailer in layout.crease_trailers.iter_mut().flatten() {
                         trailer.element.paint(window, cx);
@@ -5745,6 +5756,14 @@ impl EditorElement {
             .read(cx)
             .language_settings(cx)
             .show_whitespaces;
+        // `with_element_opacity` is crate-private in gpui. A scrim of the editor
+        // background over the text is the same composite as lowering the text alpha.
+        let surroundings = workspace::night_mode::surroundings_opacity(cx);
+        let cursor_rows = layout
+            .cursors
+            .iter()
+            .map(|(cursor, _)| cursor.row().0)
+            .collect::<HashSet<_>>();
 
         for (ix, line_with_invisibles) in layout.position_map.line_layouts.iter().enumerate() {
             let row = DisplayRow(layout.visible_display_row_range.start.0 + ix as u32);
@@ -5756,7 +5775,22 @@ impl EditorElement {
                 invisible_display_ranges,
                 window,
                 cx,
-            )
+            );
+            if let Some(opacity) = surroundings
+                && !cursor_rows.is_empty()
+                && !cursor_rows.contains(&row.0)
+            {
+                let text_bounds = layout.position_map.text_hitbox.bounds;
+                let line_y = layout.position_map.line_height
+                    * (row.as_f64() - layout.position_map.scroll_position.y) as f32;
+                let bounds = Bounds {
+                    origin: point(text_bounds.left(), layout.content_origin.y + line_y),
+                    size: size(text_bounds.size.width, layout.position_map.line_height),
+                };
+                let scrim = cx.theme().colors().editor_background.opacity(1.0 - opacity);
+                window.paint_quad(fill(bounds, scrim));
+                workspace::night_mode::note_surroundings_paint(row.0, opacity);
+            }
         }
 
         for line_element in &mut layout.line_elements {
@@ -9612,6 +9646,18 @@ impl Element for EditorElement {
                         &mut line_layouts,
                     );
 
+                    let external_hunks = crate::hunk_source::layout_external_hunks(
+                        &self.editor,
+                        &snapshot,
+                        start_row..end_row,
+                        line_height,
+                        text_hitbox.bounds,
+                        scroll_pixel_position,
+                        right_margin,
+                        window,
+                        cx,
+                    );
+
                     let position_map = Rc::new(PositionMap {
                         size: bounds.size,
                         visible_row_range,
@@ -9677,6 +9723,7 @@ impl Element for EditorElement {
                         navigation_overlay_paint_commands,
                         selections,
                         diff_hunk_controls,
+                        external_hunks,
                         mouse_context_menu,
                         test_indicators,
                         bookmarks,
@@ -9777,6 +9824,12 @@ impl Element for EditorElement {
                             self.paint_gutter_highlights(layout, window, cx);
                             self.paint_gutter_indicators(layout, window, cx);
                         }
+                        let gutter_bounds = layout.gutter_hitbox.bounds;
+                        crate::hunk_source::paint_external_hunk_rails(
+                            &layout.external_hunks,
+                            gutter_bounds,
+                            window,
+                        );
 
                         if !layout.blocks.is_empty() {
                             window.with_element_namespace("blocks", |window| {
@@ -9893,6 +9946,7 @@ pub struct EditorLayout {
     visible_cursors: Vec<CursorLayout>,
     navigation_overlay_paint_commands: Vec<NavigationOverlayPaintCommand>,
     selections: Vec<(PlayerColor, Vec<SelectionLayout>)>,
+    external_hunks: Vec<crate::hunk_source::ExternalHunkPaint>,
     test_indicators: Vec<AnyElement>,
     bookmarks: Vec<AnyElement>,
     breakpoints: Vec<AnyElement>,
@@ -12106,6 +12160,37 @@ mod tests {
         assert!(
             state.position_map.scroll_max.x < scroll_max_with_inline_blame,
             "Blame in the status bar should not reserve horizontal scroll room"
+        );
+    }
+
+    #[gpui::test]
+    async fn night_mode_dims_non_current_lines(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        workspace::night_mode::reset_painted_dim_rows();
+
+        let window = cx.add_window(|window, cx| {
+            let buffer = MultiBuffer::build_simple("alpha\nbeta\n", cx);
+            Editor::new(EditorMode::full(), buffer, None, window, cx)
+        });
+        let cx = &mut VisualTestContext::from_window(*window, cx);
+        let editor = window.root(cx).unwrap();
+        cx.update(|_, cx| workspace::night_mode::toggle(cx));
+        let style = editor.update(cx, |editor, cx| editor.style(cx).clone());
+
+        cx.draw(Default::default(), size(px(500.), px(500.)), |_, _| {
+            EditorElement::new(&editor, style)
+        });
+
+        let painted = workspace::night_mode::painted_dim_rows();
+        assert!(
+            painted
+                .iter()
+                .any(|(row, opacity)| *row == 1 && (*opacity - 0.45).abs() < f32::EPSILON),
+            "the line under the cursor should paint at 45% opacity, got {painted:?}"
+        );
+        assert!(
+            painted.iter().all(|(row, _)| *row != 0),
+            "the current line stays at full opacity, got {painted:?}"
         );
     }
 

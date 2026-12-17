@@ -6,6 +6,7 @@ mod chat_view;
 mod commit_message;
 mod model_picker;
 pub mod notifications;
+mod orbit;
 mod saved_chats;
 mod session;
 mod slash_commands;
@@ -135,6 +136,7 @@ impl Plugin for AgentChatPlugin {
             Arc::new(AgentChatTextGeneration),
         )?;
         let session_directory = session::create_session_directory(plugin_context.effects(), cx);
+        orbit::register_rail(session_directory.clone(), plugin_context.effects(), cx);
         plugin_context
             .provide_foreground(&agent_spi::AGENT_SESSION_DIRECTORY, session_directory)?;
         workspace_spi::register_panel(plugin_context.effects(), cx, AgentPanel::load);
@@ -262,6 +264,7 @@ pub fn init(shell_env_loaded: Option<futures::channel::oneshot::Receiver<()>>, c
     workspace::ensure_agent_activity_changes(cx);
     agent_panel::init(cx);
     chat_panel::init(cx);
+    orbit::init(cx);
     watch_enabled(cx);
 }
 

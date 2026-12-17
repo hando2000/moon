@@ -32,7 +32,7 @@ use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
 use settings::SettingsStore;
 use workspace::AgentActivity;
 
-use super::{new_store, run_until};
+use super::{new_store, run_until, session_id};
 use crate::{
     agent_chat_settings::{AgentChatSettingsContent, SessionLimitBehavior},
     session::session_directory_for_store,
@@ -56,6 +56,7 @@ enum FakeTurn {
 struct ScriptedFakeHarness {
     turns: Arc<Mutex<VecDeque<FakeTurn>>>,
     requests: Arc<Mutex<Vec<RunRequest>>>,
+    modes: Arc<Mutex<Vec<agent_spi::AgentMode>>>,
 }
 
 impl ScriptedFakeHarness {
@@ -63,6 +64,7 @@ impl ScriptedFakeHarness {
         Self {
             turns: Arc::new(Mutex::new(turns.into_iter().collect())),
             requests: Arc::new(Mutex::new(Vec::new())),
+            modes: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -72,6 +74,10 @@ impl ScriptedFakeHarness {
 
     fn requests(&self) -> Vec<RunRequest> {
         self.requests.lock().expect("lock fake requests").clone()
+    }
+
+    fn recorded_modes(&self) -> Vec<agent_spi::AgentMode> {
+        self.modes.lock().expect("lock fake modes").clone()
     }
 }
 
@@ -106,6 +112,10 @@ impl Harness for ScriptedFakeHarness {
         request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        self.modes
+            .lock()
+            .expect("lock fake modes")
+            .push(*controls.mode.borrow());
         if !controls.trusted {
             return Err(HarnessError::Protocol("workspace is not trusted".into()));
         }
@@ -1243,6 +1253,61 @@ async fn session_directory_service_registers_with_plugin_and_focuses_chat(cx: &m
     });
     cx.run_until_parked();
     assert!(cx.read(|cx| agent_spi::session_directory(cx).is_none()));
+}
+
+#[gpui::test]
+async fn a_saved_ask_mode_is_the_mode_of_the_next_run(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = new_store(directory.path(), cx);
+    let fake = ScriptedFakeHarness::new([]);
+    let mut scope = EffectScope::default();
+    cx.update(|cx| register_fake_provider(fake.clone(), &mut scope, cx));
+
+    let ask = store.update(cx, |store, cx| {
+        store.create_session(FAKE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    let edit = store.update(cx, |store, cx| {
+        store.create_session(FAKE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    ask.update(cx, |session, cx| {
+        session.set_agent_mode(agent_spi::AgentMode::Ask, cx)
+    });
+    edit.update(cx, |session, cx| session.update_metadata(|_| {}, cx));
+    let ask_id = session_id(&ask, cx);
+    let edit_id = session_id(&edit, cx);
+    store.update(cx, |store, cx| store.finish_saving(cx)).await;
+    drop(ask);
+    drop(edit);
+    drop(store);
+
+    let store = new_store(directory.path(), cx);
+    let ask = store
+        .update(cx, |store, cx| store.open_saved_session(ask_id.into(), cx))
+        .await
+        .expect("ask session reopens");
+    let edit = store
+        .update(cx, |store, cx| store.open_saved_session(edit_id.into(), cx))
+        .await
+        .expect("edit session reopens");
+    cx.run_until_parked();
+    ask.read_with(cx, |session, _| {
+        assert_eq!(session.agent_mode(), agent_spi::AgentMode::Ask)
+    });
+    edit.read_with(cx, |session, _| {
+        assert_eq!(session.agent_mode(), agent_spi::AgentMode::Edit)
+    });
+
+    ask.update(cx, |session, cx| session.send_message("ask again", cx));
+    run_until(cx, |_| {
+        fake.recorded_modes().contains(&agent_spi::AgentMode::Ask)
+    });
+    assert_eq!(fake.recorded_modes(), vec![agent_spi::AgentMode::Ask]);
+    ask.read_with(cx, |session, _| assert_eq!(session.runs_started, 1));
+    edit.read_with(cx, |session, _| {
+        assert_eq!(session.agent_mode(), agent_spi::AgentMode::Edit);
+        assert_eq!(session.runs_started, 0);
+    });
+    cx.update(|cx| scope.dispose(cx));
 }
 
 #[gpui::test]

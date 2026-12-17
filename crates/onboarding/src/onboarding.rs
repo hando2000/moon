@@ -1,20 +1,16 @@
 use crate::multibuffer_hint::MultibufferHint;
-use db::kvp::KeyValueStore;
 use fs::Fs;
 use gpui::{
-    Action, AnyElement, App, AppContext, AsyncWindowContext, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, Global, IntoElement, KeyContext, PromptButton, Render, ScrollHandle,
-    SharedString, Subscription, Task, WeakEntity, Window, actions, img,
+    Action, App, AppContext, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, Global, PromptButton, ScrollHandle, SharedString, Subscription, Task, WeakEntity,
+    Window, actions,
 };
 use notifications::status_toast::StatusToast;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::{SettingsStore, VsCodeSettingsSource};
 use std::sync::Arc;
-use ui::{
-    Divider, KeyBinding, ParentElement as _, StatefulInteractiveElement, WithScrollbar as _,
-    prelude::*, rems_from_px,
-};
+use ui::prelude::*;
 
 use moon_actions::OpenOnboarding;
 pub use workspace::welcome::ShowWelcome;
@@ -26,9 +22,15 @@ use workspace::{
 };
 
 mod base_keymap_picker;
+#[allow(dead_code)]
 mod basics_page;
+mod flow;
 pub mod multibuffer_hint;
+mod progress;
+#[allow(dead_code)]
 mod theme_preview;
+
+pub use flow::begin_agents_probe_for_egress;
 
 /// Imports settings from Visual Studio Code.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
@@ -80,60 +82,10 @@ pub fn init(cx: &mut App) {
     })
     .detach();
 
-    cx.on_action(|_: &OpenOnboarding, cx| cx.dispatch_action(&ShowWelcome));
-    cx.on_action(|_: &workspace::welcome::ConfigureEditor, cx| {
-        with_active_or_new_workspace(cx, |workspace, window, cx| {
-            workspace
-                .with_local_workspace(window, cx, |workspace, window, cx| {
-                    let existing = workspace
-                        .active_pane()
-                        .read(cx)
-                        .items()
-                        .find_map(|item| item.downcast::<Onboarding>());
-
-                    if let Some(existing) = existing {
-                        workspace.activate_item(&existing, true, true, window, cx);
-                    } else {
-                        let settings_page = Onboarding::new(workspace, cx);
-                        workspace.add_item_to_active_pane(
-                            Box::new(settings_page),
-                            None,
-                            true,
-                            window,
-                            cx,
-                        )
-                    }
-                })
-                .detach();
-        });
-    });
-
+    cx.on_action(|_: &OpenOnboarding, cx| open_onboarding_page(cx));
+    cx.on_action(|_: &workspace::welcome::ConfigureEditor, cx| open_onboarding_page(cx));
     cx.on_action(|_: &ShowWelcome, cx| {
-        with_active_or_new_workspace(cx, |workspace, window, cx| {
-            workspace
-                .with_local_workspace(window, cx, |workspace, window, cx| {
-                    let existing = workspace
-                        .active_pane()
-                        .read(cx)
-                        .items()
-                        .find_map(|item| item.downcast::<WelcomePage>());
-
-                    if let Some(existing) = existing {
-                        workspace.activate_item(&existing, true, true, window, cx);
-                    } else {
-                        let settings_page = cx
-                            .new(|cx| WelcomePage::new(workspace.weak_handle(), true, window, cx));
-                        workspace.add_item_to_active_pane(
-                            Box::new(settings_page),
-                            None,
-                            true,
-                            window,
-                            cx,
-                        )
-                    }
-                })
-                .detach();
-        });
+        cx.dispatch_action(&moon_actions::workspace::OpenHome);
     });
 
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
@@ -185,167 +137,60 @@ pub fn init(cx: &mut App) {
     register_serializable_item::<WelcomePage>(cx);
 }
 
+fn open_onboarding_page(cx: &mut App) {
+    with_active_or_new_workspace(cx, |workspace, window, cx| {
+        workspace
+            .with_local_workspace(window, cx, |workspace, window, cx| {
+                let existing = workspace
+                    .active_pane()
+                    .read(cx)
+                    .items()
+                    .find_map(|item| item.downcast::<Onboarding>());
+
+                if let Some(existing) = existing {
+                    workspace.activate_item(&existing, true, true, window, cx);
+                } else {
+                    let settings_page = Onboarding::new(workspace, cx);
+                    workspace.add_item_to_active_pane(
+                        Box::new(settings_page),
+                        None,
+                        true,
+                        window,
+                        cx,
+                    )
+                }
+            })
+            .detach();
+    });
+}
+
 pub fn show_onboarding_view(app_state: Arc<AppState>, cx: &mut App) -> Task<anyhow::Result<()>> {
+    if flow::load_progress(cx).completed {
+        flow::mark_seen(cx);
+        return open_new(Default::default(), app_state, cx, |_, _, _| {});
+    }
     open_new(
         Default::default(),
         app_state,
         cx,
         |workspace, window, cx| {
-            {
-                let onboarding_page =
-                    cx.new(|cx| WelcomePage::new(workspace.weak_handle(), true, window, cx));
-                workspace.add_item_to_center(Box::new(onboarding_page.clone()), window, cx);
-
-                window.focus(&onboarding_page.focus_handle(cx), cx);
-
-                cx.notify();
-            };
-            let kvp = KeyValueStore::global(cx);
-            db::write_and_log(cx, move || async move {
-                kvp.write_kvp(FIRST_OPEN.to_string(), "false".to_string())
-                    .await
-            });
+            let onboarding_page = Onboarding::new(workspace, cx);
+            workspace.add_item_to_center(Box::new(onboarding_page.clone()), window, cx);
+            window.focus(&onboarding_page.focus_handle(cx), cx);
+            cx.notify();
         },
     )
 }
 
-struct Onboarding {
-    workspace: WeakEntity<Workspace>,
+pub(crate) struct Onboarding {
+    workspace: Option<WeakEntity<Workspace>>,
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
     _settings_subscription: Subscription,
-}
-
-impl Onboarding {
-    fn new(workspace: &Workspace, cx: &mut App) -> Entity<Self> {
-        let font_family_cache = theme::FontFamilyCache::global(cx);
-
-        cx.new(|cx| {
-            cx.spawn(async move |this, cx| {
-                font_family_cache.prefetch(cx).await;
-                this.update(cx, |_, cx| {
-                    cx.notify();
-                })
-            })
-            .detach();
-
-            Self {
-                workspace: workspace.weak_handle(),
-                focus_handle: cx.focus_handle(),
-                scroll_handle: ScrollHandle::new(),
-                _settings_subscription: cx
-                    .observe_global::<SettingsStore>(move |_, cx| cx.notify()),
-            }
-        })
-    }
-
-    fn on_finish(_: &Finish, _: &mut Window, cx: &mut App) {
-        go_to_welcome_page(cx);
-    }
-
-    fn render_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        crate::basics_page::render_basics_page(cx).into_any_element()
-    }
-}
-
-impl Render for Onboarding {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .image_cache(gpui::retain_all("onboarding-page"))
-            .key_context({
-                let mut ctx = KeyContext::new_with_defaults();
-                ctx.add("Onboarding");
-                ctx.add("menu");
-                ctx
-            })
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .bg(cx.theme().colors().editor_background)
-            .on_action(Self::on_finish)
-            .on_action(cx.listener(|_, _: &menu::SelectNext, window, cx| {
-                window.focus_next(cx);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|_, _: &menu::SelectPrevious, window, cx| {
-                window.focus_prev(cx);
-                cx.notify();
-            }))
-            .vertical_scrollbar_for(&self.scroll_handle, window, cx)
-            .child(
-                div()
-                    .id("page-content")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .max_w(rems_from_px(780_f32))
-                            .w_full()
-                            .mx_auto()
-                            .p_12()
-                            .gap_6()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap_4()
-                                    .justify_between()
-                                    .child(
-                                        h_flex()
-                                            .gap_4()
-                                            .items_center()
-                                            .child(
-                                                img("images/moon_icon.png")
-                                                    .size(rems(2.5))
-                                                    .rounded_lg()
-                                                    .flex_none(),
-                                            )
-                                            .child(
-                                                v_flex()
-                                                    .child(
-                                                        Headline::new(ui_text::text!(
-                                                            "Configure Moon"
-                                                        ))
-                                                        .size(HeadlineSize::Medium),
-                                                    )
-                                                    .child(
-                                                        Label::new(ui_text::text!(
-                                                            "Import settings and personalize your editor"
-                                                        ))
-                                                        .color(Color::Muted)
-                                                        .size(LabelSize::Small),
-                                                    ),
-                                            ),
-                                    )
-                                    .child({
-                                        Button::new("finish_setup", ui_text::text!("Finish Setup"))
-                                            .style(ButtonStyle::Primary)
-                                            .size(ButtonSize::Medium)
-                                            .width(rems_from_px(200_f32))
-                                            .key_binding(KeyBinding::for_action_in(
-                                                &Finish,
-                                                &self.focus_handle,
-                                                cx,
-                                            ))
-                                            .on_click(|_, window, cx| {
-                                                window.dispatch_action(Finish.boxed_clone(), cx);
-                                            })
-                                    }),
-                            )
-                            .child(Divider::horizontal().color(ui::DividerColor::BorderVariant))
-                            .child(self.render_page(cx)),
-                    )
-                    .track_scroll(&self.scroll_handle),
-            )
-    }
+    flow: flow::Flow,
 }
 
 impl EventEmitter<ItemEvent> for Onboarding {}
-
-impl Focusable for Onboarding {
-    fn focus_handle(&self, _: &App) -> gpui::FocusHandle {
-        self.focus_handle.clone()
-    }
-}
 
 impl Item for Onboarding {
     type Event = ItemEvent;
@@ -368,53 +213,12 @@ impl Item for Onboarding {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Option<Entity<Self>>> {
-        Task::ready(Some(cx.new(|cx| Onboarding {
-            workspace: self.workspace.clone(),
-            scroll_handle: ScrollHandle::new(),
-            focus_handle: cx.focus_handle(),
-            _settings_subscription: cx.observe_global::<SettingsStore>(move |_, cx| cx.notify()),
-        })))
+        Task::ready(Some(cx.new(|cx| self.clone_for_split(cx))))
     }
 
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(workspace::item::ItemEvent)) {
         f(*event)
     }
-}
-
-fn go_to_welcome_page(cx: &mut App) {
-    with_active_or_new_workspace(cx, |workspace, window, cx| {
-        let Some((onboarding_id, onboarding_idx)) = workspace
-            .active_pane()
-            .read(cx)
-            .items()
-            .enumerate()
-            .find_map(|(idx, item)| {
-                let _ = item.downcast::<Onboarding>()?;
-                Some((item.item_id(), idx))
-            })
-        else {
-            return;
-        };
-
-        workspace.active_pane().update(cx, |pane, cx| {
-            // Get the index here to get around the borrow checker
-            let idx = pane.items().enumerate().find_map(|(idx, item)| {
-                let _ = item.downcast::<WelcomePage>()?;
-                Some(idx)
-            });
-
-            if let Some(idx) = idx {
-                pane.activate_item(idx, true, true, window, cx);
-            } else {
-                let item = Box::new(
-                    cx.new(|cx| WelcomePage::new(workspace.weak_handle(), true, window, cx)),
-                );
-                pane.add_item(item, true, true, Some(onboarding_idx), window, cx);
-            }
-
-            pane.remove_item(onboarding_id, false, false, window, cx);
-        });
-    });
 }
 
 pub async fn handle_import_vscode_settings(

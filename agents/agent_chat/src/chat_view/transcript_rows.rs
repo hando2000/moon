@@ -690,20 +690,25 @@ impl ChatView {
     }
 
     fn render_assistant_turn_header(&self, cx: &App) -> AnyElement {
-        let kind = self.session.read(cx).kind();
+        let (kind, state) = {
+            let session = self.session.read(cx);
+            (
+                session.kind().clone(),
+                crate::orbit::avatar_state(session.phase(), 0, false, false).paint_state(),
+            )
+        };
         let registry = agent_spi::agent_registry(cx);
-        let display_name = registry.display_name(kind);
-        let icon = registry.icon(kind);
-        let brand_rgb = registry.brand_rgb(kind);
+        let display_name = registry.display_name(&kind);
+        let icon = crate::orbit::provider_logo(&kind, cx);
         h_flex()
             .gap(px(8.))
             .pb(px(6.))
             .items_center()
             .child(
-                ui::AgentBadge::new(display_name.clone())
-                    .icon(icon)
-                    .brand_rgb(brand_rgb)
-                    .size(px(20.)),
+                ui::AgentAvatar::new("orbit-transcript-avatar", display_name.clone())
+                    .provider_icon(Some(icon))
+                    .size(ui::AgentAvatarSize::List20)
+                    .state(state),
             )
             .child(
                 Label::new(display_name)
@@ -1032,6 +1037,7 @@ impl ChatView {
             .child(gradient_spinner(
                 format!("agent-working-{}", cx.entity_id()).into(),
                 14.,
+                cx,
             ))
             .child(
                 div()

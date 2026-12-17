@@ -378,6 +378,7 @@ pub(crate) fn register_bootstrap_plugins(
 
             go_to_line::init(cx);
             file_finder::init(cx);
+            plugin_moon_bar::init(cx);
             tab_switcher::init(cx);
             project_panel::init(cx);
             snippets_ui::init(cx);
@@ -389,6 +390,7 @@ pub(crate) fn register_bootstrap_plugins(
             settings_profile_selector::init(cx);
             title_bar::init(cx);
             onboarding::init(cx);
+            plugin_home::init(cx);
             let profile = runtime_profile.kernel_profile();
             settings_ui::set_runtime_profile(profile.id, profile.feature_tags, cx);
             settings_ui::init(cx);
@@ -595,6 +597,8 @@ fn start_agents(agent_shell_env_rx: Option<oneshot::Receiver<()>>, cx: &mut App)
             log::error!("{name} failed to start: {error:#}");
         }
     };
+    // The change tracker has to exist before a CLI agent records a write.
+    log_failure("Agent review", plugin_agent_review::init(cx));
     for (name, start) in cli_agents {
         log_failure(name, start(cx));
     }
