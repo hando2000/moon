@@ -13,7 +13,7 @@ use agent_changes::{
 };
 use agent_harness::{
     AgentEvent, AgentProfileId, DoneStatus, Harness, HarnessDescriptor, HarnessError, Model,
-    ReasoningLevel, RunControls, RunRequest, SteeringMode, ToolCall, ToolDiff, UserInputQuestion,
+    ReasoningLevel, RunControls, RunRequest, SteeringMode, ToolCall, UserInputQuestion,
 };
 use agent_spi::{
     ContextChip, FakeProviderStatus, PROVIDER_STATUS_SERVICE, ProviderAvailability,
@@ -543,11 +543,7 @@ async fn fake_agent_crash_resume_and_start_fresh_edges(cx: &mut TestAppContext) 
                     id: "partial-write".into(),
                     is_error: false,
                     output: None,
-                    diff: Some(ToolDiff {
-                        path: "partial.txt".into(),
-                        old_text: Some("before".into()),
-                        new_text: "written before crash".into(),
-                    }),
+                    diff: None,
                 }),
                 Step::Write {
                     path: PathBuf::from("second.txt"),
@@ -563,11 +559,21 @@ async fn fake_agent_crash_resume_and_start_fresh_edges(cx: &mut TestAppContext) 
                     id: "second-write".into(),
                     is_error: false,
                     output: None,
-                    diff: Some(ToolDiff {
-                        path: "second.txt".into(),
-                        old_text: Some("before".into()),
-                        new_text: "two".into(),
-                    }),
+                    diff: None,
+                }),
+                Step::Emit(AgentEvent::ToolCall {
+                    id: "denied-edit".into(),
+                    call: ToolCall::EditFile {
+                        path: "partial.txt".into(),
+                        old_string: None,
+                        new_string: None,
+                    },
+                }),
+                Step::Emit(AgentEvent::ToolResult {
+                    id: "denied-edit".into(),
+                    is_error: true,
+                    output: Some("Permission denied".into()),
+                    diff: None,
                 }),
                 Step::Crash(1),
             ],
@@ -640,6 +646,10 @@ async fn fake_agent_crash_resume_and_start_fresh_edges(cx: &mut TestAppContext) 
     assert_eq!(
         std::fs::read_to_string(directory.path().join("partial.txt")).expect("partial file kept"),
         "written before crash"
+    );
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("second.txt")).expect("second file kept"),
+        "two"
     );
     let mut observed_writes = write_observations.borrow().clone();
     observed_writes.sort();

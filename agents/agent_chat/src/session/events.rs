@@ -93,11 +93,23 @@ impl AgentSession {
                 output,
                 diff,
             } => {
+                let write_path = diff
+                    .as_ref()
+                    .map(|diff| diff.path.as_str())
+                    .filter(|path| !path.is_empty())
+                    .or_else(|| {
+                        self.transcript.tool(&id).and_then(|tool| match &tool.call {
+                            agent_harness::ToolCall::WriteFile { path, .. }
+                            | agent_harness::ToolCall::EditFile { path, .. } => Some(path.as_str()),
+                            agent_harness::ToolCall::ApplyPatch { path } => path.as_deref(),
+                            _ => None,
+                        })
+                    });
                 if !is_error
-                    && let Some(diff) = &diff
+                    && let Some(write_path) = write_path.filter(|path| !path.is_empty())
                     && let Some((tracker, _, session)) = &self.tracked_turn
                 {
-                    let path = self.metadata.cwd.join(&diff.path);
+                    let path = self.metadata.cwd.join(write_path);
                     if path.starts_with(&self.metadata.cwd)
                         && !path
                             .components()
