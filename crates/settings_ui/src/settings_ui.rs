@@ -7005,6 +7005,31 @@ mod settings_page_tests {
     use super::*;
 
     #[gpui::test]
+    fn settings_json_paths_navigate_to_moved_pages(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+            test::register_settings(cx);
+            AppState::set_global(AppState::test(cx), cx);
+            SettingsWindow::new(None, window, cx)
+        });
+
+        settings_window.update_in(cx, |settings_window, window, cx| {
+            for (json_path, page_title) in [
+                ("reduce_motion", "Accessibility"),
+                ("agent_chat.sound_when_done", "Sound"),
+                ("agent_chat.default_mode", "Agent Chat"),
+            ] {
+                assert!(
+                    settings_window.navigate_to_setting(json_path, window, cx),
+                    "{json_path} should navigate to its settings page"
+                );
+                assert_eq!(settings_window.current_page().title, page_title);
+            }
+
+            assert!(!settings_window.navigate_to_setting("unknown.setting", window, cx));
+        });
+    }
+
+    #[gpui::test]
     fn settings_hide_inactive_runtime_features(cx: &mut gpui::TestAppContext) {
         fn has_path(pages: &[SettingsPage], expected: &str) -> bool {
             pages
