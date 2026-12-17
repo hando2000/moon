@@ -32,7 +32,7 @@ use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
 use settings::SettingsStore;
 use workspace::AgentActivity;
 
-use super::{new_store, run_until};
+use super::{new_store, run_until, session_id};
 use crate::{
     agent_chat_settings::{AgentChatSettingsContent, SessionLimitBehavior},
     session::session_directory_for_store,
@@ -56,6 +56,7 @@ enum FakeTurn {
 struct ScriptedFakeHarness {
     turns: Arc<Mutex<VecDeque<FakeTurn>>>,
     requests: Arc<Mutex<Vec<RunRequest>>>,
+    modes: Arc<Mutex<Vec<agent_spi::AgentMode>>>,
 }
 
 impl ScriptedFakeHarness {
@@ -63,6 +64,7 @@ impl ScriptedFakeHarness {
         Self {
             turns: Arc::new(Mutex::new(turns.into_iter().collect())),
             requests: Arc::new(Mutex::new(Vec::new())),
+            modes: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -72,6 +74,10 @@ impl ScriptedFakeHarness {
 
     fn requests(&self) -> Vec<RunRequest> {
         self.requests.lock().expect("lock fake requests").clone()
+    }
+
+    fn recorded_modes(&self) -> Vec<agent_spi::AgentMode> {
+        self.modes.lock().expect("lock fake modes").clone()
     }
 }
 
@@ -106,6 +112,10 @@ impl Harness for ScriptedFakeHarness {
         request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        self.modes
+            .lock()
+            .expect("lock fake modes")
+            .push(*controls.mode.borrow());
         if !controls.trusted {
             return Err(HarnessError::Protocol("workspace is not trusted".into()));
         }
@@ -246,6 +256,180 @@ fn register_fake_provider(harness: ScriptedFakeHarness, scope: &mut EffectScope,
         HarnessDescriptor::new(FAKE_PROFILE_ID, "Fake", move || Arc::new(harness.clone()))
             .with_priority(1);
     agent_spi::register_agent_profile_in(&registry, scope, cx, descriptor);
+}
+
+#[gpui::test]
+async fn allowing_an_edit_waits_for_the_change_tracker_baseline(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("tracked.rs");
+    std::fs::write(&path, "before").expect("write baseline file");
+    let path = path.canonicalize().expect("canonicalize baseline file");
+    let store = new_store(directory.path(), cx);
+    let fake = ScriptedFakeHarness::new([]);
+    let mut scope = EffectScope::default();
+    cx.update(|cx| register_fake_provider(fake.clone(), &mut scope, cx));
+    let session = store.update(cx, |store, cx| {
+        store.create_session(FAKE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    let session_key = session.read_with(cx, |session, _| SessionKey {
+        session_id: session.metadata().id.clone().into(),
+        provider: FAKE_PROFILE_ID,
+        label: crate::session::title_from("edit tracked file").into(),
+    });
+    struct ApprovalChangesPlugin {
+        session: SessionKey,
+        path: PathBuf,
+    }
+    impl Plugin for ApprovalChangesPlugin {
+        fn manifest(&self) -> PluginManifest {
+            PluginManifest::new(
+                PluginId::new_static("test.approval_changes"),
+                SharedString::new_static("Approval Changes"),
+            )
+            .provides_foreground(&AGENT_CHANGES_SERVICE)
+        }
+
+        fn activate(
+            &self,
+            plugin_context: &mut PluginContext<'_>,
+            cx: &mut App,
+        ) -> anyhow::Result<()> {
+            let backend = Rc::new(InMemoryBackend::default());
+            backend.insert_hunk(
+                self.path.clone(),
+                AgentHunk {
+                    id: HunkId(1),
+                    session: self.session.clone(),
+                    path: project::ProjectPath {
+                        worktree_id: project::WorktreeId::from_usize(1),
+                        path: util::rel_path::rel_path("tracked.rs").into(),
+                    },
+                    status: HunkStatus::Pending,
+                    baseline_range: language::Point::zero()..language::Point::zero(),
+                    current_range: language::Anchor::min_max_range_for_buffer(
+                        language::BufferId::new(1).expect("buffer id"),
+                    ),
+                    additions: 1,
+                    deletions: 0,
+                    baseline_source: BaselineSource::PreWrite,
+                    partial: false,
+                },
+                "before".into(),
+                "before".into(),
+                "before".into(),
+            )?;
+            let tracker = cx.new(|_| AgentChangeTracker::new(backend));
+            plugin_context.provide_foreground(&AGENT_CHANGES_SERVICE, tracker)?;
+            Ok(())
+        }
+    }
+
+    cx.update(|cx| {
+        let kernel = moon_kernel::init(cx);
+        kernel
+            .register(ApprovalChangesPlugin {
+                session: session_key.clone(),
+                path: path.clone(),
+            })
+            .expect("register approval changes tracker");
+        kernel
+            .activate_plugin(&PluginId::new_static("test.approval_changes"), cx)
+            .expect("activate approval changes tracker");
+    });
+    fake.push(FakeTurn::Script(Script {
+        steps: vec![
+            Step::Permission(agent_spi::PermissionRequest::new(
+                "edit-1",
+                session_key.session_id.to_string(),
+                FAKE_PROFILE_ID,
+                agent_spi::PermissionKind::Edit {
+                    paths: vec![PathBuf::from("tracked.rs")],
+                },
+                directory.path().to_path_buf(),
+            )),
+            Step::Emit(AgentEvent::TextDelta {
+                text: "baseline captured".into(),
+            }),
+            Step::Emit(done_event(DoneStatus::Completed, None)),
+        ],
+    }));
+
+    session.update(cx, |session, cx| {
+        session.send_message("edit tracked file", cx)
+    });
+    run_until(cx, |cx| {
+        session.read_with(cx, |session, _| !session.approvals.is_empty())
+    });
+    let approval_id = session.read_with(cx, |session, _| {
+        session.approvals.first().expect("edit approval").id.clone()
+    });
+    session.update(cx, |session, cx| {
+        session.respond(&approval_id, true, false, cx)
+    });
+    run_until(cx, |cx| {
+        super::last_reply(&session, cx).contains("baseline captured")
+    });
+}
+
+#[gpui::test]
+async fn approval_queue_latency_sample_reports_p95(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    let fake = ScriptedFakeHarness::new([]);
+    let mut scope = EffectScope::default();
+    cx.update(|cx| register_fake_provider(fake.clone(), &mut scope, cx));
+    let session = store.update(cx, |store, cx| {
+        store.create_session(FAKE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    let session_id = session.read_with(cx, |session, _| session.metadata().id.clone());
+    let sample_count = 40;
+    let mut steps = (0..sample_count)
+        .map(|index| {
+            Step::Permission(
+                agent_spi::PermissionRequest::new(
+                    format!("network-{index}"),
+                    session_id.clone(),
+                    FAKE_PROFILE_ID,
+                    agent_spi::PermissionKind::Network {
+                        host: format!("example-{index}.test"),
+                    },
+                    directory.path().to_path_buf(),
+                )
+                .with_tool_use_id(format!("tool-{index}")),
+            )
+        })
+        .collect::<Vec<_>>();
+    steps.push(Step::Emit(done_event(DoneStatus::Completed, None)));
+    fake.push(FakeTurn::Script(Script { steps }));
+
+    session.update(cx, |session, cx| {
+        session.send_message("request network approvals", cx)
+    });
+    let mut latencies = Vec::with_capacity(sample_count);
+    for _ in 0..sample_count {
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| !session.approvals.is_empty())
+        });
+        let (approval_id, received_at) = session.read_with(cx, |session, _| {
+            let approval = session.approvals.first().expect("queued approval");
+            (approval.id.clone(), approval.pending.received_at)
+        });
+        latencies.push(received_at.elapsed());
+        session.update(cx, |session, cx| {
+            session.respond(&approval_id, true, false, cx)
+        });
+    }
+    run_until(cx, |cx| {
+        session.read_with(cx, |session, _| !session.is_working())
+    });
+
+    latencies.sort_unstable();
+    let percentile_95_index = (latencies.len() * 95).div_ceil(100) - 1;
+    eprintln!(
+        "approval request to session-visible latency: samples={sample_count}, p50={}us, p95={}us",
+        latencies[latencies.len() / 2].as_micros(),
+        latencies[percentile_95_index].as_micros()
+    );
 }
 
 async fn project_with_worktree(
@@ -1084,6 +1268,61 @@ async fn session_directory_service_registers_with_plugin_and_focuses_chat(cx: &m
     });
     cx.run_until_parked();
     assert!(cx.read(|cx| agent_spi::session_directory(cx).is_none()));
+}
+
+#[gpui::test]
+async fn a_saved_ask_mode_is_the_mode_of_the_next_run(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = new_store(directory.path(), cx);
+    let fake = ScriptedFakeHarness::new([]);
+    let mut scope = EffectScope::default();
+    cx.update(|cx| register_fake_provider(fake.clone(), &mut scope, cx));
+
+    let ask = store.update(cx, |store, cx| {
+        store.create_session(FAKE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    let edit = store.update(cx, |store, cx| {
+        store.create_session(FAKE_PROFILE_ID, directory.path().to_path_buf(), cx)
+    });
+    ask.update(cx, |session, cx| {
+        session.set_agent_mode(agent_spi::AgentMode::Ask, cx)
+    });
+    edit.update(cx, |session, cx| session.update_metadata(|_| {}, cx));
+    let ask_id = session_id(&ask, cx);
+    let edit_id = session_id(&edit, cx);
+    store.update(cx, |store, cx| store.finish_saving(cx)).await;
+    drop(ask);
+    drop(edit);
+    drop(store);
+
+    let store = new_store(directory.path(), cx);
+    let ask = store
+        .update(cx, |store, cx| store.open_saved_session(ask_id.into(), cx))
+        .await
+        .expect("ask session reopens");
+    let edit = store
+        .update(cx, |store, cx| store.open_saved_session(edit_id.into(), cx))
+        .await
+        .expect("edit session reopens");
+    cx.run_until_parked();
+    ask.read_with(cx, |session, _| {
+        assert_eq!(session.agent_mode(), agent_spi::AgentMode::Ask)
+    });
+    edit.read_with(cx, |session, _| {
+        assert_eq!(session.agent_mode(), agent_spi::AgentMode::Edit)
+    });
+
+    ask.update(cx, |session, cx| session.send_message("ask again", cx));
+    run_until(cx, |_| {
+        fake.recorded_modes().contains(&agent_spi::AgentMode::Ask)
+    });
+    assert_eq!(fake.recorded_modes(), vec![agent_spi::AgentMode::Ask]);
+    ask.read_with(cx, |session, _| assert_eq!(session.runs_started, 1));
+    edit.read_with(cx, |session, _| {
+        assert_eq!(session.agent_mode(), agent_spi::AgentMode::Edit);
+        assert_eq!(session.runs_started, 0);
+    });
+    cx.update(|cx| scope.dispose(cx));
 }
 
 #[gpui::test]

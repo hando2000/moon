@@ -1,3 +1,4 @@
+mod approval;
 mod attachments;
 mod background_tasks;
 mod completion;
@@ -1171,6 +1172,17 @@ impl ChatView {
         }
     }
 
+    fn send_and_interrupt(
+        &mut self,
+        _: &moon_actions::agent::SendAndInterrupt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session
+            .update(cx, |session, cx| session.interrupt_for_send(cx));
+        self.send(&Send, window, cx);
+    }
+
     fn send(&mut self, _: &Send, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.read(cx).is_deleted()
             || self.staging_count > 0
@@ -1576,6 +1588,7 @@ impl Render for ChatView {
             .children(self.render_lightbox(cx))
             .children(self.render_link_menu())
             .on_action(cx.listener(Self::send))
+            .on_action(cx.listener(Self::send_and_interrupt))
             .on_action(cx.listener(Self::stop))
             .on_action(cx.listener(Self::submit_answer))
             .on_action(cx.listener(Self::select_previous_command))
@@ -1617,6 +1630,7 @@ impl Render for ChatView {
                         .px(px(16.))
                         .pb(px(8.))
                         .child(self.render_status_strip(cx))
+                        .children(self.render_approval(cx))
                         .children(self.render_provider_issue(cx))
                         .children(self.render_todo_panel(cx))
                         .children(self.render_queue_panel(cx))

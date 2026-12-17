@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the desktop onboarding and a fake-agent turn through a recording proxy."""
+"""Run onboarding through the Agents probe, then a fake-agent turn, through a recording proxy."""
 
 import argparse
 import http.server
@@ -96,7 +96,8 @@ def main():
             command.append('--foreground')
         process = subprocess.Popen(command, env=environment)
         try:
-            wait_for(control / 'onboarding-ready', process)
+            wait_for(control / 'agents-probing', process)
+            wait_for(control / 'onboarding-ready', process, timeout=30)
             time.sleep(3)
             with proxy.lock:
                 proxy.phase = 'fake-session'
