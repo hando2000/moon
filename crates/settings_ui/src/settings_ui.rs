@@ -666,6 +666,7 @@ fn init_renderers(cx: &mut App) {
         .add_dropdown_renderer::<agent_chat_settings_content::AgentChatModelPickerLayout>()
         .add_dropdown_renderer::<agent_chat_settings_content::AgentChatWhileWorking>()
         .add_dropdown_renderer::<agent_chat_settings_content::AgentChatDefaultEffort>()
+        .add_basic_renderer::<agent_chat_settings_content::AgentSessionMode>(render_session_mode)
         .add_basic_renderer::<agent_chat_settings_content::AgentPermissionDefault>(
             render_agent_permission_dropdown,
         )
@@ -975,6 +976,7 @@ pub struct SettingsWindow {
     original_window: Option<WindowHandle<MultiWorkspace>>,
     files: Vec<(SettingsUiFile, FocusHandle)>,
     worktree_root_dirs: HashMap<WorktreeId, String>,
+    allowlist: agent_settings::Allowlist,
     current_file: SettingsUiFile,
     pages: Vec<SettingsPage>,
     sub_page_stack: Vec<SubPage>,
@@ -1290,6 +1292,7 @@ enum SettingsPageItem {
 enum RuntimeInfo {
     Profile,
     AgentProviders,
+    AgentAllowlist,
 }
 
 impl RuntimeInfo {
@@ -1297,6 +1300,7 @@ impl RuntimeInfo {
         match self {
             Self::Profile => "Runtime Profile",
             Self::AgentProviders => "Provider Availability",
+            Self::AgentAllowlist => "Agent Command Allowlist",
         }
     }
 }
@@ -1418,6 +1422,9 @@ impl SettingsPageItem {
                     RuntimeInfo::Profile => cx
                         .try_global::<SettingsRuntimeProfile>()
                         .map(|profile| profile.render().into_any_element()),
+                    RuntimeInfo::AgentAllowlist => {
+                        Some(settings_window.render_allowlist(cx).into_any_element())
+                    }
                     RuntimeInfo::AgentProviders => {
                         Some(agent_settings::render_agents_overview(cx).into_any_element())
                     }
@@ -2169,6 +2176,7 @@ impl SettingsWindow {
             original_window,
 
             worktree_root_dirs: HashMap::default(),
+            allowlist: Default::default(),
             files: vec![],
 
             current_file: current_file,
@@ -2575,8 +2583,10 @@ impl SettingsWindow {
                         }
                     }
                     SettingsPageItem::RuntimeInfo(info) => {
-                        if matches!(info, RuntimeInfo::AgentProviders)
-                            && !USER.contains(current_file)
+                        if matches!(
+                            info,
+                            RuntimeInfo::AgentProviders | RuntimeInfo::AgentAllowlist
+                        ) && !USER.contains(current_file)
                         {
                             page_filter[index] = false;
                         } else {
@@ -5247,6 +5257,43 @@ where
     .into_any_element()
 }
 
+fn render_session_mode(
+    field: SettingField<agent_chat_settings_content::AgentSessionMode>,
+    file: SettingsUiFile,
+    _metadata: Option<&SettingsFieldMetadata>,
+    title: SharedString,
+    description: SharedString,
+    _window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    use agent_chat_settings_content::AgentSessionMode::{Agent, Ask, Edit};
+    let selected = match get_current_value(&SettingsStore::global(cx), &file, &field) {
+        Some(Ask) => 0,
+        Some(Edit) | None => 1,
+        Some(Agent) => 2,
+    };
+    let labels = ["Ask", "Edit", "Agent"]
+        .into_iter()
+        .map(SharedString::from)
+        .collect();
+    EnumVariantDropdown::new_indexed("dropdown", selected, labels, move |index, window, cx| {
+        if index == selected {
+            return;
+        }
+        let Some(mode) = [Ask, Edit, Agent].get(index).cloned() else {
+            return;
+        };
+        update_settings_file(file.clone(), window, cx, move |settings, app| {
+            (field.write)(settings, Some(mode.clone()), app);
+        })
+        .log_err();
+    })
+    .aria_label(title)
+    .aria_description(description)
+    .tab_index(0)
+    .into_any_element()
+}
+
 /// A dropdown of the permission defaults the agent whose setting this is offers.
 fn render_agent_permission_dropdown(
     field: SettingField<agent_chat_settings_content::AgentPermissionDefault>,
@@ -5570,6 +5617,7 @@ pub mod test {
                 title_bar: None,
                 original_window: None,
                 worktree_root_dirs: HashMap::default(),
+                allowlist: Default::default(),
                 files: Vec::default(),
                 current_file: SettingsUiFile::User,
                 project_setting_file_buffers: HashMap::default(),
@@ -5700,6 +5748,7 @@ pub mod test {
             title_bar: None,
             original_window: None,
             worktree_root_dirs: HashMap::default(),
+            allowlist: Default::default(),
             files: Vec::default(),
             current_file: crate::SettingsUiFile::User,
             project_setting_file_buffers: HashMap::default(),
@@ -6235,7 +6284,11 @@ pub mod test {
 
         cx.run_until_parked();
 
-        settings_window.read_with(cx, |settings_window, _| {
+        settings_window.read_with(cx, |settings_window, cx| {
+            assert_eq!(
+                settings_window.allowlist_roots(cx),
+                [std::path::PathBuf::from("/workspace2/worktree_c")]
+            );
             let worktree_names: Vec<_> = settings_window
                 .worktree_root_dirs
                 .values()
@@ -6967,6 +7020,40 @@ mod settings_page_tests {
     use super::*;
 
     #[gpui::test]
+    fn settings_json_paths_navigate_to_moved_pages(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+            test::register_settings(cx);
+            AppState::set_global(AppState::test(cx), cx);
+            SettingsWindow::new(None, window, cx)
+        });
+
+        settings_window.update_in(cx, |settings_window, window, cx| {
+            for (json_path, page_title) in [
+                ("reduce_motion", "Accessibility"),
+                ("agent_chat.sound_when_done", "Sound"),
+                ("agent_chat.default_mode", "Agent Chat"),
+            ] {
+                assert!(
+                    settings_window.navigate_to_setting(json_path, window, cx),
+                    "{json_path} should navigate to its settings page"
+                );
+                assert_eq!(settings_window.current_page().title, page_title);
+            }
+
+            assert!(
+                settings_window
+                    .visible_page_items()
+                    .any(|(_, item)| matches!(
+                        item,
+                        SettingsPageItem::RuntimeInfo(RuntimeInfo::AgentAllowlist)
+                    ))
+            );
+            assert!(settings_window.allowlist_roots(cx).is_empty());
+            assert!(!settings_window.navigate_to_setting("unknown.setting", window, cx));
+        });
+    }
+
+    #[gpui::test]
     fn settings_hide_inactive_runtime_features(cx: &mut gpui::TestAppContext) {
         fn has_path(pages: &[SettingsPage], expected: &str) -> bool {
             pages
@@ -6985,7 +7072,25 @@ mod settings_page_tests {
 
             set_runtime_profile("minimal", &[], cx);
             let minimal = page_data::settings_data(cx);
-            for title in ["Agent Chat", "Debugger", "Terminal", "Version Control"] {
+            for (title, path) in [
+                ("Accessibility", "reduce_motion"),
+                ("Sound", "agent_chat.sound_when_done"),
+                ("Agent Chat", "agent_chat.default_mode"),
+            ] {
+                let matching_pages = baseline
+                    .iter()
+                    .filter(|page| has_path(std::slice::from_ref(*page), path))
+                    .map(|page| page.title)
+                    .collect::<Vec<_>>();
+                assert_eq!(matching_pages, [title]);
+            }
+            for title in [
+                "Agent Chat",
+                "Sound",
+                "Debugger",
+                "Terminal",
+                "Version Control",
+            ] {
                 assert!(baseline.iter().any(|page| page.title == title), "{title}");
                 assert!(!minimal.iter().any(|page| page.title == title), "{title}");
             }

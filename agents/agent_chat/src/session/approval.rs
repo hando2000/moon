@@ -101,7 +101,7 @@ impl AgentSession {
         #[cfg(not(test))]
         let (broker, mut requests, captures) = match broker.with_allowlist(
             &self.metadata.cwd,
-            &paths::data_dir().join("agent-allowlist.db"),
+            &agent_permissions::allowlist::database_path(paths::data_dir()),
         ) {
             Ok(broker) => (broker, requests, captures),
             Err(error) => {

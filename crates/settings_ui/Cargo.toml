@@ -17,6 +17,7 @@ test-support = []
 
 [dependencies]
 agent_chat_settings_content.workspace = true
+agent_permissions.workspace = true
 anyhow.workspace = true
 component.workspace = true
 dap.workspace = true

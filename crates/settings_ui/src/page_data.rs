@@ -56,11 +56,12 @@ macro_rules! concat_sections {
 pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
     let mut pages = vec![general_page(cx), editor_page()];
     if SettingsRuntimeProfile::includes("agents", cx) {
-        pages.push(agent_chat_page());
+        pages.extend([agent_chat_page(), sound_page()]);
     }
     pages.extend([
         keymap_page(),
         appearance_page(),
+        accessibility_page(),
         languages_and_tools_page(cx),
         search_and_files_page(),
         window_and_layout_page(),
@@ -1176,7 +1177,7 @@ fn appearance_page() -> SettingsPage {
         ]
     }
 
-    fn cursor_section() -> [SettingsPageItem; 7] {
+    fn cursor_section() -> [SettingsPageItem; 6] {
         [
             SettingsPageItem::SectionHeader("Cursor"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -1250,19 +1251,6 @@ fn appearance_page() -> SettingsPage {
                     pick: |settings_content| settings_content.hide_mouse.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.hide_mouse = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Reduce Motion",
-                description: "Whether to reduce non-essential motion, such as loading spinners, by rendering them in a static state.",
-                field: Box::new(SettingField {
-                    json_path: Some("reduce_motion"),
-                    pick: |settings_content| settings_content.reduce_motion.as_ref(),
-                    write: |settings_content, value, _| {
-                        settings_content.reduce_motion = value;
                     },
                 }),
                 metadata: None,
@@ -7612,8 +7600,150 @@ fn version_control_page() -> SettingsPage {
     }
 }
 
+fn accessibility_page() -> SettingsPage {
+    SettingsPage {
+        title: "Accessibility",
+        items: Box::new([
+            SettingsPageItem::SectionHeader("Motion"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Reduce Motion",
+                description: "Whether to reduce non-essential motion, such as loading spinners, by rendering them in a static state.",
+                field: Box::new(SettingField {
+                    json_path: Some("reduce_motion"),
+                    pick: |settings_content| settings_content.reduce_motion.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.reduce_motion = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]),
+    }
+}
+
+fn sound_page() -> SettingsPage {
+    fn notifications_section() -> [SettingsPageItem; 6] {
+        [
+            SettingsPageItem::SectionHeader("Notifications"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Sound When Done",
+                description: "Play a sound when an agent finishes.",
+                field: Box::new(SettingField {
+                    json_path: Some("agent_chat.sound_when_done"),
+                    pick: |settings_content| {
+                        settings_content
+                            .namespace::<AgentChatSettingsContent>()?
+                            .sound_when_done
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .namespace_mut::<AgentChatSettingsContent>()
+                            .sound_when_done = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Sound When Input Is Needed",
+                description: "Play a sound when an agent needs your input.",
+                field: Box::new(SettingField {
+                    json_path: Some("agent_chat.sound_when_needs_input"),
+                    pick: |settings_content| {
+                        settings_content
+                            .namespace::<AgentChatSettingsContent>()?
+                            .sound_when_needs_input
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .namespace_mut::<AgentChatSettingsContent>()
+                            .sound_when_needs_input = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Sound On Error",
+                description: "Play a sound when an agent fails.",
+                field: Box::new(SettingField {
+                    json_path: Some("agent_chat.sound_on_error"),
+                    pick: |settings_content| {
+                        settings_content
+                            .namespace::<AgentChatSettingsContent>()?
+                            .sound_on_error
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .namespace_mut::<AgentChatSettingsContent>()
+                            .sound_on_error = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Desktop Notifications",
+                description: if cfg!(target_os = "macos") {
+                    "Show a notification when an agent finishes, needs input or fails. Allow Moon to send notifications in System Settings for this to work."
+                } else {
+                    "Show a notification when an agent finishes, needs input or fails."
+                },
+                field: Box::new(SettingField {
+                    json_path: Some("agent_chat.notifications"),
+                    pick: |settings_content| {
+                        settings_content
+                            .namespace::<AgentChatSettingsContent>()?
+                            .notifications
+                            .as_ref()
+                    },
+                    write: |settings_content, value, cx| {
+                        settings_content
+                            .namespace_mut::<AgentChatSettingsContent>()
+                            .notifications = value;
+                        if cfg!(target_os = "macos") && value == Some(true) {
+                            ask_to_allow_notifications(cx);
+                        }
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Only In Background",
+                description: "Only notify when Moon is not the active app.",
+                field: Box::new(SettingField {
+                    json_path: Some("agent_chat.notify_only_in_background"),
+                    pick: |settings_content| {
+                        settings_content
+                            .namespace::<AgentChatSettingsContent>()?
+                            .notify_only_in_background
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .namespace_mut::<AgentChatSettingsContent>()
+                            .notify_only_in_background = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
+    SettingsPage {
+        title: "Sound",
+        items: Box::new(notifications_section()),
+    }
+}
+
 fn agent_chat_page() -> SettingsPage {
-    fn general_section() -> [SettingsPageItem; 4] {
+    fn general_section() -> [SettingsPageItem; 5] {
         [
             SettingsPageItem::SectionHeader("General"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -7631,6 +7761,26 @@ fn agent_chat_page() -> SettingsPage {
                         settings_content
                             .namespace_mut::<AgentChatSettingsContent>()
                             .enabled = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Default Mode",
+                description: "Choose the mode for new agent sessions.",
+                field: Box::new(SettingField {
+                    json_path: Some("agent_chat.default_mode"),
+                    pick: |settings| {
+                        settings
+                            .namespace::<AgentChatSettingsContent>()?
+                            .default_mode
+                            .as_ref()
+                    },
+                    write: |settings, value, _| {
+                        settings
+                            .namespace_mut::<AgentChatSettingsContent>()
+                            .default_mode = value
                     },
                 }),
                 metadata: None,
@@ -7825,119 +7975,6 @@ fn agent_chat_page() -> SettingsPage {
         ]
     }
 
-    fn notifications_section() -> [SettingsPageItem; 6] {
-        [
-            SettingsPageItem::SectionHeader("Notifications"),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Sound When Done",
-                description: "Play a sound when an agent finishes.",
-                field: Box::new(SettingField {
-                    json_path: Some("agent_chat.sound_when_done"),
-                    pick: |settings_content| {
-                        settings_content
-                            .namespace::<AgentChatSettingsContent>()?
-                            .sound_when_done
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .namespace_mut::<AgentChatSettingsContent>()
-                            .sound_when_done = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Sound When Input Is Needed",
-                description: "Play a sound when an agent needs your input.",
-                field: Box::new(SettingField {
-                    json_path: Some("agent_chat.sound_when_needs_input"),
-                    pick: |settings_content| {
-                        settings_content
-                            .namespace::<AgentChatSettingsContent>()?
-                            .sound_when_needs_input
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .namespace_mut::<AgentChatSettingsContent>()
-                            .sound_when_needs_input = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Sound On Error",
-                description: "Play a sound when an agent fails.",
-                field: Box::new(SettingField {
-                    json_path: Some("agent_chat.sound_on_error"),
-                    pick: |settings_content| {
-                        settings_content
-                            .namespace::<AgentChatSettingsContent>()?
-                            .sound_on_error
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .namespace_mut::<AgentChatSettingsContent>()
-                            .sound_on_error = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Desktop Notifications",
-                description: if cfg!(target_os = "macos") {
-                    "Show a notification when an agent finishes, needs input or fails. Allow Moon to send notifications in System Settings for this to work."
-                } else {
-                    "Show a notification when an agent finishes, needs input or fails."
-                },
-                field: Box::new(SettingField {
-                    json_path: Some("agent_chat.notifications"),
-                    pick: |settings_content| {
-                        settings_content
-                            .namespace::<AgentChatSettingsContent>()?
-                            .notifications
-                            .as_ref()
-                    },
-                    write: |settings_content, value, cx| {
-                        settings_content
-                            .namespace_mut::<AgentChatSettingsContent>()
-                            .notifications = value;
-                        if cfg!(target_os = "macos") && value == Some(true) {
-                            ask_to_allow_notifications(cx);
-                        }
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Only In Background",
-                description: "Only notify when Moon is not the active app.",
-                field: Box::new(SettingField {
-                    json_path: Some("agent_chat.notify_only_in_background"),
-                    pick: |settings_content| {
-                        settings_content
-                            .namespace::<AgentChatSettingsContent>()?
-                            .notify_only_in_background
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .namespace_mut::<AgentChatSettingsContent>()
-                            .notify_only_in_background = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-        ]
-    }
-
     fn new_chats_section() -> Vec<SettingsPageItem> {
         let mut items = vec![
             SettingsPageItem::SectionHeader("New Chats"),
@@ -7973,6 +8010,7 @@ fn agent_chat_page() -> SettingsPage {
         let mut items = vec![
             SettingsPageItem::SectionHeader("Agents"),
             SettingsPageItem::RuntimeInfo(RuntimeInfo::AgentProviders),
+            SettingsPageItem::RuntimeInfo(RuntimeInfo::AgentAllowlist),
         ];
         items.extend(crate::agent_settings::option_items());
         items.extend(crate::agent_settings::shown_items());
@@ -8117,8 +8155,7 @@ fn agent_chat_page() -> SettingsPage {
             chat_section(),
             new_chats_section(),
             context_section(),
-            commit_message_section(),
-            notifications_section()
+            commit_message_section()
         ],
     }
 }
