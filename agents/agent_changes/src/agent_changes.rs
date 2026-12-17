@@ -81,6 +81,11 @@ pub struct AgentHunk {
     pub baseline_source: BaselineSource,
     pub partial: bool,
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HunkText {
+    pub before: String,
+    pub after: String,
+}
 #[derive(Clone, Debug)]
 pub enum HunkFilter {
     Session(SessionKey),
@@ -170,6 +175,10 @@ pub trait ChangeTrackerBackend: 'static {
     );
     fn end_turn(&self, turn: TurnId, end: TurnEnd, cx: &mut Context<AgentChangeTracker>);
     fn hunks(&self, filter: HunkFilter, cx: &App) -> Vec<AgentHunk>;
+    /// Returns exact before/after text for one hunk, or `None` when the backend cannot provide it.
+    fn hunk_text(&self, _id: HunkId, _cx: &App) -> Option<HunkText> {
+        None
+    }
     fn open_review_epoch(
         &self,
         session: SessionKey,
@@ -242,6 +251,9 @@ impl AgentChangeTracker {
     }
     pub fn hunks(&self, filter: HunkFilter, cx: &App) -> Vec<AgentHunk> {
         self.0.hunks(filter, cx)
+    }
+    pub fn hunk_text(&self, id: HunkId, cx: &App) -> Option<HunkText> {
+        self.0.hunk_text(id, cx)
     }
     pub fn pending_count(&self, filter: HunkFilter, cx: &App) -> usize {
         self.hunks(filter, cx)

@@ -96,6 +96,10 @@ async fn service_decisions_are_atomic_and_scoped_to_epochs(cx: &mut gpui::TestAp
             .expect("insert hunk");
     }
     let tracker = cx.update(|cx| cx.new(|_| AgentChangeTracker::new(backend.clone())));
+    assert_eq!(
+        tracker.read_with(cx, |tracker, cx| tracker.hunk_text(HunkId(0), cx)),
+        None
+    );
     let first = tracker.update(cx, |tracker, cx| {
         tracker.open_review_epoch(session.clone(), cx)
     });

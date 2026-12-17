@@ -199,6 +199,13 @@ impl FileReview {
             .collect()
     }
 
+    pub fn hunk_text(&self, index: usize) -> Option<(String, String)> {
+        let hunk = self.hunks().get(index)?.clone();
+        let before = lines(&self.baseline).get(hunk.base_lines)?.concat();
+        let after = lines(&self.current).get(hunk.current_lines)?.concat();
+        Some((before, after))
+    }
+
     /// Accept every hunk at `indices` (positions in [`FileReview::hunks`]): B takes C's text.
     pub fn accept(&mut self, indices: &[usize]) -> Result<()> {
         let hunks = self.pending_hunks(indices)?;

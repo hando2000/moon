@@ -51,3 +51,7 @@ onboarding.agents.continue_none,04 C.3.4 · 0 agent sẵn sàng,Continue without
 onboarding.first_light.title,04 C.3.6 · Bước 6,First light.,Ánh sáng đầu tiên.
 agent.state.needs_you,05 A-20 · 07 §1.3 · chấm Harvest + Breath,Needs you,Cần bạn
 composer.placeholder,04 C.9.7 · Composer,"Ask Claude Code — @ to add context, / for commands","Hỏi Claude Code — @ để thêm ngữ cảnh, / cho lệnh"
+review.commit_guard.title,UC-05 BR-14,Review agent changes before committing,Kiểm tra thay đổi của agent trước khi commit
+review.commit_guard.detail,UC-05 BR-14,"{count} unreviewed agent changes across {files} files.","Còn {count} thay đổi của agent ở {files} file chưa được duyệt."
+review.format_guard.reason,UC-05 BR-14,Agent changes are pending review.,Thay đổi của agent đang chờ duyệt.
+review.commit_guard.action,UC-05 BR-14,Review changes,Xem lại thay đổi

@@ -22,8 +22,8 @@ use util::ResultExt as _;
 
 use crate::{
     AgentChangeTracker, AgentHunk, BaselineSource, ChangeEvent, ChangeTrackerBackend,
-    ConflictSource, DecisionId, HunkFilter, HunkId, HunkStatus, KeptFileIssue, Resolution,
-    ReviewEpoch, SessionKey, TurnEnd, TurnId,
+    ConflictSource, DecisionId, HunkFilter, HunkId, HunkStatus, HunkText, KeptFileIssue,
+    Resolution, ReviewEpoch, SessionKey, TurnEnd, TurnId,
     baseline::TurnBaselines,
     layers::{FileDecision, FileLayers},
     ledger::{Ledger, LedgerSnapshot, StoredSession, crash_point},
@@ -1263,6 +1263,19 @@ impl ChangeTrackerBackend for DiskBackend {
                 HunkFilter::PendingOnly => matches!(hunk.status, HunkStatus::Pending),
             })
             .collect()
+    }
+
+    fn hunk_text(&self, id: HunkId, _cx: &App) -> Option<HunkText> {
+        let state = self.state.borrow();
+        state.files.values().find_map(|file| {
+            file.layers.layers().iter().find_map(|layer| {
+                let index = hunk_ids(&layer.review, layer.id)
+                    .into_iter()
+                    .position(|candidate| candidate == id)?;
+                let (before, after) = layer.review.hunk_text(index)?;
+                Some(HunkText { before, after })
+            })
+        })
     }
 
     fn open_review_epoch(

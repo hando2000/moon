@@ -10,8 +10,8 @@ use project::{ProjectPath, WorktreeId};
 use util::rel_path::RelPath;
 
 use crate::{
-    AgentChangeTracker, BaselineSource, ConflictSource, HunkFilter, HunkStatus, Resolution,
-    SessionKey, TurnEnd,
+    AgentChangeTracker, BaselineSource, ConflictSource, HunkFilter, HunkStatus, HunkText,
+    Resolution, SessionKey, TurnEnd,
     disk_backend::{
         DiskBackend, Keeper, PathResolver, WriteHooks, replace_if_unchanged, write_files,
     },
@@ -183,6 +183,11 @@ impl Harness {
             .read_with(cx, |tracker, cx| tracker.hunks(filter, cx))
     }
 
+    fn hunk_text(&self, id: crate::HunkId, cx: &mut TestAppContext) -> Option<HunkText> {
+        self.tracker
+            .read_with(cx, |tracker, cx| tracker.hunk_text(id, cx))
+    }
+
     fn read(&self, name: &str) -> Option<String> {
         fs::read_to_string(self.path(name)).ok()
     }
@@ -203,6 +208,28 @@ impl Harness {
         });
         task.await
     }
+}
+
+#[gpui::test]
+async fn tracker_exposes_hunk_before_and_after_text_from_the_file(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "one\nbefore\nend\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let session = session("review");
+    harness.begin_turn(&session, cx).await;
+    harness
+        .agent_writes(&session, "a.txt", "one\nafter\nend\n", cx)
+        .await;
+
+    let hunks = harness.hunks(HunkFilter::Session(session), cx);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(
+        harness.hunk_text(hunks[0].id, cx),
+        Some(HunkText {
+            before: "before\n".to_owned(),
+            after: "after\n".to_owned(),
+        })
+    );
 }
 
 #[gpui::test]
