@@ -82,8 +82,10 @@ impl ReviewUndoHistory {
         }
     }
 
-    fn take_latest(&mut self) -> Option<(u64, Vec<DecisionId>)> {
-        self.latest_action.take()
+    fn take_latest_in_undo_order(&mut self) -> Option<(u64, Vec<DecisionId>)> {
+        let (action_id, mut decisions) = self.latest_action.take()?;
+        decisions.reverse();
+        Some((action_id, decisions))
     }
 }
 
@@ -315,7 +317,7 @@ impl ReviewPanel {
         let Some(tracker) = agent_changes(cx) else {
             return;
         };
-        let Some((action_id, decisions)) = self.undo_history.take_latest() else {
+        let Some((action_id, decisions)) = self.undo_history.take_latest_in_undo_order() else {
             return;
         };
         let tasks: Vec<_> = decisions
@@ -337,6 +339,7 @@ impl ReviewPanel {
             cx.update(|cx| {
                 if !failed_decisions.is_empty()
                     && let Err(error) = panel.update(cx, |panel, _| {
+                        failed_decisions.reverse();
                         panel.undo_history.record_all(action_id, failed_decisions)
                     })
                 {
@@ -1038,10 +1041,22 @@ mod tests {
         history.record(latest_action, DecisionId(3));
 
         assert_eq!(
-            history.take_latest(),
+            history.take_latest_in_undo_order(),
             Some((latest_action, vec![DecisionId(3)]))
         );
-        assert_eq!(history.take_latest(), None);
+        assert_eq!(history.take_latest_in_undo_order(), None);
+    }
+
+    #[test]
+    fn undo_history_reverses_multi_session_decision_order() {
+        let mut history = ReviewUndoHistory::default();
+        let action_id = history.begin_action();
+        history.record_all(action_id, [DecisionId(1), DecisionId(2)]);
+
+        assert_eq!(
+            history.take_latest_in_undo_order(),
+            Some((action_id, vec![DecisionId(2), DecisionId(1)]))
+        );
     }
 
     #[test]
@@ -1052,11 +1067,11 @@ mod tests {
         history.record(latest_action, DecisionId(2));
         history.record(older_action, DecisionId(1));
         assert_eq!(
-            history.take_latest(),
+            history.take_latest_in_undo_order(),
             Some((latest_action, vec![DecisionId(2)]))
         );
         history.record(older_action, DecisionId(3));
 
-        assert_eq!(history.take_latest(), None);
+        assert_eq!(history.take_latest_in_undo_order(), None);
     }
 }
