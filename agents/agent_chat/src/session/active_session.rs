@@ -20,6 +20,9 @@ use language::LanguageRegistry;
 use settings::Settings as _;
 use util::ResultExt as _;
 
+#[cfg(all(target_os = "macos", not(test)))]
+use gpui::AppContext as _;
+
 use crate::AgentChatSettings;
 
 use super::{
@@ -127,7 +130,11 @@ pub struct AgentSession {
     pub(super) phase: agent_spi::SessionPhase,
     pub(super) agent_mode: agent_spi::AgentMode,
     rate_limit_timer: Option<Task<()>>,
-    pub(super) tracked_turn: Option<(gpui::Entity<agent_changes::AgentChangeTracker>, agent_changes::TurnId, agent_changes::SessionKey)>,
+    pub(super) tracked_turn: Option<(
+        gpui::Entity<agent_changes::AgentChangeTracker>,
+        agent_changes::TurnId,
+        agent_changes::SessionKey,
+    )>,
     pub(super) working: bool,
     pub(super) compacting: bool,
     pub(super) background_tasks: Vec<BackgroundTask>,
@@ -371,15 +378,23 @@ impl AgentSession {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(5)).await;
                     // Check the local routing table without sending a probe or replaying a failed turn.
-                    let reachable = cx.background_spawn(async {
-                        std::process::Command::new("/usr/sbin/scutil")
-                            .args(["-r", "0.0.0.0"]).output()
-                            .map(|output| output.status.success() && output.stdout.starts_with(b"Reachable"))
-                    }).await;
+                    let reachable = cx
+                        .background_spawn(async {
+                            smol::process::Command::new("/usr/sbin/scutil")
+                                .args(["-r", "0.0.0.0"])
+                                .output()
+                                .await
+                                .map(|output| {
+                                    output.status.success()
+                                        && output.stdout.starts_with(b"Reachable")
+                                })
+                        })
+                        .await;
                     match reachable {
                         Ok(false) => continue,
                         Ok(true) => {
-                            this.update(cx, |session, cx| session.mark_online(cx)).log_err();
+                            this.update(cx, |session, cx| session.mark_online(cx))
+                                .log_err();
                         }
                         Err(error) => log::warn!("Failed to check network route: {error}"),
                     }
@@ -464,16 +479,22 @@ impl AgentSession {
         true
     }
 
-    pub(crate) fn restart_from_last_request(&mut self, cx:&mut Context<Self>) {
+    pub(crate) fn restart_from_last_request(&mut self, cx: &mut Context<Self>) {
         let Some(request) = self.entries().iter().rev().find_map(|entry| match entry {
-            Entry::User{text,..}=>Some(text.to_string()),
-            _=>None,
+            Entry::User { text, .. } => Some(text.to_string()),
+            _ => None,
         }) else {
-            self.push_notice("No previous request was found. Resume the session instead.".into(),true,cx);
+            self.push_notice(
+                "No previous request was found. Resume the session instead.".into(),
+                true,
+                cx,
+            );
             return;
         };
-        let summary=format!("The previous session stopped unexpectedly. Review partial changes in the working directory before continuing the last request:\n{request}");
-        self.start_fresh_with_summary(summary,cx);
+        let summary = format!(
+            "The previous session stopped unexpectedly. Review partial changes in the working directory before continuing the last request:\n{request}"
+        );
+        self.start_fresh_with_summary(summary, cx);
     }
 
     pub fn start_fresh_with_summary(&mut self, summary: String, cx: &mut Context<Self>) -> bool {
@@ -493,7 +514,7 @@ impl AgentSession {
         if !self.apply_phase_event(super::phase::PhaseEvent::StartFresh, cx) {
             return false;
         }
-        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted,cx);
+        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
         self.run = None;
         self.metadata.native_session_id = None;
         self.metadata.fork_source = None;
@@ -559,8 +580,8 @@ impl AgentSession {
             return IdleCheck::Wait(remaining);
         }
         if self.run_is_quiet() {
-            self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted,cx);
-        self.run = None;
+            self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
+            self.run = None;
             cx.notify();
         }
         if self.must_stay_loaded() {
@@ -1007,8 +1028,8 @@ impl AgentSession {
             return;
         }
         if new_turn && (self.restart_on_next_send || self.metadata.dropped_prompt.is_some()) {
-            self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted,cx);
-        self.run = None;
+            self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
+            self.run = None;
             self.restart_on_next_send = false;
         }
         if let Some(run) = &self.run {
@@ -1032,8 +1053,8 @@ impl AgentSession {
                 cx.notify();
                 return;
             }
-            self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted,cx);
-        self.run = None;
+            self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
+            self.run = None;
         }
         self.start_run(prompt, cx);
     }
@@ -1196,9 +1217,13 @@ impl AgentSession {
             })
     }
 
-    pub(super) fn finish_tracked_turn(&mut self, end:agent_changes::TurnEnd, cx:&mut Context<Self>) {
+    pub(super) fn finish_tracked_turn(
+        &mut self,
+        end: agent_changes::TurnEnd,
+        cx: &mut Context<Self>,
+    ) {
         if let Some((tracker, turn, _)) = self.tracked_turn.take() {
-            tracker.update(cx, |tracker,cx| tracker.end_turn(turn,end,cx));
+            tracker.update(cx, |tracker, cx| tracker.end_turn(turn, end, cx));
         }
     }
 
@@ -1321,16 +1346,18 @@ impl AgentSession {
             trusted: self.project_is_trusted(cx),
         };
 
-        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted,cx);
+        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
         let interrupt_for_start = interrupt.clone();
         let baseline = agent_changes::agent_changes(cx).map(|tracker| {
             let key = agent_changes::SessionKey {
                 session_id: self.metadata.id.clone().into(),
                 provider: profile_id.clone(),
-                label:self.display_name.clone(),
+                label: self.display_name.clone(),
             };
-            let task = tracker.update(cx,|tracker,cx| tracker.begin_turn(key.clone(), &[self.metadata.cwd.clone().into()],cx));
-            (tracker,key,task)
+            let task = tracker.update(cx, |tracker, cx| {
+                tracker.begin_turn(key.clone(), &[self.metadata.cwd.clone().into()], cx)
+            });
+            (tracker, key, task)
         });
         let events = cx.spawn(async move |this, cx| {
             let _ide_tools = ide_tools;
@@ -1455,8 +1482,8 @@ impl AgentSession {
         if !transitioned {
             self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
         }
-        if let agent_spi::SessionPhase::Crashed {exit_code,..}=self.phase {
-            self.finish_tracked_turn(agent_changes::TurnEnd::Crashed{exit_code},cx);
+        if let agent_spi::SessionPhase::Crashed { exit_code, .. } = self.phase {
+            self.finish_tracked_turn(agent_changes::TurnEnd::Crashed { exit_code }, cx);
         } else {
             self.transcript.mark_last_message_undelivered();
         }
@@ -1488,7 +1515,7 @@ impl AgentSession {
         if self.user_stopped {
             self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
         }
-        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted,cx);
+        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
         self.run = None;
         self.background_tasks.clear();
         self.known_tasks.clear();
@@ -1543,7 +1570,7 @@ impl AgentSession {
     pub(super) fn close_for_deletion(&mut self, cx: &mut Context<Self>) -> Vec<Task<()>> {
         self.deleted = true;
         self.rate_limit_timer = None;
-        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted,cx);
+        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
         self.run = None;
         self.pending_entries_save = None;
         self.prompt_after_stop = None;

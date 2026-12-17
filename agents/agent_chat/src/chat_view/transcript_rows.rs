@@ -1078,8 +1078,13 @@ impl ChatView {
         let is_copied = self.copied.as_ref() == Some(&copy_key);
         let session = self.session.read(cx);
         let agent_name = agent_spi::agent_registry(cx).display_name(session.kind());
-        let current = self.subagent.is_none() && self.entries(cx).iter().rposition(|entry|matches!(entry,Entry::Notice{is_error:true,..}))==Some(index);
-        let crash = current && matches!(session.phase(), agent_spi::SessionPhase::Crashed{..});
+        let current = self.subagent.is_none()
+            && self
+                .entries(cx)
+                .iter()
+                .rposition(|entry| matches!(entry, Entry::Notice { is_error: true, .. }))
+                == Some(index);
+        let crash = current && matches!(session.phase(), agent_spi::SessionPhase::Crashed { .. });
         let retry_user_index = (!crash && !session.is_working() && session.provider_registered(cx))
             .then(|| {
                 let turn_index = self.transcript.turn_for_entry(index)?;
@@ -1112,19 +1117,45 @@ impl ChatView {
                     agent = agent_name
                 )),
             ),
-            ErrorKind::RunOrNetwork => (ui_text::text!("The agent could not finish this request"), Some(ui_text::text!("Check your connection and agent settings, then try again."))),
+            ErrorKind::RunOrNetwork => (
+                ui_text::text!("The agent could not finish this request"),
+                Some(ui_text::text!(
+                    "Check your connection and agent settings, then try again."
+                )),
+            ),
         };
-        let (title,note,log) = match session.phase() {
-            agent_spi::SessionPhase::Crashed{exit_code,at,output_tail} if crash => {
-                let code = exit_code.map(|value|format!("Exit code {value}")).unwrap_or_else(||"Exit code unavailable".into());
-                let details = format!("{code} · {}",at.to_rfc3339());
-                let tail = output_tail.get(output_tail.len().saturating_sub(20)..).unwrap_or_default().join("\n");
-                (ui_text::text!("The session ended unexpectedly"),Some(SharedString::from(details.clone())),format!("{details}\n{text}\n{tail}"))
+        let (title, note, log) = match session.phase() {
+            agent_spi::SessionPhase::Crashed {
+                exit_code,
+                at,
+                output_tail,
+            } if crash => {
+                let code = exit_code
+                    .map(|value| format!("Exit code {value}"))
+                    .unwrap_or_else(|| "Exit code unavailable".into());
+                let details = format!("{code} · {}", at.to_rfc3339());
+                let tail = output_tail
+                    .get(output_tail.len().saturating_sub(20)..)
+                    .unwrap_or_default()
+                    .join("\n");
+                (
+                    ui_text::text!("The session ended unexpectedly"),
+                    Some(SharedString::from(details.clone())),
+                    format!("{details}\n{text}\n{tail}"),
+                )
             }
-            agent_spi::SessionPhase::Offline{..} if current => (ui_text::text!("Offline"),Some(ui_text::text!("New messages will be queued until the connection returns.")),text.to_string()),
-            _ => (title,note,text.to_string())
+            agent_spi::SessionPhase::Offline { .. } if current => (
+                ui_text::text!("Offline"),
+                Some(ui_text::text!(
+                    "New messages will be queued until the connection returns."
+                )),
+                text.to_string(),
+            ),
+            _ => (title, note, text.to_string()),
         };
-        let show_settings = !session.provider_registered(cx) || (!crash && retry_user_index.is_none()) || is_warning;
+        let show_settings = !session.provider_registered(cx)
+            || (!crash && retry_user_index.is_none())
+            || is_warning;
         div()
             .py(px(4.))
             .w_full()
