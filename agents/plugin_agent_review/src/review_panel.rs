@@ -124,7 +124,7 @@ async fn reject_layers(
     tracker: &Entity<agent_changes::AgentChangeTracker>,
     groups: Vec<(ReviewEpoch, Vec<HunkId>)>,
     cx: &mut gpui::AsyncApp,
-) -> Vec<DecisionId> {
+) -> (Vec<DecisionId>, Option<String>) {
     let mut decisions = Vec::new();
     for (epoch, ids) in groups {
         match tracker
@@ -134,18 +134,23 @@ async fn reject_layers(
             Ok(decision) => decisions.push(decision),
             Err(error) => {
                 log::error!("reject all review hunks failed: {error:#}");
-                break;
+                return (
+                    decisions,
+                    Some(format!(
+                        "Reject All stopped. Review the remaining changes and try again. {error:#}"
+                    )),
+                );
             }
         }
     }
-    decisions
+    (decisions, None)
 }
 
 async fn undo_layers(
     tracker: &Entity<agent_changes::AgentChangeTracker>,
     decisions: Vec<DecisionId>,
     cx: &mut gpui::AsyncApp,
-) -> Vec<DecisionId> {
+) -> (Vec<DecisionId>, Option<String>) {
     let mut pending = decisions.into_iter();
     while let Some(decision) = pending.next() {
         if let Err(error) = tracker
@@ -155,10 +160,15 @@ async fn undo_layers(
             log::error!("undo review decision failed: {error:#}");
             let mut remaining: Vec<_> = pending.rev().collect();
             remaining.push(decision);
-            return remaining;
+            return (
+                remaining,
+                Some(format!(
+                    "Undo stopped. Check the file before retrying. {error:#}"
+                )),
+            );
         }
     }
-    Vec::new()
+    (Vec::new(), None)
 }
 
 pub(crate) struct ReviewPanel {
@@ -170,6 +180,7 @@ pub(crate) struct ReviewPanel {
     epochs: HashMap<SessionKey, ReviewEpoch>,
     undo_history: ReviewUndoHistory,
     batch_running: bool,
+    batch_error: Option<String>,
     feedback_editor: Entity<Editor>,
     feedback_hunk: Option<HunkId>,
     tracker_subscription: Option<Subscription>,
@@ -196,6 +207,7 @@ impl ReviewPanel {
                 epochs: HashMap::new(),
                 undo_history: ReviewUndoHistory::default(),
                 batch_running: false,
+                batch_error: None,
                 feedback_editor,
                 feedback_hunk: None,
                 tracker_subscription: None,
@@ -308,17 +320,19 @@ impl ReviewPanel {
         if groups.is_empty() {
             return;
         }
+        self.batch_error = None;
         self.batch_running = true;
         let action_id = self.undo_history.begin_action();
         let panel = cx.weak_entity();
         let follow = cx.spawn(async move |_, cx| {
-            let decisions = reject_layers(&tracker, groups, cx).await;
+            let (decisions, error) = reject_layers(&tracker, groups, cx).await;
             cx.update(|cx| {
                 if let Some(&decision) = decisions.last() {
                     super::offer_undo(decision, cx);
                 }
                 if let Err(error) = panel.update(cx, |panel, cx| {
                     panel.batch_running = false;
+                    panel.batch_error = error;
                     cx.notify();
                     panel.undo_history.record_all(action_id, decisions)
                 }) {
@@ -383,13 +397,15 @@ impl ReviewPanel {
         let Some((action_id, decisions)) = self.undo_history.take_latest_in_undo_order() else {
             return;
         };
+        self.batch_error = None;
         self.batch_running = true;
         let panel = cx.weak_entity();
         let follow = cx.spawn(async move |_, cx| {
-            let remaining = undo_layers(&tracker, decisions, cx).await;
+            let (remaining, error) = undo_layers(&tracker, decisions, cx).await;
             cx.update(|cx| {
                 if let Err(error) = panel.update(cx, |panel, cx| {
                     panel.batch_running = false;
+                    panel.batch_error = error;
                     panel.undo_history.record_all(action_id, remaining);
                     cx.notify();
                 }) {
@@ -701,7 +717,10 @@ impl Render for ReviewPanel {
             .gap_2()
             .p_3()
             .child(review_actions)
-            .child(panel_actions);
+            .child(panel_actions)
+            .when_some(self.batch_error.clone(), |pane, error| {
+                pane.child(Label::new(error).color(Color::Error))
+            });
         if hunks.is_empty() {
             diff_pane = diff_pane.child(div().text_sm().child("No agent changes to review."));
         } else if !hunks.iter().any(|hunk| is_actionable(&hunk.status)) {
@@ -1105,7 +1124,8 @@ mod tests {
             groups.first().map(|(_, ids)| ids.first()),
             Some(hunks.first().map(|hunk| &hunk.id))
         );
-        let decisions = reject_layers(&tracker, groups, &mut cx.to_async()).await;
+        let (decisions, error) = reject_layers(&tracker, groups, &mut cx.to_async()).await;
+        assert!(error.is_none(), "{error:?}");
         assert_eq!(decisions.len(), 2);
         assert_eq!(fs::read_to_string(&path).expect("rejected"), original);
         assert_eq!(
@@ -1119,11 +1139,9 @@ mod tests {
         history.record_all(action, decisions);
         let (_, decisions) = history.take_latest_in_undo_order().expect("batch undo");
 
-        assert!(
-            undo_layers(&tracker, decisions, &mut cx.to_async())
-                .await
-                .is_empty()
-        );
+        let (remaining, error) = undo_layers(&tracker, decisions, &mut cx.to_async()).await;
+        assert!(error.is_none(), "{error:?}");
+        assert!(remaining.is_empty());
         assert_eq!(fs::read_to_string(&path).expect("undone"), edited);
         let restored =
             tracker.read_with(cx, |tracker, cx| tracker.hunks(HunkFilter::PendingOnly, cx));
@@ -1132,6 +1150,25 @@ mod tests {
             hunks.iter().map(|hunk| hunk.id).collect::<Vec<_>>()
         );
         backend.flushed().await;
+    }
+
+    #[gpui::test]
+    async fn failed_undo_keeps_the_remaining_decisions_in_retry_order(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let tracker = cx.new(|_| {
+            agent_changes::AgentChangeTracker::new(std::rc::Rc::new(
+                agent_changes::in_memory::InMemoryBackend::default(),
+            ))
+        });
+        let (remaining, error) = undo_layers(
+            &tracker,
+            vec![DecisionId(2), DecisionId(1)],
+            &mut cx.to_async(),
+        )
+        .await;
+        assert!(error.is_some());
+        assert_eq!(remaining, vec![DecisionId(1), DecisionId(2)]);
     }
 
     #[test]
