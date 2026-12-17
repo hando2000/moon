@@ -4,7 +4,7 @@ pub(crate) use git_ui_core::notifications::{open_output, show_error_toast};
 use crate::commit_context_menu::{
     CommitContextMenuData, CommitContextMenuSource, commit_context_menu,
 };
-use crate::commit_modal::CommitModal;
+use crate::commit_modal::{CommitModal, ForceMode};
 use crate::commit_tooltip::{CommitAvatar, CommitTooltip};
 use crate::commit_view::{CommitView, open_file_at_commit};
 use crate::git_panel_settings::GitPanelScrollbarAccessor;
@@ -126,6 +126,8 @@ actions!(
         OpenMenu,
         /// Focuses on the commit message editor.
         FocusEditor,
+        /// Opens the commit modal with a suggested message, preserving any existing draft.
+        OpenCommitWithDraft,
         /// Focuses on the changes list.
         FocusChanges,
         /// Select next git panel menu item, and show it in the diff view
@@ -677,6 +679,22 @@ pub fn register(workspace: &mut Workspace) {
     });
     workspace.register_action(|workspace, _: &ExpandCommitEditor, window, cx| {
         CommitModal::toggle(workspace, None, window, cx)
+    });
+    workspace.register_action(|workspace, _: &OpenCommitWithDraft, window, cx| {
+        workspace.open_panel::<GitPanel>(window, cx);
+        if let Some(panel) = workspace.panel::<GitPanel>(cx) {
+            let current_message = panel.read(cx).commit_editor.read(cx).text(cx);
+            if current_message.is_empty()
+                && let Some(message) = panel.read(cx).suggest_commit_message(cx)
+            {
+                panel.update(cx, |panel, cx| {
+                    panel.commit_editor.update(cx, |editor, cx| {
+                        editor.set_text(message, window, cx);
+                    });
+                });
+            }
+        }
+        CommitModal::toggle(workspace, Some(ForceMode::Commit), window, cx);
     });
     workspace.register_action(|workspace, _: &ToggleFillCommitEditor, window, cx| {
         if let Some(panel) = workspace.panel::<GitPanel>(cx) {
@@ -4299,6 +4317,46 @@ impl GitPanel {
             return;
         }
 
+        let has_staged_changes = self.has_staged_changes();
+        let commit_paths = self
+            .change_entries_by_path()
+            .filter(|entry| {
+                if has_staged_changes {
+                    entry.staging.has_staged()
+                } else {
+                    !entry.status.is_created()
+                }
+            })
+            .filter_map(|entry| {
+                active_repository
+                    .read(cx)
+                    .repo_path_to_project_path(&entry.repo_path, cx)
+            })
+            .collect::<Vec<_>>();
+        if let Some(guard) = workspace_spi::commit_guards(&commit_paths, cx) {
+            let prompt = window.prompt(
+                PromptLevel::Warning,
+                &guard.title,
+                Some(&guard.detail),
+                &[
+                    PromptButton::new(ui_text::text!("Review changes")),
+                    PromptButton::cancel(ui_text::text!("Cancel")),
+                ],
+                cx,
+            );
+            let primary_action = guard.primary;
+            cx.spawn_in(window, async move |this, cx| {
+                if prompt.await == Ok(0) {
+                    this.update_in(cx, |_, window, cx| {
+                        window.dispatch_action(primary_action, cx)
+                    })
+                    .log_err();
+                }
+            })
+            .detach();
+            return;
+        }
+
         let askpass = self.askpass_delegate("git commit", window, cx);
         let commit_message = self.custom_or_suggested_commit_message(window, cx);
 
@@ -4314,7 +4372,7 @@ impl GitPanel {
             self.fill_co_authors(&mut message, cx);
         }
 
-        let task = if self.has_staged_changes() {
+        let task = if has_staged_changes {
             // Repository serializes all git operations, so we can just send a commit immediately
             let commit_task = active_repository.update(cx, |repo, cx| {
                 repo.commit(message.into(), None, options, askpass, cx)
@@ -11164,6 +11222,51 @@ mod tests {
             assert!(!panel.skip_hooks_enabled());
             assert!(!panel.commit_options().no_verify);
         });
+    }
+
+    #[gpui::test]
+    async fn test_commit_guard_blocks_commit_and_staging(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, _, _, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "file": "modified\n",
+            }),
+            &[("file", StatusCode::Modified)],
+        )
+        .await;
+        let initial_index = fs
+            .with_git_state(path!("/project/.git").as_ref(), false, |state| {
+                state.index_contents.clone()
+            })
+            .expect("fake repository should exist");
+        let guarded_paths = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let recorded_paths = guarded_paths.clone();
+        let mut effects = moon_kernel::EffectScope::default();
+        cx.update(|_, cx| {
+            workspace_spi::register_commit_guard(&mut effects, cx, move |paths, _| {
+                *recorded_paths.borrow_mut() = paths.to_vec();
+                Some(workspace_spi::GuardBlock {
+                    title: "Review agent changes before committing".into(),
+                    detail: "1 unreviewed agent change across 1 file.".into(),
+                    primary: Box::new(ExpandCommitEditor),
+                })
+            });
+        });
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.commit_changes(panel.commit_options(), window, cx)
+        });
+        assert_eq!(guarded_paths.borrow().len(), 1);
+        assert_eq!(
+            fs.with_git_state(path!("/project/.git").as_ref(), false, |state| {
+                (state.commit_history.len(), state.index_contents.clone())
+            })
+            .expect("fake repository should exist"),
+            (0, initial_index)
+        );
+        cx.update(|_, cx| effects.dispose(cx));
     }
 
     #[gpui::test]

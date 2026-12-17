@@ -2,6 +2,10 @@
 
 Moon's desktop manifest starts at version 0.1.0. See [NOTICE](../../NOTICE) for the source history.
 
+## Unreleased
+
+- Added agent review with per-hunk diffs, reversible accept/reject actions, feedback, and commit safeguards.
+
 ## 0.1.0
 
 - Added project onboarding, recent workspaces and agent availability checks.

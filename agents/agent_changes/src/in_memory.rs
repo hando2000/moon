@@ -175,7 +175,7 @@ impl crate::contract_tests::TrackerContract for MemoryTracker {
 
 use crate::{
     AgentChangeTracker, AgentHunk, BaselineSource, ChangeEvent, ChangeTrackerBackend, HunkFilter,
-    HunkId, HunkStatus, Resolution, SessionKey, TurnEnd, TurnId,
+    HunkId, HunkStatus, HunkText, Resolution, SessionKey, TurnEnd, TurnId,
 };
 use gpui::{App, Context, Task};
 use std::{
@@ -499,6 +499,9 @@ impl ChangeTrackerBackend for InMemoryBackend {
             })
             .map(|entry| entry.hunk.clone())
             .collect()
+    }
+    fn hunk_text(&self, _id: HunkId, _cx: &App) -> Option<HunkText> {
+        None
     }
     fn open_review_epoch(
         &self,

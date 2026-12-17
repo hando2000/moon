@@ -1899,6 +1899,23 @@ fn compute_format_target(
         return Some(FormatTarget::Buffers(buffers.clone()));
     }
 
+    let buffers = buffers
+        .iter()
+        .filter(|buffer_entity| {
+            let buffer = buffer_entity.read(cx);
+            buffer.file().is_none_or(|file| {
+                !matches!(
+                    workspace_spi::format_guards(&ProjectPath::from_file(file.as_ref(), cx), cx),
+                    workspace_spi::FormatDecision::Skip { .. }
+                )
+            })
+        })
+        .cloned()
+        .collect::<HashSet<_>>();
+    if buffers.is_empty() {
+        return None;
+    }
+
     let multi_buffer_snapshot = multi_buffer.read(cx).snapshot(cx);
     let git_store = git_store.read(cx);
 

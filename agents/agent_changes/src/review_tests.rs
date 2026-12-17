@@ -47,6 +47,18 @@ fn take_agent_puts_back_what_the_agent_wrote() {
 }
 
 #[test]
+fn hunk_text_returns_the_tracked_before_and_after_content() {
+    let mut review = FileReview::new("keep\nbefore\nend\n");
+    review.agent_write("keep\nafter\nend\n");
+
+    assert_eq!(
+        review.hunk_text(0),
+        Some(("before\n".to_owned(), "after\n".to_owned()))
+    );
+    assert_eq!(review.hunk_text(1), None);
+}
+
+#[test]
 fn keep_mine_accepts_the_person_version() {
     let mut review = FileReview::new("a\nb\nc\n");
     review.agent_write("a\nB\nc\n");
