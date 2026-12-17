@@ -89,6 +89,78 @@ impl ReviewUndoHistory {
     }
 }
 
+fn reject_groups(
+    hunks: &[AgentHunk],
+    pending: Vec<AgentHunk>,
+    epochs: &HashMap<SessionKey, ReviewEpoch>,
+) -> Vec<(ReviewEpoch, Vec<HunkId>)> {
+    let approved: std::collections::HashSet<_> = hunks
+        .iter()
+        .filter(|hunk| hunk.status == HunkStatus::Pending)
+        .map(|hunk| (hunk.session.clone(), hunk.id))
+        .collect();
+    // The panel sorts by line number. Only the tracker retains file layer order.
+    let mut groups: Vec<(ReviewEpoch, Vec<HunkId>)> = Vec::new();
+    for hunk in pending {
+        let Some(&epoch) = epochs.get(&hunk.session) else {
+            continue;
+        };
+        if !approved.contains(&(hunk.session, hunk.id)) {
+            continue;
+        }
+        if let Some((previous, ids)) = groups.last_mut()
+            && *previous == epoch
+        {
+            ids.push(hunk.id);
+        } else {
+            groups.push((epoch, vec![hunk.id]));
+        }
+    }
+    groups
+}
+
+// The disk backend snapshots all layers when the task is created, not when it is polled.
+async fn reject_layers(
+    tracker: &Entity<agent_changes::AgentChangeTracker>,
+    groups: Vec<(ReviewEpoch, Vec<HunkId>)>,
+    cx: &mut gpui::AsyncApp,
+) -> Vec<DecisionId> {
+    let mut decisions = Vec::new();
+    for (epoch, ids) in groups {
+        match tracker
+            .update(cx, |tracker, cx| tracker.reject(epoch, &ids, cx))
+            .await
+        {
+            Ok(decision) => decisions.push(decision),
+            Err(error) => {
+                log::error!("reject all review hunks failed: {error:#}");
+                break;
+            }
+        }
+    }
+    decisions
+}
+
+async fn undo_layers(
+    tracker: &Entity<agent_changes::AgentChangeTracker>,
+    decisions: Vec<DecisionId>,
+    cx: &mut gpui::AsyncApp,
+) -> Vec<DecisionId> {
+    let mut pending = decisions.into_iter();
+    while let Some(decision) = pending.next() {
+        if let Err(error) = tracker
+            .update(cx, |tracker, cx| tracker.undo(decision, cx))
+            .await
+        {
+            log::error!("undo review decision failed: {error:#}");
+            let mut remaining: Vec<_> = pending.rev().collect();
+            remaining.push(decision);
+            return remaining;
+        }
+    }
+    Vec::new()
+}
+
 pub(crate) struct ReviewPanel {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
@@ -97,6 +169,7 @@ pub(crate) struct ReviewPanel {
     session_filter: Option<String>,
     epochs: HashMap<SessionKey, ReviewEpoch>,
     undo_history: ReviewUndoHistory,
+    batch_running: bool,
     feedback_editor: Entity<Editor>,
     feedback_hunk: Option<HunkId>,
     tracker_subscription: Option<Subscription>,
@@ -122,6 +195,7 @@ impl ReviewPanel {
                 session_filter: None,
                 epochs: HashMap::new(),
                 undo_history: ReviewUndoHistory::default(),
+                batch_running: false,
                 feedback_editor,
                 feedback_hunk: None,
                 tracker_subscription: None,
@@ -182,6 +256,9 @@ impl ReviewPanel {
     }
 
     fn accept_all(&mut self, hunks: &[AgentHunk], cx: &mut App) {
+        if self.batch_running {
+            return;
+        }
         self.ensure_epochs(hunks, cx);
         let Some(tracker) = agent_changes(cx) else {
             return;
@@ -216,52 +293,33 @@ impl ReviewPanel {
     }
 
     fn reject_all(&mut self, hunks: &[AgentHunk], cx: &mut Context<Self>) {
+        if self.batch_running {
+            return;
+        }
         self.ensure_epochs(hunks, cx);
         let Some(tracker) = agent_changes(cx) else {
             return;
         };
-        let mut grouped: Vec<(SessionKey, Vec<HunkId>)> = Vec::new();
-        for hunk in hunks {
-            if !matches!(hunk.status, HunkStatus::Pending) {
-                continue;
-            }
-            if let Some((_, ids)) = grouped
-                .iter_mut()
-                .find(|(session, _)| session == &hunk.session)
-            {
-                ids.push(hunk.id);
-            } else {
-                grouped.push((hunk.session.clone(), vec![hunk.id]));
-            }
-        }
-
-        let action_id = self.undo_history.begin_action();
-        let mut tasks = Vec::new();
-        for (session, ids) in grouped {
-            let Some(epoch) = self.epochs.get(&session).copied() else {
-                continue;
-            };
-            tasks.push(tracker.update(cx, |tracker, cx| tracker.reject(epoch, &ids, cx)));
-        }
-        if tasks.is_empty() {
+        let groups = reject_groups(
+            hunks,
+            tracker.read(cx).hunks(HunkFilter::PendingOnly, cx),
+            &self.epochs,
+        );
+        if groups.is_empty() {
             return;
         }
+        self.batch_running = true;
+        let action_id = self.undo_history.begin_action();
         let panel = cx.weak_entity();
         let follow = cx.spawn(async move |_, cx| {
-            let mut decisions = Vec::new();
-            for task in tasks {
-                match task.await {
-                    Ok(decision) => {
-                        decisions.push(decision);
-                        cx.update(|cx| super::offer_undo(decision, cx));
-                    }
-                    Err(error) => {
-                        log::error!("reject all review hunks failed: {error:#}");
-                    }
-                }
-            }
+            let decisions = reject_layers(&tracker, groups, cx).await;
             cx.update(|cx| {
-                if let Err(error) = panel.update(cx, |panel, _| {
+                if let Some(&decision) = decisions.last() {
+                    super::offer_undo(decision, cx);
+                }
+                if let Err(error) = panel.update(cx, |panel, cx| {
+                    panel.batch_running = false;
+                    cx.notify();
                     panel.undo_history.record_all(action_id, decisions)
                 }) {
                     log::error!("record reject all undo state failed: {error:#}");
@@ -273,6 +331,9 @@ impl ReviewPanel {
     }
 
     fn confirm_reject_all(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.batch_running {
+            return;
+        }
         let hunks = self.hunks(cx);
         let mut files = Vec::new();
         for hunk in &hunks {
@@ -301,7 +362,6 @@ impl ReviewPanel {
         let task = cx.spawn(async move |_, cx| match answer.await {
             Ok(0) => {
                 if let Err(error) = panel.update(cx, |panel, cx| {
-                    let hunks = panel.hunks(cx);
                     panel.reject_all(&hunks, cx);
                 }) {
                     log::error!("reject all review hunks failed: {error:#}");
@@ -314,35 +374,25 @@ impl ReviewPanel {
     }
 
     fn undo_review(&mut self, cx: &mut Context<Self>) {
+        if self.batch_running {
+            return;
+        }
         let Some(tracker) = agent_changes(cx) else {
             return;
         };
         let Some((action_id, decisions)) = self.undo_history.take_latest_in_undo_order() else {
             return;
         };
-        let tasks: Vec<_> = decisions
-            .into_iter()
-            .map(|decision| {
-                let task = tracker.update(cx, |tracker, cx| tracker.undo(decision, cx));
-                (decision, task)
-            })
-            .collect();
+        self.batch_running = true;
         let panel = cx.weak_entity();
         let follow = cx.spawn(async move |_, cx| {
-            let mut failed_decisions = Vec::new();
-            for (decision, task) in tasks {
-                if let Err(error) = task.await {
-                    log::error!("undo review decision failed: {error:#}");
-                    failed_decisions.push(decision);
-                }
-            }
+            let remaining = undo_layers(&tracker, decisions, cx).await;
             cx.update(|cx| {
-                if !failed_decisions.is_empty()
-                    && let Err(error) = panel.update(cx, |panel, _| {
-                        failed_decisions.reverse();
-                        panel.undo_history.record_all(action_id, failed_decisions)
-                    })
-                {
+                if let Err(error) = panel.update(cx, |panel, cx| {
+                    panel.batch_running = false;
+                    panel.undo_history.record_all(action_id, remaining);
+                    cx.notify();
+                }) {
                     log::error!("restore review undo state failed: {error:#}");
                 }
                 crate::schedule_editor_notify(cx);
@@ -451,6 +501,9 @@ impl ReviewPanel {
     }
 
     fn decide(&mut self, id: HunkId, accept: bool, cx: &mut Context<Self>) {
+        if self.batch_running {
+            return;
+        }
         let Some(hunk) = self.hunks(cx).into_iter().find(|hunk| hunk.id == id) else {
             return;
         };
@@ -485,6 +538,9 @@ impl ReviewPanel {
     }
 
     fn resolve(&mut self, id: HunkId, resolution: Resolution, cx: &mut Context<Self>) {
+        if self.batch_running {
+            return;
+        }
         let Some(hunk) = self.hunks(cx).into_iter().find(|hunk| hunk.id == id) else {
             return;
         };
@@ -973,6 +1029,110 @@ fn status_label(status: &HunkStatus) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn reject_all_and_undo_restore_two_layers_in_one_file(cx: &mut gpui::TestAppContext) {
+        use agent_changes::{
+            AgentChangeTracker,
+            disk_backend::{DiskBackend, PathResolver},
+            ledger::Ledger,
+        };
+        use std::{fs, path::Path, rc::Rc, sync::Arc};
+        struct Resolver;
+        impl PathResolver for Resolver {
+            fn project_path(&self, _: &Path, _: &App) -> Option<ProjectPath> {
+                Some(ProjectPath::root_path(project::WorktreeId::from_usize(1)))
+            }
+            fn buffer(&self, _: &Path, _: &App) -> Option<text::BufferSnapshot> {
+                None
+            }
+        }
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("test directory");
+        let root = directory.path().join("project");
+        fs::create_dir(&root).expect("project");
+        let root = root.canonicalize().expect("canonical project");
+        let path = root.join("test.txt");
+        let original = "one\nmiddle\nthree\n";
+        let edited = "ONE\nmiddle\nTHREE\n";
+        fs::write(&path, original).expect("initial file");
+        let ledger = Arc::new(Ledger::open(&directory.path().join("ledger")).expect("open ledger"));
+        let restored = DiskBackend::load(&ledger).expect("read ledger");
+        let backend = Rc::new(
+            cx.update(|cx| DiskBackend::new(ledger, restored, Rc::new(Resolver), cx))
+                .expect("backend"),
+        );
+        let tracker = cx.new(|_| AgentChangeTracker::new(backend.clone()));
+        for (name, content) in [("first", "one\nmiddle\nTHREE\n"), ("second", edited)] {
+            let session = SessionKey {
+                session_id: name.into(),
+                provider: "test".into(),
+                label: name.into(),
+            };
+            tracker
+                .update(cx, |tracker, cx| {
+                    tracker.begin_turn(session.clone(), &[root.clone().into()], cx)
+                })
+                .await
+                .expect("turn");
+            tracker
+                .update(cx, |tracker, cx| {
+                    tracker.capture_baseline(&session, &path, cx)
+                })
+                .await
+                .expect("capture");
+            fs::write(&path, content).expect("change");
+            tracker.update(cx, |tracker, cx| {
+                tracker.record_agent_write(&session, &path, None, cx)
+            });
+            backend.flushed().await;
+        }
+        let hunks = tracker.read_with(cx, |tracker, cx| tracker.hunks(HunkFilter::PendingOnly, cx));
+        assert_eq!(hunks.len(), 2);
+        let epochs = hunks
+            .iter()
+            .map(|hunk| {
+                let epoch = tracker.update(cx, |tracker, cx| {
+                    tracker.open_review_epoch(hunk.session.clone(), cx)
+                });
+                (hunk.session.clone(), epoch)
+            })
+            .collect();
+        let mut displayed = hunks.clone();
+        displayed.sort_by_key(|hunk| hunk.baseline_range.start);
+        let groups = reject_groups(&displayed, hunks.clone(), &epochs);
+        assert_eq!(
+            groups.first().map(|(_, ids)| ids.first()),
+            Some(hunks.first().map(|hunk| &hunk.id))
+        );
+        let decisions = reject_layers(&tracker, groups, &mut cx.to_async()).await;
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(fs::read_to_string(&path).expect("rejected"), original);
+        assert_eq!(
+            tracker
+                .read_with(cx, |tracker, cx| tracker.hunks(HunkFilter::PendingOnly, cx))
+                .len(),
+            0
+        );
+        let mut history = ReviewUndoHistory::default();
+        let action = history.begin_action();
+        history.record_all(action, decisions);
+        let (_, decisions) = history.take_latest_in_undo_order().expect("batch undo");
+
+        assert!(
+            undo_layers(&tracker, decisions, &mut cx.to_async())
+                .await
+                .is_empty()
+        );
+        assert_eq!(fs::read_to_string(&path).expect("undone"), edited);
+        let restored =
+            tracker.read_with(cx, |tracker, cx| tracker.hunks(HunkFilter::PendingOnly, cx));
+        assert_eq!(
+            restored.iter().map(|hunk| hunk.id).collect::<Vec<_>>(),
+            hunks.iter().map(|hunk| hunk.id).collect::<Vec<_>>()
+        );
+        backend.flushed().await;
+    }
 
     #[test]
     fn first_pending_hunk_is_preferred_over_resolved_hunks() {
