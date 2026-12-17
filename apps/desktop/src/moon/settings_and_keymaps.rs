@@ -150,6 +150,71 @@ pub(super) fn init_reduce_motion(cx: &mut App) {
     cx.observe_global::<SettingsStore>(apply).detach();
 }
 
+#[derive(Clone, Debug, settings::RegisterSetting)]
+pub(super) struct UiLanguageSetting(settings::UiLanguage);
+
+impl Settings for UiLanguageSetting {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        Self(
+            content
+                .namespace::<settings::UiLanguage>()
+                .cloned()
+                .unwrap_or_default(),
+        )
+    }
+}
+
+fn resolve_ui_language(language: &settings::UiLanguage, system: Option<&str>) -> ui_text::Locale {
+    match language {
+        settings::UiLanguage::En => ui_text::Locale::En,
+        settings::UiLanguage::Vi => ui_text::Locale::Vi,
+        settings::UiLanguage::System => {
+            if system.is_some_and(|locale| {
+                locale
+                    .split(['-', '_'])
+                    .next()
+                    .is_some_and(|language| language.eq_ignore_ascii_case("vi"))
+            }) {
+                ui_text::Locale::Vi
+            } else {
+                ui_text::Locale::En
+            }
+        }
+    }
+}
+
+pub(super) fn init_ui_language(cx: &mut App) {
+    let apply = |cx: &mut App| {
+        let system = sys_locale::get_locale();
+        let language = &UiLanguageSetting::get_global(cx).0;
+        ui_text::set_locale(resolve_ui_language(language, system.as_deref()));
+        cx.refresh_windows();
+    };
+    apply(cx);
+    cx.observe_global::<SettingsStore>(apply).detach();
+}
+
+#[cfg(test)]
+#[test]
+fn resolves_ui_language() {
+    assert_eq!(
+        resolve_ui_language(&settings::UiLanguage::System, Some("vi-VN")),
+        ui_text::Locale::Vi
+    );
+    assert_eq!(
+        resolve_ui_language(&settings::UiLanguage::System, Some("en_US")),
+        ui_text::Locale::En
+    );
+    assert_eq!(
+        resolve_ui_language(&settings::UiLanguage::En, Some("vi-VN")),
+        ui_text::Locale::En
+    );
+    assert_eq!(
+        resolve_ui_language(&settings::UiLanguage::Vi, None),
+        ui_text::Locale::Vi
+    );
+}
+
 pub fn watch_settings_files(fs: Arc<dyn fs::Fs>, cx: &mut App) {
     SettingsStore::update_global(cx, move |store, cx| {
         store.watch_settings_files(fs, cx, |settings_file, result, cx| {

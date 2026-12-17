@@ -163,6 +163,23 @@ mod catalog_tests {
     use super::*;
 
     #[test]
+    fn vietnamese_catalog_matches_golden() {
+        let mut actual = String::new();
+        for &(key, english, vietnamese) in CATALOG {
+            assert!(
+                !vietnamese.trim().is_empty(),
+                "missing Vietnamese translation for {key}"
+            );
+            assert_eq!(lookup_key_for_locale(Locale::Vi, key, english), vietnamese);
+            actual.push_str(key);
+            actual.push('\t');
+            actual.push_str(vietnamese);
+            actual.push('\n');
+        }
+        assert_eq!(actual, include_str!("../../../assets/i18n/vi.golden"));
+    }
+
+    #[test]
     fn catalog_translates_and_falls_back_to_english() {
         set_locale(Locale::Vi);
         assert_eq!(

@@ -570,6 +570,17 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         }
     }
 
+    ui_text::set_locale(ui_text::Locale::Vi);
+    match run_vietnamese_visual_test(&mut cx, std::env::var("UPDATE_VI_BASELINE").is_ok()) {
+        Ok(TestResult::Passed) => passed += 1,
+        Ok(TestResult::BaselineUpdated(_)) => updated += 1,
+        Err(error) => {
+            eprintln!("✗ moon_vietnamese: FAILED - {error}");
+            failed += 1;
+        }
+    }
+    ui_text::set_locale(ui_text::Locale::En);
+
     // Run until all cleanup tasks complete
     cx.run_until_parked();
 
@@ -1915,4 +1926,75 @@ fn run_moon_component_visual_test(
     cx.run_until_parked();
 
     Ok(test_result)
+}
+
+#[cfg(target_os = "macos")]
+struct VietnameseTestView;
+
+#[cfg(target_os = "macos")]
+impl gpui::Render for VietnameseTestView {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use ui::{Button, Headline, HeadlineSize, Label, prelude::*, v_flex};
+        v_flex()
+            .size_full()
+            .bg(cx.theme().colors().background)
+            .p(px(32.0))
+            .gap(px(16.0))
+            .child(
+                Headline::new(ui_text::text!(
+                    id = "onboarding.welcome.title",
+                    "Code by moonlight."
+                ))
+                .size(HeadlineSize::Medium),
+            )
+            .child(Button::new(
+                "begin",
+                ui_text::text!(id = "onboarding.welcome.cta", "Begin setup"),
+            ))
+            .child(Label::new(ui_text::text!(
+                id = "empty.files.no_folder.title",
+                "No sky to map"
+            )))
+            .child(Label::new(ui_text::text!(
+                id = "empty.files.no_folder.sub",
+                "Open a folder to see its files here. ⌘O"
+            )))
+            .child(Label::new(ui_text::text!(
+                id = "review.commit_guard.title",
+                "Review agent changes before committing"
+            )))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_vietnamese_visual_test(
+    cx: &mut VisualTestAppContext,
+    update_baseline: bool,
+) -> Result<TestResult> {
+    let bounds = Bounds {
+        origin: point(px(0.0), px(0.0)),
+        size: size(px(1020.0), px(620.0)),
+    };
+    let window = cx.update(|cx| {
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            |_window, cx| cx.new(|_| VietnameseTestView),
+        )
+    })?;
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, _cx| window.refresh())?;
+    cx.run_until_parked();
+    let result = run_visual_test("moon_vietnamese", window.into(), cx, update_baseline);
+    cx.update_window(window.into(), |_, window, _cx| window.remove_window())
+        .log_err();
+    result
 }

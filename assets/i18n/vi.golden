@@ -1,0 +1,56 @@
+welcome.first.title	Chào buổi tối.
+welcome.first.sub	Mở một thư mục để bắt đầu · ⌘O
+welcome.return.title	Bầu trời vẫn như lúc bạn rời đi.
+empty.files.no_folder.title	Chưa mở thư mục nào
+empty.files.no_folder.sub	Mở một thư mục để xem file tại đây. ⌘O
+empty.folder.title	Trăng non
+empty.editor.title	Chưa có file nào đang mở
+empty.editor.sub	Mở file bằng ⌘P, hoặc hỏi agent bằng ⌘I.
+empty.search.idle.title	Bầu trời còn trống.
+empty.search.idle.sub	Gõ để tìm trong 1.204 file · ⌘⇧F
+empty.search.no_results.title	Vùng trời này chưa có gì.
+empty.search.no_results.sub	Không có kết quả cho `useTide`. Kiểm tra bộ lọc include/exclude hoặc thử regex ⌥⌘R
+empty.problems.title	Trời quang.
+empty.git.clean.title	Mặt nước lặng.
+empty.git.clean.sub	Không có thay đổi nào kể từ commit cuối trên `main`.
+empty.orbit.sessions.title	Chưa có vệ tinh nào.
+empty.orbit.sessions.sub	Bắt đầu một phiên để agent làm việc cùng bạn. ⌥⌘N
+empty.review.title	Không có gì cần duyệt
+empty.notifications.title	Mọi thứ yên tĩnh
+status.diagnostics.ok	✓ Không có lỗi
+status.agent.working	Claude đang làm việc · đang đọc 12 file…
+toast.agent.done.title	Claude đã xong.
+toast.agent.done.sub	3 file thay đổi, +48 −12 · Xem lại
+toast.agent.needs_you.title	Codex cần bạn quyết định
+toast.agent.needs_you.sub	Chạy `cargo test` trong terminal? · Cho phép một lần ⌘↵ · Từ chối ⌘⇧⌫
+toast.accept.done	Đã chấp nhận thay đổi, giờ chúng là của bạn.
+toast.reject.undo	Đã từ chối thay đổi · Hoàn tác
+error.agent.start.title	Không khởi động được OpenCode
+error.agent.start.sub	Không tìm thấy `opencode` trong PATH. Hãy cài đặt hoặc đặt đường dẫn trong Settings › Agents.
+error.lsp.unreachable.title	Không kết nối được rust-analyzer
+error.lsp.unreachable.sub	Thử lại sau 10 giây · Thử ngay · Xem log
+update.ready.title	Moon 0.42 đã sẵn sàng.
+update.ready.sub	Khởi động lại để cập nhật · Có gì mới
+usage.context.high.title	Đã dùng 90% context
+usage.context.high.sub	Mở thread mới để câu trả lời chính xác hơn · ⌥⌘N
+dialog.discard.title	Huỷ mọi thay đổi trong 4 file?
+dialog.discard.body	Thao tác này không thể hoàn tác.
+dialog.discard.confirm	Huỷ thay đổi 4 file
+dialog.discard.cancel	Thôi
+dialog.unsaved.title	Lưu thay đổi trong client.rs?
+dialog.unsaved.save	Lưu
+dialog.unsaved.dont_save	Không lưu
+dialog.restart_profile.title	Khởi động lại để chuyển sang Creator?
+onboarding.welcome.title	Viết code dưới ánh trăng.
+onboarding.welcome.cta	Bắt đầu thiết lập
+onboarding.agents.title	Kết nối agent
+onboarding.agents.illustration	Các vệ tinh của bạn.
+onboarding.agents.sign_in	Đăng nhập
+onboarding.agents.continue_none	Tiếp tục không cần agent
+onboarding.first_light.title	Ánh sáng đầu tiên.
+agent.state.needs_you	Cần bạn
+composer.placeholder	Hỏi Claude Code — @ để thêm ngữ cảnh, / cho lệnh
+review.commit_guard.title	Kiểm tra thay đổi của agent trước khi commit
+review.commit_guard.detail	Còn {count} thay đổi của agent ở {files} file chưa được duyệt.
+review.format_guard.reason	Thay đổi của agent đang chờ duyệt.
+review.commit_guard.action	Xem lại thay đổi
