@@ -382,6 +382,28 @@ impl Ask {
         }
     }
 
+    fn pending_hunks(
+        &self,
+        tracker: &agent_changes::AgentChangeTracker,
+        session: &agent_spi::SessionHandle,
+        cx: &App,
+    ) -> Vec<agent_changes::AgentHunk> {
+        let buffer = self
+            .editor
+            .upgrade()
+            .and_then(|editor| editor.read(cx).anchor_at_cursor(cx))
+            .map(|anchor| anchor.buffer_id);
+        tracker
+            .hunks(HunkFilter::PendingOnly, cx)
+            .into_iter()
+            .filter(|hunk| {
+                hunk.session.session_id.as_ref() == session.0.as_ref()
+                    && Some(hunk.current_range.start.buffer_id) == buffer
+                    && matches!(hunk.status, HunkStatus::Pending)
+            })
+            .collect()
+    }
+
     fn decide(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -399,21 +421,7 @@ impl Ask {
             cx.notify();
             return;
         };
-        let buffer = self
-            .editor
-            .upgrade()
-            .and_then(|editor| editor.read(cx).anchor_at_cursor(cx))
-            .map(|anchor| anchor.buffer_id);
-        let hunks: Vec<_> = tracker
-            .read(cx)
-            .hunks(HunkFilter::PendingOnly, cx)
-            .into_iter()
-            .filter(|hunk| {
-                hunk.session.session_id.as_ref() == session.0.as_ref()
-                    && Some(hunk.current_range.start.buffer_id) == buffer
-                    && matches!(hunk.status, HunkStatus::Pending)
-            })
-            .collect();
+        let hunks = self.pending_hunks(tracker.read(cx), session, cx);
         let Some(first) = hunks.first() else {
             if !accept && !session_can_still_write(session, cx) {
                 self.close(window, cx)
@@ -439,10 +447,10 @@ impl Ask {
                 this.busy = false;
                 match result {
                     Ok(_)
-                        if this
-                            .session
-                            .as_ref()
-                            .is_some_and(|session| session_can_still_write(session, cx)) =>
+                        if this.session.as_ref().is_some_and(|session| {
+                            session_can_still_write(session, cx)
+                                || !this.pending_hunks(tracker.read(cx), session, cx).is_empty()
+                        }) =>
                     {
                         this.error = None;
                         cx.notify();
