@@ -40,6 +40,10 @@ pub(crate) fn init(cx: &mut App) {
     .detach();
 }
 
+fn ask_action(kind: ConfirmKind, enabled: bool) -> Option<ConfirmKind> {
+    enabled.then_some(kind)
+}
+
 pub(crate) struct AskProvider;
 impl MoonBarProvider for AskProvider {
     fn mode(&self) -> MoonBarMode {
@@ -49,7 +53,7 @@ impl MoonBarProvider for AskProvider {
         "Ask an agent".into()
     }
     fn query(&self, query: MoonBarQuery, _: &mut Window, cx: &mut App) -> Task<Vec<MoonBarItem>> {
-        let Some(provider) = provider(cx) else {
+        let Some(provider) = provider(cx).filter(|_| agent_chat_enabled(cx)) else {
             return Task::ready(vec![
                 MoonBarItem::new(ASK_SETUP_ID, "No agent ready. Set up agents…")
                     .with_icon(IconName::Settings),
@@ -81,10 +85,14 @@ impl MoonBarProvider for AskProvider {
                             .boxed_clone(),
                             cx,
                         );
-                    } else if matches!(kind, ConfirmKind::Secondary) {
-                        start_moon_bar_turn(workspace, prompt, window, cx);
                     } else {
-                        open(workspace, prompt, window, cx);
+                        match ask_action(kind, agent_chat_enabled(cx)) {
+                            Some(ConfirmKind::Secondary) => {
+                                start_moon_bar_turn(workspace, prompt, window, cx)
+                            }
+                            Some(_) => open(workspace, prompt, window, cx),
+                            None => {}
+                        }
                     }
                 });
             }
@@ -230,6 +238,21 @@ fn report_start_refused(
         Toast::new(NotificationId::unique::<Ask>(), message.to_string()).autohide(),
         cx,
     );
+}
+
+fn session_can_still_write(session: &agent_spi::SessionHandle, cx: &App) -> bool {
+    let phase = agent_spi::session_directory(cx)
+        .and_then(|directory| directory.read(cx).0.phase(session, cx));
+    turn_can_still_write(phase)
+}
+
+fn turn_can_still_write(phase: Option<agent_spi::SessionPhase>) -> bool {
+    use agent_spi::SessionPhase::*;
+    match phase {
+        Some(Working | WarmingUp | WaitingInput | RateLimited { .. }) => true,
+        Some(Offline { previous }) => turn_can_still_write(Some(*previous)),
+        _ => false,
+    }
 }
 
 fn start_moon_bar_turn(
@@ -392,7 +415,7 @@ impl Ask {
             })
             .collect();
         let Some(first) = hunks.first() else {
-            if !accept {
+            if !accept && !session_can_still_write(session, cx) {
                 self.close(window, cx)
             } else {
                 self.error = Some("No pending edits here yet.".into());
@@ -415,6 +438,15 @@ impl Ask {
             if let Err(error) = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
+                    Ok(_)
+                        if this
+                            .session
+                            .as_ref()
+                            .is_some_and(|session| session_can_still_write(session, cx)) =>
+                    {
+                        this.error = None;
+                        cx.notify();
+                    }
                     Ok(_) => this.close(window, cx),
                     Err(error) => {
                         this.error = Some(error.to_string());
@@ -459,6 +491,32 @@ impl Render for Ask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moon_bar_respects_disabled_chat_for_both_actions() {
+        for kind in [ConfirmKind::Primary, ConfirmKind::Secondary] {
+            assert_eq!(ask_action(kind, false), None);
+            assert_eq!(ask_action(kind, true), Some(kind));
+        }
+    }
+
+    #[test]
+    fn escape_keeps_inline_review_open_while_edits_can_arrive() {
+        use agent_spi::SessionPhase::*;
+        for phase in [
+            Working,
+            WarmingUp,
+            WaitingInput,
+            RateLimited { until: None },
+            Offline {
+                previous: Box::new(Working),
+            },
+        ] {
+            assert!(turn_can_still_write(Some(phase)));
+        }
+        assert!(!turn_can_still_write(Some(Ready)));
+        assert!(!turn_can_still_write(None));
+    }
 
     #[test]
     fn snippet_context_uses_zero_based_exclusive_rows() {
