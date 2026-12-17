@@ -1,6 +1,6 @@
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, ClickEvent, CursorStyle, ElementId, Hsla,
-    IntoElement, ParentElement, Pixels, Rems, RenderOnce, Styled, Window, div, px, rems, svg,
+    Animation, AnyElement, App, ClickEvent, CursorStyle, ElementId, Hsla, IntoElement,
+    ParentElement, Pixels, Rems, RenderOnce, Styled, Window, div, px, rems, svg,
 };
 use std::time::Duration;
 use theme::ActiveTheme as _;
@@ -238,89 +238,14 @@ impl RenderOnce for Chip {
     }
 }
 
-const GSPIN_DIM: f32 = 0.3;
-const GRADIENT_SPIN_MS: u64 = 900;
-const LOGO_ASPECT: f32 = 628. / 644.;
-const LOGO_BANDS: usize = 6;
-
 fn lerp(from: f32, to: f32, t: f32) -> f32 {
     from + (to - from) * t
 }
 
-fn gspin_opacity(t: f32, dim: f32) -> f32 {
-    let t = t.rem_euclid(1.0);
-    if t < 0.45 {
-        lerp(1.0, dim, t / 0.45)
-    } else if t < 0.92 {
-        dim
-    } else {
-        lerp(dim, 1.0, (t - 0.92) / 0.08)
-    }
-}
-
-fn logo_band_phase(band: usize) -> f32 {
-    (LOGO_BANDS - 1 - band) as f32 / LOGO_BANDS as f32
-}
-
-fn logo_band_tint(band: usize, start: Hsla, end: Hsla) -> Hsla {
-    let depth = band as f32 / (LOGO_BANDS - 1) as f32;
-    if depth <= 0.0 {
-        start
-    } else if depth >= 1.0 {
-        end
-    } else {
-        mix(start, end, depth)
-    }
-}
-
-pub(crate) fn gradient_spinner(id: SharedString, height: f32, cx: &App) -> impl IntoElement {
-    let start = cx.theme().colors().text_muted;
-    let end = cx.theme().moon().accent_agent;
-    logo_spinner(id, height, move |band| logo_band_tint(band, start, end))
-}
-
-pub(crate) fn mono_spinner(id: SharedString, height: f32, tint: Hsla) -> impl IntoElement {
-    logo_spinner(id, height, move |_| tint)
-}
-
-fn logo_spinner(
-    id: SharedString,
-    height: f32,
-    band_tint: impl Fn(usize) -> Hsla,
-) -> impl IntoElement {
-    let width = height * LOGO_ASPECT;
-    let band_height = height / LOGO_BANDS as f32;
-    div()
-        .flex_none()
-        .relative()
-        .w(px(width))
-        .h(px(height))
-        .children((0..LOGO_BANDS).map(|band| {
-            let top = band as f32 * band_height;
-            let phase = logo_band_phase(band);
-            div()
-                .absolute()
-                .left_0()
-                .top(px(top))
-                .w(px(width))
-                .h(px(band_height))
-                .overflow_hidden()
-                .child(
-                    svg()
-                        .path(IconName::MoonMark.path())
-                        .absolute()
-                        .left_0()
-                        .top(px(-top))
-                        .w(px(width))
-                        .h(px(height))
-                        .text_color(band_tint(band)),
-                )
-                .with_animation(
-                    ElementId::Name(format!("{id}-{band}").into()),
-                    working_animation(Duration::from_millis(GRADIENT_SPIN_MS)),
-                    move |band, delta| band.opacity(gspin_opacity(delta - phase, GSPIN_DIM)),
-                )
-        }))
+pub(crate) fn agent_loader(id: impl Into<ElementId>, size: f32) -> ui::PhaseLoader {
+    ui::PhaseLoader::new(id)
+        .variant(ui::PhaseLoaderVariant::Agent)
+        .size(px(size))
 }
 
 pub(crate) const FLAVOUR_WORDS: [&str; 21] = [
@@ -389,7 +314,6 @@ pub(crate) fn format_elapsed(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::hsla;
 
     #[test]
     fn elapsed_uses_two_units() {
@@ -397,18 +321,6 @@ mod tests {
         assert_eq!(format_elapsed(184), "3m 4s");
         assert_eq!(format_elapsed(3_720), "1h 2m");
         assert_eq!(format_elapsed(90_000), "1d 1h");
-    }
-
-    #[test]
-    fn spinner_wave_rises_from_the_chin_to_the_antler_tips() {
-        assert_eq!(logo_band_phase(LOGO_BANDS - 1), 0.0);
-        assert!(logo_band_phase(LOGO_BANDS - 1) < logo_band_phase(0));
-        let start = hsla(0.6, 0.2, 0.7, 1.0);
-        let end = hsla(0.1, 0.5, 0.4, 1.0);
-        assert_eq!(logo_band_tint(0, start, end), start);
-        assert_eq!(logo_band_tint(LOGO_BANDS - 1, start, end), end);
-        assert_eq!(gspin_opacity(0.0, GSPIN_DIM), 1.0);
-        assert_eq!(gspin_opacity(0.6, GSPIN_DIM), GSPIN_DIM);
     }
 
     #[test]

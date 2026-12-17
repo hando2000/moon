@@ -28,8 +28,8 @@ use crate::agent_chat_settings::AgentChatSendKey;
 use crate::{
     AgentChatSettings, MoveChatToPanel, MoveChatToTab, RenameChat, Send, Stop, SubmitAnswer,
     chat_style::{
-        Chip, accent, flavour_seed, flavour_word, format_elapsed, gradient_spinner, hairline, ink,
-        mix, page, text_faint, ui, wash, working_animation,
+        Chip, accent, agent_loader, flavour_seed, flavour_word, format_elapsed, hairline, ink, mix,
+        page, text_faint, ui, wash, working_animation,
     },
     model_picker::{ModelPicker, Selection, agent_icon},
     session::{AgentSession, AgentStore, Entry, PendingQuestion, Prompt, ToolEntry, ToolStatus},
@@ -49,7 +49,7 @@ use gpui::{
     IntoElement, KeyContext, ObjectFit, ParentElement, PathBuilder, PathStyle, Pixels, Point,
     Render, ScrollHandle, SharedString, StyleRefinement, Styled, Subscription, Svg, Task,
     TextAlign, TextRun, TextStyleRefinement, Transformation, UnderlineStyle, WeakEntity, Window,
-    canvas, div, ease_out_quint, img, percentage, point, px, radians, size, svg,
+    canvas, div, ease_out_quint, img, point, px, radians, size, svg,
 };
 use gpui::{FollowMode, ListAlignment, ListState, list};
 use markdown::{
@@ -128,9 +128,6 @@ const OUTPUT_LINE_HEIGHT: f32 = 18.;
 const CODE_HEADER_HEIGHT: f32 = 28.;
 const CODE_ACTION_SIZE: f32 = 22.;
 const DIAGRAM_MAX_HEIGHT: f32 = 480.;
-const SUBAGENT_SPINNER_CELL: f32 = 2.;
-const SUBAGENT_SPINNER_DIM: f32 = 0.1;
-const SUBAGENT_SPINNER_PERIOD: Duration = Duration::from_millis(750);
 const COPIED_FEEDBACK: Duration = Duration::from_millis(1200);
 const DOWNLOADED_FEEDBACK: Duration = Duration::from_secs(3);
 const REVEALED_HIGHLIGHT: Duration = Duration::from_secs(2);
@@ -1739,20 +1736,7 @@ impl Item for ChatView {
                 )
             })
             .when(!needs_input && is_working, |this| {
-                this.child(
-                    svg()
-                        .path(IconName::LoadCircle.path())
-                        .flex_none()
-                        .size(IconSize::XSmall.rems())
-                        .text_color(Color::Muted.color(cx))
-                        .with_animation(
-                            "agent-chat-tab-working",
-                            working_animation(Duration::from_secs(2)),
-                            |icon, delta| {
-                                icon.with_transformation(Transformation::rotate(percentage(delta)))
-                            },
-                        ),
-                )
+                this.child(agent_loader("agent-chat-tab-working", 12.))
             })
             .into_any_element()
     }

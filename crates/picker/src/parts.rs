@@ -2,7 +2,7 @@
 
 use gpui::Entity;
 use project::Project;
-use ui::{CommonAnimationExt, Tooltip, prelude::*};
+use ui::{Tooltip, prelude::*};
 
 pub fn project_scan_indicator(
     has_query: bool,
@@ -17,11 +17,6 @@ pub fn project_scan_indicator(
         h_flex()
             .id("project-scan-indicator")
             .tooltip(Tooltip::text(ui_text::text!("Project Scan in Progress…")))
-            .child(
-                Icon::new(IconName::LoadCircle)
-                    .color(Color::Accent)
-                    .size(IconSize::Small)
-                    .with_rotate_animation(2),
-            )
+            .child(ui::PhaseLoader::new("picker-progress"))
     })
 }

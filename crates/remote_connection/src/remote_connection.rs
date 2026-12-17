@@ -14,10 +14,7 @@ use remote::{ConnectionIdentifier, RemoteClient, RemoteConnectionOptions, Remote
 use semver::Version;
 use settings::Settings;
 use theme_settings::ThemeSettings;
-use ui::{
-    ActiveTheme, CommonAnimationExt, Context, InteractiveElement, KeyBinding, ListItem, Tooltip,
-    prelude::*,
-};
+use ui::{ActiveTheme, Context, InteractiveElement, KeyBinding, ListItem, Tooltip, prelude::*};
 use ui_input::{ERASED_EDITOR_FACTORY, ErasedEditor};
 use workspace::{DismissDecision, ModalView, Workspace};
 
@@ -217,12 +214,7 @@ impl Render for RemoteConnectionPrompt {
                         .w_full()
                         .mt_1()
                         .gap_1()
-                        .child(
-                            Icon::new(IconName::LoadCircle)
-                                .size(IconSize::Small)
-                                .color(Color::Muted)
-                                .with_rotate_animation(2),
-                        )
+                        .child(ui::PhaseLoader::new("remote-connect-progress"))
                         .child(
                             Label::new(format!("{}…", status_message))
                                 .size(LabelSize::Small)

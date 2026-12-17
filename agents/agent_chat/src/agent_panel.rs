@@ -1,6 +1,6 @@
 use crate::{
     AgentChatSettings, ContinueSavedChat, NewAgentChat, ToggleFocus,
-    chat_style::{accent, ink, selected_row, text_faint, ui, wash, working_animation},
+    chat_style::{accent, agent_loader, ink, selected_row, text_faint, ui, wash},
     chat_view::ChatView,
     session::{AgentSession, AgentStore, ChatListPrefs, ChatOutcome, SessionSummary},
 };
@@ -9,13 +9,12 @@ use anyhow::Result;
 use collections::{HashMap, HashSet};
 use editor::{Editor, EditorEvent};
 use gpui::{
-    Action, AnimationExt as _, AnyElement, App, AsyncWindowContext, Bounds, ClickEvent,
-    ClipboardItem, Context, CursorStyle, DismissEvent, EdgeFade, Element, ElementId, Entity,
-    EventEmitter, FocusHandle, Focusable, FontWeight, GlobalElementId, Hsla, InspectorElementId,
-    IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, PromptButton,
-    PromptLevel, Render, RenderOnce, ScrollHandle, SharedString, Styled, Subscription, Svg,
-    TextStyleRefinement, Transformation, WeakEntity, Window, anchored, deferred, div, percentage,
-    point, px, svg,
+    Action, AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, ClipboardItem, Context,
+    CursorStyle, DismissEvent, EdgeFade, Element, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, PromptButton, PromptLevel, Render,
+    RenderOnce, ScrollHandle, SharedString, Styled, Subscription, Svg, TextStyleRefinement,
+    Transformation, WeakEntity, Window, anchored, deferred, div, percentage, point, px, svg,
 };
 use project::Project;
 pub(crate) use session_list::*;
@@ -24,7 +23,6 @@ use std::{
     cell::Cell,
     path::{Path, PathBuf},
     rc::Rc,
-    time::Duration,
 };
 use time::OffsetDateTime;
 use ui::{Clickable, ContextMenu, IconName, PopoverMenu, Toggleable, Tooltip, prelude::*};
@@ -51,10 +49,6 @@ const HARNESS_ICON_SIZE: f32 = 13.0;
 const COMPACT_TIME_WIDTH: f32 = 30.0;
 const LABEL_FADE_BAND: f32 = 20.0;
 const LIST_FADE_BAND: f32 = 24.0;
-const SPINNER_PERIOD: Duration = Duration::from_millis(750);
-const SPINNER_DIM: f32 = 0.1;
-const SPINNER_CELL: f32 = 2.0;
-const SPINNER_RING: [[f32; 2]; 3] = [[0.0, 1.0], [5.0, 2.0], [4.0, 3.0]];
 
 pub fn init(cx: &mut App) {
     workspace::register_serializable_item::<ChatView>(cx);
@@ -930,7 +924,7 @@ impl AgentPanel {
         let menu_session = session.clone();
         let status_glyph = || -> AnyElement {
             match status {
-                RowStatus::Working => mini_spinner(row.spinner_id.clone(), cx).into_any_element(),
+                RowStatus::Working => agent_loader(row.loader_id.clone(), 12.).into_any_element(),
                 RowStatus::Done => {
                     glyph(IconName::AgentCheck, 11., status_color).into_any_element()
                 }

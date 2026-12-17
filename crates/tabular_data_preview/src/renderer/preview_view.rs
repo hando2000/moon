@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use ui::{SpinnerLabel, div, prelude::*};
+use ui::{div, prelude::*};
 
 use crate::TabularDataPreviewPane;
 
@@ -58,7 +58,7 @@ impl Render for TabularDataPreviewPane {
                                     div.child(
                                         h_flex()
                                             .gap_2()
-                                            .child(SpinnerLabel::new())
+                                            .child(ui::PhaseLoader::new("table-preview-progress"))
                                             .child(ui_text::text!("Loading…")),
                                     )
                                 })

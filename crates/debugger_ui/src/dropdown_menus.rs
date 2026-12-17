@@ -3,7 +3,7 @@ use std::rc::Rc;
 use collections::HashMap;
 use gpui::{Anchor, Entity, WeakEntity};
 use project_debugger::session::{ThreadId, ThreadStatus};
-use ui::{CommonAnimationExt, ContextMenu, DropdownMenu, Indicator, Tooltip, prelude::*};
+use ui::{ContextMenu, DropdownMenu, Indicator, Tooltip, prelude::*};
 use util::{maybe, truncate_and_trailoff};
 
 use crate::{
@@ -134,11 +134,7 @@ impl DebugPanel {
         let session_state_indicator = if is_terminated {
             Indicator::dot().color(Color::Error).into_any_element()
         } else if !is_started {
-            Icon::new(IconName::LoadCircle)
-                .size(IconSize::Small)
-                .color(Color::Muted)
-                .with_rotate_animation(2)
-                .into_any_element()
+            ui::PhaseLoader::new("debug-start-progress").into_any_element()
         } else {
             match running_state.thread_status(cx).unwrap_or_default() {
                 ThreadStatus::Stopped => Indicator::dot().color(Color::Conflict).into_any_element(),

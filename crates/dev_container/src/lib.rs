@@ -33,9 +33,9 @@ use util::shell::Shell;
 use gpui::{Action, DismissEvent, EventEmitter, FocusHandle, Focusable, RenderOnce};
 use serde::Deserialize;
 use ui::{
-    AnyElement, App, Color, CommonAnimationExt, Context, Headline, HeadlineSize, Icon, IconName,
-    InteractiveElement, IntoElement, Label, ListItem, ListSeparator, ModalHeader, Navigable,
-    NavigableEntry, ParentElement, Render, Styled, StyledExt, Toggleable, Window, div, rems,
+    AnyElement, App, Color, Context, Headline, HeadlineSize, Icon, IconName, InteractiveElement,
+    IntoElement, Label, ListItem, ListSeparator, ModalHeader, Navigable, NavigableEntry,
+    ParentElement, Render, Styled, StyledExt, Toggleable, Window, div, rems,
 };
 use util::ResultExt;
 use util::rel_path::RelPath;
@@ -981,11 +981,7 @@ impl DevContainerModal {
                         ListItem::new("li-querying")
                             .inset(true)
                             .spacing(ui::ListItemSpacing::Sparse)
-                            .start_slot(
-                                Icon::new(IconName::ArrowCircle)
-                                    .color(Color::Muted)
-                                    .with_rotate_animation(2),
-                            )
+                            .start_slot(ui::PhaseLoader::new("container-build-progress"))
                             .child(Label::new(ui_text::text!("Querying template registry..."))),
                     ),
                 )
@@ -1034,11 +1030,7 @@ impl DevContainerModal {
                         ListItem::new("li-querying")
                             .inset(true)
                             .spacing(ui::ListItemSpacing::Sparse)
-                            .start_slot(
-                                Icon::new(IconName::ArrowCircle)
-                                    .color(Color::Muted)
-                                    .with_rotate_animation(2),
-                            )
+                            .start_slot(ui::PhaseLoader::new("container-start-progress"))
                             .child(Label::new(ui_text::text!("Querying features..."))),
                     ),
                 )

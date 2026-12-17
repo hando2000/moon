@@ -3,7 +3,7 @@ use super::{
     composer::{TRAY_COMPOSER_OVERLAP, TRAY_SIDE_INSET, tray_surface},
 };
 use crate::{
-    chat_style::{accent, gradient_spinner, icon, text_faint},
+    chat_style::{accent, agent_loader, icon, text_faint},
     session::Entry,
 };
 use agent_harness::{TodoItem, TodoStatus, ToolCall};
@@ -410,8 +410,7 @@ fn status_glyph(index: usize, status: TodoStatus, live: bool, cx: &App) -> AnyEl
             icon(IconName::AgentCheck, px(12.), cx.theme().status().success).into_any_element()
         }
         TodoStatus::InProgress if live => {
-            gradient_spinner(format!("agent-todo-active-{index}").into(), 12., cx)
-                .into_any_element()
+            agent_loader(("agent-todo-active", index), 12.).into_any_element()
         }
         TodoStatus::InProgress => div()
             .size(px(10.))

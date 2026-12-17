@@ -415,10 +415,9 @@ impl ChatView {
                                 )
                             })
                             .when(running, |this| {
-                                this.child(div().flex_none().child(subagent_spinner(
-                                    format!("subagent-spinner-{}", tool.id).into(),
-                                    accent(cx),
-                                    cx.theme().appearance.is_light(),
+                                this.child(div().flex_none().child(agent_loader(
+                                    format!("subagent-progress-{}", tool.id),
+                                    12.,
                                 )))
                             })
                             .child(

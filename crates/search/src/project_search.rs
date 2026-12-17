@@ -51,10 +51,7 @@ use std::{
     time::Duration,
 };
 use text::OffsetRangeExt;
-use ui::{
-    CommonAnimationExt, IconButtonShape, KeyBinding, Toggleable, Tooltip, prelude::*,
-    utils::SearchInputWidth,
-};
+use ui::{IconButtonShape, KeyBinding, Toggleable, Tooltip, prelude::*, utils::SearchInputWidth};
 use util::{ResultExt as _, paths::PathMatcher};
 use workspace::{
     DeploySearch, ItemNavHistory, NewSearch, ToolbarItemEvent, ToolbarItemLocation,
@@ -3194,10 +3191,7 @@ impl Render for ProjectSearchBar {
                             )
                             .when(is_search_underway, |this| {
                                 this.child(
-                                    Icon::new(IconName::ArrowCircle)
-                                        .color(Color::Accent)
-                                        .size(IconSize::Small)
-                                        .with_rotate_animation(2)
+                                    ui::PhaseLoader::new("project-search-progress")
                                         .into_any_element(),
                                 )
                             }),

@@ -75,7 +75,7 @@ pub(super) struct RowModel {
     pub(super) row_id: SharedString,
     pub(super) title_id: SharedString,
     pub(super) branch_id: SharedString,
-    pub(super) spinner_id: SharedString,
+    pub(super) loader_id: SharedString,
     pub(super) elapsed_minutes: i64,
     pub(super) time_ago: SharedString,
 }
@@ -89,7 +89,7 @@ impl RowModel {
             row_id: format!("agent-session-row-{id}").into(),
             title_id: format!("agent-session-title-{id}").into(),
             branch_id: format!("agent-session-branch-{id}").into(),
-            spinner_id: format!("agent-session-working-{id}").into(),
+            loader_id: format!("agent-session-working-{id}").into(),
             elapsed_minutes: elapsed_minutes(session.updated_at, now),
             time_ago: format_time_ago(session.updated_at, now).into(),
             nested,
@@ -319,61 +319,6 @@ impl RowStatus {
 #[derive(Clone, Copy)]
 pub(super) enum RowAction {
     Pin { pinned: bool },
-}
-
-pub(super) fn glyph_rows(cx: &App) -> [Hsla; 3] {
-    let primary = accent(cx);
-    let mut light = primary;
-    let mut deep = primary;
-    if cx.theme().appearance.is_light() {
-        light.l = (light.l + 0.11).min(0.76);
-        light.s *= 0.78;
-        deep.l = (deep.l - 0.09).max(0.22);
-    } else {
-        light.l = (light.l + 0.14).min(0.90);
-        light.s *= 0.72;
-        deep.l = (deep.l - 0.08).max(0.);
-    }
-    [light, primary, deep]
-}
-
-pub(super) fn spinner_opacity(phase: f32) -> f32 {
-    let phase = phase.rem_euclid(1.0);
-    if phase < 0.45 {
-        1.0 + (SPINNER_DIM - 1.0) * (phase / 0.45)
-    } else if phase < 0.92 {
-        SPINNER_DIM
-    } else {
-        SPINNER_DIM + (1.0 - SPINNER_DIM) * ((phase - 0.92) / 0.08)
-    }
-}
-
-pub(super) fn mini_spinner(id: SharedString, cx: &App) -> impl IntoElement {
-    let ring_length = (SPINNER_RING.len() * 2) as f32;
-    v_flex().flex_none().gap(px(SPINNER_CELL / 2.)).children(
-        SPINNER_RING
-            .iter()
-            .zip(glyph_rows(cx))
-            .enumerate()
-            .map(move |(row, (ring, tint))| {
-                let id = id.clone();
-                h_flex()
-                    .gap(px(SPINNER_CELL / 2.))
-                    .children(ring.iter().enumerate().map(move |(column, position)| {
-                        let phase = position / ring_length;
-                        let cell = (row * ring.len() + column) as u64;
-                        div()
-                            .size(px(SPINNER_CELL))
-                            .rounded(px(SPINNER_CELL / 2.))
-                            .bg(tint)
-                            .with_animation(
-                                ElementId::NamedInteger(id.clone(), cell),
-                                working_animation(SPINNER_PERIOD),
-                                move |cell, delta| cell.opacity(spinner_opacity(delta + phase)),
-                            )
-                    }))
-            }),
-    )
 }
 
 thread_local! {

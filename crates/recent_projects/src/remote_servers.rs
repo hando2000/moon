@@ -42,8 +42,8 @@ use std::{
 };
 
 use ui::{
-    CommonAnimationExt, HighlightedLabel, IconButtonShape, KeyBinding, ListItem, ListSeparator,
-    ModalHeader, Navigable, NavigableEntry, Tooltip, prelude::*,
+    HighlightedLabel, IconButtonShape, KeyBinding, ListItem, ListSeparator, ModalHeader, Navigable,
+    NavigableEntry, Tooltip, prelude::*,
 };
 use util::{
     ResultExt,
@@ -2755,20 +2755,12 @@ impl RemoteServerProjects {
                                     .inset(true)
                                     .spacing(ui::ListItemSpacing::Sparse)
                                     .disabled(true)
-                                    .start_slot(
-                                        Icon::new(IconName::ArrowCircle)
-                                            .color(Color::Muted)
-                                            .with_rotate_animation(2),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .opacity(0.6)
-                                            .gap_1()
-                                            .child(Label::new(ui_text::text!(
-                                                "Creating Dev Container"
-                                            )))
-                                            .child(LoadingLabel::new("")),
-                                    ),
+                                    .start_slot(ui::PhaseLoader::new(
+                                        "create-dev-container-progress",
+                                    ))
+                                    .child(h_flex().opacity(0.6).gap_1().child(Label::new(
+                                        ui_text::text!("Creating Dev Container"),
+                                    ))),
                             ),
                     )
                     .into_any_element()
@@ -2858,9 +2850,7 @@ impl RemoteServerProjects {
                                                     .size(IconSize::XSmall),
                                             )
                                             .on_click(|_, _, cx| {
-                                                cx.open_url(
-                                                    "https://github.com/handonn2000/moon",
-                                                );
+                                                cx.open_url("https://github.com/handonn2000/moon");
                                             }),
                                     ),
                             )
