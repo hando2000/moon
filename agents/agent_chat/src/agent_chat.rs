@@ -263,6 +263,7 @@ pub(crate) fn close_agent_chats(cx: &mut App) {
 
 /// `shell_env_loaded` resolves once the login shell's PATH is applied, so agent CLIs can be found.
 pub fn init(shell_env_loaded: Option<futures::channel::oneshot::Receiver<()>>, cx: &mut App) {
+    session::approval::init(cx);
     agent_spi::ensure_agent_registry(cx);
     if let Some(loaded) = shell_env_loaded {
         cx.set_global(session::ShellEnvLoaded(loaded.shared()));

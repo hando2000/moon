@@ -1,3 +1,4 @@
+mod approval;
 mod attachments;
 mod background_tasks;
 mod completion;
@@ -1634,6 +1635,7 @@ impl Render for ChatView {
                         .px(px(16.))
                         .pb(px(8.))
                         .child(self.render_status_strip(cx))
+                        .children(self.render_approval(cx))
                         .children(self.render_provider_issue(cx))
                         .children(self.render_todo_panel(cx))
                         .children(self.render_queue_panel(cx))

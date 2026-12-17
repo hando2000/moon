@@ -312,6 +312,17 @@ pub fn approval_requested(
 pub fn approval_resolved(session: agent_spi::SessionHandle, tool_use_id: String, cx: &mut App) {
     let key = approval_tag(&session.0, &tool_use_id);
     cx.dismiss_system_notification(&key);
+    let hub = moon_notify::ensure_global_hub(cx);
+    hub.update(cx, |hub, cx| {
+        let id = hub
+            .visible_notices()
+            .into_iter()
+            .find(|entry| entry.notice.dedupe_key.as_deref() == Some(key.as_str()))
+            .map(|entry| entry.id);
+        if let Some(id) = id {
+            hub.dismiss(id, cx);
+        }
+    });
     if let Some(state) = cx.try_global::<ApprovalState>() {
         let reminders = state.0.clone();
         reminders.update(cx, |reminders, _| reminders.resolved(&key));
@@ -365,9 +376,15 @@ fn route_context(session_id: &str, cx: &App) -> moon_notify::RouteContext {
 
 fn show_approval(key: &str, provider_name: &str, cx: &mut App) {
     use moon_notify::ChannelRouter as _;
-    let notice = approval_notice(key, provider_name);
+    let mut notice = approval_notice(key, provider_name);
     let session_id = match approval_target(key) {
-        Some(agent_spi::SessionTarget::ToolRow { session, .. }) => session.0,
+        Some(agent_spi::SessionTarget::ToolRow {
+            session,
+            tool_use_id,
+        }) => {
+            crate::session::approval::decorate(&mut notice, &session.0, &tool_use_id, cx);
+            session.0
+        }
         _ => return,
     };
     let mut context = route_context(&session_id, cx);
