@@ -18,7 +18,7 @@ pub enum CalloutBorderPosition {
 ///
 /// let callout = Callout::new()
 ///     .severity(Severity::Warning)
-///     .icon(IconName::Warning)
+///     .icon(IconName::Triangle)
 ///     .title("Be aware of your subscription!")
 ///     .description("Your subscription is about to expire. Renew now!")
 ///     .actions_slot(Button::new("renew", "Renew Now"));
@@ -117,28 +117,21 @@ impl RenderOnce for Callout {
 
         let has_actions = self.actions_slot.is_some() || self.dismiss_action.is_some();
 
-        let (icon, icon_color, bg_color) = match self.severity {
+        let icon = self.severity.icon();
+        let (icon_color, bg_color) = match self.severity {
             Severity::Info => (
-                IconName::Info,
                 Color::Muted,
                 cx.theme().status().info_background.opacity(0.1),
             ),
-            Severity::Success => (
-                IconName::Check,
-                Color::Success,
-                cx.theme().status().success.opacity(0.1),
-            ),
+            Severity::Success => (Color::Success, cx.theme().status().success.opacity(0.1)),
             Severity::Warning => (
-                IconName::Warning,
                 Color::Warning,
                 cx.theme().status().warning_background.opacity(0.2),
             ),
-            Severity::Error => (
-                IconName::XCircle,
-                Color::Error,
-                cx.theme().status().error.opacity(0.08),
-            ),
+            Severity::Error => (Color::Error, cx.theme().status().error.opacity(0.08)),
         };
+        // Warning always shows the triangle glyph (I-08), even without `.icon(...)`.
+        let show_icon = self.icon.is_some() || self.severity == Severity::Warning;
 
         h_flex()
             .min_w_0()
@@ -153,7 +146,7 @@ impl RenderOnce for Callout {
             .border_color(cx.theme().colors().border)
             .bg(bg_color)
             .overflow_x_hidden()
-            .when(self.icon.is_some(), |this| {
+            .when(show_icon, |this| {
                 this.child(
                     h_flex()
                         .h(line_height)
@@ -362,3 +355,4 @@ impl Component for Callout {
             .into_any_element()
     }
 }
+

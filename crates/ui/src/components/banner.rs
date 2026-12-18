@@ -73,27 +73,24 @@ impl RenderOnce for Banner {
             .rounded_sm()
             .border_1();
 
-        let (icon, icon_color, bg_color, border_color) = match self.severity {
+        let icon = self.severity.icon();
+        let (icon_color, bg_color, border_color) = match self.severity {
             Severity::Info => (
-                IconName::Info,
                 Color::Muted,
                 cx.theme().status().info_background.opacity(0.5),
                 cx.theme().colors().border.opacity(0.5),
             ),
             Severity::Success => (
-                IconName::Check,
                 Color::Success,
                 cx.theme().status().success.opacity(0.1),
                 cx.theme().status().success.opacity(0.2),
             ),
             Severity::Warning => (
-                IconName::Warning,
                 Color::Warning,
                 cx.theme().status().warning_background.opacity(0.5),
                 cx.theme().status().warning_border.opacity(0.4),
             ),
             Severity::Error => (
-                IconName::XCircle,
                 Color::Error,
                 cx.theme().status().error.opacity(0.1),
                 cx.theme().status().error.opacity(0.2),
@@ -189,3 +186,4 @@ impl Component for Banner {
             .into_any_element()
     }
 }
+

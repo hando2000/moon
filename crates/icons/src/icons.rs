@@ -253,6 +253,10 @@ pub enum IconName {
 impl IconName {
     /// Returns the path to this icon.
     pub fn path(&self) -> Arc<str> {
+        // I-08: status-warning always resolves to the triangle glyph.
+        if matches!(self, Self::Warning) {
+            return Arc::from("icons/triangle.svg");
+        }
         let file_stem: &'static str = self.into();
         format!("icons/{file_stem}.svg").into()
     }
@@ -277,6 +281,14 @@ mod tests {
                 "Icon {icon:?} does not exist at {icon_path:?}",
             );
         }
+    }
+
+    #[test]
+    fn warning_aliases_triangle_glyph() {
+        assert_eq!(
+            IconName::Warning.path().as_ref(),
+            IconName::Triangle.path().as_ref()
+        );
     }
 
     #[test]
