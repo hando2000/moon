@@ -1938,19 +1938,13 @@ impl gpui::Render for VietnameseTestView {
         _window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> impl gpui::IntoElement {
-        use ui::{Button, Headline, HeadlineSize, Label, prelude::*, v_flex};
+        use ui::{Button, Label, prelude::*, v_flex};
         v_flex()
             .size_full()
             .bg(cx.theme().colors().background)
             .p(px(32.0))
             .gap(px(16.0))
-            .child(
-                Headline::new(ui_text::text!(
-                    id = "onboarding.welcome.title",
-                    "Code by moonlight."
-                ))
-                .size(HeadlineSize::Medium),
-            )
+            .child(onboarding::welcome_headline())
             .child(Button::new(
                 "begin",
                 ui_text::text!(id = "onboarding.welcome.cta", "Begin setup"),
@@ -1975,6 +1969,11 @@ fn run_vietnamese_visual_test(
     cx: &mut VisualTestAppContext,
     update_baseline: bool,
 ) -> Result<TestResult> {
+    anyhow::ensure!(
+        ui::MoonStatus::NeedsYou.default_label() == "Cần bạn"
+            && ui::MoonStatus::NeedsSignIn.default_label() == "Đăng nhập",
+        "Vietnamese agent status labels do not match the catalog"
+    );
     let bounds = Bounds {
         origin: point(px(0.0), px(0.0)),
         size: size(px(1020.0), px(620.0)),
