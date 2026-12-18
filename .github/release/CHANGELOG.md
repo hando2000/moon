@@ -5,6 +5,13 @@ Moon's desktop manifest starts at version 0.1.0. See [NOTICE](../../NOTICE) for 
 ## Unreleased
 
 - Added agent review with per-hunk diffs, reversible accept/reject actions, feedback, and commit safeguards.
+- Added the Orbit rail, inline Ask hand-off, session modes, and agent labels at the last edited line.
+- Added the Grok agent provider and routed every provider through a shared permission gate.
+- Added the Home window, five-step first run, unified Moon Bar, Night mode, and startup splash.
+- Added the notification hub with channel routing, sounds, and actionable prompts.
+- Improved accessibility for agent activity and review, including Reduce Motion and Increase Contrast defaults.
+- Added Vietnamese locale support and lunar-phase progress indicators themed with Moon colors.
+- Verified updates with Moon's own minisign signatures and shipped `install.sh` plus a Homebrew cask recipe.
 
 ## 0.1.0
 
