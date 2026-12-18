@@ -7373,7 +7373,7 @@ dependencies = [
 
 [[package]]
 name = "moon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "activity_indicator",
  "agent_chat",
