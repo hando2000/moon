@@ -1,23 +1,89 @@
 <div align="center">
   <img src="assets/images/moon_icon.png" alt="" width="88">
   <h1>Moon</h1>
-  <p><strong>A native, agent-ready code editor. Built in Rust with GPUI.</strong></p>
-  <p>macOS on Apple Silicon</p>
-  <p><a href="#install">Install</a> · <a href="#uninstall">Uninstall</a> · <a href="#build-from-source">Build from source</a> · <a href="#inside-moon">Architecture</a> · <a href="CONTRIBUTING.md">Contribute</a></p>
+  <p><strong>A native code editor built for speed — and for builders who want to reshape it.</strong></p>
+  <p>Rust · GPUI · plugin kernel · macOS Apple Silicon</p>
+  <p>
+    <a href="#why-moon">Why Moon</a> ·
+    <a href="#plugin-architecture">Plugins</a> ·
+    <a href="#install">Install</a> ·
+    <a href="#build-from-source">Build</a> ·
+    <a href="CONTRIBUTING.md">Contribute</a>
+  </p>
 </div>
 
 ![Moon editing a Rust project with a file tree and a single editor pane](docs/editor.png)
 
-Moon is a fork of Zed that treats coding agents as part of the editor. Bring the CLI agent you already use, review what it changes before you keep it, and start only the features you need from the same binary.
+Moon is a fork of Zed that treats **performance as a default** and **plugins as the product surface**. The UI renders on the GPU through [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui). Features start through a small kernel with hard dependency rings — so you can ship an agent, a review lens, or a new workspace surface without dragging the whole IDE with you.
+
+Bring the CLI agent you already use. Review what it changes before you keep it. Start only the features you need from the same binary.
+
+## Why Moon
+
+| | |
+| --- | --- |
+| **Native speed** | Written in Rust. Layout and paint run through GPUI on Metal — the same stack that targets fluid, high-refresh editing, not Electron chrome. |
+| **Plugin-first** | Agents, IDE tools, and workspace surfaces are plugins with typed service keys, effect scopes, and CI-enforced rings. Failures stay isolated; the editor still opens. |
+| **Creative freedom** | Implement `moon_kernel::Plugin`, register it in bootstrap, and you own the feature. Reversible plugins can start and stop while Moon runs. |
+| **Agent-native** | Claude Code, Codex, OpenCode, Antigravity, Grok, and a native DeepSeek path share one chat surface and one permission gate. |
+
+If you care about **how an editor is composed** — not only what it ships — Moon is built for you.
+
+## Plugin architecture
+
+Moon does not bolt plugins onto a monolith. The desktop boots a kernel; everything optional is a plugin.
+
+```mermaid
+flowchart LR
+    App["App composition"] --> Kernel["moon_kernel"]
+    Kernel --> Rings["kernel → spi → host → plugin"]
+    Rings --> Agents["Agent providers"]
+    Rings --> IDE["Editor features"]
+    Rings --> Review["Review / Orbit / Home"]
+    Agents --> SPI["agent_spi contracts"]
+    Review --> SPI
+```
+
+| Ring | Role | Examples |
+| --- | --- | --- |
+| `kernel` | Registry, service keys, effect scopes | `moon_kernel` |
+| `spi` | Shared traits and value types | `agent_spi` |
+| `host` | Libraries plugins build on | `agent_harness`, `workspace_spi` |
+| `plugin` | A feature the app starts | `agent_chat`, `plugin_agent_*`, `git_ui` |
+| `app` | Composition root only | `moon` |
+
+**Rules that keep the tree honest**
+
+- Plugins never depend on other plugins — they talk through SPIs and host crates.
+- `cargo xtask check-rings` fails the PR if a dependency crosses a ring.
+- Reversible plugins own every subscription and task in an `EffectScope`; deactivate must leave the registry clean.
+- One-way bootstrap stages wrap legacy `init` once; optional features activate independently so a broken provider cannot sink the session.
+
+**Ship your own feature**
+
+1. Create a crate with `ring = "plugin"` (name it `plugin_*` for new surfaces).
+2. Implement `moon_kernel::Plugin` — manifest, service keys, `activate`.
+3. Share types through an SPI or host crate.
+4. Register it from `apps/desktop/src/bootstrap.rs`.
+5. Add a reversibility test if it can stop at runtime.
+
+The [architecture guide](docs/architecture.md) is the rulebook. Start from the [Codex adapter](agents/plugin_agent_codex) or [agent review](agents/plugin_agent_review) to see a full path from config to UI.
+
+```sh
+cargo xtask check-rings
+cargo xtask plugin-lints
+cargo test --locked -p moon_kernel
+make check
+```
 
 ## Features
 
-- **Bring your own agent.** Claude Code, Codex, OpenCode and Antigravity run through their own CLIs and keep their own sign-in. A native DeepSeek agent talks to the API directly.
-- **Review agent changes.** Edits from an agent are tracked per file, so you can look through them and accept or reject them.
-- **Permission prompts.** Moon asks before an agent runs a command or touches a file, and can remember what you allowed.
-- **Notifications.** Moon tells you when an agent finishes or needs your input, even when the window is in the background.
-- **Runtime profiles.** Minimal, Standard and Creator start different feature sets from one build.
-- **Moon themes.** Nocturne, Daymoon, Eclipse and Nocturne Translucent.
+- **Bring your own agent.** Claude Code, Codex, OpenCode, Antigravity, and Grok run through their CLIs and keep their own sign-in. A native DeepSeek agent talks to the API directly.
+- **Review before you keep it.** Agent edits are tracked per file and per hunk — accept, reject, or recover partial changes with the editor still open.
+- **Permission prompts.** Moon asks before a command or file write, routes requests into chat and actionable notifications, and can remember what you allowed.
+- **Orbit and Ask.** Inline Ask hand-off, session modes, and an Orbit rail keep agent work next to the code.
+- **Runtime profiles.** Minimal, Standard, and Creator start different feature sets from one build.
+- **Moon themes.** Nocturne, Daymoon, Eclipse, and Nocturne Translucent — plus Night mode and a startup splash.
 - **Signed updates.** Every release is verified with SHA-256 and an Ed25519 [minisign](https://jedisct1.github.io/minisign/) signature before it is installed.
 
 ## Install
@@ -35,7 +101,7 @@ The script downloads `Moon-aarch64.tar.gz` from the latest [GitHub Release](http
 To install a specific version, set `MOON_VERSION`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | MOON_VERSION=0.1.0 sh
+curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | MOON_VERSION=0.2.0 sh
 ```
 
 If `moon` is not found in your terminal afterwards, add `~/.local/bin` to your `PATH`:
@@ -102,8 +168,6 @@ brew untap handonn2000/moon       # optional
 
 ### Installed manually
 
-Move `/Applications/Moon.app` to the Trash, and remove the CLI link if you created one:
-
 ```sh
 rm -rf /Applications/Moon.app
 rm -f ~/.local/bin/moon
@@ -111,21 +175,19 @@ rm -f ~/.local/bin/moon
 
 ### Remove settings, data, caches and logs
 
-The steps above keep your files so a reinstall picks up where you left off. To remove everything Moon stored on your Mac:
-
 ```sh
-rm -rf ~/.config/moon                                         # settings, keymap, themes
-rm -rf ~/Library/Application\ Support/Moon                    # database, extensions, agent data
-rm -rf ~/Library/Caches/Moon                                  # temporary files
+rm -rf ~/.config/moon
+rm -rf ~/Library/Application\ Support/Moon
+rm -rf ~/Library/Caches/Moon
 rm -rf ~/Library/Caches/io.github.handonn2000.Moon
 rm -rf ~/Library/HTTPStorages/io.github.handonn2000.Moon
-rm -rf ~/Library/Logs/Moon                                    # logs
+rm -rf ~/Library/Logs/Moon
 rm -rf ~/.local/state/Moon
 rm -f  ~/Library/Preferences/io.github.handonn2000.Moon.plist
 rm -rf ~/Library/Saved\ Application\ State/io.github.handonn2000.Moon.savedState
 ```
 
-This does not touch the agent CLIs themselves (Claude Code, Codex and so on) or their sign-ins.
+This does not touch the agent CLIs themselves or their sign-ins.
 
 ## Build from source
 
@@ -141,9 +203,9 @@ Choose **Open folder** to start coding. You can skip agent setup entirely. To re
 
 | Run | What starts | Try it for |
 | --- | --- | --- |
-| `make run-minimal` | Editor, file finder and search | Patching a config file or reading logs |
-| `make run` | Standard adds Git, terminal, debugging, code navigation, previews, extensions and agents | Working through a feature end to end |
-| `make run-creator` | Standard plus the plugin kernel inspector | Exploring how features start and debugging your own plugins |
+| `make run-minimal` | Editor, file finder and search | Patching a config or reading logs |
+| `make run` | Standard: Git, terminal, debugging, navigation, extensions and agents | A full feature end to end |
+| `make run-creator` | Standard plus the plugin kernel inspector | Debugging your own plugins |
 
 Profiles control activation at startup. Switching profiles requires a restart.
 
@@ -161,11 +223,11 @@ Put project settings in `.moon/settings.json` at the project root:
 }
 ```
 
-Keep personal preferences in user settings (`~/.config/moon/settings.json`). Browse the [default settings](assets/settings/default.json) or the [theme definitions](assets/themes/moon/moon.json).
+Keep personal preferences in `~/.config/moon/settings.json`. Browse the [default settings](assets/settings/default.json) or the [theme definitions](assets/themes/moon/moon.json).
 
 ### Agents
 
-Open **Agent settings** to check Claude Code, Codex, OpenCode or Antigravity. Each CLI manages its own authentication. Finding an executable only confirms that Moon can locate it.
+Open **Agent settings** to check Claude Code, Codex, OpenCode, Antigravity or Grok. Each CLI manages its own authentication. Finding an executable only confirms that Moon can locate it.
 
 ### Native DeepSeek agent
 
@@ -173,39 +235,16 @@ Set `MOON_NATIVE_DEEPSEEK_API_KEY` in the environment of the Moon process, then 
 
 The agent can read unsaved editor text and diagnostics. Approved edits stay in the buffer until you save, and one Undo reverses each tool edit. Prompts and tool results used by the model are sent to DeepSeek.
 
-## Inside Moon
+## Where to look
 
-The chat UI and each agent provider meet at a shared interface, so a new provider can reuse the existing chat surface.
-
-```mermaid
-flowchart TD
-    Desktop["Desktop bootstrap"] --> Profile["Runtime profile"]
-    Profile --> Groups["Enabled feature groups"]
-    Groups --> Chat["Agent chat"]
-    Groups --> Provider["Provider plugin"]
-    Groups --> Editor["Editor tools"]
-    Chat --> SPI["Agent interfaces"]
-    Provider --> SPI
-    Editor --> SPI
-```
-
-The kernel runs five required bootstrap stages first. Optional features then start individually, so a failed provider is logged and skipped while the editor keeps opening.
-
-| Where to look | What you can change |
+| Path | What you can change |
 | --- | --- |
-| [Runtime profiles](apps/desktop/src/moon/runtime_profiles.rs) | Define which feature groups a profile starts |
-| [Desktop bootstrap](apps/desktop/src/bootstrap.rs) | Register a feature or provider with the app |
-| [Plugin kernel](core/moon_kernel) | Inspect activation, service keys and the lifetime of plugin effects |
-| [Agent interfaces](agents/agent_spi) | See the contracts shared by providers and the chat UI |
-| [Codex adapter](agents/plugin_agent_codex) | Follow a concrete provider from configuration to session events |
-
-For a custom provider, create a plugin crate, implement `moon_kernel::Plugin` and register the adapter in `start_agents`. The [architecture guide](docs/architecture.md) explains which effects must be scoped and how to test deactivation. Moon checks dependency rules in code:
-
-```sh
-cargo xtask check-rings
-cargo test --locked -p moon_kernel
-make check
-```
+| [docs/architecture.md](docs/architecture.md) | Rings, lifecycle, how to write a plugin |
+| [Runtime profiles](apps/desktop/src/moon/runtime_profiles.rs) | Which feature groups a profile starts |
+| [Desktop bootstrap](apps/desktop/src/bootstrap.rs) | Register a feature or provider |
+| [Plugin kernel](core/moon_kernel) | Activation, service keys, effect scopes |
+| [Agent interfaces](agents/agent_spi) | Contracts shared by providers and chat |
+| [Codex adapter](agents/plugin_agent_codex) | A concrete provider end to end |
 
 See the [contribution guide](CONTRIBUTING.md), [security policy](SECURITY.md) and [release notes](.github/release/CHANGELOG.md).
 
