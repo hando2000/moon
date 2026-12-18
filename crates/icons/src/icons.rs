@@ -13,6 +13,7 @@ pub enum IconName {
     AgentOpencode,
     AgentAntigravity,
     AgentGrok,
+    AgentDeepSeek,
     AgentFast,
     AgentFastFilled,
     AgentArrowDown,

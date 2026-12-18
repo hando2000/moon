@@ -355,9 +355,11 @@ mod tests {
             }
         });
 
-        cx.simulate_mouse_move(point(px(30.), px(30.)), None, gpui::Modifiers::default());
+        // Default controls are 28px, plus the update row's border, so the
+        // downloading button (the second row) sits below y=30.
+        cx.simulate_mouse_move(point(px(30.), px(46.)), None, gpui::Modifiers::default());
         cx.run_until_parked();
-        cx.simulate_mouse_move(point(px(31.), px(30.)), None, gpui::Modifiers::default());
+        cx.simulate_mouse_move(point(px(31.), px(46.)), None, gpui::Modifiers::default());
         cx.run_until_parked();
 
         cx.executor().advance_clock(Duration::from_millis(600));

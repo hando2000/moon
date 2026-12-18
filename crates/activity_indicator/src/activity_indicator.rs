@@ -76,7 +76,8 @@ struct PendingWork<'a> {
 }
 
 enum ActivityIcon {
-    LoadingSpinner,
+    /// Wait state painted with [`ui::PhaseLoader`] through [`Button::loading`].
+    Phase,
     Icon(IconName),
 }
 
@@ -437,7 +438,7 @@ impl ActivityIndicator {
                 }
 
                 return Some(Content {
-                    icon: ActivityIcon::LoadingSpinner,
+                    icon: ActivityIcon::Phase,
                     message,
                     on_click: None,
                     tooltip_message: None,
@@ -452,7 +453,7 @@ impl ActivityIndicator {
                 .find(|session| !session.read(cx).is_started())
         {
             return Some(Content {
-                icon: ActivityIcon::LoadingSpinner,
+                icon: ActivityIcon::Phase,
                 message: ui_text::text!("Debug: {adapter}", adapter = session.read(cx).adapter())
                     .to_string(),
                 tooltip_message: session.read(cx).label().map(|label| label.to_string()),
@@ -471,7 +472,7 @@ impl ActivityIndicator {
             && Instant::now() - job_info.start >= GIT_OPERATION_DELAY
         {
             return Some(Content {
-                icon: ActivityIcon::LoadingSpinner,
+                icon: ActivityIcon::Phase,
                 message: job_info.message.into(),
                 on_click: None,
                 tooltip_message: None,
@@ -482,7 +483,7 @@ impl ActivityIndicator {
         for fs_job in &self.fs_jobs {
             if Instant::now().duration_since(fs_job.start) >= GIT_OPERATION_DELAY {
                 return Some(Content {
-                    icon: ActivityIcon::LoadingSpinner,
+                    icon: ActivityIcon::Phase,
                     message: fs_job.message.clone().into(),
                     on_click: None,
                     tooltip_message: None,
@@ -697,7 +698,7 @@ impl ActivityIndicator {
                         extension_id = extension_id
                     )
                     .to_string(),
-                    ActivityIcon::LoadingSpinner,
+                    ActivityIcon::Phase,
                 ),
                 ExtensionOperation::Upgrade => (
                     ui_text::text!(
@@ -713,7 +714,7 @@ impl ActivityIndicator {
                         extension_id = extension_id
                     )
                     .to_string(),
-                    ActivityIcon::LoadingSpinner,
+                    ActivityIcon::Phase,
                 ),
             };
 
@@ -795,7 +796,7 @@ impl Render for ActivityIndicator {
                     .label_size(LabelSize::Small)
                     .tab_index(0isize)
                     .map(|this| match content.icon {
-                        ActivityIcon::LoadingSpinner => this.loading(true),
+                        ActivityIcon::Phase => this.loading(true),
                         ActivityIcon::Icon(icon_name) => this.start_icon(
                             Icon::new(icon_name)
                                 .size(IconSize::Small)

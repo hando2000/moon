@@ -92,7 +92,7 @@ use theme_settings::ThemeSettings;
 use time::OffsetDateTime;
 use ui::{
     ButtonLike, Checkbox, Chip, ContextMenu, ContextMenuEntry, Divider, DocumentationSide,
-    ElevationIndex, IndentGuideColors, KeyBinding, PopoverMenu, PopoverMenuHandle,
+    ElevationIndex, EmptyState, IndentGuideColors, KeyBinding, PopoverMenu, PopoverMenuHandle,
     ProjectEmptyState, ScrollAxes, Scrollbars, SplitButton, Tab, Tooltip, WithScrollbar,
     prelude::*,
 };
@@ -4339,7 +4339,10 @@ impl GitPanel {
                 &guard.title,
                 Some(&guard.detail),
                 &[
-                    PromptButton::new(ui_text::text!(id = "review.commit_guard.action", "Review changes")),
+                    PromptButton::new(ui_text::text!(
+                        id = "review.commit_guard.action",
+                        "Review changes"
+                    )),
                     PromptButton::cancel(ui_text::text!("Cancel")),
                 ],
                 cx,
@@ -8823,23 +8826,27 @@ impl GitPanel {
     fn render_no_changes_ui(&self, cx: &Context<Self>) -> AnyElement {
         let show_branch_diff = self.changes_count == 0 && !self.is_on_main_branch(cx);
 
-        v_flex()
-            .gap_1()
-            .items_center()
-            .child(Label::new(ui_text::text!("No changes to commit")).color(Color::Muted))
-            .when(show_branch_diff, |this| {
-                this.child(
-                    Button::new("view_branch_diff", ui_text::text!("View Branch Diff"))
-                        .label_size(LabelSize::Small)
-                        .style(ButtonStyle::Outlined)
-                        .on_click(move |_, _, cx| {
-                            cx.defer(move |cx| {
-                                cx.dispatch_action(&DeployBranchDiff);
-                            })
-                        }),
-                )
-            })
-            .into_any_element()
+        let mut empty = EmptyState::new(ui_text::text!(
+            id = "empty.git.clean.title",
+            "Still waters."
+        ))
+        .subtitle(ui_text::text!(
+            id = "empty.git.clean.sub",
+            "No changes since last commit on `main`."
+        ));
+        if show_branch_diff {
+            empty = empty.action(
+                Button::new("view_branch_diff", ui_text::text!("View Branch Diff"))
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Transparent)
+                    .on_click(move |_, _, cx| {
+                        cx.defer(move |cx| {
+                            cx.dispatch_action(&DeployBranchDiff);
+                        })
+                    }),
+            );
+        }
+        empty.into_any_element()
     }
 
     fn render_unsafe_repo_ui(

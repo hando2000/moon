@@ -10,6 +10,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use gpui::{App, SharedString};
+use icons::IconName;
 use moon_kernel::{Plugin, PluginContext, PluginManifest};
 
 use crate::NativeAgentLoop;
@@ -38,6 +39,8 @@ impl NativeAgentPlugin {
         let descriptor = HarnessDescriptor::new(profile_id, display_name, move || harness.clone())
             .with_probe(Arc::new(crate::probe::ConfiguredProviderProbe))
             .with_priority(provider_priority::DEEPSEEK)
+            .with_icon(IconName::AgentDeepSeek)
+            .with_logo_mono(IconName::AgentDeepSeek)
             .with_brand_rgb(0x908EA1)
             .with_permission_choices(
                 [
@@ -77,6 +80,8 @@ pub(crate) fn unconfigured_descriptor(
     HarnessDescriptor::new(profile_id, display_name, move || harness.clone())
         .with_probe(probe)
         .with_priority(provider_priority::DEEPSEEK)
+        .with_icon(IconName::AgentDeepSeek)
+        .with_logo_mono(IconName::AgentDeepSeek)
         .with_brand_rgb(0x908EA1)
 }
 

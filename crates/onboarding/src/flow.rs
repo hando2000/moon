@@ -792,7 +792,7 @@ fn welcome_step(cx: &mut Context<Onboarding>) -> impl IntoElement {
                 "begin-setup",
                 ui_text::text!(id = "onboarding.welcome.cta", "Begin setup"),
             )
-            .style(ButtonStyle::Primary)
+            .style(ButtonStyle::PrimaryHuman)
             .on_click(cx.listener(|this, _, _, cx| this.begin_setup(cx))),
         )
         .child(skip_button(cx))
@@ -814,7 +814,7 @@ fn theme_step(selected: Option<&str>, cx: &mut Context<Onboarding>) -> impl Into
                 name.to_string(),
             )
             .style(if chosen {
-                ButtonStyle::Primary
+                ButtonStyle::Filled
             } else {
                 ButtonStyle::Secondary
             })
@@ -833,7 +833,7 @@ fn keymap_step(selected: Option<&str>, cx: &mut Context<Onboarding>) -> impl Int
         .child(
             Button::new("keymap-moon", "Moon")
                 .style(if selected == Some("Moon") {
-                    ButtonStyle::Primary
+                    ButtonStyle::Filled
                 } else {
                     ButtonStyle::Secondary
                 })
@@ -842,7 +842,7 @@ fn keymap_step(selected: Option<&str>, cx: &mut Context<Onboarding>) -> impl Int
         .child(
             Button::new("keymap-vscode", "Import VS Code")
                 .style(if selected == Some("VSCode") {
-                    ButtonStyle::Primary
+                    ButtonStyle::Filled
                 } else {
                     ButtonStyle::Secondary
                 })
@@ -887,7 +887,7 @@ fn agents_step(
         }))
         .child(
             Button::new("continue-setup", continue_label)
-                .style(ButtonStyle::Primary)
+                .style(ButtonStyle::PrimaryHuman)
                 .on_click(cx.listener(|this, _, _, cx| this.continue_step(cx))),
         )
         .child(skip_button(cx))
@@ -993,7 +993,7 @@ fn deepseek_field(
                 })
                 .child(
                     Button::new("deepseek-save", action)
-                        .style(ButtonStyle::Primary)
+                        .style(ButtonStyle::PrimaryHuman)
                         .on_click(cx.listener(|this, _, _, cx| this.activate_deepseek_button(cx))),
                 ),
         )
@@ -1016,7 +1016,7 @@ fn first_light_step(
         .child(Label::new(summary.to_string()).color(Color::Muted))
         .child(
             Button::new("open-folder", "Open folder")
-                .style(ButtonStyle::Primary)
+                .style(ButtonStyle::PrimaryHuman)
                 .on_click(cx.listener(|this, _, window, cx| this.open_folder(window, cx))),
         )
         .child(
@@ -1042,7 +1042,7 @@ fn first_light_step(
 
 fn continue_button(cx: &mut Context<Onboarding>) -> impl IntoElement {
     Button::new("continue-setup", "Continue")
-        .style(ButtonStyle::Primary)
+        .style(ButtonStyle::PrimaryHuman)
         .on_click(cx.listener(|this, _, _, cx| this.continue_step(cx)))
 }
 

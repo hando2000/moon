@@ -650,7 +650,7 @@ impl Render for WelcomePage {
                         "welcome-open",
                         ui_text::text!("Open folder"),
                         Open::DEFAULT.boxed_clone(),
-                        ButtonStyle::Primary,
+                        ButtonStyle::PrimaryHuman,
                         0,
                     ))
                     .when(features.git, |row| {

@@ -30,6 +30,7 @@ serde.workspace = true
 serde_json.workspace = true
 util.workspace = true
 gpui.workspace = true
+icons.workspace = true
 moon_kernel.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 schemars.workspace = true

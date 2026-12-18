@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use documented::Documented;
 use gpui::{
     AnyElement, AnyView, BoxShadow, ClickEvent, CursorStyle, DefiniteLength, FocusHandle, Hsla,
@@ -212,7 +214,7 @@ impl ButtonLikeRounding {
     };
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ButtonLikeStyles {
     pub background: Hsla,
     #[allow(unused)]
@@ -691,9 +693,11 @@ pub enum ButtonSize {
     /// 40px (onboarding / splash hero CTA).
     XLarge,
     Large,
+    /// 28px. Same height as [`ButtonSize::Default`]; kept so existing Medium call sites stay valid.
     Medium,
-    /// 24px (canonical Moon `sm` control height).
+    /// 24px toolbar `sm`. Compact stays the denser 18px row size.
     Small,
+    /// 28px Moon control height (`control.md`).
     #[default]
     Default,
     Compact,
@@ -707,7 +711,7 @@ impl ButtonSize {
             ButtonSize::Large => rems_from_px(32_f32),
             ButtonSize::Medium => rems_from_px(28_f32),
             ButtonSize::Small => rems_from_px(24_f32),
-            ButtonSize::Default => rems_from_px(22_f32),
+            ButtonSize::Default => rems_from_px(28_f32),
             ButtonSize::Compact => rems_from_px(18_f32),
             ButtonSize::None => rems_from_px(16_f32),
         }
@@ -983,6 +987,24 @@ impl ParentElement for ButtonLike {
     }
 }
 
+#[derive(Default)]
+struct ButtonMotion {
+    hovered: bool,
+    pressed: bool,
+    hover_started: Option<Instant>,
+    press_started: Option<Instant>,
+}
+
+impl ButtonMotion {
+    fn amount(on: bool, started: Option<Instant>, duration: std::time::Duration) -> f32 {
+        let Some(started) = started else {
+            return if on { 1.0 } else { 0.0 };
+        };
+        let t = crate::moon_ease_progress(started.elapsed(), duration);
+        if on { t } else { 1.0 - t }
+    }
+}
+
 impl RenderOnce for ButtonLike {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let style = self
@@ -1032,6 +1054,39 @@ impl RenderOnce for ButtonLike {
             }]),
             _ => None,
         });
+
+        let motion_duration = crate::hover_press_duration(cx.reduce_motion());
+        let motion = window.use_keyed_state(self.id.clone(), cx, |_, _| ButtonMotion::default());
+        let motion_state = motion.read(cx);
+        let hover_amount = ButtonMotion::amount(
+            motion_state.hovered,
+            motion_state.hover_started,
+            motion_duration,
+        );
+        let press_amount = ButtonMotion::amount(
+            motion_state.pressed,
+            motion_state.press_started,
+            motion_duration,
+        );
+        let motion_playing = motion_state
+            .hover_started
+            .is_some_and(|started| started.elapsed() < motion_duration)
+            || motion_state
+                .press_started
+                .is_some_and(|started| started.elapsed() < motion_duration);
+        if motion_playing {
+            window.request_animation_frame();
+        }
+        let hovered_style = style.hovered(self.layer, cx);
+        let active_style = style.active(cx);
+        let mut background = enabled_styles.background;
+        let mut border = enabled_styles.border_color;
+        if is_moon_style && !self.disabled {
+            background = crate::lerp_hsla(background, hovered_style.background, hover_amount);
+            background = crate::lerp_hsla(background, active_style.background, press_amount);
+            border = crate::lerp_hsla(border, hovered_style.border_color, hover_amount);
+            border = crate::lerp_hsla(border, active_style.border_color, press_amount);
+        }
 
         self.base
             .h_flex()
@@ -1103,8 +1158,8 @@ impl RenderOnce for ButtonLike {
                 }
                 ButtonSize::None => this.px_px(),
             })
-            .border_color(enabled_styles.border_color)
-            .bg(enabled_styles.background)
+            .border_color(border)
+            .bg(background)
             .when_some(rim_shadow.flatten(), |this, shadows| this.shadow(shadows))
             .when(self.disabled, |this| {
                 if self.cursor_style == CursorStyle::PointingHand {
@@ -1144,25 +1199,64 @@ impl RenderOnce for ButtonLike {
                     });
                 }
 
+                let motion_for_hover = motion.clone();
                 this.cursor(self.cursor_style)
-                    .hover(move |refinement: StyleRefinement| {
-                        let refinement = refinement.bg(hovered_style.background);
-                        if has_border {
-                            refinement.border_color(hovered_style.border_color)
-                        } else {
-                            refinement
+                    .on_hover(move |hovered, window, cx| {
+                        let changed = motion_for_hover.update(cx, |state, cx| {
+                            if state.hovered == *hovered {
+                                return false;
+                            }
+                            state.hovered = *hovered;
+                            state.hover_started = Some(Instant::now());
+                            cx.notify();
+                            true
+                        });
+                        if changed {
+                            window.request_animation_frame();
                         }
+                    })
+                    .on_mouse_down(MouseButton::Left, {
+                        let motion = motion.clone();
+                        move |_, window, cx| {
+                            motion.update(cx, |state, cx| {
+                                state.pressed = true;
+                                state.press_started = Some(Instant::now());
+                                cx.notify();
+                            });
+                            window.request_animation_frame();
+                        }
+                    })
+                    .on_mouse_up(MouseButton::Left, {
+                        let motion = motion.clone();
+                        move |_, window, cx| {
+                            motion.update(cx, |state, cx| {
+                                state.pressed = false;
+                                state.press_started = Some(Instant::now());
+                                cx.notify();
+                            });
+                            window.request_animation_frame();
+                        }
+                    })
+                    .when(!is_moon_style, |this| {
+                        this.hover(move |refinement: StyleRefinement| {
+                            let refinement = refinement.bg(hovered_style.background);
+                            if has_border {
+                                refinement.border_color(hovered_style.border_color)
+                            } else {
+                                refinement
+                            }
+                        })
+                        .active(move |active: StyleRefinement| {
+                            let active = active.bg(active_style.background);
+                            if has_border {
+                                active.border_color(active_style.border_color)
+                            } else {
+                                active
+                            }
+                        })
                     })
                     .focus_visible(move |refinement: StyleRefinement| {
                         refinement.shadow(focus_shadows)
-                    })
-                    .active(move |active: StyleRefinement| {
-                        let active = active.bg(active_style.background);
-                        if has_border {
-                            active.border_color(active_style.border_color)
-                        } else {
-                            active
-                        }
                     })
             })
             .when_some(
@@ -1323,7 +1417,9 @@ mod tests {
     #[test]
     fn button_size_covers_canonical_moon_heights() {
         assert_eq!(ButtonSize::Small.rems(), rems_from_px(24.0_f32));
-        assert_eq!(ButtonSize::Medium.rems(), rems_from_px(28.0_f32));
+        assert_eq!(ButtonSize::Compact.rems(), rems_from_px(18.0_f32));
+        assert_eq!(ButtonSize::Default.rems(), rems_from_px(28.0_f32));
+        assert_eq!(ButtonSize::Medium.rems(), ButtonSize::Default.rems());
         assert_eq!(ButtonSize::Large.rems(), rems_from_px(32.0_f32));
         assert_eq!(ButtonSize::XLarge.rems(), rems_from_px(40.0_f32));
     }
