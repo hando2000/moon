@@ -1200,41 +1200,39 @@ impl RenderOnce for ButtonLike {
                 }
 
                 let motion_for_hover = motion.clone();
+                // Hover and press handlers run outside layout, prepaint, and paint.
+                // `Window::request_animation_frame` needs the current view, which only
+                // exists in those phases. Notifying the motion entity redraws the button;
+                // while the transition is still playing, render requests the next frame.
                 this.cursor(self.cursor_style)
-                    .on_hover(move |hovered, window, cx| {
-                        let changed = motion_for_hover.update(cx, |state, cx| {
+                    .on_hover(move |hovered, _, cx| {
+                        motion_for_hover.update(cx, |state, cx| {
                             if state.hovered == *hovered {
-                                return false;
+                                return;
                             }
                             state.hovered = *hovered;
                             state.hover_started = Some(Instant::now());
                             cx.notify();
-                            true
                         });
-                        if changed {
-                            window.request_animation_frame();
-                        }
                     })
                     .on_mouse_down(MouseButton::Left, {
                         let motion = motion.clone();
-                        move |_, window, cx| {
+                        move |_, _, cx| {
                             motion.update(cx, |state, cx| {
                                 state.pressed = true;
                                 state.press_started = Some(Instant::now());
                                 cx.notify();
                             });
-                            window.request_animation_frame();
                         }
                     })
                     .on_mouse_up(MouseButton::Left, {
                         let motion = motion.clone();
-                        move |_, window, cx| {
+                        move |_, _, cx| {
                             motion.update(cx, |state, cx| {
                                 state.pressed = false;
                                 state.press_started = Some(Instant::now());
                                 cx.notify();
                             });
-                            window.request_animation_frame();
                         }
                     })
                     .when(!is_moon_style, |this| {
@@ -1471,5 +1469,77 @@ mod tests {
                 assert_eq!(secondary.border_color, cx.theme().moon().border_control);
             });
         }
+    }
+
+    #[gpui::test]
+    fn hover_and_press_do_not_request_frames_outside_paint(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use gpui::{Modifiers, Render, point};
+
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+
+        struct HoverableButtons {
+            clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for HoverableButtons {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let moon_clicks = self.clicks.clone();
+                let plain_clicks = self.clicks.clone();
+                v_flex()
+                    .size_full()
+                    .child(
+                        Button::new("moon", "Hover")
+                            .style(ButtonStyle::Secondary)
+                            .full_width()
+                            .on_click(move |_, _, _| moon_clicks.set(moon_clicks.get() + 1)),
+                    )
+                    .child(
+                        Button::new("plain", "Plain")
+                            .full_width()
+                            .on_click(move |_, _, _| plain_clicks.set(plain_clicks.get() + 1)),
+                    )
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (_view, cx) = cx.add_window_view({
+            let clicks = clicks.clone();
+            move |_, _| HoverableButtons { clicks }
+        });
+
+        // Default controls are 28px tall and stack from the top of the root.
+        let on_moon = point(px(12.), px(8.));
+        let on_plain = point(px(12.), px(36.));
+        let away = point(px(8.), px(400.));
+        let modifiers = Modifiers::default();
+
+        cx.simulate_mouse_move(on_moon, None, modifiers);
+        cx.simulate_click(on_moon, modifiers);
+        cx.simulate_mouse_move(on_plain, None, modifiers);
+        cx.simulate_click(on_plain, modifiers);
+        cx.simulate_mouse_move(away, None, modifiers);
+
+        assert_eq!(
+            clicks.get(),
+            2,
+            "both buttons should receive the pointer so hover and press handlers run"
+        );
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
     }
 }
