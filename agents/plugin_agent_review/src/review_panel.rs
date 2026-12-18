@@ -1062,7 +1062,8 @@ mod tests {
     #[gpui::test]
     async fn review_accessibility_tree_exposes_actions_and_errors(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
-            cx.set_global(settings::SettingsStore::test(cx));
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             editor::init(cx);
         });
