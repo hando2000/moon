@@ -6,13 +6,15 @@ use gpui::{
 };
 use moon_actions::moon_bar::{MoonBarMode, Toggle as ToggleMoonBar};
 use theme::ActiveTheme;
-use ui::{HighlightedLabel, Label, LabelCommon, prelude::*};
+use ui::{
+    HighlightedLabel, Icon, IconSize, Label, LabelCommon, MoonElevationLevel, prelude::*,
+};
 use util::ResultExt;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    TogglePreview, confirmation_action, fallback_ask_item, parse_moon_bar_input, provider_for_mode,
-    ShownItems,
+    ASK_TRAILING_ID, TogglePreview, ask_mode_available, confirmation_action, fallback_ask_item,
+    parse_moon_bar_input, provider_for_mode, trailing_ask_item, ShownItems,
 };
 use crate::providers::files_placeholder;
 
@@ -146,10 +148,23 @@ impl MoonBar {
     fn finish_query(
         &mut self,
         generation: u64,
-        items: Vec<workspace_spi::MoonBarItem>,
+        mut items: Vec<workspace_spi::MoonBarItem>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // V-CMP-06: Ask row always last under Files results (Agents on → ask; off → setup CTA).
+        if matches!(self.mode, MoonBarMode::Files) {
+            let query = {
+                let raw = self.editor.read(cx).text(cx);
+                parse_moon_bar_input(&raw).1
+            };
+            if let Some(ask_row) = trailing_ask_item(&query, cx) {
+                items.retain(|item| {
+                    item.id.as_ref() != ASK_TRAILING_ID && item.id.as_ref() != crate::ASK_SETUP_ID
+                });
+                items.push(ask_row);
+            }
+        }
         if !self.shown.apply(generation, items) {
             return;
         }
@@ -188,6 +203,19 @@ impl MoonBar {
         if let Some(action) = confirmation_action(&item_id) {
             cx.emit(DismissEvent);
             window.dispatch_action(action.boxed_clone(), cx);
+            return;
+        }
+        if item_id == ASK_TRAILING_ID {
+            let query = {
+                let raw = self.editor.read(cx).text(cx);
+                parse_moon_bar_input(&raw).1
+            };
+            let Some(provider) = provider_for_mode(&MoonBarMode::Ask, cx) else {
+                return;
+            };
+            let item = workspace_spi::MoonBarItem::new("inline-ask", query);
+            provider.confirm(&item, kind, window, cx);
+            cx.emit(DismissEvent);
             return;
         }
         let mode = self.mode.clone();
@@ -318,13 +346,29 @@ impl Render for MoonBar {
         };
         let show_preview = self.preview && window.viewport_size().width >= px(1280.);
         let ask = matches!(self.mode, MoonBarMode::Ask);
+        let surface_elevated = cx.theme().moon().surface_elevated;
+        let border_width = cx.theme().moon_tokens().border_width;
+        let border_variant = cx.theme().colors().border_variant;
+        let ask_border = cx.theme().colors().text_accent;
+        let shadows = ui::moon_elevated_shadows(MoonElevationLevel::E3, cx);
+        let footer_hint = if ask_mode_available(cx) {
+            "> cmd · @ symbol · # workspace · % text · : line · / agent"
+        } else {
+            // I-16: when Agents is off, hide `/` from the chrome hint (setup CTA still appears on `/`).
+            "> cmd · @ symbol · # workspace · % text · : line"
+        };
 
         h_flex()
             .key_context("MoonBar")
-            .elevation_2(cx)
             .w(px(640.))
+            .max_h(px(480.))
+            .rounded(px(14.))
+            .bg(surface_elevated)
+            .border(border_width)
+            .border_color(if ask { ask_border } else { border_variant })
+            .when(!shadows.is_empty(), |this| this.shadow(shadows))
+            .overflow_hidden()
             .when(show_preview, |this| this.w(px(1040.)))
-            .when(ask, |this| this.border_color(cx.theme().colors().text_accent))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::editor_cancel))
             .on_action(cx.listener(Self::confirm_primary))
@@ -335,20 +379,22 @@ impl Render for MoonBar {
             .child(
                 v_flex()
                     .w(px(640.))
+                    .max_h(px(480.))
                     .child(
                         h_flex()
-                            .px_2()
-                            .py_1()
-                            .gap_2()
-                            .border_b_1()
-                            .border_color(cx.theme().colors().border_variant)
+                            .h(px(44.))
+                            .px(px(14.))
+                            .gap(px(10.))
+                            .items_center()
+                            .border_b(border_width)
+                            .border_color(border_variant)
                             .child(Label::new(mode_chip(&self.mode)).color(ui::Color::Accent))
                             .child(div().flex_1().child(self.editor.clone())),
                     )
                     .child(self.render_rows(count, &query, cx))
                     .child(
-                        div().px_2().py_1().child(
-                            Label::new("> commands  @ symbols  # workspace  % text  : line  / ask")
+                        div().px(px(14.)).py(px(8.)).child(
+                            Label::new(footer_hint)
                                 .color(ui::Color::Muted)
                                 .size(ui::LabelSize::Small),
                         ),
@@ -365,8 +411,8 @@ impl Render for MoonBar {
                     div()
                         .w(px(400.))
                         .h_full()
-                        .border_l_1()
-                        .border_color(cx.theme().colors().border_variant)
+                        .border_l(border_width)
+                        .border_color(border_variant)
                         .p_2()
                         .child(Label::new(detail).color(ui::Color::Muted)),
                 )
@@ -402,10 +448,12 @@ impl MoonBar {
                 .into_any_element();
         }
 
+        // Input 44 + footer ~32 leave ≤404px for results inside the 480 open chrome.
         let mut rows = v_flex()
             .id("moon-bar-rows")
-            .max_h(px(360.))
+            .max_h(px(404.))
             .overflow_y_scroll();
+        let mut last_group: Option<SharedString> = None;
         for index in 0..count {
             let Some(item) = self.shown.items().get(index) else {
                 continue;
@@ -418,12 +466,30 @@ impl MoonBar {
                 .collect::<Vec<_>>();
             let group = item.group.clone();
             let label = item.label.clone();
+            let icon = item.icon;
+            if group.as_ref() != last_group.as_ref() {
+                if let Some(group_label) = group.clone() {
+                    rows = rows.child(
+                        div()
+                            .px(px(14.))
+                            .pt(px(8.))
+                            .pb(px(4.))
+                            .child(
+                                Label::new(group_label.to_uppercase())
+                                    .color(ui::Color::Muted)
+                                    .size(ui::LabelSize::XSmall),
+                            ),
+                    );
+                }
+                last_group = group.clone();
+            }
             rows = rows.child(
                 h_flex()
                     .id(("moon-bar-row", index))
-                    .h(px(36.))
-                    .px_2()
-                    .gap_2()
+                    .h(px(32.))
+                    .px(px(14.))
+                    .gap(px(10.))
+                    .items_center()
                     .when(selected, |row| {
                         row.bg(cx.theme().colors().ghost_element_selected)
                     })
@@ -432,8 +498,17 @@ impl MoonBar {
                         this.selected = index;
                         this.confirm(workspace_spi::ConfirmKind::Primary, window, cx);
                     }))
+                    .children(icon.map(|icon| {
+                        Icon::new(icon)
+                            .size(IconSize::Small)
+                            .color(ui::Color::Muted)
+                    }))
                     .child(HighlightedLabel::new(label, highlights).size(ui::LabelSize::Default))
-                    .children(group.map(|group| Label::new(group).color(ui::Color::Muted).size(ui::LabelSize::Small))),
+                    .children(item.detail.clone().map(|detail| {
+                        Label::new(detail)
+                            .color(ui::Color::Muted)
+                            .size(ui::LabelSize::Small)
+                    })),
             );
         }
         rows.into_any_element()

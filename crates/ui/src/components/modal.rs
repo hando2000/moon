@@ -646,9 +646,11 @@ impl MoonDialog {
         on_confirm: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         let id = id.into();
+        // I-18 / 04 C.13.2: Discard / Eclipse defaults focus to Cancel, never the destructive confirm.
         let cancel_button = Button::new((id.clone(), "cancel"), "Cancel")
             .style(ButtonStyle::Secondary)
             .size(ButtonSize::Medium)
+            .toggle_state(true)
             .on_click(on_cancel)
             .into_any_element();
         let confirm_button = Button::new((id.clone(), "confirm"), confirm_label)
@@ -777,16 +779,7 @@ impl RenderOnce for MoonDialog {
             colors.border
         };
 
-        let mut shadows: Vec<BoxShadow> = moon_tokens.elevation[4].shadows.iter().cloned().collect();
-        if !high_contrast {
-            shadows.push(BoxShadow {
-                color: moon.rim_light_start,
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(0.),
-                spread_radius: px(0.),
-                inset: true,
-            });
-        }
+        let shadows = crate::moon_elevated_shadows(crate::MoonElevationLevel::E4, cx);
 
         let (visible_items, overflow_count) = modal_affected_items_summary(&self.affected_items);
         let is_eclipse = self.variant == ModalVariant::EclipseConfirm;
@@ -811,8 +804,8 @@ impl RenderOnce for MoonDialog {
             .child(
                 h_flex()
                     .w_full()
-                    .px(px(20.0))
-                    .pt(px(16.0))
+                    .px(px(24.0))
+                    .pt(px(20.0))
                     .pb(px(12.0))
                     .gap(px(10.0))
                     .items_start()
@@ -857,7 +850,7 @@ impl RenderOnce for MoonDialog {
             .child(
                 v_flex()
                     .w_full()
-                    .px(px(20.0))
+                    .px(px(24.0))
                     .pb(px(16.0))
                     .gap(px(10.0))
                     .when_some(self.body_text, |this, text| {
@@ -901,8 +894,9 @@ impl RenderOnce for MoonDialog {
                 this.child(
                     h_flex()
                         .w_full()
-                        .px(px(20.0))
-                        .py(px(12.0))
+                        .px(px(24.0))
+                        .pt(px(12.0))
+                        .pb(px(20.0))
                         .justify_between()
                         .items_center()
                         .gap(px(8.0))

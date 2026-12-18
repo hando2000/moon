@@ -10,7 +10,7 @@ use gpui::{
     Action as _, AnyElement, App, BoxShadow, Context, DismissEvent, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, Global, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement, Pixels, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled, Subscription, Task, WeakEntity, Window, WindowId, div, point, px, relative,
+    Styled, Subscription, Task, WeakEntity, Window, WindowId, div, px, relative,
 };
 use moon_actions::{
     agent::{AllowOnce, Deny, FocusToolRow},
@@ -244,20 +244,8 @@ pub fn focusable_toast_handle(window: &Window, cx: &App) -> Option<FocusHandle> 
 // ---------------------------------------------------------------------------
 
 fn elevated_card_shadows(cx: &App) -> Vec<BoxShadow> {
-    let theme = cx.theme();
-    let moon = theme.moon();
-    let moon_tokens = theme.moon_tokens();
-    let mut shadows: Vec<BoxShadow> = moon_tokens.elevation[4].shadows.iter().cloned().collect();
-    if !moon_tokens.high_contrast {
-        shadows.push(BoxShadow {
-            color: moon.rim_light_start,
-            offset: point(px(0.0), px(1.0)),
-            blur_radius: px(0.0),
-            spread_radius: px(0.0),
-            inset: true,
-        });
-    }
-    shadows
+    // Toast cards use elev-3 + directional rim (Toast README / V-CMP-04).
+    ui::moon_elevated_shadows(ui::MoonElevationLevel::E3, cx)
 }
 
 fn render_notice_icon(id: NoticeId, notice: &Notice, cx: &App) -> AnyElement {
@@ -1731,14 +1719,14 @@ mod tests {
 
         // Composer anchor registered -> placement sits 12px above composer top.
         let composer_bounds = Bounds {
-            origin: point(px(996.0), px(720.0)),
+            origin: gpui::point(px(996.0), px(720.0)),
             size: size(px(400.0), px(154.0)),
         };
         let _anchor_sub =
             window_cx.update(|_, cx| register_toast_anchor(cx, move |_, _| Some(composer_bounds)));
         window_cx.update(|window, cx| {
             let workspace_bounds = Bounds {
-                origin: point(px(0.0), px(40.0)),
+                origin: gpui::point(px(0.0), px(40.0)),
                 size: size(px(1440.0), px(834.0)),
             };
             let anchor = resolve_toast_anchor(window, cx);
