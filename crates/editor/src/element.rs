@@ -5680,6 +5680,9 @@ impl EditorElement {
                 self.paint_inline_blame(layout, window, cx);
                 self.paint_inline_code_actions(layout, window, cx);
                 self.paint_diff_hunk_controls(layout, window, cx);
+                if let Some(label) = &mut layout.agent_cursor_label {
+                    label.element.paint(window, cx);
+                }
                 crate::hunk_source::paint_external_hunk_controls(
                     &mut layout.external_hunks,
                     window,
@@ -5767,15 +5770,28 @@ impl EditorElement {
 
         for (ix, line_with_invisibles) in layout.position_map.line_layouts.iter().enumerate() {
             let row = DisplayRow(layout.visible_display_row_range.start.0 + ix as u32);
-            line_with_invisibles.draw(
-                layout,
-                row,
-                layout.content_origin,
-                whitespace_setting,
-                invisible_display_ranges,
-                window,
-                cx,
-            );
+            // Reserve the right edge on overflowing rows even when the label fades.
+            let mask = layout
+                .agent_cursor_label
+                .as_ref()
+                .filter(|label| label.row == row)
+                .and_then(|label| label.text_right)
+                .map(|right| {
+                    let mut bounds = layout.position_map.text_hitbox.bounds;
+                    bounds.size.width = right - bounds.left();
+                    ContentMask { bounds }
+                });
+            window.with_content_mask(mask, |window| {
+                line_with_invisibles.draw(
+                    layout,
+                    row,
+                    layout.content_origin,
+                    whitespace_setting,
+                    invisible_display_ranges,
+                    window,
+                    cx,
+                );
+            });
             if let Some(opacity) = surroundings
                 && !cursor_rows.is_empty()
                 && !cursor_rows.contains(&row.0)
@@ -8960,6 +8976,25 @@ impl Element for EditorElement {
                     )
                     .width;
 
+                    let agent_cursor_label = crate::cursor_labels::layout(
+                        &self.editor,
+                        &snapshot,
+                        start_row..end_row,
+                        text_width - right_margin,
+                        line_height,
+                        window,
+                        cx,
+                    );
+                    // Include the label in the scroll range so the entire line can scroll
+                    // into view without moving the wrap boundary on every agent write.
+                    let longest_line_width = agent_cursor_label
+                        .as_ref()
+                        .and_then(|label| {
+                            let index = label.row.0.checked_sub(start_row.0)? as usize;
+                            let line = line_layouts.get(index)?;
+                            Some(longest_line_width.max(line.width + px(8.) + label.width))
+                        })
+                        .unwrap_or(longest_line_width);
                     let scrollbar_layout_information = ScrollbarLayoutInformation::new(
                         text_hitbox.bounds,
                         glyph_grid_cell,
@@ -9680,6 +9715,17 @@ impl Element for EditorElement {
                         diff_hunk_control_bounds,
                     });
 
+                    let agent_cursor_label = agent_cursor_label.and_then(|label| {
+                        crate::cursor_labels::prepaint(
+                            label,
+                            &position_map,
+                            content_origin,
+                            right_margin,
+                            window,
+                            cx,
+                        )
+                    });
+
                     let visible_horizontal_scrollbar =
                         scrollbars_layout.as_ref().is_some_and(|scrollbars_layout| {
                             scrollbars_layout.visible && scrollbars_layout.horizontal.is_some()
@@ -9724,6 +9770,7 @@ impl Element for EditorElement {
                         selections,
                         diff_hunk_controls,
                         external_hunks,
+                        agent_cursor_label,
                         mouse_context_menu,
                         test_indicators,
                         bookmarks,
@@ -9947,6 +9994,7 @@ pub struct EditorLayout {
     navigation_overlay_paint_commands: Vec<NavigationOverlayPaintCommand>,
     selections: Vec<(PlayerColor, Vec<SelectionLayout>)>,
     external_hunks: Vec<crate::hunk_source::ExternalHunkPaint>,
+    agent_cursor_label: Option<crate::cursor_labels::Label>,
     test_indicators: Vec<AnyElement>,
     bookmarks: Vec<AnyElement>,
     breakpoints: Vec<AnyElement>,

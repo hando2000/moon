@@ -1138,7 +1138,7 @@ impl ChangeTrackerBackend for DiskBackend {
                     anyhow::Ok((written, capture))
                 })
                 .await?;
-            let saved = {
+            let (saved, changed_row) = {
                 let mut state = state.borrow_mut();
                 let file = match state.files.entry(path.clone()) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -1185,8 +1185,9 @@ impl ChangeTrackerBackend for DiskBackend {
                     }
                     (None, None) => bail!("session has no layer for {}", path.display()),
                 };
+                let changed_row = last_changed_row(file.layers.current(), &written);
                 file.layers.agent_write(layer, written);
-                state.queue_save(&writes, &path)
+                (state.queue_save(&writes, &path), changed_row)
             };
             let save_error = match saved.await {
                 Ok(Err(error)) => Some(error),
@@ -1197,10 +1198,19 @@ impl ChangeTrackerBackend for DiskBackend {
                     report_save_failure(resolver.as_ref(), &path, error, cx);
                 }
                 if let Some(project_path) = resolver.project_path(&path, cx) {
+                    let at = Instant::now();
+                    if let Some(row) = changed_row {
+                        cx.emit(crate::AgentWriteLocation {
+                            path: project_path.clone(),
+                            session: session.clone(),
+                            row,
+                            at,
+                        });
+                    }
                     cx.emit(ChangeEvent::WriteObserved {
                         path: project_path.clone(),
                         session: session.clone(),
-                        at: Instant::now(),
+                        at,
                     });
                     cx.emit(ChangeEvent::HunksChanged {
                         paths: vec![project_path],
@@ -2006,5 +2016,45 @@ fn report_kept_files(
                 issue,
             });
         }
+    }
+}
+
+fn last_changed_row(before: &str, after: &str) -> Option<u32> {
+    if before == after {
+        return None;
+    }
+    let mut old = before.split_inclusive('\n');
+    let mut new = after.split_inclusive('\n');
+    let mut first = 0;
+    while let (Some(left), Some(right)) = (old.clone().next(), new.clone().next()) {
+        if left != right {
+            break;
+        }
+        old.next();
+        new.next();
+        first += 1;
+    }
+    let mut count = new.clone().count();
+    while let (Some(left), Some(right)) = (old.next_back(), new.next_back()) {
+        if left != right {
+            break;
+        }
+        count -= 1;
+    }
+    // A deletion has no new line, so point at its insertion boundary.
+    let row =
+        (first + count.saturating_sub(1)).min(after.bytes().filter(|byte| *byte == b'\n').count());
+    u32::try_from(row).ok()
+}
+
+#[cfg(test)]
+mod write_location_tests {
+    use super::last_changed_row;
+    #[test]
+    fn detects_last_changed_line() {
+        assert_eq!(last_changed_row("a\nb\nc", "a\nnew\nc"), Some(1));
+        assert_eq!(last_changed_row("a\nb\nc", "a\nc"), Some(1));
+        assert_eq!(last_changed_row("a\nc", "a\nx\ny\nc"), Some(2));
+        assert_eq!(last_changed_row("é", "é"), None);
     }
 }

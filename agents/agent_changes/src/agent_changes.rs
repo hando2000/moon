@@ -307,6 +307,15 @@ impl AgentChangeTracker {
         self.0.undo_last(epoch, cx)
     }
 }
+#[derive(Clone, Debug)]
+pub struct AgentWriteLocation {
+    pub path: ProjectPath,
+    pub session: SessionKey,
+    pub row: u32,
+    pub at: std::time::Instant,
+}
+
+impl EventEmitter<AgentWriteLocation> for AgentChangeTracker {}
 impl EventEmitter<ChangeEvent> for AgentChangeTracker {}
 pub const AGENT_CHANGES_SERVICE: ForegroundServiceKey<AgentChangeTracker> =
     ForegroundServiceKey::new("moon.agent.changes");
