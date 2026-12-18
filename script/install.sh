@@ -17,7 +17,7 @@ set -eu
 #   MOON_SIGNATURE_PATH=/path Local .minisig file for MOON_BUNDLE_PATH verification
 
 # Updated automatically by script/release-key when generating Moon's release keypair.
-MOON_UPDATE_PUBLIC_KEY=""
+MOON_UPDATE_PUBLIC_KEY="RWS0yQdNPnUjg/RijJbJmih2dwLryUaPI3pALZC1TsRLLjeXSXugHDRK"
 
 temp=""
 

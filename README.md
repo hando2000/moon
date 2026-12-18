@@ -4,26 +4,68 @@
   <p><strong>A native code editor built for speed — and for builders who want to reshape it.</strong></p>
   <p>Rust · GPUI · plugin kernel · macOS Apple Silicon</p>
   <p>
-    <a href="#why-moon">Why Moon</a> ·
+    <a href="#workspace">Workspace</a> ·
+    <a href="#onboarding">Onboarding</a> ·
+    <a href="#colors">Colors</a> ·
     <a href="#plugin-architecture">Plugins</a> ·
     <a href="#install">Install</a> ·
-    <a href="#build-from-source">Build</a> ·
     <a href="CONTRIBUTING.md">Contribute</a>
   </p>
 </div>
 
-![Moon editing a Rust project with a file tree and a single editor pane](docs/editor.png)
+<p align="center">
+  <img src="docs/workspace.png" alt="Moon workspace: editor, agent panel, terminal, and permission prompt in Nocturne">
+</p>
 
 Moon is a fork of Zed that treats **performance as a default** and **plugins as the product surface**. The UI renders on the GPU through [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui). Features start through a small kernel with hard dependency rings — so you can ship an agent, a review lens, or a new workspace surface without dragging the whole IDE with you.
 
 Bring the CLI agent you already use. Review what it changes before you keep it. Start only the features you need from the same binary.
+
+## Workspace
+
+Agents work beside your code — inline proposals, a session rail, terminal output, and permission prompts in one frame. You decide what stays. Same layout in **Daymoon**:
+
+<p align="center">
+  <img src="docs/workspace-daymoon.png" alt="Workspace in Daymoon: editor, agent panel, and permission prompt" width="900">
+</p>
+
+## Onboarding
+
+Six guided steps: welcome, theme, keymap, agents, profile, first light. Connect the CLIs you already have — nothing leaves your machine until you start a session.
+
+<p align="center">
+  <img src="docs/onboarding.png" alt="Onboarding: connect your agents with orbit visual" width="900">
+</p>
+
+<p align="center">
+  <img src="docs/onboarding-daymoon.png" alt="Onboarding in Daymoon" width="900">
+</p>
+
+Home keeps recent projects as a constellation and shows which agents are ready:
+
+<p align="center">
+  <img src="docs/home.png" alt="Home constellation of recent projects and agent status" width="900">
+</p>
+
+## Colors
+
+Two light sources, never mixed by accident:
+
+| Role | Scale | Accent | Meaning |
+| --- | --- | --- | --- |
+| **You** | Selene (blue) | `#9FB4FF` / `#5468CF` | Focus, selection, Allow / Accept / Continue |
+| **Agents** | Harvest (gold) | `#F5C46B` / `#AD7426` | Proposals, orbit marks, “needs you”, ghost text |
+
+Themes share one token set: **Nocturne** (dark), **Daymoon** (light), **Eclipse** (high contrast). Surfaces step through Mare; body text through Regolith. Status colors always ship with an icon — Aurora success, Solarflare error, Eclipse-orange warning.
+
+Browse the live theme at [`assets/themes/moon/moon.json`](assets/themes/moon/moon.json).
 
 ## Why Moon
 
 | | |
 | --- | --- |
 | **Native speed** | Written in Rust. Layout and paint run through GPUI on Metal — the same stack that targets fluid, high-refresh editing, not Electron chrome. |
-| **Plugin-first** | Agents, IDE tools, and workspace surfaces are plugins with typed service keys, effect scopes, and CI-enforced rings. Failures stay isolated; the editor still opens. |
+| **Plugin-first** | Agents, IDE tools, and workspace surfaces are plugins with typed service keys, effect scopes, and CI-enforced rings. Failures stay isolated; the editor keeps opening. |
 | **Creative freedom** | Implement `moon_kernel::Plugin`, register it in bootstrap, and you own the feature. Reversible plugins can start and stop while Moon runs. |
 | **Agent-native** | Claude Code, Codex, OpenCode, Antigravity, Grok, and a native DeepSeek path share one chat surface and one permission gate. |
 
@@ -210,8 +252,6 @@ Choose **Open folder** to start coding. You can skip agent setup entirely. To re
 Profiles control activation at startup. Switching profiles requires a restart.
 
 ## Make it yours
-
-![Welcome screen with project actions, local providers and runtime profiles](docs/welcome.png)
 
 Put project settings in `.moon/settings.json` at the project root:
 
