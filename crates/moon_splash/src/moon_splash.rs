@@ -150,7 +150,13 @@ pub struct UsableFrame {
 }
 
 pub fn frame_is_usable(frame: UsableFrame) -> bool {
-    frame.focused && frame.roots_ready.unwrap_or(true)
+    match frame.roots_ready {
+        // No visible worktree (Home / Welcome): do not require focus. Empty Home
+        // often never focuses a handle, and waiting forever leaves Moonrise stuck
+        // on "Waking the editor…".
+        None => true,
+        Some(roots_ready) => frame.focused && roots_ready,
+    }
 }
 
 pub fn first_launch_from_kind(kind: moon_metrics::StartupLaunchKind) -> bool {
@@ -679,6 +685,10 @@ mod tests {
             roots_ready: None,
         }));
         assert!(frame_is_usable(UsableFrame {
+            focused: false,
+            roots_ready: None,
+        }));
+        assert!(frame_is_usable(UsableFrame {
             focused: true,
             roots_ready: Some(true),
         }));
@@ -689,10 +699,6 @@ mod tests {
         assert!(!frame_is_usable(UsableFrame {
             focused: false,
             roots_ready: Some(true),
-        }));
-        assert!(!frame_is_usable(UsableFrame {
-            focused: false,
-            roots_ready: None,
         }));
     }
 
