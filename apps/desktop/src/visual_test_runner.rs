@@ -97,8 +97,8 @@ use {
     anyhow::{Context as _, Result},
     assets::Assets,
     gpui::{
-        App, AppContext as _, Bounds, KeyBinding, Modifiers, VisualTestAppContext, WindowBounds,
-        WindowHandle, WindowOptions, point, px, size,
+        App, AppContext as _, Bounds, KeyBinding, Modifiers, UpdateGlobal as _,
+        VisualTestAppContext, WindowBounds, WindowHandle, WindowOptions, point, px, size,
     },
     image::RgbaImage,
     moon_actions::OpenSettingsAt,
