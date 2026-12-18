@@ -698,6 +698,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn agent_label_survives_an_older_write_timer(cx: &mut TestAppContext) {
+        let path = ProjectPath::root_path(WorktreeId::from_usize(7));
+        let tracker = cx.update(|cx| {
+            init(cx).expect("start review");
+            agent_changes(cx).expect("tracker")
+        });
+        let state = review_state().expect("review state");
+        let start = Instant::now();
+        for row in 0..2 {
+            tracker.update(cx, |_, cx| {
+                cx.emit(AgentWriteLocation {
+                    path: path.clone(),
+                    session: session(),
+                    row,
+                    at: start + Duration::from_millis(u64::from(row)),
+                });
+            });
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            assert_eq!(
+                state
+                    .borrow()
+                    .cursor_writes
+                    .get(&path)
+                    .map(|write| write.row),
+                Some(row)
+            );
+        }
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert!(!state.borrow().cursor_writes.contains_key(&path));
+    }
+
+    #[gpui::test]
     fn review_plugin_is_reversible(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let kernel = moon_kernel::init(cx);

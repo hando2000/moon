@@ -47,9 +47,8 @@ pub(crate) fn install_editor(editor: &mut Editor, cx: &mut gpui::Context<Editor>
 }
 
 impl ExternalHunkSource for AgentHunkSource {
-    fn agent_cursor(&self, editor: &Editor, cx: &App) -> Option<AgentCursorLabel> {
-        let buffer = editor.active_buffer(cx)?;
-        let path = project_path_of(&buffer, cx)?;
+    fn agent_cursor(&self, buffer: &Entity<Buffer>, cx: &App) -> Option<AgentCursorLabel> {
+        let path = project_path_of(buffer, cx)?;
         let state = review_state()?;
         let write = state.borrow().cursor_writes.get(&path)?.clone();
         if write.at.elapsed() >= editor::hunk_source::AGENT_CURSOR_LIFETIME {

@@ -14,29 +14,45 @@ fn label_left(end: Pixels, width: Pixels, right: Pixels) -> Pixels {
     (end + px(8.)).min(right - width)
 }
 
+pub(crate) struct Label {
+    pub element: AnyElement,
+    pub row: crate::DisplayRow,
+    pub width: Pixels,
+    pub text_right: Option<Pixels>,
+}
+
 pub(crate) fn layout(
     editor: &gpui::Entity<Editor>,
-    map: &PositionMap,
-    origin: Point<Pixels>,
-    right_margin: Pixels,
+    snapshot: &crate::EditorSnapshot,
+    rows: std::ops::Range<crate::DisplayRow>,
+    available: Pixels,
+    line_height: Pixels,
     window: &mut Window,
     cx: &mut App,
-) -> Option<AnyElement> {
+) -> Option<Label> {
     let editor = editor.read(cx);
     if !editor.mode().is_full() {
         return None;
     }
-    let cursor = editor
-        .external_hunk_sources()
-        .iter()
-        .filter_map(|source| source.agent_cursor(editor, cx))
-        .max_by_key(|cursor| cursor.at)?;
-    let snapshot = &map.snapshot;
-    let anchor = snapshot.buffer_snapshot().anchor_in_buffer(cursor.anchor)?;
-    let row = anchor.to_display_point(&snapshot.display_snapshot).row();
-    if !map.visible_row_range.contains(&row) {
-        return None;
-    }
+    let app = &*cx;
+    let sources = editor.external_hunk_sources();
+    let (cursor, row) = editor
+        .buffer()
+        .read(cx)
+        .all_buffers_iter()
+        .flat_map(|buffer| {
+            sources
+                .iter()
+                .filter_map(move |source| source.agent_cursor(&buffer, app))
+        })
+        .filter_map(|cursor| {
+            let anchor = snapshot
+                .buffer_snapshot()
+                .anchor_in_excerpt(cursor.anchor)?;
+            let row = anchor.to_display_point(&snapshot.display_snapshot).row();
+            rows.contains(&row).then_some((cursor, row))
+        })
+        .max_by_key(|(cursor, _)| cursor.at)?;
     let human = editor
         .selections
         .newest_anchor()
@@ -44,13 +60,6 @@ pub(crate) fn layout(
         .to_display_point(&snapshot.display_snapshot)
         .row();
     let opacity = label_opacity(cursor.at.elapsed(), row.0.abs_diff(human.0))?;
-    let line = map
-        .line_layouts
-        .get(row.0.checked_sub(map.visible_row_range.start.0)? as usize)?;
-    let bounds = map.text_hitbox.bounds;
-    let end = origin.x + line.width - Pixels::from(map.scroll_pixel_position.x);
-    let right = bounds.right() - right_margin;
-    let available = right - bounds.left();
     if available < px(20.) {
         return None;
     }
@@ -60,17 +69,42 @@ pub(crate) fn layout(
         .max_w(available.min(px(140.)))
         .truncate()
         .rounded_sm()
-        .text_size(map.line_height * 0.65)
-        .line_height(map.line_height)
+        .text_size(line_height * 0.65)
+        .line_height(line_height)
         .bg(colors.agent_cursor)
         .text_color(colors.text_on_agent)
         .opacity(opacity)
         .child(cursor.name)
         .into_any_element();
     let size = label.layout_as_root(AvailableSpace::min_size(), window, cx);
-    let x = label_left(end, size.width, right).max(bounds.left());
+    Some(Label {
+        element: label,
+        row,
+        width: size.width,
+        text_right: None,
+    })
+}
+
+pub(crate) fn prepaint(
+    mut label: Label,
+    map: &PositionMap,
+    origin: Point<Pixels>,
+    right_margin: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Label> {
+    let row = label.row;
+    let line = map
+        .line_layouts
+        .get(row.0.checked_sub(map.visible_row_range.start.0)? as usize)?;
+    let bounds = map.text_hitbox.bounds;
+    let end = origin.x + line.width - Pixels::from(map.scroll_pixel_position.x);
+    let right = bounds.right() - right_margin;
+
+    let x = label_left(end, label.width, right).max(bounds.left());
     let y = origin.y + map.line_height * row.0 as f32 - Pixels::from(map.scroll_pixel_position.y);
-    window.with_absolute_element_offset(point(x, y), |window| label.prepaint(window, cx));
+    window.with_absolute_element_offset(point(x, y), |window| label.element.prepaint(window, cx));
+    label.text_right = (x < end + px(8.)).then_some((x - px(8.)).max(bounds.left()));
     Some(label)
 }
 

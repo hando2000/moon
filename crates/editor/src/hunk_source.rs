@@ -25,7 +25,7 @@ pub struct AgentCursorLabel {
 }
 
 pub trait ExternalHunkSource: 'static {
-    fn agent_cursor(&self, _editor: &Editor, _cx: &App) -> Option<AgentCursorLabel> {
+    fn agent_cursor(&self, _buffer: &Entity<Buffer>, _cx: &App) -> Option<AgentCursorLabel> {
         None
     }
 
