@@ -521,7 +521,7 @@ pub enum RestoreOnStartupBehavior {
     /// Restore all workspaces that were open when quitting Moon.
     #[default]
     LastSession,
-    /// Show the launchpad with recent projects (no tabs).
+    /// Show Home with recent projects (no workspace window).
     Launchpad,
 }
 
