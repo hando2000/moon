@@ -231,11 +231,25 @@ jobs:
           merge-multiple: true
       - name: Keep debug symbols out of the release assets
         run: find artifacts -name '*.dSYM.zip' -delete
+      # upload-artifact keeps paths under the common ancestor (target/), so
+      # SHA256SUMS-*.txt is not at the artifact root. install.sh fetches
+      # SHA256SUMS.txt, and v0.2.0 shipped without it because this step no-oped.
       - name: Combine SHA-256 checksums
         run: |
-          if ls artifacts/SHA256SUMS-*.txt >/dev/null 2>&1; then
-            cat artifacts/SHA256SUMS-*.txt > artifacts/SHA256SUMS.txt
-            rm -f artifacts/SHA256SUMS-*.txt
+          set -euo pipefail
+          found=0
+          : > artifacts/SHA256SUMS.txt
+          while IFS= read -r sum; do
+            [ -n "$sum" ] || continue
+            echo "Combining: $sum"
+            cat "$sum" >> artifacts/SHA256SUMS.txt
+            rm -f "$sum"
+            found=1
+          done < <(find artifacts -name 'SHA256SUMS-*.txt' -type f | sort)
+          if [ "$found" -eq 0 ]; then
+            echo "::error::No SHA256SUMS-*.txt files were downloaded. install.sh expects SHA256SUMS.txt on the release."
+            find artifacts -type f
+            exit 1
           fi
       - name: Write the release body
         run: |
