@@ -19,6 +19,8 @@ pub enum TabCloseSide {
 pub struct Tab {
     div: Stateful<Div>,
     selected: bool,
+    /// When true with [`Self::selected`], use the unfocused-pane selection fill.
+    inactive: bool,
     close_side: TabCloseSide,
     start_slot: Option<AnyElement>,
     end_slot: Option<AnyElement>,
@@ -33,11 +35,21 @@ impl Tab {
                 .id(id.clone())
                 .debug_selector(|| format!("TAB-{}", id)),
             selected: false,
+            inactive: false,
             close_side: TabCloseSide::End,
             start_slot: None,
             end_slot: None,
             children: SmallVec::new(),
         }
+    }
+
+    /// Marks selection as belonging to an unfocused pane.
+    ///
+    /// Selected tabs then use `ghost_selected_inactive` instead of the active
+    /// tab background.
+    pub fn inactive(mut self, inactive: bool) -> Self {
+        self.inactive = inactive;
+        self
     }
 
     pub fn close_side(mut self, close_side: TabCloseSide) -> Self {
@@ -174,7 +186,11 @@ impl RenderOnce for Tab {
             .focus_visible(move |style| style.shadow(focus_shadows.clone()))
             .map(|this| {
                 if self.selected {
-                    this.bg(colors.tab_active_background)
+                    if self.inactive {
+                        this.bg(moon.ghost_selected_inactive)
+                    } else {
+                        this.bg(colors.tab_active_background)
+                    }
                 } else {
                     this.bg(colors.tab_inactive_background)
                         .hover(|style| style.bg(colors.element_hover))
@@ -212,6 +228,14 @@ impl Component for Tab {
                         Tab::new("selected")
                             .toggle_state(true)
                             .child("Selected Tab")
+                            .into_any_element(),
+                    ),
+                    single_example(
+                        "Selected Inactive",
+                        Tab::new("selected_inactive")
+                            .toggle_state(true)
+                            .inactive(true)
+                            .child("Selected (Unfocused Pane)")
                             .into_any_element(),
                     ),
                 ],

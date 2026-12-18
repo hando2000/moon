@@ -58,6 +58,8 @@ pub struct ListItem {
     group_name: Option<SharedString>,
     disabled: bool,
     selected: bool,
+    /// When true with [`Self::selected`], use the unfocused-pane selection fill.
+    inactive: bool,
     spacing: ListItemSpacing,
     indent_level: usize,
     indent_step_size: Pixels,
@@ -97,6 +99,7 @@ impl ListItem {
             group_name: None,
             disabled: false,
             selected: false,
+            inactive: false,
             spacing: ListItemSpacing::Dense,
             indent_level: 0,
             indent_step_size: px(12.),
@@ -288,6 +291,15 @@ impl ListItem {
         self
     }
 
+    /// Marks selection as belonging to an unfocused pane/list.
+    ///
+    /// Selected items then use `ghost_selected_inactive` instead of
+    /// `ghost_element_selected`.
+    pub fn inactive(mut self, inactive: bool) -> Self {
+        self.inactive = inactive;
+        self
+    }
+
     pub fn dock(mut self, dock: impl Into<Option<DockSide>>) -> Self {
         self.dock = dock.into();
         self
@@ -321,6 +333,12 @@ impl ParentElement for ListItem {
 
 impl RenderOnce for ListItem {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let selected_fill = if self.inactive {
+            cx.theme().moon().ghost_selected_inactive
+        } else {
+            cx.theme().colors().ghost_element_selected
+        };
+
         h_flex()
             .id(self.id)
             .when_some(self.group_name, |this, group| this.group(group))
@@ -349,9 +367,7 @@ impl RenderOnce for ListItem {
                         .active(|style| style.bg(cx.theme().colors().ghost_element_active))
                         .focus_visible(move |style| style.shadow(focus_shadows.clone()))
                         .when(self.outlined, |this| this.rounded_sm())
-                        .when(self.selected, |this| {
-                            this.bg(cx.theme().colors().ghost_element_selected)
-                        })
+                        .when(self.selected, |this| this.bg(selected_fill))
                 })
             })
             .when(self.rounded, |this| this.rounded_sm())
@@ -406,9 +422,7 @@ impl RenderOnce for ListItem {
                             this.hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
                                 .active(|style| style.bg(cx.theme().colors().ghost_element_active))
                                 .focus_visible(move |style| style.shadow(focus_shadows.clone()))
-                                .when(self.selected, |this| {
-                                    this.bg(cx.theme().colors().ghost_element_selected)
-                                })
+                                .when(self.selected, |this| this.bg(selected_fill))
                         })
                     })
                     .when_some(
@@ -536,6 +550,15 @@ impl Component for ListItem {
                                 .toggle_state(true)
                                 .start_slot(Icon::new(IconName::Check))
                                 .child(Label::new("Selected item"))
+                                .into_any_element(),
+                        ),
+                        single_example(
+                            "Selected Inactive",
+                            ListItem::new("selected_inactive")
+                                .toggle_state(true)
+                                .inactive(true)
+                                .start_slot(Icon::new(IconName::Check))
+                                .child(Label::new("Selected in unfocused pane"))
                                 .into_any_element(),
                         ),
                     ],
