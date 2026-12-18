@@ -5680,6 +5680,9 @@ impl EditorElement {
                 self.paint_inline_blame(layout, window, cx);
                 self.paint_inline_code_actions(layout, window, cx);
                 self.paint_diff_hunk_controls(layout, window, cx);
+                if let Some(label) = &mut layout.agent_cursor_label {
+                    label.paint(window, cx);
+                }
                 crate::hunk_source::paint_external_hunk_controls(
                     &mut layout.external_hunks,
                     window,
@@ -9680,6 +9683,15 @@ impl Element for EditorElement {
                         diff_hunk_control_bounds,
                     });
 
+                    let agent_cursor_label = crate::cursor_labels::layout(
+                        &self.editor,
+                        &position_map,
+                        content_origin,
+                        right_margin,
+                        window,
+                        cx,
+                    );
+
                     let visible_horizontal_scrollbar =
                         scrollbars_layout.as_ref().is_some_and(|scrollbars_layout| {
                             scrollbars_layout.visible && scrollbars_layout.horizontal.is_some()
@@ -9724,6 +9736,7 @@ impl Element for EditorElement {
                         selections,
                         diff_hunk_controls,
                         external_hunks,
+                        agent_cursor_label,
                         mouse_context_menu,
                         test_indicators,
                         bookmarks,
@@ -9947,6 +9960,7 @@ pub struct EditorLayout {
     navigation_overlay_paint_commands: Vec<NavigationOverlayPaintCommand>,
     selections: Vec<(PlayerColor, Vec<SelectionLayout>)>,
     external_hunks: Vec<crate::hunk_source::ExternalHunkPaint>,
+    agent_cursor_label: Option<AnyElement>,
     test_indicators: Vec<AnyElement>,
     bookmarks: Vec<AnyElement>,
     breakpoints: Vec<AnyElement>,

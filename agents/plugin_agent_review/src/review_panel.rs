@@ -214,9 +214,10 @@ impl ReviewPanel {
             });
             if let Some(tracker) = agent_changes(cx) {
                 let weak_panel = panel.downgrade();
-                let subscription = cx.subscribe(&tracker, move |_, _, _, cx| {
-                    weak_panel.update(cx, |_, cx| cx.notify()).log_err();
-                });
+                let subscription =
+                    cx.subscribe(&tracker, move |_, _, _: &agent_changes::ChangeEvent, cx| {
+                        weak_panel.update(cx, |_, cx| cx.notify()).log_err();
+                    });
                 panel.update(cx, |panel, _| {
                     panel.tracker_subscription = Some(subscription)
                 });

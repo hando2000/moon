@@ -16,7 +16,19 @@ use crate::{
     display_map::ToDisplayPoint, scroll::ScrollPixelOffset,
 };
 
+pub const AGENT_CURSOR_LIFETIME: Duration = Duration::from_millis(1500);
+
+pub struct AgentCursorLabel {
+    pub anchor: Anchor,
+    pub name: SharedString,
+    pub at: std::time::Instant,
+}
+
 pub trait ExternalHunkSource: 'static {
+    fn agent_cursor(&self, _editor: &Editor, _cx: &App) -> Option<AgentCursorLabel> {
+        None
+    }
+
     fn hunks_in(
         &self,
         buffer: &Entity<Buffer>,

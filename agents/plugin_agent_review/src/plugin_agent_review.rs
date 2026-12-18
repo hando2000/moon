@@ -11,8 +11,8 @@ use std::{
 };
 
 use agent_changes::{
-    AGENT_CHANGES_SERVICE, AgentChangeTracker, AgentHunk, ChangeEvent, DecisionId, HunkFilter,
-    HunkId, HunkStatus, SessionKey, agent_changes,
+    AGENT_CHANGES_SERVICE, AgentChangeTracker, AgentHunk, AgentWriteLocation, ChangeEvent,
+    DecisionId, HunkFilter, HunkId, HunkStatus, SessionKey, agent_changes,
 };
 use anyhow::Result;
 use editor::Editor;
@@ -71,6 +71,7 @@ pub(crate) struct ReviewState {
     pub(crate) fades: HashMap<HunkId, Fade>,
     pub(crate) shown: Vec<ShownHunk>,
     pending_latency: HashMap<ProjectPath, Instant>,
+    pub(crate) cursor_writes: HashMap<ProjectPath, AgentWriteLocation>,
     editors: Vec<WeakEntity<Editor>>,
     installs: Vec<Subscription>,
     background: Vec<Task<()>>,
@@ -178,6 +179,37 @@ impl Plugin for ReviewPlugin {
             context.effects().retain_subscription(projects);
         }
         let tracker = open_tracker(&state, cx)?;
+        let cursor_events = cx.subscribe(&tracker, |_tracker, event: &AgentWriteLocation, cx| {
+            if let Some(state) = review_state() {
+                state
+                    .borrow_mut()
+                    .cursor_writes
+                    .insert(event.path.clone(), event.clone());
+            }
+            let path = event.path.clone();
+            let at = event.at;
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(editor::hunk_source::AGENT_CURSOR_LIFETIME)
+                    .await;
+                cx.update(|cx| {
+                    if let Some(state) = review_state() {
+                        let mut state = state.borrow_mut();
+                        if state
+                            .cursor_writes
+                            .get(&path)
+                            .is_some_and(|write| write.at == at)
+                        {
+                            state.cursor_writes.remove(&path);
+                            drop(state);
+                            notify_changed_files(Some(vec![path]), cx);
+                        }
+                    }
+                });
+            })
+            .detach();
+        });
+        context.effects().retain_subscription(cursor_events);
         let events = cx.subscribe(&tracker, |_tracker, event, cx| match event {
             ChangeEvent::WriteObserved { path, at, .. } => {
                 if let Some(tracker) = agent_changes(cx) {

@@ -9,9 +9,9 @@ use agent_changes::{
     AgentHunk, HunkFilter, HunkId, HunkStatus, Resolution, SessionKey, agent_changes,
 };
 use editor::hunk_source::{
-    AGENT_BACKGROUND_TOKEN, AGENT_HUNK_KEY_CONTEXT, AGENT_RAIL_TOKEN, ExternalHunk,
-    ExternalHunkSource, HunkStyle, accept_fade, cursor_inside, harvest_glow_alpha, reject_fade,
-    visible_alpha,
+    AGENT_BACKGROUND_TOKEN, AGENT_HUNK_KEY_CONTEXT, AGENT_RAIL_TOKEN, AgentCursorLabel,
+    ExternalHunk, ExternalHunkSource, HunkStyle, accept_fade, cursor_inside, harvest_glow_alpha,
+    reject_fade, visible_alpha,
 };
 use editor::{Editor, EditorMode};
 use gpui::{AnyElement, App, Entity, Focusable as _, IntoElement, WeakEntity, Window};
@@ -47,6 +47,26 @@ pub(crate) fn install_editor(editor: &mut Editor, cx: &mut gpui::Context<Editor>
 }
 
 impl ExternalHunkSource for AgentHunkSource {
+    fn agent_cursor(&self, editor: &Editor, cx: &App) -> Option<AgentCursorLabel> {
+        let buffer = editor.active_buffer(cx)?;
+        let path = project_path_of(&buffer, cx)?;
+        let state = review_state()?;
+        let write = state.borrow().cursor_writes.get(&path)?.clone();
+        if write.at.elapsed() >= editor::hunk_source::AGENT_CURSOR_LIFETIME {
+            return None;
+        }
+        let snapshot = buffer.read(cx).text_snapshot();
+        if write.row > snapshot.max_point().row {
+            return None;
+        }
+        let point = text::Point::new(write.row, snapshot.line_len(write.row));
+        Some(AgentCursorLabel {
+            anchor: snapshot.anchor_before(point),
+            name: agent_spi::agent_registry(cx).display_name(&write.session.provider),
+            at: write.at,
+        })
+    }
+
     fn hunks_in(
         &self,
         buffer: &Entity<Buffer>,
