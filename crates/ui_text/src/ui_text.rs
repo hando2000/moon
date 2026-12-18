@@ -78,6 +78,16 @@ pub fn lookup_literal(en: &'static str) -> &'static str {
 
 #[macro_export]
 macro_rules! text {
+    (id = $key:literal, $text:literal, $($name:ident = $value:expr),+ $(,)?) => {
+        {
+            let translated = $crate::lookup_key($key, $text);
+            if translated == $text {
+                $crate::SharedString::from(::std::format!($text, $($name = $value),+))
+            } else {
+                $crate::format(translated.into(), &[$((stringify!($name), &$value as &dyn ::std::fmt::Display)),+])
+            }
+        }
+    };
     (id = $key:literal, $text:literal $(,)?) => { $crate::SharedString::new_static($crate::lookup_key($key, $text)) };
     ($text:literal $(,)?) => { $crate::SharedString::new_static($crate::lookup_literal($text)) };
     ($text:literal, $($name:ident = $value:expr),+ $(,)?) => {
@@ -182,6 +192,10 @@ mod catalog_tests {
     #[test]
     fn catalog_translates_and_falls_back_to_english() {
         set_locale(Locale::Vi);
+        assert_eq!(
+            text!(id = "review.commit_guard.detail", "{count} unreviewed agent changes across {files} files.", count = 3, files = 2).as_str(),
+            "Còn 3 thay đổi của agent ở 2 file chưa được duyệt."
+        );
         assert_eq!(
             text!(id = "welcome.first.title", "Good evening.").as_str(),
             "Chào buổi tối."
