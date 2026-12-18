@@ -863,7 +863,7 @@ impl ChatView {
             )
             .with_animation(
                 ("agent-reply-fade", index),
-                Animation::new(FADE_IN).with_easing(ease_out_quint()),
+                Animation::new(FADE_IN).with_easing(ui::MoonEasing::MoonEase.curve()),
                 |this, delta| this.opacity(delta),
             )
             .child(

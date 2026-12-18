@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "test-support"))]
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 

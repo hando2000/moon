@@ -6438,7 +6438,7 @@
         {
           "type": "string",
           "const": "launchpad",
-          "description": "Show the launchpad with recent projects (no tabs)."
+          "description": "Show Home with recent projects (no workspace window)."
         }
       ]
     },

@@ -2,11 +2,21 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Global, Render, SharedString, Window, WindowBounds, WindowDecorations,
-    WindowHandle, WindowKind, WindowOptions, div, point, px, size,
+    App, Context, Global, ObjectFit, Render, SharedString, Window, WindowBounds,
+    WindowDecorations, WindowHandle, WindowKind, WindowOptions, div, img, point, px, size,
 };
 use theme::{ActiveTheme as _, GlobalTheme, MOON_DAYMOON_THEME};
 use ui::{LoopBudget, LoopKind, LoopLease, MoonEasing};
+
+/// Mark disc size from Splash preview (Starlit Crescent at ~136).
+const MARK_SIZE: f32 = 136.0;
+/// Horizontal inset so a 136 mark centers in the 560 splash card (preview left: 212).
+const MARK_LEFT: f32 = 212.0;
+const MARK_TOP: f32 = 72.0;
+const WORDMARK_TOP: f32 = 250.0;
+const WORDMARK_WIDTH: f32 = 148.0;
+const WORDMARK_HEIGHT: f32 = 36.0;
+const TAGLINE_TOP: f32 = 296.0;
 
 /// Splash appears only once startup has already taken this long (NFR-02, CR-21).
 pub const SHOW_AFTER: Duration = Duration::from_millis(600);
@@ -309,6 +319,9 @@ impl Render for SplashView {
             }
         }
 
+        let mark_top = MARK_TOP + travel;
+        let wordmark_left = (SPLASH_WIDTH - WORDMARK_WIDTH) * 0.5;
+
         div()
             .id("moon-splash")
             .aria_label(SharedString::from("Moon is starting"))
@@ -319,28 +332,42 @@ impl Render for SplashView {
             .child(
                 div()
                     .absolute()
-                    .left(px(232.0))
-                    .top(px(110.0 + travel))
-                    .w(px(96.0))
-                    .h(px(96.0))
+                    .left(px(MARK_LEFT - 20.0))
+                    .top(px(mark_top - 16.0))
+                    .w(px(MARK_SIZE + 40.0))
+                    .h(px(MARK_SIZE + 40.0))
                     .rounded_full()
-                    .bg(palette.moon_body)
-                    .border_2()
-                    .border_color(palette.rim),
+                    .bg(palette.rim.opacity(0.18)),
+            )
+            .child(
+                img("images/moon_logo.svg")
+                    .absolute()
+                    .left(px(MARK_LEFT))
+                    .top(px(mark_top))
+                    .w(px(MARK_SIZE))
+                    .h(px(MARK_SIZE))
+                    .object_fit(ObjectFit::Contain),
+            )
+            .child(
+                img("images/moon_wordmark.svg")
+                    .absolute()
+                    .left(px(wordmark_left))
+                    .top(px(WORDMARK_TOP))
+                    .w(px(WORDMARK_WIDTH))
+                    .h(px(WORDMARK_HEIGHT))
+                    .object_fit(ObjectFit::Contain),
             )
             .child(
                 div()
                     .absolute()
-                    .top(px(260.0))
-                    .left(px(250.0))
-                    .text_color(palette.text)
-                    .child("moon"),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(292.0))
-                    .left(px(200.0))
+                    .top(px(TAGLINE_TOP))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .font_family(SharedString::from("Instrument Serif"))
+                    .italic()
+                    .text_size(px(17.0))
                     .text_color(palette.muted)
                     .child("Code by moonlight."),
             )
@@ -359,9 +386,7 @@ impl Render for SplashView {
 
 struct Palette {
     background: gpui::Hsla,
-    moon_body: gpui::Hsla,
     rim: gpui::Hsla,
-    text: gpui::Hsla,
     muted: gpui::Hsla,
     stars: bool,
 }
@@ -373,22 +398,14 @@ fn palette(cx: &App) -> Palette {
         let moon = theme.moon();
         Palette {
             background: moon.surface_sunken,
-            moon_body: if daymoon {
-                gpui::rgb(0x161a26).into()
-            } else {
-                gpui::rgb(0xf4f1ea).into()
-            },
             rim: moon.accent_human,
-            text: theme.colors().text,
             muted: theme.colors().text_muted,
             stars: shows_stars(daymoon),
         }
     } else {
         Palette {
             background: gpui::rgb(0x07080d).into(),
-            moon_body: gpui::rgb(0xf4f1ea).into(),
             rim: gpui::rgb(0x9fb4ff).into(),
-            text: gpui::rgb(0xf4f1ea).into(),
             muted: gpui::rgb(0x9aa0b4).into(),
             stars: true,
         }

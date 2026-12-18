@@ -1,10 +1,34 @@
 use std::sync::Arc;
 
 use component::{Component, ComponentScope, example_group_with_title, single_example};
-use gpui::{AnyElement, AnyView, ClickEvent, MouseButton, MouseDownEvent, Pixels, Role, px};
+use gpui::{
+    AnyElement, AnyView, BoxShadow, ClickEvent, MouseButton, MouseDownEvent, Pixels, Role, point,
+    px,
+};
 use smallvec::SmallVec;
 
 use crate::{Disclosure, prelude::*};
+
+fn moon_focus_shadows(cx: &App) -> Vec<BoxShadow> {
+    let mut shadows = vec![BoxShadow {
+        color: cx.theme().colors().border_focused,
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(2.),
+        inset: false,
+    }];
+    let glow_blur = cx.theme().moon_tokens().focus_glow_blur;
+    if glow_blur > px(0.0) {
+        shadows.push(BoxShadow {
+            color: cx.theme().moon().focus_glow,
+            offset: point(px(0.), px(0.)),
+            blur_radius: glow_blur,
+            spread_radius: px(0.),
+            inset: false,
+        });
+    }
+    shadows
+}
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy, Default)]
 pub enum ListItemSpacing {
@@ -316,12 +340,14 @@ impl RenderOnce for ListItem {
                             DockSide::Right => this.border_r_2(),
                         })
                         .when(focused && !self.disabled, |this| {
-                            this.border_color(cx.theme().colors().border_focused)
+                            this.shadow(moon_focus_shadows(cx))
                         })
                 })
                 .when(self.selectable && !self.disabled, |this| {
+                    let focus_shadows = moon_focus_shadows(cx);
                     this.hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
                         .active(|style| style.bg(cx.theme().colors().ghost_element_active))
+                        .focus_visible(move |style| style.shadow(focus_shadows.clone()))
                         .when(self.outlined, |this| this.rounded_sm())
                         .when(self.selected, |this| {
                             this.bg(cx.theme().colors().ghost_element_selected)
@@ -370,15 +396,16 @@ impl RenderOnce for ListItem {
                     .when(self.inset, |this| {
                         this.when_some(self.focused, |this, focused| {
                             if focused && !self.disabled {
-                                this.border_1()
-                                    .border_color(cx.theme().colors().border_focused)
+                                this.shadow(moon_focus_shadows(cx))
                             } else {
-                                this.border_1()
+                                this
                             }
                         })
                         .when(self.selectable && !self.disabled, |this| {
+                            let focus_shadows = moon_focus_shadows(cx);
                             this.hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
                                 .active(|style| style.bg(cx.theme().colors().ghost_element_active))
+                                .focus_visible(move |style| style.shadow(focus_shadows.clone()))
                                 .when(self.selected, |this| {
                                     this.bg(cx.theme().colors().ghost_element_selected)
                                 })

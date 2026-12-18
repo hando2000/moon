@@ -1,9 +1,12 @@
-use gpui::{AnyElement, IntoElement, Stateful};
+use gpui::{
+    AnyElement, BoxShadow, IntoElement, Stateful, linear_color_stop, linear_gradient, point,
+};
 use smallvec::SmallVec;
 
 use crate::prelude::*;
 
-const TAB_HEIGHT: Pixels = px(24.);
+/// Matches `workspace::moon_frame::TAB_BAR_HEIGHT` (design 07 §6 / EditorTab).
+const TAB_HEIGHT: Pixels = px(34.);
 const TAB_SLOT_SIZE: Pixels = px(18.);
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -52,12 +55,12 @@ impl Tab {
         self
     }
 
-    pub fn content_height(cx: &App) -> Pixels {
-        DynamicSpacing::Base32.px(cx) - px(1.)
+    pub fn content_height(_cx: &App) -> Pixels {
+        TAB_HEIGHT - px(1.)
     }
 
-    pub fn container_height(cx: &App) -> Pixels {
-        DynamicSpacing::Base32.px(cx)
+    pub fn container_height(_cx: &App) -> Pixels {
+        TAB_HEIGHT
     }
 }
 
@@ -86,6 +89,7 @@ impl RenderOnce for Tab {
     #[allow(refining_impl_trait)]
     fn render(self, _: &mut Window, cx: &mut App) -> Stateful<Div> {
         let colors = cx.theme().colors();
+        let moon = cx.theme().moon();
         let text_color = if self.selected {
             colors.text
         } else {
@@ -114,28 +118,65 @@ impl RenderOnce for Tab {
         let content = h_flex()
             .flex_1()
             .min_w_0()
-            .gap(px(3.))
+            .gap(px(8.))
             .children(self.children);
+
+        let focus_ring_color = colors.border_focused;
+        let glow_blur = cx.theme().moon_tokens().focus_glow_blur;
+        let focus_glow = moon.focus_glow;
+        let mut focus_shadows = vec![BoxShadow {
+            color: focus_ring_color,
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(2.),
+            inset: false,
+        }];
+        if glow_blur > px(0.0) {
+            focus_shadows.push(BoxShadow {
+                color: focus_glow,
+                offset: point(px(0.), px(0.)),
+                blur_radius: glow_blur,
+                spread_radius: px(0.),
+                inset: false,
+            });
+        }
+
+        let terminator = if self.selected {
+            Some(
+                div()
+                    .absolute()
+                    .left(px(10.))
+                    .right(px(10.))
+                    .bottom_0()
+                    .h(px(2.))
+                    .rounded(px(2.))
+                    .bg(linear_gradient(
+                        90.,
+                        linear_color_stop(moon.terminator_dark, 0.0),
+                        linear_color_stop(moon.terminator_light, 0.4),
+                    )),
+            )
+        } else {
+            None
+        };
 
         self.div
             .group("")
+            .relative()
             .flex()
             .flex_none()
             .items_center()
             .h(TAB_HEIGHT)
-            .px(px(4.))
-            .gap(px(3.))
-            .rounded_t(px(3.))
-            .border_t_2()
+            .px(px(14.))
+            .gap(px(8.))
             .text_color(text_color)
             .cursor_pointer()
+            .focus_visible(move |style| style.shadow(focus_shadows.clone()))
             .map(|this| {
                 if self.selected {
                     this.bg(colors.tab_active_background)
-                        .border_color(colors.border_selected)
                 } else {
                     this.bg(colors.tab_inactive_background)
-                        .border_color(colors.border_transparent)
                         .hover(|style| style.bg(colors.element_hover))
                 }
             })
@@ -143,6 +184,7 @@ impl RenderOnce for Tab {
                 TabCloseSide::End => this.child(content).child(slot),
                 TabCloseSide::Start => this.child(slot).child(content),
             })
+            .children(terminator)
     }
 }
 
@@ -152,7 +194,7 @@ impl Component for Tab {
     }
 
     fn description() -> &'static str {
-        "An editor tab with an accent along the active edge."
+        "An editor tab with a terminator underline on the active edge."
     }
 
     fn preview(_window: &mut Window, _cx: &mut App) -> AnyElement {
@@ -175,5 +217,15 @@ impl Component for Tab {
                 ],
             )])
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_heights_match_design_34px() {
+        assert_eq!(TAB_HEIGHT, px(34.));
     }
 }

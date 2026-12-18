@@ -91,23 +91,13 @@ pub(crate) async fn restore_or_create_workspace(
             });
 
             // If we couldn't show a toast (no windows opened successfully),
-            // open a fallback empty workspace and show the error there
+            // open Home (or an empty tab when that restore setting is chosen)
+            // and surface the error in logs.
             if !toast_shown {
-                log::error!("All workspace restorations failed. Opening fallback empty workspace.");
-                cx.update(|cx| {
-                    workspace::open_new(
-                        Default::default(),
-                        app_state.clone(),
-                        cx,
-                        |workspace, _window, cx| {
-                            workspace.show_toast(
-                                Toast::new(NotificationId::unique::<()>(), message),
-                                cx,
-                            );
-                        },
-                    )
-                })
-                .await?;
+                log::error!(
+                    "All workspace restorations failed. Opening Home. Error: {message}"
+                );
+                open_home_or_empty_tab(app_state.clone(), cx).await?;
             }
         }
 
@@ -116,50 +106,98 @@ pub(crate) async fn restore_or_create_workspace(
         // stays 0 and the toast fallback above does not trigger. Without this
         // check, Moon would exit silently.
         if cx.update(|cx| cx.windows().is_empty()) {
-            cx.update(|cx| {
-                workspace::open_new(
-                    Default::default(),
-                    app_state.clone(),
-                    cx,
-                    |workspace, window, cx| {
-                        let restore_on_startup =
-                            WorkspaceSettings::get_global(cx).restore_on_startup;
-                        match restore_on_startup {
-                            workspace::RestoreOnStartupBehavior::Launchpad => {}
-                            _ => {
-                                Editor::new_file(workspace, &Default::default(), window, cx);
-                            }
-                        }
-                    },
-                )
-            })
-            .await?;
+            open_home_or_empty_tab(app_state.clone(), cx).await?;
+        } else if should_open_home_instead_of_vacant_workspaces(cx) {
+            // Restored only empty no-project windows (e.g. crash with Launchpad
+            // chrome open). Prefer Home over vacant IDE chrome.
+            replace_vacant_workspaces_with_home(cx);
         }
     } else if matches!(kvp.read_kvp(FIRST_OPEN), Ok(None)) {
         cx.update(|cx| show_onboarding_view(app_state.clone(), cx)).await?;
         #[cfg(all(feature = "egress-test", debug_assertions))]
         crate::egress_test::run(app_state, cx).await?;
     } else {
-        cx.update(|cx| {
-            workspace::open_new(
-                Default::default(),
-                app_state,
-                cx,
-                |workspace, window, cx| {
-                    let restore_on_startup = WorkspaceSettings::get_global(cx).restore_on_startup;
-                    match restore_on_startup {
-                        workspace::RestoreOnStartupBehavior::Launchpad => {}
-                        _ => {
-                            Editor::new_file(workspace, &Default::default(), window, cx);
-                        }
-                    }
-                },
-            )
-        })
-        .await?;
+        // Nothing to restore: open Home instead of an empty workspace/editor,
+        // unless the user explicitly asked for an empty tab on startup.
+        open_home_or_empty_tab(app_state, cx).await?;
     }
 
     Ok(())
+}
+
+/// When no project is chosen, open Home. Honor `restore_on_startup = empty_tab`.
+async fn open_home_or_empty_tab(app_state: Arc<AppState>, cx: &mut AsyncApp) -> Result<()> {
+    let restore_on_startup = cx.update(|cx| WorkspaceSettings::get_global(cx).restore_on_startup);
+    match restore_on_startup {
+        workspace::RestoreOnStartupBehavior::EmptyTab => {
+            cx.update(|cx| {
+                workspace::open_new(
+                    Default::default(),
+                    app_state,
+                    cx,
+                    |workspace, window, cx| {
+                        Editor::new_file(workspace, &Default::default(), window, cx);
+                    },
+                )
+            })
+            .await?;
+        }
+        _ => {
+            cx.update(|cx| {
+                cx.dispatch_action(&moon_actions::workspace::OpenHome);
+            });
+        }
+    }
+    Ok(())
+}
+
+fn workspace_is_vacant(workspace: &workspace::Workspace, cx: &App) -> bool {
+    workspace.visible_worktrees(cx).next().is_none() && workspace.items(cx).next().is_none()
+}
+
+fn should_open_home_instead_of_vacant_workspaces(cx: &mut AsyncApp) -> bool {
+    cx.update(|cx| {
+        if matches!(
+            WorkspaceSettings::get_global(cx).restore_on_startup,
+            workspace::RestoreOnStartupBehavior::EmptyTab
+        ) {
+            return false;
+        }
+        let windows = cx.windows();
+        !windows.is_empty()
+            && windows.iter().all(|window| {
+                window
+                    .downcast::<MultiWorkspace>()
+                    .is_some_and(|multi_workspace| {
+                        multi_workspace
+                            .read_with(cx, |multi_workspace, cx| {
+                                workspace_is_vacant(multi_workspace.workspace().read(cx), cx)
+                            })
+                            .unwrap_or(false)
+                    })
+            })
+    })
+}
+
+fn replace_vacant_workspaces_with_home(cx: &mut AsyncApp) {
+    cx.update(|cx| {
+        for window in cx.windows() {
+            let Some(multi_workspace) = window.downcast::<MultiWorkspace>() else {
+                continue;
+            };
+            let is_vacant = multi_workspace
+                .read_with(cx, |multi_workspace, cx| {
+                    workspace_is_vacant(multi_workspace.workspace().read(cx), cx)
+                })
+                .unwrap_or(false);
+            if is_vacant {
+                multi_workspace
+                    .update(cx, |_, window, _| window.remove_window())
+                    .ok();
+            }
+        }
+        cx.dispatch_action(&moon_actions::workspace::OpenHome);
+    });
 }
 
 pub(crate) fn load_embedded_fonts(cx: &App) {

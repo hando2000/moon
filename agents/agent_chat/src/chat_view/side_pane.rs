@@ -4,7 +4,7 @@ use editor::Editor;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Context, Entity, ExternalPaths, FocusHandle,
     Focusable, IntoElement, ParentElement, SharedString, Styled, Task, Window, canvas,
-    ease_out_quint, px,
+    px,
 };
 use std::time::Duration;
 use theme::ActiveTheme as _;
@@ -323,7 +323,7 @@ impl ChatView {
             )
             .with_animation(
                 ("agent-side-pane-slide", pane.opening),
-                Animation::new(SLIDE_IN).with_easing(ease_out_quint()),
+                Animation::new(SLIDE_IN).with_easing(ui::MoonEasing::Tide.curve()),
                 move |this, delta| this.w(px(width * delta)),
             );
         let drop_highlight = cx.theme().colors().drop_target_background;
