@@ -246,8 +246,9 @@ impl Plugin for ReviewPlugin {
                 .collect::<HashSet<_>>()
                 .len();
             Some(GuardBlock {
-                title: ui_text::text!("Review agent changes before committing"),
+                title: ui_text::text!(id = "review.commit_guard.title", "Review agent changes before committing"),
                 detail: ui_text::text!(
+                    id = "review.commit_guard.detail",
                     "{count} unreviewed agent changes across {files} files.",
                     count = hunks.len(),
                     files = files
@@ -260,7 +261,7 @@ impl Plugin for ReviewPlugin {
                 FormatDecision::Allow
             } else {
                 FormatDecision::Skip {
-                    reason: ui_text::text!("Agent changes are pending review."),
+                    reason: ui_text::text!(id = "review.format_guard.reason", "Agent changes are pending review."),
                 }
             }
         });

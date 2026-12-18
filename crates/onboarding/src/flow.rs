@@ -775,16 +775,18 @@ fn step_body(
     }
 }
 
+pub fn welcome_headline() -> Headline {
+    Headline::new(ui_text::text!(
+        id = "onboarding.welcome.title",
+        "Code by moonlight."
+    ))
+    .size(HeadlineSize::Medium)
+}
+
 fn welcome_step(cx: &mut Context<Onboarding>) -> impl IntoElement {
     v_flex()
         .gap_3()
-        .child(
-            Headline::new(ui_text::text!(
-                id = "onboarding.welcome.title",
-                "Code by moonlight."
-            ))
-            .size(HeadlineSize::Medium),
-        )
+        .child(welcome_headline())
         .child(
             Button::new(
                 "begin-setup",

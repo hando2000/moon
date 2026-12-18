@@ -106,6 +106,7 @@ gpui_platform = { workspace = true, features = [
 ] }
 gpui_tokio.workspace = true
 ui_text.workspace = true
+sys-locale.workspace = true
 image = { workspace = true, optional = true }
 itertools.workspace = true
 rayon.workspace = true

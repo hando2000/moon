@@ -60,7 +60,7 @@ impl ToolRowStatus {
     pub fn default_status_copy(self) -> Option<&'static str> {
         match self {
             Self::Pending => Some("Waiting…"),
-            Self::NeedsPermission { .. } => Some("Needs you"),
+            Self::NeedsPermission { .. } => Some(ui_text::lookup_key("agent.state.needs_you", "Needs you")),
             Self::Running => None,
             Self::Success => None,
             Self::Error => Some("Failed"),

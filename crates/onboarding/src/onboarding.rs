@@ -30,7 +30,7 @@ mod progress;
 #[allow(dead_code)]
 mod theme_preview;
 
-pub use flow::begin_agents_probe_for_egress;
+pub use flow::{begin_agents_probe_for_egress, welcome_headline};
 
 /// Imports settings from Visual Studio Code.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]

@@ -7493,6 +7493,7 @@ dependencies = [
  "snippet_provider",
  "snippets_ui",
  "svg_preview",
+ "sys-locale",
  "sysinfo",
  "system_specs",
  "tab_switcher",

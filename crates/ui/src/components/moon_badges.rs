@@ -328,16 +328,16 @@ pub enum MoonStatus {
 }
 
 impl MoonStatus {
-    /// Returns the default English label from 05 A-20 / `copy.csv`.
+    /// Returns the default label from 05 A-20 / `copy.csv`.
     pub fn default_label(self) -> SharedString {
         match self {
             Self::Idle => "Not checked".into(),
             Self::Checking => "Checking…".into(),
             Self::Ready => "Ready".into(),
             Self::Running => "Running".into(),
-            Self::NeedsYou => "Needs you".into(),
+            Self::NeedsYou => ui_text::text!(id = "agent.state.needs_you", "Needs you"),
             Self::Warning => "Warning".into(),
-            Self::NeedsSignIn => "Sign in".into(),
+            Self::NeedsSignIn => ui_text::text!(id = "onboarding.agents.sign_in", "Sign in"),
             Self::Error => "Not installed".into(),
             Self::Offline => "Offline".into(),
         }
