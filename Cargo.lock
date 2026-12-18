@@ -9741,6 +9741,7 @@ dependencies = [
  "paths",
  "plugin_agent_fake",
  "project",
+ "serde_json",
  "settings",
  "smallvec",
  "tempfile",

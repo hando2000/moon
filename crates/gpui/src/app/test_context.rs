@@ -842,6 +842,12 @@ impl VisualTestContext {
         self.cx.dispatch_action(self.window, action)
     }
 
+    /// Activate accessibility for this test window.
+    pub fn activate_accessibility(&mut self) {
+        self.cx.test_window(self.window).activate_accessibility();
+        self.run_until_parked();
+    }
+
     /// Read the title off the window (set by `Window#set_window_title`)
     pub fn window_title(&mut self) -> Option<String> {
         self.cx.test_window(self.window).0.lock().title.clone()

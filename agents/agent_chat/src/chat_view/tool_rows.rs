@@ -60,7 +60,7 @@ impl ChatView {
             .unwrap_or(is_live);
         let summary: SharedString = self.group_summary(items.clone(), cx).into();
         let colors = cx.theme().colors();
-        let title = if is_live {
+        let title = if is_live && !cx.reduce_motion() {
             shimmer_title(
                 summary,
                 ElementId::Name(format!("{group_key}-shimmer").into()),
@@ -77,6 +77,10 @@ impl ChatView {
                 title,
                 cx,
             )
+            .role(gpui::Role::Button)
+            .aria_label(self.group_summary(items.clone(), cx))
+            .aria_expanded(open)
+            .tab_index(0)
             .on_click(cx.listener({
                 move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -87,6 +91,7 @@ impl ChatView {
 
         if let [Entry::Thinking(markdown)] = group {
             return v_flex()
+                .tab_group()
                 .w_full()
                 .child(header)
                 .when(open, |this| {
@@ -107,6 +112,7 @@ impl ChatView {
         }
         let last = items.end.saturating_sub(1);
         v_flex()
+            .tab_group()
             .w_full()
             .child(header)
             .when(open, |this| {
@@ -181,6 +187,16 @@ impl ChatView {
         });
         let tint = if failed { danger } else { colors.text_muted };
         let text = colors.text;
+        let accessible_label = if detail.is_empty() {
+            label.to_string()
+        } else {
+            format!("{label}: {detail}")
+        };
+        let accessible_label = if failed {
+            format!("{accessible_label}, failed")
+        } else {
+            accessible_label
+        };
         let hover_group: SharedString = format!("{key}-header").into();
         let hover_text = !failed;
         let header_row = h_flex()
@@ -276,6 +292,10 @@ impl ChatView {
             .child(
                 div()
                     .id(ElementId::Name(key.clone().into()))
+                    .role(gpui::Role::Button)
+                    .aria_label(accessible_label)
+                    .aria_expanded(expanded)
+                    .tab_index(0)
                     .h(px(CHIP_CARD_HEIGHT))
                     .flex_none()
                     .flex()
