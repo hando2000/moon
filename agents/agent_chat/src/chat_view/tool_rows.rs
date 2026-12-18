@@ -318,7 +318,7 @@ impl ChatView {
             .flex_row()
             .with_animation(
                 ("agent-tree-row-fade", index),
-                Animation::new(FADE_IN).with_easing(ease_out_quint()),
+                Animation::new(FADE_IN).with_easing(ui::MoonEasing::MoonEase.curve()),
                 |this, delta| this.opacity(delta),
             )
             .child(activity_rail(
@@ -606,86 +606,39 @@ impl ChatView {
             let registry = agent_spi::agent_registry(cx);
             let display_name = registry.display_name(&kind);
             let icon = crate::orbit::provider_logo(&kind, cx);
-            let colors = cx.theme().colors();
-            let starters = [
-                (
-                    ui_text::text!("Explain active file"),
-                    "Explain the active file and its key responsibilities.",
-                ),
-                (
-                    ui_text::text!("Review local changes"),
-                    "Review the current local changes for bugs and edge cases.",
-                ),
-                (
-                    ui_text::text!("Check build errors"),
-                    "Check for build or compiler errors and explain how to fix them.",
-                ),
-                (
-                    ui_text::text!("Write tests"),
-                    "Write focused unit tests for the current changes.",
-                ),
-            ];
+            let empty_title = ui_text::lookup_key("empty.orbit.sessions.title", "No satellites yet.");
+            let empty_sub = ui_text::lookup_key(
+                "empty.orbit.sessions.sub",
+                "Start a session to have an agent work alongside you. ⌥⌘N",
+            );
             v_flex()
                 .w_full()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(10.))
                 .pb(px(12.))
                 .child(
                     ui::AgentAvatar::new("orbit-welcome-avatar", display_name.clone())
                         .provider_icon(Some(icon))
-                        .size(ui::AgentAvatarSize::Custom(px(36.)))
+                        .size(ui::AgentAvatarSize::Custom(px(20.)))
                         .state(state),
                 )
                 .child(
-                    Label::new(display_name.clone())
+                    Label::new(empty_title)
                         .size(LabelSize::Large)
-                        .weight(FontWeight::SEMIBOLD),
+                        .italic()
+                        .color(Color::Default),
                 )
                 .child(
-                    div().px(px(12.)).child(
-                        Label::new(ui_text::text!(
-                            "Ask {agent} about your code, changes, or errors.",
-                            agent = display_name
-                        ))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
+                    div().max_w(px(300.)).px(px(12.)).child(
+                        Label::new(empty_sub)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
                     ),
                 )
                 .child(
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .justify_center()
-                        .gap(px(6.))
-                        .pt(px(4.))
-                        .children(starters.into_iter().enumerate().map(
-                            |(index, (label, prompt))| {
-                                div()
-                                    .id(("agent-starter-chip", index))
-                                    .px(px(10.))
-                                    .py(px(5.))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(colors.border_variant)
-                                    .bg(colors.element_background)
-                                    .cursor_pointer()
-                                    .hover(|style| {
-                                        style.bg(colors.element_hover).border_color(colors.border)
-                                    })
-                                    .child(
-                                        Label::new(label)
-                                            .size(LabelSize::XSmall)
-                                            .weight(FontWeight::MEDIUM)
-                                            .color(Color::Muted),
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.composer.update(cx, |editor, cx| {
-                                            editor.set_text(prompt, window, cx);
-                                        });
-                                        window.focus(&this.composer.focus_handle(cx), cx);
-                                    }))
-                            },
-                        )),
+                    Label::new(display_name)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
                 )
         });
         v_flex()

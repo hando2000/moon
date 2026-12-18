@@ -129,7 +129,7 @@ impl Settings for AgentChatSettings {
                 .filter(|agent| !agent.trim().is_empty()),
             approval_reminder_minutes: content.approval_reminder_minutes.or(Some(10)),
             enabled: content.enabled.unwrap_or(true),
-            dock: content.dock.unwrap_or(DockSide::Left),
+            dock: content.dock.unwrap_or(DockSide::Right),
             chat_panel_dock: content.chat_panel_dock.unwrap_or(DockSide::Right),
             send_with: content.send_with.unwrap_or_default(),
             compact_transcript: content.compact_transcript.unwrap_or(false),

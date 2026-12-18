@@ -734,13 +734,24 @@ impl ToastStack {
                             .color(Color::Default),
                     )
                     .when_some(body, |this, body| {
+                        let long_cli = kind == NoticeKind::AgentNeedsYou
+                            && body.chars().count() >= 80;
                         this.child(
                             div()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .text_size(px(12.0))
                                 .text_color(colors.text_muted)
                                 .line_clamp(2)
                                 .child(body),
                         )
+                        .when(long_cli, |this| {
+                            this.child(
+                                Label::new("Click to view full command in Orbit")
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                        })
                     })
                     .when(!action_buttons.is_empty(), |this| {
                         this.child(h_flex().pt(px(4.0)).gap(px(6.0)).children(action_buttons))

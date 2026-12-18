@@ -1,6 +1,9 @@
 use super::*;
 use ui::{Button, ButtonStyle};
 
+const APPROVAL_EXPAND_KEY: &str = "approval-description";
+const LONG_DESCRIPTION_CHARS: usize = 80;
+
 impl ChatView {
     pub(super) fn render_approval(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let session = self.session.read(cx);
@@ -50,21 +53,88 @@ impl ChatView {
                 ),
                 |row| row.child(always_button),
             );
+
+        let description = approval.description();
+        let is_exec = matches!(
+            &approval.pending.request.kind,
+            agent_spi::PermissionKind::Exec { .. }
+        );
+        let is_long = description.chars().count() >= LONG_DESCRIPTION_CHARS;
+        let expanded = self.expanded_rows.contains(APPROVAL_EXPAND_KEY);
+        let colors = cx.theme().colors();
+        let moon = cx.theme().moon();
+
+        let description_block = {
+            let mut body = div()
+                .id("approval-description")
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .when(is_exec, |this| this.font_buffer(cx))
+                .text_size(px(12.))
+                .text_color(colors.text_muted)
+                .child(description.clone());
+            if is_long && !expanded {
+                body = body.line_clamp(2).truncate();
+            } else if is_long {
+                body = body.max_h(px(160.)).overflow_y_scroll();
+            } else {
+                body = body.truncate();
+            }
+            if is_long {
+                body = body.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                    if !this.expanded_rows.remove(APPROVAL_EXPAND_KEY) {
+                        this.expanded_rows
+                            .insert(APPROVAL_EXPAND_KEY.to_string());
+                    }
+                    cx.notify();
+                }));
+            }
+            body
+        };
+
         Some(
             v_flex()
                 .id(SharedString::from(approval.id.clone()))
                 .key_context(context)
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .p_2()
                 .gap_2()
+                .rounded(px(6.))
+                .bg(moon.accent_agent_subtle)
+                .border_1()
+                .border_color(moon.accent_agent)
                 .child(
                     h_flex()
                         .gap_2()
+                        .min_w_0()
                         .child(agent_icon(session.kind(), cx))
                         .child(Label::new("Waiting for permission")),
                 )
-                .child(div().w_full().child(approval.description()))
+                .child(description_block)
+                .when(is_long, |this| {
+                    this.child(
+                        Label::new(if expanded {
+                            "Show less"
+                        } else {
+                            "Show full command"
+                        })
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                    )
+                })
                 .child(actions)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn long_cli_threshold_covers_200_char_commands() {
+        assert!(super::LONG_DESCRIPTION_CHARS < 200);
     }
 }
