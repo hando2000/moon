@@ -3,7 +3,7 @@ use crate::{
     AcceptCommand, DismissCommands, SelectNextCommand, SelectPreviousCommand,
     session::tests::{new_store, run_until},
 };
-use gpui::{KeyBinding, TestAppContext, VisualTestContext};
+use gpui::{InputEvent as _, KeyBinding, TestAppContext, VisualTestContext};
 use project::FakeFs;
 
 pub(super) fn bind_composer_keys(cx: &mut TestAppContext) {
@@ -124,6 +124,134 @@ impl ShownRows {
             );
         }
     }
+}
+
+#[gpui::test]
+async fn tool_and_error_accessibility_tree(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        workspace::AppState::test(cx);
+        editor::init(cx);
+    });
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    let session = store.update(cx, |store, cx| {
+        store.create_session(
+            plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+            directory.path().to_path_buf(),
+            cx,
+        )
+    });
+    crate::session::tests::feed_user(&session, "Run a command", cx);
+    crate::session::tests::feed_events(
+        &session,
+        vec![
+            tool_call("a", "Bash"),
+            agent_harness::AgentEvent::Error {
+                message: "Connection failed".into(),
+            },
+        ],
+        cx,
+    );
+    let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let (chat, window_cx) = cx.add_window_view(|window, cx| {
+        ChatView::new(
+            session,
+            store,
+            project,
+            WeakEntity::new_invalid(),
+            window,
+            cx,
+        )
+    });
+    chat.update(window_cx, |chat, cx| {
+        chat.group_overrides.insert("tools-a".into(), true);
+        cx.notify();
+    });
+    window_cx.activate_accessibility();
+    window_cx.run_until_parked();
+    let tree = window_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        window.debug_a11y_tree_json().expect("accessibility tree")
+    });
+    let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree JSON");
+    let nodes = tree["nodes"].as_object().expect("tree nodes");
+    let tool = nodes
+        .values()
+        .find(|node| {
+            node["element_id"]
+                .as_str()
+                .is_some_and(|id| id.contains("tool-a"))
+        })
+        .expect("tool row");
+    assert_eq!(tool["aria"]["role"], "Button");
+    assert_eq!(tool["aria"]["expanded"], false);
+    assert!(
+        tool["aria"]["on_action"]
+            .as_array()
+            .is_some_and(|actions| actions.iter().any(|action| action == "Click"))
+    );
+    let error = nodes.values().find(|node| {
+        node["aria"]["role"] == "Alert"
+            && node["aria"]["label"]
+                .as_str()
+                .is_some_and(|label| label.contains("Connection failed"))
+    });
+    assert!(error.is_some(), "{tree}");
+
+    let focus_element = |window_cx: &mut VisualTestContext, target: &str| {
+        for _ in 0..40 {
+            let focused = window_cx.update(|window, cx| {
+                window.focus_next(cx);
+                let _ = window.draw(cx);
+                let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+                let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree JSON");
+                tree["gpui_focus"]
+                    .as_str()
+                    .and_then(|id| tree["nodes"][id]["element_id"].as_str())
+                    .is_some_and(|id| id.contains(target))
+            });
+            if focused {
+                return;
+            }
+        }
+        panic!("could not focus {target}");
+    };
+    let activate = |window_cx: &mut VisualTestContext, key: &str| {
+        let keystroke = gpui::Keystroke::parse(key).expect("valid key");
+        window_cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui::KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(gpui::KeyUpEvent { keystroke }.to_platform_input(), cx);
+        });
+        window_cx.run_until_parked();
+    };
+    focus_element(window_cx, "tools-a-header");
+    activate(window_cx, "enter");
+    assert_eq!(
+        chat.read_with(window_cx, |chat, _| chat
+            .group_overrides
+            .get("tools-a")
+            .copied()),
+        Some(false)
+    );
+    activate(window_cx, "enter");
+    assert_eq!(
+        chat.read_with(window_cx, |chat, _| chat
+            .group_overrides
+            .get("tools-a")
+            .copied()),
+        Some(true)
+    );
+    focus_element(window_cx, "tool-a");
+    activate(window_cx, "space");
+    assert!(chat.read_with(window_cx, |chat, _| chat.expanded_rows.contains("tool-a")));
 }
 
 #[gpui::test]

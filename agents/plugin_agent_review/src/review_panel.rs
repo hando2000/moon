@@ -720,7 +720,13 @@ impl Render for ReviewPanel {
             .child(review_actions)
             .child(panel_actions)
             .when_some(self.batch_error.clone(), |pane, error| {
-                pane.child(Label::new(error).color(Color::Error))
+                pane.child(
+                    div()
+                        .id("review-error")
+                        .role(gpui::Role::Alert)
+                        .aria_label(error.clone())
+                        .child(Label::new(error).color(Color::Error)),
+                )
             });
         if hunks.is_empty() {
             diff_pane = diff_pane.child(div().text_sm().child("No agent changes to review."));
@@ -911,6 +917,10 @@ impl Render for ReviewPanel {
         }
 
         div()
+            .id("agent-review")
+            .role(gpui::Role::Region)
+            .aria_label("Review agent changes")
+            .tab_group()
             .flex()
             .size_full()
             .bg(cx.theme().colors().panel_background)
@@ -1049,6 +1059,68 @@ fn status_label(status: &HunkStatus) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn review_accessibility_tree_exposes_actions_and_errors(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let (_panel, window_cx) = cx.add_window_view(|window, cx| {
+            let feedback_editor = cx.new(|cx| Editor::single_line(window, cx));
+            ReviewPanel {
+                workspace: WeakEntity::new_invalid(),
+                focus_handle: cx.focus_handle(),
+                selected_path: None,
+                selected_hunk: None,
+                session_filter: None,
+                epochs: HashMap::new(),
+                undo_history: ReviewUndoHistory::default(),
+                batch_running: false,
+                batch_error: Some("Review failed".into()),
+                feedback_editor,
+                feedback_hunk: None,
+                tracker_subscription: None,
+            }
+        });
+        window_cx.activate_accessibility();
+        window_cx.run_until_parked();
+        let tree = window_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            window.debug_a11y_tree_json().expect("accessibility tree")
+        });
+        let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree JSON");
+        let nodes = tree["nodes"].as_object().expect("tree nodes");
+        let mut semantics: Vec<_> = nodes
+            .values()
+            .filter_map(|node| {
+                let aria = &node["aria"];
+                let label = aria["label"].as_str()?;
+                matches!(
+                    label,
+                    "Review agent changes" | "Accept all" | "Reject all…" | "Review failed"
+                )
+                .then(|| {
+                    (
+                        aria["role"].as_str().unwrap_or_default().to_owned(),
+                        label.to_owned(),
+                    )
+                })
+            })
+            .collect();
+        semantics.sort();
+        assert_eq!(
+            semantics,
+            [
+                ("Alert".into(), "Review failed".into()),
+                ("Button".into(), "Accept all".into()),
+                ("Button".into(), "Reject all…".into()),
+                ("Region".into(), "Review agent changes".into()),
+            ]
+        );
+    }
 
     #[gpui::test]
     async fn reject_all_and_undo_restore_two_layers_in_one_file(cx: &mut gpui::TestAppContext) {

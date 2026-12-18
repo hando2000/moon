@@ -41,6 +41,7 @@ pub(crate) struct TestWindowState {
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     frame_wake_count: Rc<Cell<usize>>,
     frame_requested: Rc<Cell<bool>>,
+    accessibility_callbacks: Option<crate::A11yCallbacks>,
     frame_scheduled: bool,
     frame_callback_pending: bool,
     input_handler: Option<PlatformInputHandler>,
@@ -73,6 +74,14 @@ impl HasDisplayHandle for TestWindow {
 }
 
 impl TestWindow {
+    pub(crate) fn activate_accessibility(&self) {
+        let callbacks = self.0.lock().accessibility_callbacks.take();
+        if let Some(callbacks) = callbacks {
+            (callbacks.activation)();
+            self.0.lock().accessibility_callbacks = Some(callbacks);
+        }
+    }
+
     pub(crate) fn new(
         handle: AnyWindowHandle,
         params: WindowParams,
@@ -106,6 +115,7 @@ impl TestWindow {
             request_frame_callback: None,
             frame_wake_count: Rc::new(Cell::new(0)),
             frame_requested: Rc::new(Cell::new(true)),
+            accessibility_callbacks: None,
             frame_scheduled: false,
             frame_callback_pending: false,
             input_handler: None,
@@ -241,6 +251,10 @@ impl TestWindow {
 }
 
 impl PlatformWindow for TestWindow {
+    fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
+        self.0.lock().accessibility_callbacks = Some(callbacks);
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.0.lock().bounds
     }

@@ -1163,6 +1163,9 @@ impl ChatView {
             .w_full()
             .child(
                 v_flex()
+                    .id(("agent-error", index))
+                    .role(gpui::Role::Alert)
+                    .aria_label(format!("{title}: {text}"))
                     .w_full()
                     .overflow_hidden()
                     .gap(px(6.))

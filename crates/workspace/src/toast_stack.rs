@@ -1659,6 +1659,57 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn toast_accessibility_tree_exposes_status_and_alert(cx: &mut TestAppContext) {
+        init_test(cx);
+        let hub = cx.update(|cx| cx.new(|_| NotificationHub::new(Box::new(DefaultChannelRouter))));
+        let (_stack, window_cx) =
+            cx.add_window_view(|window, cx| ToastStack::new(hub.clone(), window, cx));
+        window_cx.activate_accessibility();
+        window_cx.update(|_, cx| {
+            hub.update(cx, |hub, cx| {
+                hub.post(
+                    make_notice(NoticeKind::Info, "Ready"),
+                    RouteContext::default(),
+                    cx,
+                );
+                hub.post(
+                    make_notice(NoticeKind::Error, "Failed"),
+                    RouteContext::default(),
+                    cx,
+                );
+            });
+        });
+        window_cx.run_until_parked();
+        let tree = window_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            window.debug_a11y_tree_json().expect("accessibility tree")
+        });
+        let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree JSON");
+        let nodes = tree["nodes"].as_object().expect("tree nodes");
+        let mut notices: Vec<_> = nodes
+            .values()
+            .filter_map(|node| {
+                let aria = &node["aria"];
+                let role = aria["role"].as_str()?;
+                matches!(role, "Status" | "Alert").then(|| {
+                    (
+                        role.to_owned(),
+                        aria["label"].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
+            })
+            .collect();
+        notices.sort();
+        assert_eq!(
+            notices,
+            [
+                ("Alert".into(), "Failed".into()),
+                ("Status".into(), "Ready".into())
+            ]
+        );
+    }
+
+    #[gpui::test]
     async fn toast_stack_anchors_above_composer_and_pauses_timers_on_hover_or_focus(
         cx: &mut TestAppContext,
     ) {

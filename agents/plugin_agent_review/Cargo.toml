@@ -34,6 +34,7 @@ util.workspace = true
 workspace_spi.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 agent_spi.workspace = true
 assets.workspace = true
 language = { workspace = true, features = ["test-support"] }
