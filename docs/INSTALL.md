@@ -25,14 +25,17 @@ curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/instal
 
 ### Homebrew
 
-Once the tap `handonn2000/homebrew-moon` is published from `packaging/homebrew/moon.rb`:
+The cask in `packaging/homebrew/moon.rb` is published as the [`handonn2000/homebrew-moon`](https://github.com/handonn2000/homebrew-moon) tap:
 
 ```sh
 brew tap handonn2000/moon
+brew trust handonn2000/moon
 brew install --cask moon
 ```
 
-The cask's `postflight` hook removes `com.apple.quarantine` from `Moon.app` and links the `moon` CLI.
+Homebrew 7 refuses to load a cask from a third-party tap until that tap is trusted. `brew trust` records that choice locally.
+
+The cask's postflight step removes `com.apple.quarantine` from `Moon.app` and links the `moon` CLI.
 
 ### Command line
 
@@ -102,7 +105,7 @@ Before publishing a release to users:
 1. **Generate and configure keys (first release only):** run `script/release-key`, upload `MOON_UPDATE_SECRET_KEY` via `gh secret set`, and commit `crates/auto_update/moon_update.pub` + `script/install.sh`.
 2. **Dry-run the release workflow:** trigger `.github/workflows/release.yml` via `workflow_dispatch` (macOS Apple Silicon enabled) and confirm:
    - The job fails fast with a clear error when `MOON_UPDATE_SECRET_KEY` is absent.
-   - With the secret set, `Moon-aarch64.dmg`, `Moon-aarch64.dmg.minisig`, `Moon-aarch64.tar.gz`, `Moon-aarch64.tar.gz.minisig`, and `SHA256SUMS-*.txt` are produced and pass `minisign -V -p crates/auto_update/moon_update.pub`.
+   - With the secret set, `Moon-aarch64.dmg`, `Moon-aarch64.dmg.minisig`, `Moon-aarch64.tar.gz`, `Moon-aarch64.tar.gz.minisig`, and per-platform `SHA256SUMS-*.txt` files are produced and pass `minisign -V -p crates/auto_update/moon_update.pub`. The release job must publish a combined `SHA256SUMS.txt` (that is the file `install.sh` downloads).
 3. **Test `install.sh` cleanly:** install the built tarball into a temporary directory with `MOON_BUNDLE_PATH`, `MOON_CHECKSUMS_PATH`, `MOON_INSTALL_DIR`, and launch `Moon.app` to verify no Gatekeeper prompt appears. Test `--uninstall` removes the app and CLI symlink.
 4. **Test in-app update rejection & acceptance:**
    - Verify a build with version `N` updates cleanly to a signed release `N+1` using the matching `Moon-aarch64.dmg` + `Moon-aarch64.dmg.minisig`.

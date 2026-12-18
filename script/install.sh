@@ -65,6 +65,26 @@ download_to() {
     fi
 }
 
+# v0.2.0 published only SHA256SUMS-<platform>-<arch>.txt. Later releases
+# publish a combined SHA256SUMS.txt. Accept either name.
+fetch_checksums() {
+    dest="$1"
+    combined_name="SHA256SUMS.txt"
+    per_platform_name="SHA256SUMS-${platform}-${arch}.txt"
+
+    rm -f "$dest"
+    if download_to "$download_base/$combined_name" "$dest" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$dest"
+    if download_to "$download_base/$per_platform_name" "$dest" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$dest"
+    echo "Error: could not download $combined_name or $per_platform_name from $download_base" >&2
+    return 1
+}
+
 sha256_file() {
     file="$1"
     if command -v shasum >/dev/null 2>&1; then
@@ -186,7 +206,7 @@ macos() {
     else
         echo "Downloading Moon version: $version ($arch)"
         download_to "$download_base/$asset_name" "$archive_path"
-        download_to "$download_base/SHA256SUMS.txt" "$temp/SHA256SUMS.txt"
+        fetch_checksums "$temp/SHA256SUMS.txt"
         verify_sha256 "$archive_path" "$asset_name" "$temp/SHA256SUMS.txt"
 
         if command -v minisign >/dev/null 2>&1 && [ -n "$public_key" ]; then
@@ -290,7 +310,7 @@ linux() {
     else
         echo "Downloading Moon version: $version ($arch)"
         download_to "$download_base/$asset_name" "$archive_path"
-        if download_to "$download_base/SHA256SUMS.txt" "$temp/SHA256SUMS.txt" 2>/dev/null; then
+        if fetch_checksums "$temp/SHA256SUMS.txt"; then
             verify_sha256 "$archive_path" "$asset_name" "$temp/SHA256SUMS.txt"
         fi
         if command -v minisign >/dev/null 2>&1 && [ -n "$public_key" ]; then

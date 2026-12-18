@@ -155,10 +155,11 @@ source ~/.zshrc
 
 ### Homebrew
 
-Once the `handonn2000/homebrew-moon` tap is published from [`packaging/homebrew/moon.rb`](packaging/homebrew/moon.rb):
+The cask in [`packaging/homebrew/moon.rb`](packaging/homebrew/moon.rb) is published as the [`handonn2000/homebrew-moon`](https://github.com/handonn2000/homebrew-moon) tap:
 
 ```sh
 brew tap handonn2000/moon
+brew trust handonn2000/moon
 brew install --cask moon
 ```
 

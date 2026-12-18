@@ -4,6 +4,8 @@ Moon's desktop manifest starts at version 0.1.0. See [NOTICE](../../NOTICE) for 
 
 ## Unreleased
 
+- Fixed the install script when a release only published per-platform SHA-256 checksums, and updated the Homebrew cask to 0.2.0.
+
 ## 0.2.0 - 2026-12-18
 
 - Added agent review with per-hunk diffs, reversible accept/reject actions, feedback, and commit safeguards.
