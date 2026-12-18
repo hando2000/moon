@@ -1565,7 +1565,7 @@ impl Render for NotificationBell {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use gpui::{Bounds, Role, TestAppContext, point, px, size};
+    use gpui::{Bounds, Role, TestAppContext, px, size};
     use moon_notify::{
         DefaultChannelRouter, Notice, NoticeAction, NoticeActionStyle, NoticeFilter, NoticeKind,
         NoticeSource, NotificationHub, RouteContext,
