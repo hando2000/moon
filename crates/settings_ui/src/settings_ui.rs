@@ -137,8 +137,11 @@ const HEADER_GROUP_TAB_INDEX: isize = 3;
 const CONTENT_CONTAINER_TAB_INDEX: isize = 4;
 const CONTENT_GROUP_TAB_INDEX: isize = 5;
 
-const SIDEBAR_WIDTH: Pixels = px(226.);
+const SIDEBAR_WIDTH: Pixels = px(240.);
 const CONTENT_MIN_WIDTH: Pixels = px(400.);
+const CONTENT_MAX_WIDTH: Pixels = px(720.);
+/// Page content horizontal inset — design token `space-12` (48px at 16px rem).
+const PAGE_MARGIN: Rems = Rems(3.0);
 
 actions!(
     settings_editor,
@@ -1430,7 +1433,7 @@ impl SettingsPageItem {
                     }
                 };
                 v_flex()
-                    .px_8()
+                    .px(PAGE_MARGIN)
                     .py_4()
                     .children(contents)
                     .when(bottom_border, |this| this.child(Divider::horizontal()))
@@ -1442,14 +1445,14 @@ impl SettingsPageItem {
 
                 v_flex()
                     .group("setting-item")
-                    .px_8()
+                    .px(PAGE_MARGIN)
                     .child(field_with_padding)
                     .when(bottom_border, |this| this.child(Divider::horizontal()))
                     .into_any_element()
             }
             SettingsPageItem::SubPageLink(sub_page_link) => v_flex()
                 .group("setting-item")
-                .px_8()
+                .px(PAGE_MARGIN)
                 .child(
                     h_flex()
                         .id(sub_page_link.title.clone())
@@ -1551,11 +1554,11 @@ impl SettingsPageItem {
                     .child(
                         div()
                             .group("setting-item")
-                            .px_8()
+                            .px(PAGE_MARGIN)
                             .child(discriminant_element.when(has_sub_fields, |this| this.pb_4())),
                     )
                     .when(!has_sub_fields && bottom_border, |this| {
-                        this.child(h_flex().px_8().child(Divider::horizontal()))
+                        this.child(h_flex().px(PAGE_MARGIN).child(Divider::horizontal()))
                     });
 
                 if rendered_ok {
@@ -1589,7 +1592,7 @@ impl SettingsPageItem {
             }
             SettingsPageItem::ActionLink(action_link) => v_flex()
                 .group("setting-item")
-                .px_8()
+                .px(PAGE_MARGIN)
                 .child(
                     h_flex()
                         .id(action_link.title)
@@ -3954,7 +3957,7 @@ impl SettingsWindow {
                 cx.processor(move |this, index, window, cx| {
                     if index == 0 {
                         return div()
-                            .px_8()
+                            .px(PAGE_MARGIN)
                             .when(this.sub_page_stack.is_empty(), |this| {
                                 this.when_some(root_nav_label.clone(), |this, title| {
                                     this.child(
@@ -4352,14 +4355,16 @@ impl SettingsWindow {
                 )
             })
             .track_focus(&self.content_focus_handle.focus_handle(cx))
-            .pt_6()
+            .pt_8()
             .gap_4()
             .flex_1()
             .min_w_0()
+            .w_full()
+            .max_w(CONTENT_MAX_WIDTH)
             .bg(cx.theme().colors().editor_background)
             .child(
                 v_flex()
-                    .px_8()
+                    .px(PAGE_MARGIN)
                     .gap_2()
                     .child(page_header)
                     .child(warning_banner)

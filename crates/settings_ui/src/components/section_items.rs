@@ -28,7 +28,8 @@ impl RenderOnce for SettingsSectionHeader {
             .aria_level(2)
             .aria_label(label_text)
             .w_full()
-            .px_8()
+            // space-12 (48px) — keep in sync with settings_ui::PAGE_MARGIN
+            .px(Rems(3.0))
             .gap_1p5()
             .child(label)
             .child(Divider::horizontal().color(DividerColor::BorderFaded))

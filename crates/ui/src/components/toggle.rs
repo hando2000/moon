@@ -298,16 +298,15 @@ impl SwitchColor {
     fn get_colors(&self, is_on: bool, cx: &App) -> (Hsla, Hsla) {
         if !is_on {
             return (
-                cx.theme().colors().element_disabled,
-                cx.theme().colors().border,
+                cx.theme().colors().element_background,
+                cx.theme().moon().border_control,
             );
         }
 
         match self {
             SwitchColor::Accent => {
-                let status = cx.theme().status();
-                let colors = cx.theme().colors();
-                (status.info.opacity(0.4), colors.text_accent.opacity(0.2))
+                let accent = cx.theme().moon().accent_human;
+                (accent, accent)
             }
             SwitchColor::Custom(color) => (*color, color.opacity(0.6)),
         }
@@ -455,7 +454,11 @@ impl RenderOnce for Switch {
         let adjust_ratio = if is_light(cx) { 1.5 } else { 1.0 };
 
         let base_color = cx.theme().colors().text;
-        let thumb_color = base_color;
+        let thumb_color = if is_on && matches!(self.color, SwitchColor::Accent) {
+            cx.theme().moon().text_on_accent
+        } else {
+            base_color
+        };
         let (bg_color, border_color) = self.color.get_colors(is_on, cx);
 
         let bg_hover_color = if is_on {
@@ -515,8 +518,9 @@ impl RenderOnce for Switch {
             )
             .child(
                 h_flex()
-                    .w(DynamicSpacing::Base32.rems(cx))
-                    .h(DynamicSpacing::Base20.rems(cx))
+                    // Design Switch track: 32×18 (Settings / control.md).
+                    .w(px(32.))
+                    .h(px(18.))
                     .group(group_id.clone())
                     .child(
                         h_flex()
@@ -524,7 +528,7 @@ impl RenderOnce for Switch {
                             .when(!is_on, |off| off.justify_start())
                             .size_full()
                             .rounded_full()
-                            .px(DynamicSpacing::Base02.px(cx))
+                            .px(px(2.))
                             .bg(bg_color)
                             .when(!self.disabled, |this| {
                                 this.group_hover(group_id.clone(), |el| el.bg(bg_hover_color))
@@ -533,7 +537,7 @@ impl RenderOnce for Switch {
                             .border_color(border_color)
                             .child(
                                 div()
-                                    .size(DynamicSpacing::Base12.rems(cx))
+                                    .size(px(14.))
                                     .rounded_full()
                                     .bg(thumb_color)
                                     .opacity(thumb_opacity),
