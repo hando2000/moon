@@ -303,4 +303,27 @@ mod tests {
             1.0
         );
     }
+
+    #[test]
+    fn empty_state_breath_respects_max_two_and_priority() {
+        let budget = Rc::new(RefCell::new(BudgetState::default()));
+        let first =
+            BudgetState::acquire(&budget, LoopKind::EmptyStateBreath, true).expect("first breath");
+        let second =
+            BudgetState::acquire(&budget, LoopKind::EmptyStateBreath, true).expect("second breath");
+        assert!(
+            BudgetState::acquire(&budget, LoopKind::EmptyStateBreath, true).is_none(),
+            "LoopBudget max-2 refuses a third EmptyStateBreath lease"
+        );
+        assert!(first.borrow().active);
+        assert!(second.borrow().active);
+        let avatar = BudgetState::acquire(&budget, LoopKind::AgentAvatar, true)
+            .expect("avatar preempts empty breath");
+        assert!(avatar.borrow().active);
+        assert!(
+            !first.borrow().active || !second.borrow().active,
+            "an EmptyStateBreath lease yields to higher-priority AgentAvatar"
+        );
+        assert!(BudgetState::acquire(&budget, LoopKind::EmptyStateBreath, false).is_none());
+    }
 }
