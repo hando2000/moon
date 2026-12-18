@@ -26,7 +26,7 @@ pub const TAB_BAR_HEIGHT: Pixels = px(34.0);
 pub const BREADCRUMB_HEIGHT: Pixels = px(26.0);
 pub const STATUS_BAR_HEIGHT: Pixels = px(26.0);
 pub const ACTIVITY_BAR_WIDTH: Pixels = px(44.0);
-pub const ACTIVITY_BAR_SLOT_SIZE: Pixels = px(36.0);
+pub const ACTIVITY_BAR_SLOT_SIZE: Pixels = px(32.0);
 pub const ACTIVITY_BAR_ICON_SIZE: Pixels = px(20.0);
 pub const SIDEBAR_DEFAULT_WIDTH: Pixels = px(260.0);
 pub const SIDEBAR_MIN_WIDTH: Pixels = px(200.0);
@@ -677,7 +677,7 @@ mod tests {
         assert_eq!(BREADCRUMB_HEIGHT, px(26.0));
         assert_eq!(STATUS_BAR_HEIGHT, px(26.0));
         assert_eq!(ACTIVITY_BAR_WIDTH, px(44.0));
-        assert_eq!(ACTIVITY_BAR_SLOT_SIZE, px(36.0));
+        assert_eq!(ACTIVITY_BAR_SLOT_SIZE, px(32.0));
         assert_eq!(ACTIVITY_BAR_ICON_SIZE, px(20.0));
         assert_eq!(SIDEBAR_DEFAULT_WIDTH, px(260.0));
         assert_eq!(SIDEBAR_MIN_WIDTH, px(200.0));
