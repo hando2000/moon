@@ -103,6 +103,7 @@ use {
     image::RgbaImage,
     moon_actions::OpenSettingsAt,
     project_panel::ProjectPanel,
+    settings::{SettingsStore, ThemeName, ThemeSelection},
     settings_ui::SettingsWindow,
     std::{
         path::{Path, PathBuf},
@@ -608,17 +609,20 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
 }
 
 #[cfg(target_os = "macos")]
-fn run_workspace_frame_visual_test(
-    test_name: &str,
-    window_size: gpui::Size<gpui::Pixels>,
-    project_path: &Path,
-    app_state: Arc<AppState>,
+fn force_static_theme(
+    theme_name: &str,
     cx: &mut VisualTestAppContext,
-    update_baseline: bool,
-) -> Result<TestResult> {
+) -> Result<()> {
+    // Pin a Static theme in settings. Opening a new Workspace observes window
+    // appearance and calls reload_theme; with Dynamic+System that reverts to
+    // Daymoon on light CI runners even after GlobalTheme was set to Nocturne.
     cx.update(|cx| {
-        let selected_theme =
-            theme::ThemeRegistry::global(cx).get(theme::MOON_NOCTURNE_THEME)?;
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.theme.theme = Some(ThemeSelection::Static(ThemeName(theme_name.into())));
+            });
+        });
+        let selected_theme = theme::ThemeRegistry::global(cx).get(theme_name)?;
         let selected_theme = theme_settings::apply_increase_contrast(
             selected_theme,
             cx.accessibility_options().increase_contrast,
@@ -628,6 +632,26 @@ fn run_workspace_frame_visual_test(
         Ok::<_, anyhow::Error>(())
     })?;
     cx.run_until_parked();
+    cx.update(|cx| {
+        anyhow::ensure!(
+            theme::GlobalTheme::theme(cx).name.as_ref() == theme_name,
+            "Failed to activate {theme_name}"
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn run_workspace_frame_visual_test(
+    test_name: &str,
+    window_size: gpui::Size<gpui::Pixels>,
+    project_path: &Path,
+    app_state: Arc<AppState>,
+    cx: &mut VisualTestAppContext,
+    update_baseline: bool,
+) -> Result<TestResult> {
+    force_static_theme(theme::MOON_NOCTURNE_THEME, cx)?;
 
     let bounds = Bounds {
         origin: point(px(0.0), px(0.0)),
@@ -668,6 +692,9 @@ fn run_workspace_frame_visual_test(
         })
         .context("Failed to open workspace frame visual test window")?;
     cx.run_until_parked();
+
+    // Workspace::new may reload_theme from window appearance; re-assert Nocturne.
+    force_static_theme(theme::MOON_NOCTURNE_THEME, cx)?;
 
     let add_worktree_task = frame_window
         .update(cx, |workspace, _window, cx| {
