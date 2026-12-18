@@ -985,6 +985,7 @@ mod v1_contract_tests {
                     width: gpui::px(44.0),
                     order: 0,
                     build: Rc::new(|_, _| panic!("rail is not rendered in this test")),
+                    pending_badge: None,
                 },
             );
             register_toast_anchor(&mut scope, cx, |_, _| None);
@@ -1129,6 +1130,7 @@ pub struct EdgeRailSpec {
     pub width: gpui::Pixels,
     pub order: i32,
     pub build: Rc<dyn Fn(&mut Window, &mut App) -> gpui::AnyView>,
+    pub pending_badge: Option<Rc<dyn Fn(&App) -> usize>>,
 }
 
 pub struct MoonBarQuery {
@@ -1273,6 +1275,7 @@ pub fn register_edge_rail(effects: &mut EffectScope, cx: &mut App, spec: EdgeRai
         width: spec.width,
         order: spec.order,
         build: spec.build.clone(),
+        pending_badge: spec.pending_badge.clone(),
     };
     effects.effect(|cx| workspace::edge_rail::notify_edge_rails_changed(cx));
     let ws_sub = workspace::edge_rail::register_edge_rail(cx, ws_spec);

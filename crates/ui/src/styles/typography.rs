@@ -222,6 +222,81 @@ impl RenderOnce for Headline {
     }
 }
 
+/// Instrument Serif display sizes from the type tokens. Use only for splash, heroes, Home, and empty titles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DisplaySize {
+    /// 56px / 64px line. Splash and Moonrise.
+    XLarge,
+    /// 40px / 48px line. Home and onboarding heroes.
+    Large,
+    /// 28px / 36px line, italic. Large empty-state titles.
+    Medium,
+}
+
+impl DisplaySize {
+    pub fn font_px(self) -> f32 {
+        match self {
+            Self::XLarge => 56.0,
+            Self::Large => 40.0,
+            Self::Medium => 28.0,
+        }
+    }
+
+    pub fn line_px(self) -> f32 {
+        match self {
+            Self::XLarge => 64.0,
+            Self::Large => 48.0,
+            Self::Medium => 36.0,
+        }
+    }
+
+    /// Display-md is italic; larger display styles stay roman unless the caller asks.
+    pub fn italic(self) -> bool {
+        matches!(self, Self::Medium)
+    }
+}
+
+/// A display-type line set in Instrument Serif at one of the documented sizes.
+#[derive(IntoElement)]
+pub struct DisplayText {
+    size: DisplaySize,
+    text: SharedString,
+    italic: bool,
+}
+
+impl DisplayText {
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self {
+            size: DisplaySize::Large,
+            text: text.into(),
+            italic: DisplaySize::Large.italic(),
+        }
+    }
+
+    pub fn size(mut self, size: DisplaySize) -> Self {
+        self.italic = size.italic();
+        self.size = size;
+        self
+    }
+
+    pub fn italic(mut self, italic: bool) -> Self {
+        self.italic = italic;
+        self
+    }
+}
+
+impl RenderOnce for DisplayText {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        div()
+            .font_family(SharedString::from("Instrument Serif"))
+            .text_size(px(self.size.font_px()))
+            .line_height(px(self.size.line_px()))
+            .text_color(cx.theme().colors().text)
+            .when(self.italic, |this| this.italic())
+            .child(self.text)
+    }
+}
+
 impl Headline {
     /// Create a new headline element.
     pub fn new(text: impl Into<SharedString>) -> Self {
@@ -242,6 +317,23 @@ impl Headline {
     pub fn color(mut self, color: Color) -> Self {
         self.color = color;
         self
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    #[test]
+    fn display_sizes_match_the_type_tokens() {
+        assert_eq!(DisplaySize::XLarge.font_px(), 56.0);
+        assert_eq!(DisplaySize::XLarge.line_px(), 64.0);
+        assert!(!DisplaySize::XLarge.italic());
+        assert_eq!(DisplaySize::Large.font_px(), 40.0);
+        assert_eq!(DisplaySize::Large.line_px(), 48.0);
+        assert_eq!(DisplaySize::Medium.font_px(), 28.0);
+        assert_eq!(DisplaySize::Medium.line_px(), 36.0);
+        assert!(DisplaySize::Medium.italic());
     }
 }
 

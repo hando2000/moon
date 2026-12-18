@@ -1194,7 +1194,10 @@ impl SearchPanel {
                 ))
             }
         } else if has_query && state.no_results_so_far() {
-            Some(ui_text::text!("No results found"))
+            Some(ui_text::text!(
+                id = "empty.search.no_results.title",
+                "Nothing in this part of the sky."
+            ))
         } else {
             None
         };

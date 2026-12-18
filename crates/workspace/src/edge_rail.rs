@@ -1,7 +1,8 @@
 use collections::{BTreeMap, HashMap};
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, Entity, Global, InteractiveElement as _,
-    IntoElement, ParentElement, Pixels, SharedString, Styled, Subscription, Window, div, px,
+    Action, AnyElement, AnyView, App, AppContext as _, Entity, Global, InteractiveElement,
+    IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use std::{cell::RefCell, rc::Rc};
 use theme::ActiveTheme as _;
@@ -18,6 +19,8 @@ pub struct EdgeRailSpec {
     pub width: Pixels,
     pub order: i32,
     pub build: Rc<dyn Fn(&mut Window, &mut App) -> AnyView>,
+    /// When this returns a non-zero count, the rail shows a pending-review badge.
+    pub pending_badge: Option<Rc<dyn Fn(&App) -> usize>>,
 }
 
 pub struct EdgeRailChanges;
@@ -139,15 +142,43 @@ impl EdgeRailHost {
                     .entry(registration_id)
                     .or_insert_with(|| (spec.build)(window, cx))
                     .clone();
+                let pending = spec
+                    .pending_badge
+                    .as_ref()
+                    .map(|badge| badge(cx))
+                    .unwrap_or(0);
                 let mut container = div()
                     .id(SharedString::from(format!("edge-rail-{}", spec.id)))
+                    .relative()
                     .flex_none()
                     .w(spec.width.max(Pixels::ZERO))
                     .h_full()
                     .bg(surface_bg)
                     .border_color(border_color)
                     .overflow_hidden()
-                    .child(view);
+                    .child(view)
+                    .when(pending > 0, |rail| {
+                        rail.child(
+                            div()
+                                .id(SharedString::from(format!("edge-rail-pending-{}", spec.id)))
+                                .absolute()
+                                .top(px(6.0))
+                                .right(px(4.0))
+                                .px_1()
+                                .rounded_full()
+                                .bg(theme.moon().accent_agent)
+                                .text_xs()
+                                .child(pending.to_string())
+                                .tooltip(ui::Tooltip::text(ui_text::text!("Pending review")))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(
+                                        moon_actions::agent_review::OpenReview { session_id: None }
+                                            .boxed_clone(),
+                                        cx,
+                                    );
+                                }),
+                        )
+                    });
                 container = match side {
                     EdgeSide::Left => container.border_r(border_width),
                     EdgeSide::Right => container.border_l(border_width),
@@ -189,6 +220,7 @@ mod tests {
                     width: px(44.0),
                     order: 10,
                     build: Rc::new(|_, cx| cx.new(|_| DummyRailView { label: "orbit" }).into()),
+                    pending_badge: None,
                 },
             );
             let second = register_edge_rail(
@@ -199,6 +231,7 @@ mod tests {
                     width: px(20.0),
                     order: 5,
                     build: Rc::new(|_, cx| cx.new(|_| DummyRailView { label: "leading" }).into()),
+                    pending_badge: None,
                 },
             );
 
@@ -248,6 +281,7 @@ mod tests {
                         })
                         .into()
                     }),
+                    pending_badge: None,
                 },
             )
         });

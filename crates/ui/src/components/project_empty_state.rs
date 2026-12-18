@@ -1,4 +1,4 @@
-use crate::{Divider, DividerColor, KeyBinding, prelude::*};
+use crate::{EmptyState, KeyBinding, prelude::*};
 use gpui::{ClickEvent, FocusHandle};
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -46,58 +46,33 @@ impl ProjectEmptyState {
 
 impl RenderOnce for ProjectEmptyState {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let id = format!("empty-state-{}", self.label);
-        let label = ui_text::text!(
-            "Choose one of the options below to use the {panel}",
-            panel = self.label
-        );
+        let id = SharedString::from(format!("empty-state-{}", self.label));
+        let open = Button::new("open_project", ui_text::text!("Open folder"))
+            .style(ButtonStyle::PrimaryHuman)
+            .key_binding(self.open_project_key_binding)
+            .when_some(self.on_open_project, |button, handler| {
+                button.on_click(handler)
+            });
+        let clone = self.on_clone_repo.map(|handler| {
+            Button::new("clone_repo", ui_text::text!("Clone repository"))
+                .style(ButtonStyle::Transparent)
+                .on_click(handler)
+        });
 
-        v_flex()
+        div()
             .id(id)
-            .p_4()
             .size_full()
-            .items_center()
-            .justify_center()
             .track_focus(&self.focus_handle)
             .child(
-                v_flex()
-                    .w_48()
-                    .max_w_full()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_center()
-                            .mb_2()
-                            .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
-                    )
-                    .child(
-                        Button::new("open_project", ui_text::text!("Open Project"))
-                            .style(ButtonStyle::Primary)
-                            .full_width()
-                            .key_binding(self.open_project_key_binding)
-                            .when_some(self.on_open_project, |button, handler| {
-                                button.on_click(handler)
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(Divider::horizontal().color(DividerColor::Border))
-                            .child(
-                                Label::new(ui_text::text!("or"))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
-                            )
-                            .child(Divider::horizontal().color(DividerColor::Border)),
-                    )
-                    .child(
-                        Button::new("clone_repo", ui_text::text!("Clone Repository"))
-                            .style(ButtonStyle::Outlined)
-                            .full_width()
-                            .when_some(self.on_clone_repo, |button, handler| {
-                                button.on_click(handler)
-                            }),
-                    ),
+                EmptyState::new(ui_text::text!(
+                    id = "empty.files.no_folder.title",
+                    "No sky to map"
+                ))
+                .subtitle(ui_text::text!(
+                    id = "empty.files.no_folder.sub",
+                    "Open a folder to see its files here. ⌘O"
+                ))
+                .action(v_flex().gap_1().items_center().child(open).children(clone)),
             )
     }
 }

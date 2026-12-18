@@ -23,10 +23,10 @@ use editor::{
 };
 use futures::{StreamExt, stream::FuturesOrdered};
 use gpui::{
-    Action, AnyElement, App, AsyncApp, Context, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, Global, Hsla, InteractiveElement, IntoElement, KeyContext, ParentElement, Point,
-    PromptButton, Render, SharedString, Styled, Subscription, Task, TaskExt, UpdateGlobal,
-    WeakEntity, Window, actions, div,
+    Action, App, AsyncApp, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Global,
+    Hsla, InteractiveElement, IntoElement, KeyContext, ParentElement, Point, PromptButton, Render,
+    SharedString, Styled, Subscription, Task, TaskExt, UpdateGlobal, WeakEntity, Window, actions,
+    div,
 };
 use itertools::Itertools;
 use language::{Buffer, Language};
@@ -51,7 +51,7 @@ use std::{
     time::Duration,
 };
 use text::OffsetRangeExt;
-use ui::{IconButtonShape, KeyBinding, Toggleable, Tooltip, prelude::*, utils::SearchInputWidth};
+use ui::{EmptyState, IconButtonShape, Toggleable, Tooltip, prelude::*, utils::SearchInputWidth};
 use util::{ResultExt as _, paths::PathMatcher};
 use workspace::{
     DeploySearch, ItemNavHistory, NewSearch, ToolbarItemEvent, ToolbarItemLocation,
@@ -1051,10 +1051,51 @@ impl Render for ProjectSearchView {
         } else {
             let model = self.entity.read(cx);
 
-            let heading_text = match model.search_state {
-                SearchState::Running { .. } if model.search_state.no_results_so_far() => {
-                    ui_text::text!("No Results")
+            let moon_empty = match model.search_state {
+                SearchState::Idle => Some(
+                    EmptyState::new(ui_text::text!(
+                        id = "empty.search.idle.title",
+                        "A clear sky."
+                    ))
+                    .subtitle(ui_text::text!(
+                        id = "empty.search.idle.sub",
+                        "Type to search 1,204 files · ⌘⇧F"
+                    )),
+                ),
+                SearchState::Completed(SearchCompletion::NoResults) => Some(
+                    EmptyState::new(ui_text::text!(
+                        id = "empty.search.no_results.title",
+                        "Nothing in this part of the sky."
+                    ))
+                    .subtitle(ui_text::text!(
+                        id = "empty.search.no_results.sub",
+                        "No matches for `useTide`. Check include/exclude filters or try regex ⌥⌘R"
+                    )),
+                ),
+                _ if model.search_state.no_results_so_far()
+                    && !matches!(
+                        model.search_state,
+                        SearchState::Running {
+                            activity: SearchActivity::Searching | SearchActivity::WaitingForScan,
+                            ..
+                        }
+                    ) =>
+                {
+                    Some(
+                        EmptyState::new(ui_text::text!(
+                            id = "empty.search.no_results.title",
+                            "Nothing in this part of the sky."
+                        ))
+                        .subtitle(ui_text::text!(
+                            id = "empty.search.no_results.sub",
+                            "No matches for `useTide`. Check include/exclude filters or try regex ⌥⌘R"
+                        )),
+                    )
                 }
+                _ => None,
+            };
+
+            let heading_text = match model.search_state {
                 SearchState::Running {
                     activity: SearchActivity::WaitingForScan,
                     ..
@@ -1063,7 +1104,6 @@ impl Render for ProjectSearchView {
                     activity: SearchActivity::Searching,
                     ..
                 } => ui_text::text!("Searching…"),
-                SearchState::Completed(SearchCompletion::NoResults) => ui_text::text!("No Results"),
                 _ => ui_text::text!("Search All Files"),
             };
 
@@ -1071,19 +1111,16 @@ impl Render for ProjectSearchView {
                 .justify_center()
                 .child(Label::new(heading_text).size(LabelSize::Large));
 
-            let page_content: Option<AnyElement> = match model.search_state {
-                SearchState::Idle => Some(self.landing_text_minor(cx).into_any_element()),
-                _ if model.search_state.no_results_so_far() => Some(
-                    Label::new(ui_text::text!(
-                        "No results found in this project for the provided query"
-                    ))
-                    .size(LabelSize::Small)
-                    .into_any_element(),
-                ),
-                _ => None,
+            let body = if let Some(empty) = moon_empty {
+                empty.into_any_element()
+            } else {
+                v_flex()
+                    .id("project-search-landing-page")
+                    .overflow_y_scroll()
+                    .gap_1()
+                    .child(heading_text)
+                    .into_any_element()
             };
-
-            let page_content = page_content.map(|text| div().child(text));
 
             h_flex()
                 .key_context(key_context)
@@ -1094,14 +1131,7 @@ impl Render for ProjectSearchView {
                 .overflow_hidden()
                 .bg(cx.theme().colors().editor_background)
                 .track_focus(&self.focus_handle(cx))
-                .child(
-                    v_flex()
-                        .id("project-search-landing-page")
-                        .overflow_y_scroll()
-                        .gap_1()
-                        .child(heading_text)
-                        .children(page_content),
-                )
+                .child(body)
         }
     }
 }
@@ -2504,72 +2534,6 @@ impl ProjectSearchView {
 
     pub fn has_matches(&self) -> bool {
         self.active_match_index.is_some()
-    }
-
-    fn landing_text_minor(&self, cx: &App) -> impl IntoElement {
-        let focus_handle = self.focus_handle.clone();
-        v_flex()
-            .gap_1()
-            .child(
-                Label::new(if EditorSettings::get_global(cx).search.search_on_type {
-                    ui_text::text!("Start typing to search. For more options:")
-                } else {
-                    ui_text::text!("Hit enter to search. For more options:")
-                })
-                .color(Color::Muted)
-                .mb_2(),
-            )
-            .child(
-                Button::new(
-                    "filter-paths",
-                    ui_text::text!("Include/exclude specific paths"),
-                )
-                .start_icon(Icon::new(IconName::Filter).size(IconSize::Small))
-                .key_binding(KeyBinding::for_action_in(&ToggleFilters, &focus_handle, cx))
-                .on_click(|_event, window, cx| {
-                    window.dispatch_action(ToggleFilters.boxed_clone(), cx)
-                }),
-            )
-            .child(
-                Button::new("find-replace", ui_text::text!("Find and replace"))
-                    .start_icon(Icon::new(IconName::Replace).size(IconSize::Small))
-                    .key_binding(KeyBinding::for_action_in(&ToggleReplace, &focus_handle, cx))
-                    .on_click(|_event, window, cx| {
-                        window.dispatch_action(ToggleReplace.boxed_clone(), cx)
-                    }),
-            )
-            .child(
-                Button::new("regex", ui_text::text!("Match with regex"))
-                    .start_icon(Icon::new(IconName::Regex).size(IconSize::Small))
-                    .key_binding(KeyBinding::for_action_in(&ToggleRegex, &focus_handle, cx))
-                    .on_click(|_event, window, cx| {
-                        window.dispatch_action(ToggleRegex.boxed_clone(), cx)
-                    }),
-            )
-            .child(
-                Button::new("match-case", ui_text::text!("Match case"))
-                    .start_icon(Icon::new(IconName::CaseSensitive).size(IconSize::Small))
-                    .key_binding(KeyBinding::for_action_in(
-                        &ToggleCaseSensitive,
-                        &focus_handle,
-                        cx,
-                    ))
-                    .on_click(|_event, window, cx| {
-                        window.dispatch_action(ToggleCaseSensitive.boxed_clone(), cx)
-                    }),
-            )
-            .child(
-                Button::new("match-whole-words", ui_text::text!("Match whole words"))
-                    .start_icon(Icon::new(IconName::WholeWord).size(IconSize::Small))
-                    .key_binding(KeyBinding::for_action_in(
-                        &ToggleWholeWord,
-                        &focus_handle,
-                        cx,
-                    ))
-                    .on_click(|_event, window, cx| {
-                        window.dispatch_action(ToggleWholeWord.boxed_clone(), cx)
-                    }),
-            )
     }
 
     fn border_color_for(&self, panel: InputPanel, cx: &App) -> Hsla {

@@ -1,12 +1,11 @@
 use std::path::PathBuf;
 
 use agent_spi::SessionSummary;
-use chrono::Timelike;
 use gpui::{
-    App, Context, FocusHandle, Focusable, IntoElement, KeyContext, Render, SharedString, Task,
-    TaskExt, Window,
+    Action, App, Context, FocusHandle, Focusable, IntoElement, KeyContext, Render, SharedString,
+    Task, TaskExt, Window,
 };
-use ui::prelude::*;
+use ui::{AgentAvatar, AgentAvatarSize, AgentAvatarState, prelude::*};
 
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &moon_actions::workspace::OpenHome, cx| open_home(cx));
@@ -42,7 +41,6 @@ pub(crate) struct Home {
     selected: usize,
     _recent_task: Option<Task<()>>,
     welcome_back: Vec<String>,
-    greeting: SharedString,
     _provider_subscription: Option<agent_harness::probe::ProviderStatusSubscription>,
 }
 
@@ -68,7 +66,6 @@ impl Home {
             selected: 0,
             _recent_task: None,
             welcome_back: welcome_back_lines(&session_summaries(cx)),
-            greeting: greeting(chrono::Local::now().hour()).into(),
             _provider_subscription: provider_subscription,
         };
         home.refresh_projects(cx);
@@ -183,6 +180,30 @@ fn provider_label(id: &str) -> String {
     .to_string()
 }
 
+pub fn pending_review_total(sessions: &[SessionSummary]) -> usize {
+    sessions.iter().map(|session| session.pending_review).sum()
+}
+
+fn project_name(label: &str) -> String {
+    std::path::Path::new(label)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(label)
+        .to_string()
+}
+
+fn provider_icon(id: &str) -> IconName {
+    match id {
+        "claude-code" => IconName::AgentClaude,
+        "codex" => IconName::AgentCodex,
+        "antigravity" => IconName::AgentAntigravity,
+        "opencode" => IconName::AgentOpencode,
+        "grok" => IconName::AgentGrok,
+        "dsh-native" => IconName::AgentDeepSeek,
+        _ => IconName::AgentBot,
+    }
+}
+
 pub fn star_point(index: usize) -> (f32, f32) {
     let angle = index as f32 * 2.399_963;
     let radius = 12.0 + (index as f32 * 7.0);
@@ -197,16 +218,95 @@ impl Focusable for Home {
 
 impl Render for Home {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let stars = (0..8).map(|index| {
+        let sessions = session_summaries(cx);
+        let pending = pending_review_total(&sessions);
+        let star_count = self.projects.len().min(8);
+        let selected_name = self
+            .projects
+            .get(self.selected)
+            .map(|project| project_name(&project.label))
+            .unwrap_or_else(|| "a project".to_string());
+        let moon = cx.theme().moon().clone();
+        let muted = cx.theme().colors().text_muted;
+        let panel = cx.theme().colors().surface_background;
+        let elevated = cx.theme().colors().elevated_surface_background;
+
+        let mut sky = div()
+            .id("home-constellation")
+            .relative()
+            .h(px(300.))
+            .w_full()
+            .rounded_lg()
+            .bg(panel);
+        for index in 0..star_count {
             let (x, y) = star_point(index);
-            div()
-                .absolute()
-                .left(px(180. + x))
-                .top(px(120. + y))
-                .size(px(4.))
-                .rounded_full()
-                .bg(cx.theme().colors().text_muted)
-        });
+            let recent = index == 0;
+            let selected = index == self.selected;
+            let diameter = if recent || selected { 12.0 } else { 8.0 };
+            let color = if recent || selected {
+                moon.accent_human
+            } else {
+                muted
+            };
+            let name = project_name(&self.projects[index].label);
+            sky =
+                sky.child(
+                    h_flex()
+                        .id(SharedString::from(format!("home-star-{index}")))
+                        .absolute()
+                        .left(px(180. + x * 3.2))
+                        .top(px(130. + y * 1.6))
+                        .gap_2()
+                        .items_center()
+                        .when(selected, |row| {
+                            row.px_2().py_1().rounded_md().bg(elevated).shadow(vec![
+                                gpui::BoxShadow {
+                                    color: moon.focus_glow,
+                                    offset: gpui::point(px(0.), px(0.)),
+                                    blur_radius: px(8.),
+                                    spread_radius: px(0.),
+                                    inset: false,
+                                },
+                            ])
+                        })
+                        .child(div().size(px(diameter)).rounded_full().bg(color).when(
+                            recent,
+                            |star| {
+                                star.shadow(vec![gpui::BoxShadow {
+                                    color: moon.focus_glow,
+                                    offset: gpui::point(px(0.), px(0.)),
+                                    blur_radius: px(8.),
+                                    spread_radius: px(0.),
+                                    inset: false,
+                                }])
+                            },
+                        ))
+                        .child(Label::new(name))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected = index;
+                            this.confirm(cx);
+                        })),
+                );
+        }
+
+        let recent_list = v_flex()
+            .gap_1()
+            .children(self.projects.iter().enumerate().map(|(index, project)| {
+                let selected = index == self.selected;
+                let name = project_name(&project.label);
+                div()
+                    .id(SharedString::from(format!("home-recent-{index}")))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .when(selected, |row| row.bg(elevated))
+                    .child(Label::new(name))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected = index;
+                        this.confirm(cx);
+                    }))
+            }));
+
         div()
             .key_context({
                 let mut context = KeyContext::new_with_defaults();
@@ -217,6 +317,9 @@ impl Render for Home {
             .size_full()
             .bg(cx.theme().colors().editor_background)
             .on_action(cx.listener(|this, _: &menu::SelectNext, _, cx| {
+                if this.projects.is_empty() {
+                    return;
+                }
                 this.selected = this
                     .selected
                     .saturating_add(1)
@@ -229,43 +332,122 @@ impl Render for Home {
             }))
             .on_action(cx.listener(|this, _: &menu::Confirm, _, cx| this.confirm(cx)))
             .child(
-                v_flex()
+                h_flex()
                     .size_full()
-                    .p_8()
-                    .gap_3()
-                    .child(Headline::new(self.greeting.clone()).size(HeadlineSize::Large))
-                    .children(
-                        self.welcome_back
-                            .iter()
-                            .cloned()
-                            .map(|line| Label::new(line).color(Color::Muted)),
+                    .items_start()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .h_full()
+                            .p(px(56.))
+                            .gap_4()
+                            .child(
+                                h_flex().flex_wrap().child(
+                                    DisplayText::new("The sky is where you left it.")
+                                        .size(DisplaySize::Large),
+                                ),
+                            )
+                            .child(
+                                Label::new(format!(
+                                    "Reopen {selected_name} · {} agents idle · ↵",
+                                    sessions.len()
+                                ))
+                                .color(Color::Muted),
+                            )
+                            .children(
+                                self.welcome_back
+                                    .iter()
+                                    .cloned()
+                                    .map(|line| Label::new(line).color(Color::Muted)),
+                            )
+                            .child(sky)
+                            .when(pending > 0, |column| {
+                                column.child(
+                                    Button::new(
+                                        "home-pending-review",
+                                        format!("{pending} to review"),
+                                    )
+                                    .style(ButtonStyle::Secondary)
+                                    .on_click(
+                                        |_, window, cx| {
+                                            window.dispatch_action(
+                                                moon_actions::agent_review::OpenReview {
+                                                    session_id: None,
+                                                }
+                                                .boxed_clone(),
+                                                cx,
+                                            );
+                                        },
+                                    ),
+                                )
+                            })
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new(
+                                            "home-reopen",
+                                            format!("Reopen {selected_name}"),
+                                        )
+                                        .style(ButtonStyle::PrimaryHuman)
+                                        .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
+                                    )
+                                    .child(
+                                        Button::new("home-open-folder", "Open folder")
+                                            .style(ButtonStyle::Secondary)
+                                            .on_click(|_, window, cx| {
+                                                window.dispatch_action(
+                                                    workspace::Open::default().boxed_clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                    ),
+                            ),
                     )
-                    .child(Label::new(ui_text::text!("Recent projects")).size(LabelSize::Small))
-                    .when(self.projects.is_empty(), |list| {
-                        list.child(
-                            Label::new("No recent projects")
-                                .color(Color::Muted)
-                                .size(LabelSize::Small),
-                        )
-                    })
-                    .children(self.projects.iter().enumerate().map(|(index, project)| {
-                        let selected = index == self.selected;
-                        Button::new(
-                            SharedString::from(format!("recent-{index}")),
-                            project.label.clone(),
-                        )
-                        .style(if selected {
-                            ButtonStyle::Primary
-                        } else {
-                            ButtonStyle::Secondary
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected = index;
-                            this.confirm(cx);
-                        }))
-                    })),
+                    .child(
+                        v_flex()
+                            .w(px(360.))
+                            .h_full()
+                            .p(px(28.))
+                            .gap_2()
+                            .bg(panel)
+                            .child(
+                                Label::new("RECENT")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(recent_list)
+                            .child(
+                                Label::new("AGENTS")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .children(sessions.iter().map(|session| {
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        AgentAvatar::new(
+                                            SharedString::from(session.handle.0.to_string()),
+                                            provider_label(session.provider.as_str()),
+                                        )
+                                        .size(AgentAvatarSize::List20)
+                                        .state(AgentAvatarState::Idle)
+                                        .provider_icon(provider_icon(session.provider.as_str())),
+                                    )
+                                    .child(Label::new(provider_label(session.provider.as_str())))
+                                    .child(
+                                        Label::new(if session.pending_review > 0 {
+                                            format!("{} to review", session.pending_review)
+                                        } else {
+                                            "Ready".to_string()
+                                        })
+                                        .color(Color::Muted)
+                                        .size(LabelSize::Small),
+                                    )
+                            })),
+                    ),
             )
-            .children(stars)
     }
 }
 
@@ -328,6 +510,18 @@ mod tests {
                 "Welcome back. Claude Code finished 1 task.",
             ]
         );
+    }
+
+    #[test]
+    fn pending_review_total_hides_a_zero_badge() {
+        assert_eq!(pending_review_total(&[]), 0);
+        let mut quiet = summary("codex", false);
+        quiet.pending_review = 0;
+        assert_eq!(pending_review_total(&[quiet]), 0);
+        let mut waiting = summary("claude-code", false);
+        waiting.pending_review = 2;
+        let other = summary("grok", true);
+        assert_eq!(pending_review_total(&[waiting, other]), 2);
     }
 
     #[test]

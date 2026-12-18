@@ -15,7 +15,6 @@ doctest = false
 [dependencies]
 agent_harness.workspace = true
 agent_spi.workspace = true
-chrono.workspace = true
 gpui.workspace = true
 menu.workspace = true
 moon_actions.workspace = true

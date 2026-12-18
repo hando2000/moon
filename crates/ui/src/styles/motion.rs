@@ -1,4 +1,4 @@
-use gpui::{App, Subscription, Window, WindowId};
+use gpui::{App, Hsla, Rgba, Subscription, Window, WindowId};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -38,6 +38,35 @@ impl MoonEasing {
     }
 }
 
+/// Hover and press color changes. Motion uses 90ms; Reduce Motion uses the 120ms crossfade.
+pub fn hover_press_duration(reduce_motion: bool) -> Duration {
+    if reduce_motion {
+        MoonDuration::REDUCED_CROSSFADE
+    } else {
+        MoonDuration::QUICK
+    }
+}
+
+pub fn moon_ease_progress(elapsed: Duration, duration: Duration) -> f32 {
+    if duration.is_zero() {
+        return 1.0;
+    }
+    let t = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+    (MoonEasing::MoonEase.curve())(t)
+}
+
+pub fn lerp_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    let from = Rgba::from(from);
+    let to = Rgba::from(to);
+    Hsla::from(Rgba {
+        r: from.r + (to.r - from.r) * t,
+        g: from.g + (to.g - from.g) * t,
+        b: from.b + (to.b - from.b) * t,
+        a: from.a + (to.a - from.a) * t,
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LoopKind {
     OrbitFocusedSession,
@@ -53,7 +82,8 @@ impl LoopKind {
         match self {
             Self::OrbitFocusedSession => 0,
             Self::TaskTrayPhase => 1,
-            _ => 2,
+            Self::AgentAvatar => 2,
+            Self::PhaseLoader | Self::SplashSparkle | Self::EmptyStateBreath => 3,
         }
     }
 }
@@ -192,6 +222,10 @@ impl LoopBudget {
     }
 }
 impl LoopLease {
+    pub fn is_active(&self) -> bool {
+        self.state.borrow().active
+    }
+
     pub fn request_frame_if_due(&self, window: &mut Window) {
         if window.window_handle().window_id() == self.window_id
             && self.budget.borrow_mut().request(
@@ -238,5 +272,35 @@ mod tests {
         assert_eq!(budget.borrow().frames, 1);
         drop(phase);
         assert!(BudgetState::acquire(&budget, LoopKind::PhaseLoader, true).is_some());
+    }
+
+    #[test]
+    fn avatar_preempts_phase_loader_and_splash() {
+        let budget = Rc::new(RefCell::new(BudgetState::default()));
+        let phase =
+            BudgetState::acquire(&budget, LoopKind::PhaseLoader, true).expect("phase lease");
+        let splash =
+            BudgetState::acquire(&budget, LoopKind::SplashSparkle, true).expect("splash lease");
+        let avatar = BudgetState::acquire(&budget, LoopKind::AgentAvatar, true)
+            .expect("avatar preempts a loader");
+        assert!(avatar.borrow().active);
+        assert!(
+            !phase.borrow().active || !splash.borrow().active,
+            "a loader lease is released so the avatar is not frozen"
+        );
+        let focused = BudgetState::acquire(&budget, LoopKind::OrbitFocusedSession, true)
+            .expect("focused orbit");
+        assert!(focused.borrow().active);
+    }
+
+    #[test]
+    fn hover_press_uses_quick_or_reduced_crossfade() {
+        assert_eq!(hover_press_duration(false), MoonDuration::QUICK);
+        assert_eq!(hover_press_duration(true), MoonDuration::REDUCED_CROSSFADE);
+        assert_eq!(moon_ease_progress(Duration::ZERO, MoonDuration::QUICK), 0.0);
+        assert_eq!(
+            moon_ease_progress(MoonDuration::QUICK, MoonDuration::QUICK),
+            1.0
+        );
     }
 }

@@ -2953,7 +2953,8 @@ impl Pane {
             .project_path(cx)
             .map(|path| crate::markers::file_markers(&path, cx))
             .unwrap_or_default();
-        let agent_marker_element = crate::markers::render_tab_file_markers(&agent_file_markers, cx);
+        let agent_marker_element =
+            crate::markers::render_tab_file_markers(item.item_id(), &agent_file_markers, cx);
         let tab_tooltip_content = item.tab_tooltip_content(cx);
         let item_id = item.item_id();
         let is_pinned = self.is_tab_pinned(ix);
@@ -5351,7 +5352,7 @@ pub fn render_item_indicator(item: Box<dyn ItemHandle>, cx: &App) -> Option<Indi
     maybe!({
         let indicator_color = match (item.has_conflict(cx), item.is_dirty(cx)) {
             (true, _) => Color::Warning,
-            (_, true) => Color::Accent,
+            (_, true) => Color::Custom(cx.theme().colors().text.opacity(0.70)),
             (false, false) => return None,
         };
 

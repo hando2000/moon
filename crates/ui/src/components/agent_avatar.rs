@@ -5,7 +5,8 @@ use documented::Documented;
 use gpui::{AnyView, BoxShadow, FontWeight, Hsla, PathBuilder, Role, canvas, point};
 
 use crate::{
-    LoopBudget, LoopKind, LoopLease, MoonDuration, StatusGlyph, StatusGlyphKind, prelude::*,
+    LoopBudget, LoopKind, LoopLease, MoonDuration, MoonEasing, StatusGlyph, StatusGlyphKind,
+    prelude::*,
 };
 
 /// Slower orbit period when the agent is thinking without running a tool (05 A-22).
@@ -109,9 +110,138 @@ impl AgentAvatarState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum OrbitPhase {
+    Orbiting { started_at: Instant },
+    Settling { from: f32, started_at: Instant },
+    Off,
+}
+
 struct OrbitLoopState {
-    started_at: Instant,
+    phase: OrbitPhase,
     lease: Option<LoopLease>,
+    last_angle: f32,
+}
+
+/// Slides the satellite from `from` to 12 o'clock over 400ms `moon-ease`, then hides it.
+pub fn settle_angle(from: f32, elapsed: Duration) -> Option<f32> {
+    if elapsed >= MoonDuration::SLOW {
+        return None;
+    }
+    let t =
+        (MoonEasing::MoonEase.curve())(elapsed.as_secs_f32() / MoonDuration::SLOW.as_secs_f32());
+    Some(lerp_radians(from, AGENT_AVATAR_NEEDS_YOU_ANGLE, t))
+}
+
+fn lerp_radians(from: f32, to: f32, t: f32) -> f32 {
+    let mut delta = (to - from).rem_euclid(TAU);
+    if delta > PI {
+        delta -= TAU;
+    }
+    from + delta * t
+}
+
+fn orbit_satellite(
+    id: &ElementId,
+    state: AgentAvatarState,
+    focused_session: bool,
+    orbit_angle_override: Option<f32>,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Option<f32>, bool) {
+    let state_entity = window.use_keyed_state((id.clone(), "agent_avatar_orbit"), cx, |_, _| {
+        OrbitLoopState {
+            phase: OrbitPhase::Off,
+            lease: None,
+            last_angle: AGENT_AVATAR_NEEDS_YOU_ANGLE,
+        }
+    });
+    let animating = matches!(
+        state,
+        AgentAvatarState::Running | AgentAvatarState::Thinking
+    );
+    if animating {
+        if let Some(angle) = orbit_angle_override {
+            state_entity.update(cx, |orbit, _| {
+                orbit.lease = None;
+                orbit.phase = OrbitPhase::Off;
+                orbit.last_angle = angle;
+            });
+            return (Some(angle), false);
+        }
+        if cx.reduce_motion() {
+            state_entity.update(cx, |orbit, _| {
+                orbit.lease = None;
+                orbit.phase = OrbitPhase::Off;
+            });
+            return (Some(AGENT_AVATAR_REDUCED_MOTION_ANGLE), true);
+        }
+    } else if state == AgentAvatarState::NeedsYou {
+        state_entity.update(cx, |orbit, _| {
+            orbit.lease = None;
+            orbit.phase = OrbitPhase::Off;
+        });
+        return (Some(AGENT_AVATAR_NEEDS_YOU_ANGLE), false);
+    }
+
+    let loop_kind = AgentAvatar::loop_kind(focused_session);
+    let period = if state == AgentAvatarState::Thinking {
+        AGENT_AVATAR_THINKING_PERIOD
+    } else {
+        MoonDuration::ORBIT
+    };
+    state_entity.update(cx, |orbit, cx| {
+        if animating {
+            if orbit.lease.as_ref().is_none_or(|lease| !lease.is_active()) {
+                orbit.lease = LoopBudget::acquire(window, cx, loop_kind);
+            }
+            if orbit.lease.is_some() {
+                if !matches!(orbit.phase, OrbitPhase::Orbiting { .. }) {
+                    orbit.phase = OrbitPhase::Orbiting {
+                        started_at: Instant::now(),
+                    };
+                }
+                let OrbitPhase::Orbiting { started_at } = orbit.phase else {
+                    return (Some(orbit.last_angle), false);
+                };
+                if let Some(lease) = &orbit.lease {
+                    lease.request_frame_if_due(window);
+                }
+                let fraction =
+                    (started_at.elapsed().as_secs_f32() / period.as_secs_f32()).rem_euclid(1.0);
+                let angle = -FRAC_PI_2 + fraction * TAU;
+                orbit.last_angle = angle;
+                return (Some(angle), false);
+            }
+            (Some(orbit.last_angle), false)
+        } else {
+            orbit.lease = None;
+            match orbit.phase {
+                OrbitPhase::Orbiting { .. } => {
+                    orbit.phase = OrbitPhase::Settling {
+                        from: orbit.last_angle,
+                        started_at: Instant::now(),
+                    };
+                    window.request_animation_frame();
+                    (Some(orbit.last_angle), false)
+                }
+                OrbitPhase::Settling { from, started_at } => {
+                    match settle_angle(from, started_at.elapsed()) {
+                        Some(angle) => {
+                            window.request_animation_frame();
+                            orbit.last_angle = angle;
+                            (Some(angle), false)
+                        }
+                        None => {
+                            orbit.phase = OrbitPhase::Off;
+                            (None, false)
+                        }
+                    }
+                }
+                OrbitPhase::Off => (None, false),
+            }
+        }
+    })
 }
 
 /// Monochrome rounded-square agent avatar with Harvest orbit indicator and status badge.
@@ -207,11 +337,7 @@ fn provider_fallback_initials(name: &str) -> String {
             }
             result
         }
-        (Some(only), None) => only
-            .chars()
-            .take(2)
-            .flat_map(char::to_uppercase)
-            .collect(),
+        (Some(only), None) => only.chars().take(2).flat_map(char::to_uppercase).collect(),
         _ => "A".to_string(),
     }
 }
@@ -291,46 +417,14 @@ fn paint_dot(window: &mut Window, center: gpui::Point<Pixels>, radius: Pixels, c
 
 impl RenderOnce for AgentAvatar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (satellite_angle, reduced_static_orbit) = match self.state {
-            AgentAvatarState::Running | AgentAvatarState::Thinking => {
-                if let Some(angle) = self.orbit_angle_override {
-                    (Some(angle), false)
-                } else if cx.reduce_motion() {
-                    (Some(AGENT_AVATAR_REDUCED_MOTION_ANGLE), true)
-                } else {
-                    let loop_kind = Self::loop_kind(self.focused_session);
-                    let period = if self.state == AgentAvatarState::Running {
-                        MoonDuration::ORBIT
-                    } else {
-                        AGENT_AVATAR_THINKING_PERIOD
-                    };
-                    let state = window.use_keyed_state(
-                        (self.id.clone(), "agent_avatar_orbit"),
-                        cx,
-                        |window, cx| OrbitLoopState {
-                            started_at: Instant::now(),
-                            lease: LoopBudget::acquire(window, cx, loop_kind),
-                        },
-                    );
-                    state.update(cx, |state, cx| {
-                        if state.lease.is_none() {
-                            state.lease = LoopBudget::acquire(window, cx, loop_kind);
-                        }
-                        if let Some(lease) = &state.lease {
-                            lease.request_frame_if_due(window);
-                            let fraction =
-                                (state.started_at.elapsed().as_secs_f32() / period.as_secs_f32())
-                                    .rem_euclid(1.0);
-                            (Some(-FRAC_PI_2 + fraction * TAU), false)
-                        } else {
-                            (Some(AGENT_AVATAR_REDUCED_MOTION_ANGLE), true)
-                        }
-                    })
-                }
-            }
-            AgentAvatarState::NeedsYou => (Some(AGENT_AVATAR_NEEDS_YOU_ANGLE), false),
-            _ => (None, false),
-        };
+        let (satellite_angle, reduced_static_orbit) = orbit_satellite(
+            &self.id,
+            self.state,
+            self.focused_session,
+            self.orbit_angle_override,
+            window,
+            cx,
+        );
 
         let theme = cx.theme();
         let moon = theme.moon();
@@ -348,14 +442,7 @@ impl RenderOnce for AgentAvatar {
                     | AgentAvatarState::NeedsYou
                     | AgentAvatarState::Paused
             );
-        let orbit_padding = if shows_orbit_ring
-            || matches!(
-                self.state,
-                AgentAvatarState::Running
-                    | AgentAvatarState::Thinking
-                    | AgentAvatarState::NeedsYou
-            )
-        {
+        let orbit_padding = if shows_orbit_ring || satellite_angle.is_some() {
             px(4.0)
         } else {
             px(0.0)
@@ -363,11 +450,16 @@ impl RenderOnce for AgentAvatar {
         let outer_size = disc_size + orbit_padding * 2.0;
 
         let disc_border_color = match self.state {
-            AgentAvatarState::Running
-            | AgentAvatarState::Thinking
-            | AgentAvatarState::NeedsYou => moon.accent_agent.opacity(if high_contrast { 1.0 } else { 0.55 }),
+            AgentAvatarState::Running | AgentAvatarState::Thinking | AgentAvatarState::NeedsYou => {
+                moon.accent_agent
+                    .opacity(if high_contrast { 1.0 } else { 0.55 })
+            }
             AgentAvatarState::Error => status.error,
-            AgentAvatarState::Done => status.success.opacity(if high_contrast { 1.0 } else { 0.65 }),
+            AgentAvatarState::Done => {
+                status
+                    .success
+                    .opacity(if high_contrast { 1.0 } else { 0.65 })
+            }
             AgentAvatarState::Idle | AgentAvatarState::Paused => {
                 if high_contrast {
                     moon.border_control
@@ -379,9 +471,9 @@ impl RenderOnce for AgentAvatar {
 
         // 07 §16: Monochrome glyph colored by status, never brand color.
         let glyph_color = match self.state {
-            AgentAvatarState::Running
-            | AgentAvatarState::Thinking
-            | AgentAvatarState::NeedsYou => moon.accent_agent_text,
+            AgentAvatarState::Running | AgentAvatarState::Thinking | AgentAvatarState::NeedsYou => {
+                moon.accent_agent_text
+            }
             AgentAvatarState::Error => status.error,
             AgentAvatarState::Paused => colors.text_muted,
             AgentAvatarState::Idle | AgentAvatarState::Done => colors.text,
@@ -423,12 +515,8 @@ impl RenderOnce for AgentAvatar {
         let show_glow = !high_contrast && !is_needs_you;
         let corner_glyph = self.state.corner_glyph();
         let badge_bg = colors.surface_background;
-        let aria_label: SharedString = format!(
-            "{} agent, {}",
-            self.name,
-            self.state.a11y_state_label()
-        )
-        .into();
+        let aria_label: SharedString =
+            format!("{} agent, {}", self.name, self.state.a11y_state_label()).into();
 
         let disc = h_flex()
             .size(disc_size)
@@ -469,11 +557,17 @@ impl RenderOnce for AgentAvatar {
                         |_, _, _| {},
                         move |bounds, _, window, _| {
                             let center = bounds.center();
-                            let orbit_radius = (disc_size * 0.5 + px(3.0))
-                                .min(bounds.size.width * 0.5 - px(1.5));
+                            let orbit_radius =
+                                (disc_size * 0.5 + px(3.0)).min(bounds.size.width * 0.5 - px(1.5));
 
                             if shows_orbit_ring {
-                                paint_orbit_ring(window, center, orbit_radius, path_color, is_dashed);
+                                paint_orbit_ring(
+                                    window,
+                                    center,
+                                    orbit_radius,
+                                    path_color,
+                                    is_dashed,
+                                );
                             }
 
                             if let Some(angle) = satellite_angle {
@@ -603,6 +697,10 @@ mod tests {
     #[test]
     fn fallback_initials_for_providers_without_embedded_svg() {
         assert_eq!(provider_fallback_initials("DeepSeek"), "DE");
+        assert!(settle_angle(0.0, Duration::from_millis(0)).is_some());
+        assert!(settle_angle(0.0, MoonDuration::SLOW).is_none());
+        let mid = settle_angle(0.0, Duration::from_millis(200)).expect("mid settle");
+        assert!(mid < 0.0 && mid > AGENT_AVATAR_NEEDS_YOU_ANGLE);
         assert_eq!(provider_fallback_initials("Grok"), "GR");
         assert_eq!(provider_fallback_initials("Claude Code"), "CC");
     }

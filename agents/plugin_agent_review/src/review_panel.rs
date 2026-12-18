@@ -16,7 +16,10 @@ use moon_actions::agent_review::{
     RejectAll, RejectHunk, SendFeedback, UndoDecision,
 };
 use project::ProjectPath;
-use ui::{Button, ButtonSize, ButtonStyle, IconName, prelude::*};
+use ui::{Button, ButtonSize, ButtonStyle, IconName, StatusGlyph, StatusGlyphKind, prelude::*};
+
+/// Q24 file column. C-REV-01 (280 vs 220) stays at 220 until product decides otherwise.
+pub(crate) const REVIEW_FILE_COLUMN_WIDTH: f32 = 220.0;
 use util::ResultExt as _;
 use workspace::{
     Workspace,
@@ -363,8 +366,13 @@ impl ReviewPanel {
             "This will reject pending changes across {files} files.",
             files = files.len()
         );
+        let level = if files.len() > 1 {
+            gpui::PromptLevel::Critical
+        } else {
+            gpui::PromptLevel::Warning
+        };
         let answer = window.prompt(
-            gpui::PromptLevel::Warning,
+            level,
             &ui_text::text!("Reject all pending changes?"),
             Some(&detail),
             &[
@@ -618,7 +626,7 @@ impl Render for ReviewPanel {
 
         let mut file_list = v_flex()
             .id("review-files")
-            .w(px(220.))
+            .w(px(REVIEW_FILE_COLUMN_WIDTH))
             .h_full()
             .overflow_y_scroll()
             .border_r_1();
@@ -631,22 +639,29 @@ impl Render for ReviewPanel {
                 .filter(|hunk| is_actionable(&hunk.status))
                 .count();
             file_list = file_list.child(
-                Button::new(
-                    format!("review-file-{}", path.path.as_ref().as_unix_str()),
-                    path.path.as_ref().as_unix_str().to_owned(),
-                )
-                .style(if selected {
-                    ButtonStyle::Filled
-                } else {
-                    ButtonStyle::Transparent
-                })
-                .size(ButtonSize::Compact)
-                .label_size(LabelSize::Small)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_path = Some(path_for_click.clone());
-                    this.selected_hunk = first_hunk;
-                    cx.notify();
-                })),
+                h_flex()
+                    .gap_1()
+                    .when(count > 0, |row| {
+                        row.child(StatusGlyph::new(StatusGlyphKind::AgentUnreviewed))
+                    })
+                    .child(
+                        Button::new(
+                            format!("review-file-{}", path.path.as_ref().as_unix_str()),
+                            path.path.as_ref().as_unix_str().to_owned(),
+                        )
+                        .style(if selected {
+                            ButtonStyle::Filled
+                        } else {
+                            ButtonStyle::Transparent
+                        })
+                        .size(ButtonSize::Compact)
+                        .label_size(LabelSize::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_path = Some(path_for_click.clone());
+                            this.selected_hunk = first_hunk;
+                            cx.notify();
+                        })),
+                    ),
             );
             if count > 0 {
                 file_list = file_list.child(
@@ -664,6 +679,7 @@ impl Render for ReviewPanel {
             .gap_1()
             .child(
                 Button::new("review-accept-all", "Accept all")
+                    .style(ButtonStyle::Secondary)
                     .size(ButtonSize::Compact)
                     .on_click(cx.listener(|this, _, _, cx| {
                         let hunks = this.hunks(cx);
@@ -672,7 +688,7 @@ impl Render for ReviewPanel {
             )
             .child(
                 Button::new("review-reject-all", "Reject all…")
-                    .style(ButtonStyle::Danger)
+                    .style(ButtonStyle::Transparent)
                     .size(ButtonSize::Compact)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.confirm_reject_all(window, cx);
@@ -689,7 +705,7 @@ impl Render for ReviewPanel {
             .gap_1()
             .child(
                 Button::new("review-commit", "Commit…")
-                    .style(ButtonStyle::Primary)
+                    .style(ButtonStyle::PrimaryHuman)
                     .size(ButtonSize::Compact)
                     .on_click(|_, window, cx| {
                         match cx.build_action("git_panel::OpenCommitWithDraft", None) {
@@ -763,6 +779,22 @@ impl Render for ReviewPanel {
                 )
                 .child(
                     div()
+                        .id("review-why")
+                        .p_2()
+                        .rounded_md()
+                        .bg(cx.theme().moon().accent_agent_subtle)
+                        .child(Label::new("Why").size(LabelSize::Small))
+                        .child(
+                            Label::new(if hunk.session.label.is_empty() {
+                                hunk.session.provider.to_string().into()
+                            } else {
+                                hunk.session.label.clone()
+                            })
+                            .color(Color::Muted),
+                        ),
+                )
+                .child(
+                    div()
                         .flex()
                         .gap_1()
                         .child(
@@ -799,7 +831,7 @@ impl Render for ReviewPanel {
                     .child(self.feedback_editor.clone())
                     .child(
                         Button::new("review-send-feedback", "Send feedback")
-                            .style(ButtonStyle::Primary)
+                            .style(ButtonStyle::PrimaryAgent)
                             .size(ButtonSize::Compact)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.feedback_hunk.is_none() {
@@ -1059,6 +1091,11 @@ fn status_label(status: &HunkStatus) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_file_column_keeps_the_q24_width() {
+        assert_eq!(REVIEW_FILE_COLUMN_WIDTH, 220.0);
+    }
 
     #[gpui::test]
     async fn review_accessibility_tree_exposes_actions_and_errors(cx: &mut gpui::TestAppContext) {

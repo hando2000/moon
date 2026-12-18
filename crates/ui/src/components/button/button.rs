@@ -2,7 +2,9 @@ use crate::component_prelude::*;
 use gpui::{AnyElement, AnyView, DefiniteLength};
 use ui_macros::RegisterComponent;
 
-use crate::{ButtonCommon, ButtonLike, ButtonSize, ButtonStyle, Icon, Label, PhaseLoader, PhaseLoaderVariant};
+use crate::{
+    ButtonCommon, ButtonLike, ButtonSize, ButtonStyle, Icon, Label, PhaseLoader, PhaseLoaderVariant,
+};
 use crate::{
     Color, DynamicSpacing, ElevationIndex, KeyBinding, KeybindingPosition, TintColor, prelude::*,
 };
@@ -233,10 +235,10 @@ impl Button {
         self
     }
 
-    /// Displays a rotating loading spinner in place of the `start_icon`.
+    /// Displays a [`PhaseLoader`] in place of the `start_icon`.
     ///
-    /// When `loading` is `true`, any `start_icon` is ignored. and a rotating
-    /// loading spinner is shown instead.
+    /// When `loading` is `true`, any `start_icon` is ignored and the lunar phase
+    /// indicator is shown instead.
     pub fn loading(mut self, loading: bool) -> Self {
         self.loading = loading;
         self

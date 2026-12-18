@@ -1,13 +1,9 @@
 use collections::BTreeMap;
-use gpui::{
-    AnyElement, App, AppContext as _, Entity, Global, IntoElement, ParentElement, Styled,
-    Subscription, div, px,
-};
+use gpui::{AnyElement, App, AppContext as _, Entity, EntityId, Global, Subscription};
 use project::ProjectPath;
 use smallvec::SmallVec;
 use std::{cell::RefCell, rc::Rc};
-use theme::ActiveTheme as _;
-use ui::{Color, Icon, IconName, IconSize, Tooltip, h_flex, prelude::*};
+use ui::{StatusGlyph, StatusGlyphKind, Tooltip, h_flex, prelude::*};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileMarker {
@@ -94,18 +90,20 @@ pub fn notify_file_markers_changed(paths: Vec<ProjectPath>, cx: &mut App) {
 /// Renders canonical Moon agent file markers for a tab (07 §1.4, 03 §3.3):
 /// - `AgentUnreviewed`: 8px Harvest half-disc (◐)
 /// - `AgentConflicted`: 8px Harvest half-disc + warning triangle (▲)
-pub(crate) fn render_tab_file_markers(markers: &[FileMarker], cx: &App) -> Option<AnyElement> {
+pub(crate) fn render_tab_file_markers(
+    item_id: EntityId,
+    markers: &[FileMarker],
+    _cx: &App,
+) -> Option<AnyElement> {
     if markers.is_empty() {
         return None;
     }
 
     let mut unreviewed_count = 0u32;
-    let mut has_unreviewed = false;
     let mut has_conflict = false;
     for marker in markers {
         match marker {
             FileMarker::AgentUnreviewed { count } => {
-                has_unreviewed = true;
                 unreviewed_count = unreviewed_count.saturating_add(*count);
             }
             FileMarker::AgentConflicted => {
@@ -114,22 +112,11 @@ pub(crate) fn render_tab_file_markers(markers: &[FileMarker], cx: &App) -> Optio
         }
     }
 
-    let harvest = cx.theme().moon().accent_agent;
-    let half_disc = div()
-        .flex()
-        .flex_none()
-        .size(px(8.0))
-        .rounded_full()
-        .border_1()
-        .border_color(harvest)
-        .overflow_hidden()
-        .child(div().w(px(4.0)).h_full().bg(harvest));
-
     let tooltip_text = if has_conflict {
-        ui_text::text!("Agent changes conflict with local edits")
+        ui_text::text!("Edited by agent, not reviewed. Changes conflict with local edits")
     } else if unreviewed_count > 1 {
         ui_text::text!(
-            "Edited by agent ({count} unreviewed changes)",
+            "Edited by agent, not reviewed ({count} changes)",
             count = unreviewed_count
         )
     } else {
@@ -138,18 +125,18 @@ pub(crate) fn render_tab_file_markers(markers: &[FileMarker], cx: &App) -> Optio
 
     Some(
         h_flex()
-            .id("tab-agent-file-marker")
+            .id(SharedString::from(format!(
+                "tab-agent-file-marker-{item_id:?}"
+            )))
             .flex_none()
             .gap(px(3.0))
             .items_center()
-            .when(has_unreviewed || has_conflict, |this| this.child(half_disc))
-            .when(has_conflict, |this| {
-                this.child(
-                    Icon::new(IconName::Warning)
-                        .size(IconSize::XSmall)
-                        .color(Color::Warning),
-                )
-            })
+            .aria_label(tooltip_text.clone())
+            .child(StatusGlyph::new(if has_conflict {
+                StatusGlyphKind::AgentConflicted
+            } else {
+                StatusGlyphKind::AgentUnreviewed
+            }))
             .tooltip(Tooltip::text(tooltip_text))
             .into_any_element(),
     )

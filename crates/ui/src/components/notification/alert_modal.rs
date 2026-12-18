@@ -165,7 +165,7 @@ impl RenderOnce for AlertModal {
                     )
                     .child(
                         Button::new(primary_action.clone(), primary_action)
-                            .style(ButtonStyle::Primary),
+                            .style(ButtonStyle::PrimaryHuman),
                     ),
             );
         }

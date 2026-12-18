@@ -68,6 +68,18 @@ pub(crate) fn register_rail(
             side: workspace_spi::EdgeSide::Right,
             width: px(model::RAIL_WIDTH_PX),
             order: 0,
+            pending_badge: Some(Rc::new({
+                let directory = directory.clone();
+                move |cx| {
+                    directory
+                        .read(cx)
+                        .0
+                        .sessions(cx)
+                        .iter()
+                        .map(|session| session.pending_review)
+                        .sum()
+                }
+            })),
             build: Rc::new(move |_window, cx| {
                 let directory = directory.clone();
                 cx.new(|cx| OrbitRail::new(directory, cx)).into()

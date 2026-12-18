@@ -9673,6 +9673,7 @@ dependencies = [
  "futures",
  "gpui",
  "http_client",
+ "icons",
  "log",
  "moon_credentials",
  "moon_kernel",
@@ -9785,7 +9786,6 @@ version = "0.1.0"
 dependencies = [
  "agent_harness",
  "agent_spi",
- "chrono",
  "gpui",
  "menu",
  "moon_actions",
