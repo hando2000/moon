@@ -3147,7 +3147,6 @@ async fn test_action_namespaces(cx: &mut gpui::TestAppContext) {
             "keymap_editor",
             "keystroke_input",
             "language_selector",
-            "welcome",
             "line_ending_selector",
             "kernel_inspector",
             "lsp_command_selector",

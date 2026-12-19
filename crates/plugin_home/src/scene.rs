@@ -568,11 +568,15 @@ fn agent_rows(scene: &HomeScene, cx: &App) -> Vec<AnyElement> {
         .iter()
         .map(|agent| {
             list_row(SharedString::from(format!("home-agent-{}", agent.id)), cx)
+                // A state with an orbit path draws 4px around the disc; a fixed slot keeps the
+                // names lined up and the row height steady.
                 .child(
-                    AgentAvatar::new(agent.id.clone(), agent.name.clone())
-                        .size(AgentAvatarSize::List20)
-                        .state(agent.status.avatar_state())
-                        .provider_icon(agent.icon),
+                    h_flex().size(px(20.)).flex_none().justify_center().child(
+                        AgentAvatar::new(agent.id.clone(), agent.name.clone())
+                            .size(AgentAvatarSize::List20)
+                            .state(agent.status.avatar_state())
+                            .provider_icon(agent.icon),
+                    ),
                 )
                 .child(agent.name.clone())
                 .child(trailing(
