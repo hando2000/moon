@@ -10,6 +10,8 @@ use workspace_spi::{MoonBarItem, MoonBarProvider, moon_bar_providers};
 
 pub const ASK_SETUP_ID: &str = "moon-bar.ask.setup";
 pub const ASK_SETUP_LABEL: &str = "No agent ready. Set up agents…";
+/// Trailing "Ask an agent" row appended under Files results (V-CMP-06).
+pub const ASK_TRAILING_ID: &str = "moon-bar.ask.trailing";
 
 // Shares the user-facing `moon_bar` namespace so keymaps and the action list see one Moon Bar.
 gpui::actions!(moon_bar, [TogglePreview]);
@@ -98,7 +100,29 @@ pub fn fallback_ask_item(cx: &App) -> Option<MoonBarItem> {
     if provider_for_mode(&MoonBarMode::Ask, cx).is_some() {
         None
     } else {
-        Some(ask_setup_item())
+        Some(ask_setup_item().with_icon(ui::IconName::Settings))
+    }
+}
+
+/// Whether Moon Bar should advertise `/` Ask in the chrome footer.
+pub fn ask_mode_available(cx: &App) -> bool {
+    provider_for_mode(&MoonBarMode::Ask, cx).is_some()
+}
+
+/// Trailing Ask row for Files results: live Ask when Agents is on, setup CTA when off.
+pub fn trailing_ask_item(query: &str, cx: &App) -> Option<MoonBarItem> {
+    let query = query.trim();
+    if query.is_empty() {
+        return None;
+    }
+    if provider_for_mode(&MoonBarMode::Ask, cx).is_some() {
+        Some(
+            MoonBarItem::new(ASK_TRAILING_ID, format!("Ask an agent: \"{query}\"…"))
+                .with_group("Ask an agent")
+                .with_icon(ui::IconName::Sparkle),
+        )
+    } else {
+        fallback_ask_item(cx).map(|item| item.with_group("Ask an agent"))
     }
 }
 

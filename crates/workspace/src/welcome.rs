@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use settings::{DefaultOpenBehavior, Settings};
 use std::path::{Path, PathBuf};
 use ui::{
-    ButtonLike, Divider, DividerColor, KeyBinding, StatusPill, StatusTone, Tooltip, prelude::*,
+    ButtonLike, Divider, DividerColor, KeyBinding, PhaseLoader, StatusPill, StatusTone, Tooltip,
+    prelude::*,
 };
 use util::ResultExt;
 
@@ -613,14 +614,18 @@ impl Render for WelcomePage {
             .enumerate()
             .map(|(index, entry)| self.render_recent_project(index, index + 3, entry, cx))
             .collect::<Vec<_>>();
+        let recent_loading = self.recent_workspaces.is_none();
 
         let colors = cx.theme().colors();
+        let page_inset = px(48.);
+        let section_gap = px(24.);
+        let surface_radius = px(22.);
         let card = || {
             v_flex()
                 .min_w_0()
                 .p_5()
                 .gap_3()
-                .rounded_xl()
+                .rounded(surface_radius)
                 .border_1()
                 .border_color(colors.border_variant)
                 .bg(colors.panel_background)
@@ -641,7 +646,11 @@ impl Render for WelcomePage {
         let left = card()
             .when(wide, |el| el.flex_1())
             .when(!wide, |el| el.w_full())
-            .child(Headline::new(ui_text::text!("1 · Open a project")))
+            .child(
+                Label::new(ui_text::text!("Open a project"))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
             .child(
                 h_flex()
                     .gap_2()
@@ -658,7 +667,7 @@ impl Render for WelcomePage {
                             "welcome-clone",
                             ui_text::text!("Clone repository"),
                             GitClone.boxed_clone(),
-                            ButtonStyle::Filled,
+                            ButtonStyle::Secondary,
                             1,
                         ))
                     })
@@ -666,10 +675,27 @@ impl Render for WelcomePage {
                         "welcome-remote",
                         ui_text::text!("Connect to remote…"),
                         moon_actions::OpenRemote::default().boxed_clone(),
-                        ButtonStyle::Filled,
+                        ButtonStyle::Secondary,
                         2,
                     )),
             )
+            .when(recent_loading, |el| {
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .p_4()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(10.))
+                        .bg(colors.elevated_surface_background)
+                        .child(PhaseLoader::new("welcome-recent-loading").size(px(14.)))
+                        .child(
+                            Label::new(ui_text::text!("Loading recent projects…"))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                )
+            })
             .when(!recent_projects.is_empty(), |el| {
                 el.child(self.render_recent_project_section(recent_projects))
             })
@@ -681,9 +707,7 @@ impl Render for WelcomePage {
                             .w_full()
                             .p_4()
                             .gap_3()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(colors.border_variant)
+                            .rounded(px(10.))
                             .bg(colors.elevated_surface_background)
                             .child(
                                 Label::new(ui_text::text!("Recent projects will appear here."))
@@ -697,7 +721,7 @@ impl Render for WelcomePage {
                                         "welcome-new-file",
                                         ui_text::text!("New file"),
                                         NewFile.boxed_clone(),
-                                        ButtonStyle::Filled,
+                                        ButtonStyle::Secondary,
                                         3,
                                     ))
                                     .child(action(
@@ -717,60 +741,70 @@ impl Render for WelcomePage {
             .when(!wide, |el| el.w_full())
             .when(features.agents, |el| {
                 let focus = self.focus_handle.clone();
-                el.child(Headline::new(ui_text::text!("2 · Connect your agents")))
-                    .when_some(cx.try_global::<WelcomeAgents>(), |el, providers| {
-                        el.child((providers.0)(cx))
-                    })
-                    .child(
-                        h_flex().pt_1().child(
-                            Button::new("welcome-agents", ui_text::text!("Agent settings"))
-                                .tab_index(14_isize)
-                                .style(ButtonStyle::Transparent)
-                                .color(Color::Accent)
-                                .label_size(LabelSize::Small)
-                                .end_icon(
-                                    Icon::new(IconName::ArrowRight)
-                                        .size(IconSize::XSmall)
-                                        .color(Color::Accent),
+                el.child(
+                    Label::new(ui_text::text!("Connect your agents"))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .when_some(cx.try_global::<WelcomeAgents>(), |el, providers| {
+                    el.child((providers.0)(cx))
+                })
+                .child(
+                    h_flex().pt_1().child(
+                        Button::new("welcome-agents", ui_text::text!("Agent settings"))
+                            .tab_index(14_isize)
+                            .style(ButtonStyle::Transparent)
+                            .color(Color::Accent)
+                            .label_size(LabelSize::Small)
+                            .end_icon(
+                                Icon::new(IconName::ArrowRight)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Accent),
+                            )
+                            .on_click(move |_, window, cx| {
+                                focus.dispatch_action(
+                                    &OpenSettingsPage {
+                                        page: "Agent Chat".into(),
+                                        target: Some(OpenSettingsAtTarget::User),
+                                    },
+                                    window,
+                                    cx,
                                 )
-                                .on_click(move |_, window, cx| {
-                                    focus.dispatch_action(
-                                        &OpenSettingsPage {
-                                            page: "Agent Chat".into(),
-                                            target: Some(OpenSettingsAtTarget::User),
-                                        },
-                                        window,
-                                        cx,
-                                    )
-                                }),
-                        ),
-                    )
+                            }),
+                    ),
+                )
             })
             .when(!features.agents, |el| {
                 el.child(CONTENT.1.render(14, &self.focus_handle, features))
             });
 
-        let subtitle = if features.agents {
-            ui_text::text!("An editor where you write code and your agents work beside you.")
-        } else {
-            ui_text::text!("Open a project or start with a new file.")
-        };
         let heading = h_flex()
-            .gap_3()
+            .w_full()
+            .gap_4()
             .items_center()
             .child(
-                img("images/moon_icon.png")
-                    .size(px(48.))
-                    .rounded_lg()
+                img("images/moon_logo.svg")
+                    .size(px(56.))
                     .flex_none(),
             )
             .child(
                 v_flex()
                     .min_w_0()
+                    .gap_1()
                     .child(
-                        Headline::new(ui_text::text!("Welcome to Moon")).size(HeadlineSize::Large),
+                        DisplayText::new(ui_text::text!(
+                            id = "welcome.first.title",
+                            "Good evening."
+                        ))
+                        .size(DisplaySize::Large),
                     )
-                    .child(Label::new(subtitle).color(Color::Muted)),
+                    .child(
+                        Label::new(ui_text::text!(
+                            id = "welcome.first.sub",
+                            "Open a folder to begin · ⌘O"
+                        ))
+                        .color(Color::Muted),
+                    ),
             );
 
         let shortcut_hint = |shortcut: &'static str, description: &'static str| {
@@ -858,9 +892,9 @@ impl Render for WelcomePage {
                     .w_full()
                     .max_w(px(1060.))
                     .flex_none()
-                    .p_6()
-                    .gap_5()
-                    .child(heading)
+                    .p(page_inset)
+                    .gap(section_gap)
+                    .child(v_flex().w_full().pb(px(16.)).child(heading))
                     .child(
                         div()
                             .flex()

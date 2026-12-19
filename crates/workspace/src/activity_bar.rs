@@ -40,7 +40,11 @@ fn icon_rems(window: &Window, cx: &App) -> Rems {
 }
 
 fn button_height(window: &Window, cx: &App) -> Pixels {
-    icon_size(window, cx) + px(16.)
+    // Canonical slot is ACTIVITY_BAR_SLOT_SIZE (32) at ACTIVITY_BAR_ICON_SIZE (20).
+    // Keep the same padding when the user overrides icon size.
+    let slot_padding =
+        crate::moon_frame::ACTIVITY_BAR_SLOT_SIZE - crate::moon_frame::ACTIVITY_BAR_ICON_SIZE;
+    icon_size(window, cx) + slot_padding
 }
 
 pub(crate) fn bar_width(window: &Window, cx: &App) -> Pixels {
@@ -900,8 +904,13 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             window.set_rem_size(px(16.0));
             assert_eq!(icon_size(window, cx), px(20.0));
-            assert_eq!(button_height(window, cx), px(36.0));
+            assert_eq!(button_height(window, cx), px(32.0));
+            assert_eq!(
+                button_height(window, cx),
+                crate::moon_frame::ACTIVITY_BAR_SLOT_SIZE
+            );
             assert_eq!(bar_width(window, cx), px(44.0));
+            assert_eq!(bar_width(window, cx), crate::moon_frame::ACTIVITY_BAR_WIDTH);
 
             let project_panel = cx.new(|cx| IconPanel::<1> {
                 focus_handle: cx.focus_handle(),

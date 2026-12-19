@@ -14,6 +14,10 @@ use crate::traits::transformable::Transformable;
 #[strum(serialize_all = "snake_case")]
 pub enum VectorName {
     MoonLogo,
+    MoonLogoLockup,
+    MoonWordmark,
+    MoonLogoMono,
+    MoonPhases,
 }
 
 impl VectorName {
@@ -155,10 +159,42 @@ impl Component for Vector {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use strum::IntoEnumIterator as _;
+
     use super::*;
 
     #[test]
     fn vector_path() {
         assert_eq!(VectorName::MoonLogo.path().as_ref(), "images/moon_logo.svg");
+        assert_eq!(
+            VectorName::MoonLogoLockup.path().as_ref(),
+            "images/moon_logo_lockup.svg"
+        );
+        assert_eq!(
+            VectorName::MoonWordmark.path().as_ref(),
+            "images/moon_wordmark.svg"
+        );
+        assert_eq!(
+            VectorName::MoonLogoMono.path().as_ref(),
+            "images/moon_logo_mono.svg"
+        );
+        assert_eq!(
+            VectorName::MoonPhases.path().as_ref(),
+            "images/moon_phases.svg"
+        );
+    }
+
+    #[test]
+    fn all_vector_assets_exist() {
+        let asset_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        for vector in VectorName::iter() {
+            let path = asset_path.join(&*vector.path());
+            assert!(
+                path.exists(),
+                "Vector {vector:?} does not exist at {path:?}"
+            );
+        }
     }
 }
