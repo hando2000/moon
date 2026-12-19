@@ -46,6 +46,7 @@ fn initialize_startup_themes(fs: Arc<dyn Fs>, cx: &mut App) {
 
 pub(crate) struct BootstrapInputs {
     pub(crate) runtime_profile: DesktopProfile,
+    pub(crate) safe_mode: bool,
     pub(crate) app_db: db::AppDatabase,
     pub(crate) app_version: semver::Version,
     pub(crate) app_commit_sha: Option<AppCommitSha>,
@@ -126,6 +127,7 @@ pub(crate) fn register_bootstrap_plugins(
 
     let BootstrapInputs {
         runtime_profile,
+        safe_mode,
         app_db,
         app_version,
         app_commit_sha,
@@ -314,7 +316,7 @@ pub(crate) fn register_bootstrap_plugins(
             auto_update::init(client, cx);
             auto_update_ui::init(cx);
             reliability::init(app_state.workspace_store.clone(), cx);
-            if runtime_profile.includes(FeatureGroup::Extensions) {
+            if !safe_mode && runtime_profile.includes(FeatureGroup::Extensions) {
                 if runtime_profile.includes(FeatureGroup::Agents) {
                     plugin_extension_agents::init(cx).log_err();
                 }
@@ -545,12 +547,17 @@ pub(crate) fn feature_manifest(group: FeatureGroup, feature: &Feature) -> Plugin
 pub(crate) fn start_feature_groups(
     registry: &PluginRegistry,
     runtime_profile: DesktopProfile,
+    safe_mode: bool,
     agent_shell_env_rx: oneshot::Receiver<()>,
     cx: &mut App,
 ) {
     let mut welcome = workspace::welcome::WelcomeFeatures::default();
     let mut agent_shell_env_rx = Some(agent_shell_env_rx);
     for group in runtime_profile.feature_groups() {
+        // The extensions UI reads the extension store, which safe mode never creates.
+        if safe_mode && group == FeatureGroup::Extensions {
+            continue;
+        }
         for feature in ide_features(group) {
             let start = feature.start;
             let manifest = feature_manifest(group, feature);

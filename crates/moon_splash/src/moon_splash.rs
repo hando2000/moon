@@ -1,48 +1,78 @@
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::prelude::*;
 use gpui::{
-    App, Context, Global, ObjectFit, Render, SharedString, Window, WindowBounds,
-    WindowDecorations, WindowHandle, WindowKind, WindowOptions, div, img, point, px, size,
+    App, ClickEvent, FocusHandle, Global, Hsla, KeyDownEvent, ObjectFit, Render,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
+    WindowOptions, img, point, size,
 };
-use theme::{ActiveTheme as _, GlobalTheme, MOON_DAYMOON_THEME};
-use ui::{LoopBudget, LoopKind, LoopLease, MoonEasing};
-
-/// Mark disc size from Splash preview (Starlit Crescent at ~136).
-const MARK_SIZE: f32 = 136.0;
-/// Horizontal inset so a 136 mark centers in the 560 splash card (preview left: 212).
-const MARK_LEFT: f32 = 212.0;
-const MARK_TOP: f32 = 72.0;
-const WORDMARK_TOP: f32 = 250.0;
-const WORDMARK_WIDTH: f32 = 148.0;
-const WORDMARK_HEIGHT: f32 = 36.0;
-const TAGLINE_TOP: f32 = 296.0;
-
-/// Splash appears only once startup has already taken this long (NFR-02, CR-21).
-pub const SHOW_AFTER: Duration = Duration::from_millis(600);
-/// The splash window closes by this long after the workspace is usable.
-pub const DISMISS_GRACE: Duration = Duration::from_millis(240);
-/// Reduce Motion uses the shorter crossfade from 07 §5.
-pub const REDUCED_DISMISS: Duration = Duration::from_millis(120);
-/// Phase text replaces the brand timeline once startup passes 1.2s (UC-01 E1).
-pub const PHASE_AFTER: Duration = Duration::from_millis(1_200);
-/// Moonrise travel. A ready app before this point keeps the final frame.
-pub const MOONRISE: Duration = Duration::from_millis(480);
-/// Ceiling for the splash decision microbench. NFR-01 compares `startup.workspace_usable`
-/// across two default-mode runs, with the splash path and without it.
-pub const MAX_STARTUP_OVERHEAD: Duration = Duration::from_millis(50);
+use theme::GlobalTheme;
+use ui::{MoonDuration, MoonMarkVariant, PhaseLoader, moon_ease_progress, prelude::*};
 
 const SPLASH_WIDTH: f32 = 560.0;
 const SPLASH_HEIGHT: f32 = 360.0;
-const STARFIELD: [(f32, f32, f32); 7] = [
-    (48.0, 36.0, 2.0),
-    (120.0, 78.0, 1.0),
-    (186.0, 42.0, 2.0),
-    (410.0, 28.0, 1.0),
-    (468.0, 64.0, 2.0),
-    (512.0, 40.0, 1.0),
-    (250.0, 22.0, 1.0),
+/// Card `radius-2xl`.
+const SPLASH_RADIUS: f32 = 22.0;
+const MARK_SIZE: f32 = 136.0;
+const MARK_LEFT: f32 = 212.0;
+const MARK_TOP: f32 = 72.0;
+const HALO_SIZE: f32 = 176.0;
+const HALO_LEFT: f32 = 192.0;
+const HALO_TOP: f32 = 56.0;
+/// The horizon arc overhangs the window by 40px on each side, like the card's `.hz`.
+const HORIZON_LEFT: f32 = -40.0;
+const HORIZON_TOP: f32 = 236.0;
+const HORIZON_WIDTH: f32 = 640.0;
+const HORIZON_HEIGHT: f32 = 40.0;
+const WORDMARK_LEFT: f32 = 217.0;
+const WORDMARK_TOP: f32 = 252.0;
+const WORDMARK_WIDTH: f32 = 126.0;
+const WORDMARK_HEIGHT: f32 = 30.0;
+const TAGLINE_TOP: f32 = 294.0;
+const FOOTER_INSET: f32 = 24.0;
+const FOOTER_BOTTOM: f32 = 12.0;
+const FOOTER_HEIGHT: f32 = 20.0;
+/// Static background stars from the card: (left, top, diameter, opacity).
+const STARFIELD: [(f32, f32, f32, f32); 7] = [
+    (64.0, 48.0, 2.0, 0.45),
+    (140.0, 120.0, 2.0, 0.45),
+    (410.0, 40.0, 3.0, 0.7),
+    (470.0, 150.0, 2.0, 0.45),
+    (96.0, 190.0, 2.0, 0.45),
+    (360.0, 200.0, 2.0, 0.45),
+    (506.0, 84.0, 2.0, 0.45),
 ];
+
+/// Splash appears only once startup has already taken this long (NFR-02, CR-21).
+pub const SHOW_AFTER: Duration = Duration::from_millis(600);
+/// The splash crossfades out over this long once the workspace is usable (07 §17.1).
+pub const DISMISS_GRACE: Duration = MoonDuration::SMOOTH;
+/// Reduce Motion uses the shorter crossfade from 07 §5.
+pub const REDUCED_DISMISS: Duration = MoonDuration::REDUCED;
+/// The phase line appears once startup passes 1.2s (UC-01 E1).
+pub const PHASE_AFTER: Duration = Duration::from_millis(1_200);
+/// After this long the phase line offers "Open without extensions" (card Splash states).
+pub const SLOW_AFTER: Duration = Duration::from_millis(4_000);
+/// After this long the footer also offers Show log and Quit (card Splash states).
+pub const STALLED_AFTER: Duration = Duration::from_millis(15_000);
+/// Moonrise travel. A ready app before this point keeps the final frame.
+pub const MOONRISE: Duration = MoonDuration::MOONRISE;
+/// The moon rises this far while it fades in (07 §17.1).
+pub const MOONRISE_DISTANCE: f32 = 12.0;
+/// Wordmark and tagline rise this far (07 §17.1).
+pub const TEXT_RISE_DISTANCE: f32 = 6.0;
+pub const HALO_DELAY: Duration = Duration::from_millis(160);
+pub const HALO_FADE: Duration = MoonDuration::SLOW;
+pub const WORDMARK_DELAY: Duration = Duration::from_millis(560);
+pub const TAGLINE_DELAY: Duration = Duration::from_millis(600);
+pub const TEXT_RISE: Duration = MoonDuration::SMOOTH;
+pub const PHASE_FADE: Duration = MoonDuration::SWIFT;
+/// The mark's stars sparkle once, after the moon has settled.
+pub const SPARKLE_DELAY: Duration = Duration::from_millis(900);
+pub const SPARKLE: Duration = Duration::from_millis(1_200);
+/// Ceiling for the splash decision microbench. NFR-01 compares `startup.workspace_usable`
+/// across two default-mode runs, with the splash path and without it.
+pub const MAX_STARTUP_OVERHEAD: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Presentation {
@@ -52,6 +82,53 @@ pub enum Presentation {
     Abbreviated,
     /// First launch that is still starting after 600ms.
     Moonrise,
+}
+
+/// The startup step the phase line names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SplashPhase {
+    #[default]
+    Waking,
+    LoadingExtensions {
+        loaded: usize,
+        total: usize,
+    },
+    RestoringSession,
+    StartingLanguageServers,
+}
+
+impl SplashPhase {
+    pub fn label(self) -> SharedString {
+        match self {
+            Self::Waking => "Waking the editor…".into(),
+            Self::LoadingExtensions { loaded, total } => {
+                format!("Loading extensions… {loaded} of {total}").into()
+            }
+            Self::RestoringSession => "Restoring session…".into(),
+            Self::StartingLanguageServers => "Starting language servers…".into(),
+        }
+    }
+}
+
+/// What a slow start offers next to the phase line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SlowStart {
+    #[default]
+    None,
+    /// Past [`SLOW_AFTER`]: "Open without extensions".
+    OfferEscape,
+    /// Past [`STALLED_AFTER`]: the escape link plus Show log and Quit.
+    Stalled,
+}
+
+pub fn slow_start(now: Duration) -> SlowStart {
+    if now >= STALLED_AFTER {
+        SlowStart::Stalled
+    } else if now >= SLOW_AFTER {
+        SlowStart::OfferEscape
+    } else {
+        SlowStart::None
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,8 +143,10 @@ pub struct DecideInput {
 pub struct Decision {
     pub presentation: Presentation,
     pub show_at: Option<Duration>,
+    /// When the window is removed. The crossfade runs from `usable_at` up to this point.
     pub dismiss_at: Option<Duration>,
     pub phase_label: bool,
+    pub slow_start: SlowStart,
     /// Splash never sits on the path that records workspace usable.
     pub blocks_workspace: bool,
 }
@@ -104,6 +183,7 @@ pub fn decide(input: DecideInput) -> Decision {
             show_at: None,
             dismiss_at: None,
             phase_label: false,
+            slow_start: SlowStart::None,
             blocks_workspace: false,
         };
     }
@@ -114,6 +194,7 @@ pub fn decide(input: DecideInput) -> Decision {
             show_at: Some(SHOW_AFTER),
             dismiss_at: None,
             phase_label: false,
+            slow_start: SlowStart::None,
             blocks_workspace: false,
         };
     }
@@ -130,12 +211,17 @@ pub fn decide(input: DecideInput) -> Decision {
         }
         None => now >= PHASE_AFTER,
     };
+    let slow_start = match usable_at {
+        Some(_) => SlowStart::None,
+        None => slow_start(now),
+    };
 
     Decision {
         presentation,
         show_at: Some(SHOW_AFTER),
         dismiss_at,
         phase_label,
+        slow_start,
         blocks_workspace: false,
     }
 }
@@ -163,13 +249,40 @@ pub fn first_launch_from_kind(kind: moon_metrics::StartupLaunchKind) -> bool {
     matches!(kind, moon_metrics::StartupLaunchKind::First)
 }
 
+/// How far below its resting place the moon is, `since_show` into Moonrise.
 pub fn moonrise_offset(since_show: Duration, presentation: Presentation) -> f32 {
     if presentation != Presentation::Moonrise {
         return 0.0;
     }
-    let progress = (since_show.as_secs_f32() / MOONRISE.as_secs_f32()).clamp(0.0, 1.0);
-    let eased = MoonEasing::MoonEase.curve()(progress);
-    40.0 * (1.0 - eased)
+    MOONRISE_DISTANCE * (1.0 - moon_ease_progress(since_show, MOONRISE))
+}
+
+/// Eased `0.0..=1.0` progress of a step that starts `delay` after the splash shows.
+pub fn step_progress(since_show: Duration, delay: Duration, duration: Duration) -> f32 {
+    match since_show.checked_sub(delay) {
+        Some(elapsed) => moon_ease_progress(elapsed, duration),
+        None => 0.0,
+    }
+}
+
+/// Opacity of the mark's stars during their single sparkle (card `twinkle` keyframes).
+pub fn sparkle_opacity(since_show: Duration) -> f32 {
+    let Some(elapsed) = since_show.checked_sub(SPARKLE_DELAY) else {
+        return 1.0;
+    };
+    let t = elapsed.as_secs_f32() / SPARKLE.as_secs_f32();
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let keyframes = [(0.0, 1.0), (0.45, 0.35), (0.55, 0.5), (1.0, 1.0)];
+    for pair in keyframes.windows(2) {
+        let [(from_t, from_opacity), (to_t, to_opacity)] = [pair[0], pair[1]];
+        if t <= to_t {
+            let local = (t - from_t) / (to_t - from_t);
+            return from_opacity + (to_opacity - from_opacity) * local;
+        }
+    }
+    1.0
 }
 
 /// Records `Mark::AppLaunched` at the process instant, before the metrics directory exists.
@@ -195,50 +308,95 @@ pub fn begin(launched_at: Instant, first_launch: bool, cx: &mut App) {
         first_launch,
         usable_at: None,
         presentation: Presentation::Hidden,
-        phase_label: false,
+        phase: SplashPhase::Waking,
+        phase_label_at: None,
+        slow_start: SlowStart::None,
+        failure: None,
         shown_at: None,
+        closing_at: None,
         window: None,
         dismissed: false,
     });
-    schedule(cx, SHOW_AFTER.saturating_sub(elapsed));
-    schedule(cx, PHASE_AFTER.saturating_sub(elapsed));
+    for threshold in [SHOW_AFTER, PHASE_AFTER, SLOW_AFTER, STALLED_AFTER] {
+        schedule(cx, threshold.saturating_sub(elapsed));
+    }
 }
 
-/// Records workspace usable before any splash close work, then schedules the grace close.
+/// Records workspace usable before any splash close work, then starts the crossfade.
 pub fn note_workspace_usable(cx: &mut App) {
     settle_usable(cx, true);
 }
 
-fn settle_usable(cx: &mut App, record_metric: bool) {
-    let (launched_at, already) = {
-        let Some(controller) = cx.try_global::<SplashController>() else {
+/// Names the startup step on the phase line. Does nothing once the splash is gone.
+pub fn set_phase(phase: SplashPhase, cx: &mut App) {
+    let window = {
+        if !cx.has_global::<SplashController>() {
             return;
-        };
-        (
-            controller.launched_at,
-            controller.usable_at.is_some() || controller.dismissed,
-        )
-    };
-    if already {
-        return;
-    }
-    if record_metric {
-        moon_metrics::mark(moon_metrics::Mark::WorkspaceUsable);
-    }
-    let elapsed = cx
-        .background_executor()
-        .now()
-        .saturating_duration_since(launched_at);
-    cx.global_mut::<SplashController>().usable_at = Some(elapsed);
-
-    let decision = decision_now(cx);
-    let wait = match decision.dismiss_at {
-        Some(dismiss_at) if decision.presentation != Presentation::Hidden => {
-            dismiss_at.saturating_sub(elapsed)
         }
-        _ => Duration::ZERO,
+        let controller = cx.global_mut::<SplashController>();
+        if controller.dismissed || controller.phase == phase {
+            return;
+        }
+        controller.phase = phase;
+        controller.window
     };
-    schedule(cx, wait);
+    refresh(window, cx);
+}
+
+/// Callbacks for the splash buttons. The app owns logs, restarts and safe mode.
+#[derive(Clone)]
+pub struct SplashActions {
+    pub show_log: Rc<dyn Fn(&mut App)>,
+    pub open_without_extensions: Rc<dyn Fn(&mut App)>,
+    pub start_in_safe_mode: Rc<dyn Fn(&mut App)>,
+}
+
+struct GlobalSplashActions(SplashActions);
+
+impl Global for GlobalSplashActions {}
+
+pub fn set_actions(actions: SplashActions, cx: &mut App) {
+    cx.set_global(GlobalSplashActions(actions));
+}
+
+/// Turns the splash into the startup error state: the moon stays, the reason replaces the
+/// tagline, and the footer offers Show log, Start in safe mode and Quit. The splash does not
+/// close on its own after this.
+///
+/// Returns `false` when the splash clock was never armed or is already gone, so the caller
+/// has to report the error some other way.
+pub fn report_startup_error(reason: impl Into<SharedString>, cx: &mut App) -> bool {
+    if !cx.has_global::<SplashController>() {
+        return false;
+    }
+    let controller = cx.global_mut::<SplashController>();
+    if controller.dismissed {
+        return false;
+    }
+    controller.failure = Some(reason.into());
+    controller.closing_at = None;
+    if controller.presentation == Presentation::Hidden {
+        controller.presentation = Presentation::Abbreviated;
+    }
+    let window = controller.window;
+    match window {
+        Some(window) => {
+            if let Err(error) = window.update(cx, |view, window, cx| {
+                window.activate_window();
+                window.focus(&view.focus_handle, cx);
+                cx.notify();
+            }) {
+                log::error!("failed to show the startup error on the splash: {error:#}");
+                return false;
+            }
+        }
+        None => {
+            if !open_splash(cx) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub fn is_showing(cx: &App) -> bool {
@@ -252,179 +410,512 @@ pub fn current_presentation(cx: &App) -> Presentation {
         .unwrap_or(Presentation::Hidden)
 }
 
+fn settle_usable(cx: &mut App, record_metric: bool) {
+    let (launched_at, already, failed) = {
+        let Some(controller) = cx.try_global::<SplashController>() else {
+            return;
+        };
+        (
+            controller.launched_at,
+            controller.usable_at.is_some() || controller.dismissed,
+            controller.failure.is_some(),
+        )
+    };
+    if already || failed {
+        return;
+    }
+    if record_metric {
+        moon_metrics::mark(moon_metrics::Mark::WorkspaceUsable);
+    }
+    let elapsed = cx
+        .background_executor()
+        .now()
+        .saturating_duration_since(launched_at);
+    cx.global_mut::<SplashController>().usable_at = Some(elapsed);
+
+    let decision = decision_now(cx);
+    let window = cx.global::<SplashController>().window;
+    let wait = match decision.dismiss_at {
+        Some(dismiss_at) if decision.presentation != Presentation::Hidden => {
+            if window.is_some() {
+                let controller = cx.global_mut::<SplashController>();
+                controller.closing_at = Some(elapsed);
+                controller.phase_label_at = None;
+            }
+            dismiss_at.saturating_sub(elapsed)
+        }
+        _ => Duration::ZERO,
+    };
+    refresh(window, cx);
+    schedule(cx, wait);
+}
+
 struct SplashController {
     launched_at: Instant,
     first_launch: bool,
     usable_at: Option<Duration>,
     presentation: Presentation,
-    phase_label: bool,
+    phase: SplashPhase,
+    /// When the phase line started to fade in, measured from launch.
+    phase_label_at: Option<Duration>,
+    slow_start: SlowStart,
+    failure: Option<SharedString>,
     shown_at: Option<Duration>,
+    /// When the closing crossfade started, measured from launch.
+    closing_at: Option<Duration>,
     window: Option<WindowHandle<SplashView>>,
     dismissed: bool,
 }
 
 impl Global for SplashController {}
 
-struct SplashView {
-    sparkle: Option<LoopLease>,
+/// One frame of the splash, independent of the clock. [`SplashView`] builds one from the
+/// controller every frame; visual tests build them directly for each card cell.
+#[derive(IntoElement, Clone, Debug)]
+pub struct SplashScene {
+    pub presentation: Presentation,
+    pub reduce_motion: bool,
+    pub since_show: Duration,
+    /// The phase line, and how long it has been fading in.
+    pub phase: Option<(SplashPhase, Duration)>,
+    pub slow_start: SlowStart,
+    pub failure: Option<SharedString>,
+    /// How long the closing crossfade has run.
+    pub closing: Option<Duration>,
+    pub version: Option<SharedString>,
 }
 
-impl SplashView {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let presentation = cx.global::<SplashController>().presentation;
-        let sparkle = if presentation == Presentation::Moonrise {
-            LoopBudget::acquire(window, cx, LoopKind::SplashSparkle)
+impl SplashScene {
+    /// The settled cold-start frame: everything in place, no phase line.
+    pub fn settled() -> Self {
+        Self {
+            presentation: Presentation::Abbreviated,
+            reduce_motion: false,
+            since_show: Duration::ZERO,
+            phase: None,
+            slow_start: SlowStart::None,
+            failure: None,
+            closing: None,
+            version: None,
+        }
+    }
+
+    fn animates(&self) -> bool {
+        self.presentation == Presentation::Moonrise && !self.reduce_motion
+    }
+
+    /// Whether a later frame would look different, so the view keeps requesting frames.
+    pub fn is_animating(&self) -> bool {
+        let timeline = SPARKLE_DELAY + SPARKLE;
+        let rising = self.animates() && self.failure.is_none() && self.since_show < timeline;
+        let phase_fading = self
+            .phase
+            .is_some_and(|(_, visible_for)| visible_for < self.phase_fade());
+        let closing = self
+            .closing
+            .is_some_and(|closing| closing < dismiss_grace(self.reduce_motion));
+        rising || phase_fading || closing
+    }
+
+    fn phase_fade(&self) -> Duration {
+        if self.reduce_motion {
+            REDUCED_DISMISS
         } else {
-            None
-        };
-        Self { sparkle }
+            PHASE_FADE
+        }
+    }
+
+    fn progress(&self, delay: Duration, duration: Duration) -> f32 {
+        if self.animates() {
+            step_progress(self.since_show, delay, duration)
+        } else {
+            1.0
+        }
     }
 }
 
-impl Render for SplashView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(sparkle) = &self.sparkle {
-            sparkle.request_frame_if_due(window);
-        }
-        let (presentation, phase_label, shown_at, launched_at) = {
-            let controller = cx.global::<SplashController>();
-            (
-                controller.presentation,
-                controller.phase_label,
-                controller.shown_at.unwrap_or(Duration::ZERO),
-                controller.launched_at,
-            )
-        };
-        let now = cx
-            .background_executor()
-            .now()
-            .saturating_duration_since(launched_at);
-        let since_show = now.saturating_sub(shown_at);
-        let travel = moonrise_offset(since_show, presentation);
-        if travel > 0.0 {
-            window.request_animation_frame();
-        }
-        let palette = palette(cx);
-        let animate_stars = self.sparkle.is_some();
+impl RenderOnce for SplashScene {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let palette = Palette::new(cx);
+        let variant = palette.variant;
+        let failed = self.failure.is_some();
 
-        let mut stars = Vec::new();
-        if palette.stars {
-            for (index, (x, y, diameter)) in STARFIELD.iter().enumerate() {
-                stars.push(
+        let moon = self.progress(Duration::ZERO, MOONRISE);
+        let halo = self.progress(HALO_DELAY, HALO_FADE);
+        let wordmark = self.progress(WORDMARK_DELAY, TEXT_RISE);
+        let tagline = self.progress(TAGLINE_DELAY, TEXT_RISE);
+        let sparkle = if self.animates() && !failed && variant != MoonMarkVariant::Daymoon {
+            sparkle_opacity(self.since_show)
+        } else {
+            1.0
+        };
+        let closing = self.closing.map_or(0.0, |closing| {
+            let grace = dismiss_grace(self.reduce_motion);
+            (closing.as_secs_f32() / grace.as_secs_f32()).clamp(0.0, 1.0)
+        });
+
+        let mark_top = MARK_TOP + MOONRISE_DISTANCE * (1.0 - moon);
+        let halo_path = if failed {
+            (variant != MoonMarkVariant::Eclipse).then_some("images/moon_splash_halo_error.svg")
+        } else {
+            halo_path(variant)
+        };
+
+        let stars = shows_stars(variant == MoonMarkVariant::Daymoon)
+            .then(|| {
+                STARFIELD.iter().map(|(left, top, diameter, opacity)| {
                     div()
                         .absolute()
-                        .left(px(*x))
-                        .top(px(*y))
-                        .w(px(*diameter))
-                        .h(px(*diameter))
+                        .left(px(*left))
+                        .top(px(*top))
+                        .size(px(*diameter))
                         .rounded_full()
-                        .bg(palette
-                            .rim
-                            .opacity(star_opacity(index, since_show, animate_stars))),
-                );
-            }
-        }
+                        .bg(palette.star.opacity(*opacity))
+                })
+            })
+            .into_iter()
+            .flatten();
 
-        let mark_top = MARK_TOP + travel;
-        let wordmark_left = (SPLASH_WIDTH - WORDMARK_WIDTH) * 0.5;
+        let headline = match &self.failure {
+            Some(reason) => div()
+                .font_family(SharedString::from("Geist"))
+                .text_size(px(13.0))
+                .line_height(px(20.0))
+                .text_color(palette.secondary)
+                .child(reason.clone()),
+            None => div()
+                .font_family(SharedString::from("Instrument Serif"))
+                .italic()
+                .text_size(px(17.0))
+                .line_height(px(20.0))
+                .text_color(palette.secondary)
+                .child("Code by moonlight."),
+        };
 
         div()
             .id("moon-splash")
-            .aria_label(SharedString::from("Moon is starting"))
             .relative()
             .size_full()
+            .overflow_hidden()
+            .rounded(px(SPLASH_RADIUS))
             .bg(palette.background)
+            .when_some(palette.outline, |this, outline| {
+                this.border(px(1.5)).border_color(outline)
+            })
+            .opacity(1.0 - closing)
             .children(stars)
+            .when_some(halo_path, |this, path| {
+                this.child(
+                    img(path)
+                        .absolute()
+                        .left(px(HALO_LEFT))
+                        .top(px(HALO_TOP))
+                        .size(px(HALO_SIZE))
+                        .opacity(halo),
+                )
+            })
             .child(
-                div()
-                    .absolute()
-                    .left(px(MARK_LEFT - 20.0))
-                    .top(px(mark_top - 16.0))
-                    .w(px(MARK_SIZE + 40.0))
-                    .h(px(MARK_SIZE + 40.0))
-                    .rounded_full()
-                    .bg(palette.rim.opacity(0.18)),
-            )
-            .child(
-                img("images/moon_logo.svg")
+                img(mark_path(variant))
                     .absolute()
                     .left(px(MARK_LEFT))
                     .top(px(mark_top))
-                    .w(px(MARK_SIZE))
-                    .h(px(MARK_SIZE))
-                    .object_fit(ObjectFit::Contain),
+                    .size(px(MARK_SIZE))
+                    .object_fit(ObjectFit::Contain)
+                    .opacity(moon),
             )
             .child(
-                img("images/moon_wordmark.svg")
+                img(stars_path(variant))
                     .absolute()
-                    .left(px(wordmark_left))
-                    .top(px(WORDMARK_TOP))
+                    .left(px(MARK_LEFT))
+                    .top(px(mark_top))
+                    .size(px(MARK_SIZE))
+                    .object_fit(ObjectFit::Contain)
+                    .opacity(moon * sparkle),
+            )
+            .child(
+                img(horizon_path(variant))
+                    .absolute()
+                    .left(px(HORIZON_LEFT))
+                    .top(px(HORIZON_TOP))
+                    .w(px(HORIZON_WIDTH))
+                    .h(px(HORIZON_HEIGHT))
+                    .opacity(halo),
+            )
+            .child(
+                img(wordmark_path(variant))
+                    .absolute()
+                    .left(px(WORDMARK_LEFT))
+                    .top(px(WORDMARK_TOP + TEXT_RISE_DISTANCE * (1.0 - wordmark)))
                     .w(px(WORDMARK_WIDTH))
                     .h(px(WORDMARK_HEIGHT))
-                    .object_fit(ObjectFit::Contain),
+                    .object_fit(ObjectFit::Contain)
+                    .opacity(wordmark),
             )
             .child(
                 div()
                     .absolute()
-                    .top(px(TAGLINE_TOP))
+                    .top(px(TAGLINE_TOP + TEXT_RISE_DISTANCE * (1.0 - tagline)))
                     .left_0()
                     .right_0()
                     .flex()
                     .justify_center()
-                    .font_family(SharedString::from("Instrument Serif"))
-                    .italic()
-                    .text_size(px(17.0))
-                    .text_color(palette.muted)
-                    .child("Code by moonlight."),
+                    .opacity(tagline)
+                    .child(headline),
             )
-            .when(phase_label, |this| {
+            .child(self.footer(&palette))
+    }
+}
+
+impl SplashScene {
+    fn footer(&self, palette: &Palette) -> impl IntoElement {
+        let footer = h_flex()
+            .absolute()
+            .left(px(FOOTER_INSET))
+            .right(px(FOOTER_INSET))
+            .bottom(px(FOOTER_BOTTOM))
+            .h(px(FOOTER_HEIGHT))
+            .gap_2()
+            .font_family(SharedString::from("Geist"))
+            .text_size(px(11.0))
+            .line_height(px(16.0));
+
+        if self.failure.is_some() {
+            return footer
+                .gap_1()
+                .child(
+                    div()
+                        .text_color(palette.error)
+                        .child("⊗ Moon couldn't start."),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("splash-show-log", "Show log")
+                        .style(ButtonStyle::Secondary)
+                        .size(ButtonSize::Small)
+                        .on_click(|_: &ClickEvent, _, cx| run_action(cx, |a| &a.show_log)),
+                )
+                .child(
+                    Button::new("splash-safe-mode", "Start in safe mode")
+                        .style(ButtonStyle::Subtle)
+                        .size(ButtonSize::Small)
+                        .on_click(|_: &ClickEvent, _, cx| {
+                            run_action(cx, |a| &a.start_in_safe_mode)
+                        }),
+                )
+                .child(quit_button());
+        }
+
+        let phase_opacity = self.phase.map_or(0.0, |(_, visible_for)| {
+            moon_ease_progress(visible_for, self.phase_fade())
+        });
+        let offers_escape = self.slow_start != SlowStart::None;
+
+        footer
+            .when_some(self.phase, |this, (phase, _)| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .opacity(phase_opacity)
+                        .text_color(palette.tertiary)
+                        .child(
+                            PhaseLoader::new("splash-phase")
+                                .size(px(12.0))
+                                .aria_label(phase.label()),
+                        )
+                        .child(phase.label())
+                        .when(offers_escape, |this| {
+                            this.child("·").child(
+                                div()
+                                    .id("splash-open-without-extensions")
+                                    .text_color(palette.link)
+                                    .cursor_pointer()
+                                    .child("Open without extensions")
+                                    .on_click(|_, _, cx| {
+                                        run_action(cx, |a| &a.open_without_extensions)
+                                    }),
+                            )
+                        }),
+                )
+            })
+            .child(div().flex_1())
+            .when(self.slow_start == SlowStart::Stalled, |this| {
+                this.child(
+                    Button::new("splash-show-log", "Show log")
+                        .style(ButtonStyle::Subtle)
+                        .size(ButtonSize::Small)
+                        .on_click(|_: &ClickEvent, _, cx| run_action(cx, |a| &a.show_log)),
+                )
+                .child(quit_button())
+            })
+            .when_some(self.version.clone(), |this, version| {
                 this.child(
                     div()
-                        .absolute()
-                        .top(px(328.0))
-                        .left(px(24.0))
-                        .text_color(palette.muted)
-                        .child("Waking the editor…"),
+                        .font_family(SharedString::from("Geist Mono"))
+                        .font_weight(gpui::FontWeight::NORMAL)
+                        .text_color(palette.disabled)
+                        .child(version),
                 )
             })
     }
 }
 
+fn quit_button() -> Button {
+    Button::new("splash-quit", "Quit")
+        .style(ButtonStyle::Subtle)
+        .size(ButtonSize::Small)
+        .on_click(|_: &ClickEvent, _, cx| cx.quit())
+}
+
+fn run_action(cx: &mut App, action: impl Fn(&SplashActions) -> &Rc<dyn Fn(&mut App)>) {
+    let Some(actions) = cx.try_global::<GlobalSplashActions>() else {
+        log::error!("splash action clicked before the app registered splash actions");
+        return;
+    };
+    let action = action(&actions.0).clone();
+    action(cx);
+}
+
+fn mark_path(variant: MoonMarkVariant) -> &'static str {
+    match variant {
+        MoonMarkVariant::Nocturne => "images/moon_splash_mark_nocturne.svg",
+        MoonMarkVariant::Daymoon => "images/moon_splash_mark_daymoon.svg",
+        MoonMarkVariant::Eclipse => "images/moon_splash_mark_eclipse.svg",
+    }
+}
+
+fn stars_path(variant: MoonMarkVariant) -> &'static str {
+    match variant {
+        MoonMarkVariant::Nocturne => "images/moon_splash_stars_nocturne.svg",
+        MoonMarkVariant::Daymoon => "images/moon_splash_stars_daymoon.svg",
+        MoonMarkVariant::Eclipse => "images/moon_splash_stars_eclipse.svg",
+    }
+}
+
+/// Eclipse has no glow (card Splash, Theme).
+fn halo_path(variant: MoonMarkVariant) -> Option<&'static str> {
+    match variant {
+        MoonMarkVariant::Nocturne => Some("images/moon_splash_halo_nocturne.svg"),
+        MoonMarkVariant::Daymoon => Some("images/moon_splash_halo_daymoon.svg"),
+        MoonMarkVariant::Eclipse => None,
+    }
+}
+
+fn horizon_path(variant: MoonMarkVariant) -> &'static str {
+    match variant {
+        MoonMarkVariant::Nocturne => "images/moon_splash_horizon_nocturne.svg",
+        MoonMarkVariant::Daymoon => "images/moon_splash_horizon_daymoon.svg",
+        MoonMarkVariant::Eclipse => "images/moon_splash_horizon_eclipse.svg",
+    }
+}
+
+fn wordmark_path(variant: MoonMarkVariant) -> &'static str {
+    match variant {
+        MoonMarkVariant::Nocturne => "images/moon_wordmark.svg",
+        MoonMarkVariant::Daymoon => "images/moon_wordmark_daymoon.svg",
+        MoonMarkVariant::Eclipse => "images/moon_wordmark_eclipse.svg",
+    }
+}
+
+struct SplashView {
+    focus_handle: FocusHandle,
+}
+
+impl Render for SplashView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scene = scene_now(cx);
+        if scene.is_animating() {
+            window.request_animation_frame();
+        }
+        let failed = scene.failure.is_some();
+        div()
+            .id("moon-splash-window")
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .on_key_down(|event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "enter" && current_failure(cx) {
+                    run_action(cx, |a| &a.show_log);
+                }
+            })
+            .aria_label(SharedString::from(if failed {
+                "Moon couldn't start"
+            } else {
+                "Moon is starting"
+            }))
+            .child(scene)
+    }
+}
+
+fn current_failure(cx: &App) -> bool {
+    cx.try_global::<SplashController>()
+        .is_some_and(|controller| controller.failure.is_some())
+}
+
+fn scene_now(cx: &App) -> SplashScene {
+    let controller = cx.global::<SplashController>();
+    let now = cx
+        .background_executor()
+        .now()
+        .saturating_duration_since(controller.launched_at);
+    let shown_at = controller.shown_at.unwrap_or(now);
+    let version = release_channel::AppVersion::global(cx);
+    SplashScene {
+        presentation: controller.presentation,
+        reduce_motion: cx.reduce_motion(),
+        since_show: now.saturating_sub(shown_at),
+        phase: controller
+            .phase_label_at
+            .map(|label_at| (controller.phase, now.saturating_sub(label_at))),
+        slow_start: controller.slow_start,
+        failure: controller.failure.clone(),
+        closing: controller
+            .closing_at
+            .map(|closing_at| now.saturating_sub(closing_at)),
+        version: Some(format!("v{}.{}.{}", version.major, version.minor, version.patch).into()),
+    }
+}
+
 struct Palette {
-    background: gpui::Hsla,
-    rim: gpui::Hsla,
-    muted: gpui::Hsla,
-    stars: bool,
+    variant: MoonMarkVariant,
+    background: Hsla,
+    outline: Option<Hsla>,
+    star: Hsla,
+    secondary: Hsla,
+    tertiary: Hsla,
+    disabled: Hsla,
+    link: Hsla,
+    error: Hsla,
 }
 
-fn palette(cx: &App) -> Palette {
-    let daymoon = cx.has_global::<GlobalTheme>() && cx.theme().name.as_ref() == MOON_DAYMOON_THEME;
-    if cx.has_global::<GlobalTheme>() {
+impl Palette {
+    fn new(cx: &App) -> Self {
+        if !cx.has_global::<GlobalTheme>() {
+            return Self {
+                variant: MoonMarkVariant::Nocturne,
+                background: gpui::rgb(0x07080d).into(),
+                outline: None,
+                star: gpui::rgb(0xb9b6ad).into(),
+                secondary: gpui::rgb(0x9aa0b4).into(),
+                tertiary: gpui::rgb(0x6f7487).into(),
+                disabled: gpui::rgb(0x4a4f60).into(),
+                link: gpui::rgb(0x9fb4ff).into(),
+                error: gpui::rgb(0xff7a85).into(),
+            };
+        }
+        let variant = MoonMarkVariant::for_theme(cx);
         let theme = cx.theme();
-        let moon = theme.moon();
-        Palette {
-            background: moon.surface_sunken,
-            rim: moon.accent_human,
-            muted: theme.colors().text_muted,
-            stars: shows_stars(daymoon),
-        }
-    } else {
-        Palette {
-            background: gpui::rgb(0x07080d).into(),
-            rim: gpui::rgb(0x9fb4ff).into(),
-            muted: gpui::rgb(0x9aa0b4).into(),
-            stars: true,
+        let colors = theme.colors();
+        Self {
+            variant,
+            background: theme.moon().surface_sunken,
+            outline: (variant == MoonMarkVariant::Eclipse).then_some(colors.border),
+            star: gpui::rgb(0xb9b6ad).into(),
+            secondary: colors.text_muted,
+            tertiary: colors.text_placeholder,
+            disabled: colors.text_disabled,
+            link: colors.text_accent,
+            error: theme.status().error,
         }
     }
-}
-
-fn star_opacity(index: usize, since_show: Duration, animate: bool) -> f32 {
-    if !animate {
-        return 0.4;
-    }
-    let period = 2.4 + index as f32 * 0.25;
-    let wave = (since_show.as_secs_f32() / period * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-    0.35 + wave * 0.65
 }
 
 fn decision_now(cx: &App) -> Decision {
@@ -458,6 +949,14 @@ fn schedule(cx: &mut App, wait: Duration) {
     .detach();
 }
 
+fn refresh(window: Option<WindowHandle<SplashView>>, cx: &mut App) {
+    if let Some(window) = window
+        && let Err(error) = window.update(cx, |_, _, cx| cx.notify())
+    {
+        log::error!("splash refresh failed: {error:#}");
+    }
+}
+
 fn poll(cx: &mut App) {
     let Some(controller) = cx.try_global::<SplashController>() else {
         return;
@@ -466,6 +965,7 @@ fn poll(cx: &mut App) {
         return;
     }
     let has_window = controller.window.is_some();
+    let failed = controller.failure.is_some();
     let launched_at = controller.launched_at;
     let decision = decision_now(cx);
     let now = cx
@@ -473,6 +973,11 @@ fn poll(cx: &mut App) {
         .now()
         .saturating_duration_since(launched_at);
 
+    if failed {
+        let window = cx.global::<SplashController>().window;
+        refresh(window, cx);
+        return;
+    }
     if decision.presentation == Presentation::Hidden {
         if has_window {
             dismiss(cx);
@@ -487,22 +992,25 @@ fn poll(cx: &mut App) {
         return;
     }
 
-    cx.global_mut::<SplashController>().presentation = decision.presentation;
-    cx.global_mut::<SplashController>().phase_label = decision.phase_label;
+    let controller = cx.global_mut::<SplashController>();
+    controller.presentation = decision.presentation;
+    controller.slow_start = decision.slow_start;
+    if decision.phase_label {
+        controller.phase_label_at.get_or_insert(now);
+    }
     if !has_window {
         open_splash(cx);
         return;
     }
     let window = cx.global::<SplashController>().window;
-    if let Some(window) = window
-        && let Err(error) = window.update(cx, |_, _, cx| cx.notify())
-    {
-        log::error!("splash refresh failed: {error:#}");
-    }
+    refresh(window, cx);
 }
 
-fn open_splash(cx: &mut App) {
-    let launched_at = cx.global::<SplashController>().launched_at;
+fn open_splash(cx: &mut App) -> bool {
+    let (launched_at, failed) = {
+        let controller = cx.global::<SplashController>();
+        (controller.launched_at, controller.failure.is_some())
+    };
     let now = cx
         .background_executor()
         .now()
@@ -517,31 +1025,47 @@ fn open_splash(cx: &mut App) {
             appears_transparent: true,
             traffic_light_position: Some(point(px(-100.0), px(-100.0))),
         }),
-        focus: false,
+        // The startup error needs the keyboard for ↵ Show log; a normal splash never
+        // takes focus from the workspace opening behind it.
+        focus: failed,
         show: true,
         kind: WindowKind::PopUp,
         is_resizable: false,
         is_minimizable: false,
         is_movable: true,
+        // Transparent so the rounded card and the closing crossfade show what is behind.
+        window_background: WindowBackgroundAppearance::Transparent,
         window_decorations: Some(WindowDecorations::Client),
         ..WindowOptions::default()
     };
     match cx.open_window(options, |window, cx| {
-        cx.new(|cx| SplashView::new(window, cx))
+        cx.new(|cx| {
+            let focus_handle = cx.focus_handle();
+            if failed {
+                window.focus(&focus_handle, cx);
+            }
+            SplashView { focus_handle }
+        })
     }) {
         Ok(window) => {
             let controller = cx.global_mut::<SplashController>();
             controller.window = Some(window);
             controller.shown_at = Some(now);
+            true
         }
-        Err(error) => log::error!("failed to open splash: {error:#}"),
+        Err(error) => {
+            log::error!("failed to open splash: {error:#}");
+            false
+        }
     }
 }
 
 fn dismiss(cx: &mut App) {
-    let window = cx.global_mut::<SplashController>().window.take();
-    cx.global_mut::<SplashController>().dismissed = true;
-    cx.global_mut::<SplashController>().presentation = Presentation::Hidden;
+    let controller = cx.global_mut::<SplashController>();
+    let window = controller.window.take();
+    controller.dismissed = true;
+    controller.presentation = Presentation::Hidden;
+    controller.closing_at = None;
     if let Some(window) = window
         && let Err(error) = window.update(cx, |_, window, _| window.remove_window())
     {
@@ -654,7 +1178,7 @@ mod tests {
     fn moonrise_starts_below_the_horizon_and_settles() {
         assert_eq!(
             moonrise_offset(Duration::ZERO, Presentation::Moonrise),
-            40.0
+            MOONRISE_DISTANCE
         );
         assert_eq!(moonrise_offset(MOONRISE, Presentation::Moonrise), 0.0);
         assert_eq!(
@@ -806,5 +1330,116 @@ mod tests {
             assert!(!is_showing(cx));
             assert_eq!(current_presentation(cx), Presentation::Hidden);
         });
+    }
+
+    #[test]
+    fn slow_start_offers_the_escape_after_4s_and_log_after_15s() {
+        assert_eq!(
+            decide(input(3_999, None, true, false)).slow_start,
+            SlowStart::None
+        );
+        assert_eq!(
+            decide(input(4_000, None, true, false)).slow_start,
+            SlowStart::OfferEscape
+        );
+        assert_eq!(
+            decide(input(15_000, None, true, false)).slow_start,
+            SlowStart::Stalled
+        );
+        assert_eq!(
+            decide(input(16_000, Some(15_900), true, false)).slow_start,
+            SlowStart::None
+        );
+    }
+
+    #[test]
+    fn phase_labels_match_the_card() {
+        assert_eq!(SplashPhase::Waking.label().as_ref(), "Waking the editor…");
+        assert_eq!(
+            SplashPhase::LoadingExtensions {
+                loaded: 21,
+                total: 38
+            }
+            .label()
+            .as_ref(),
+            "Loading extensions… 21 of 38"
+        );
+        assert_eq!(
+            SplashPhase::RestoringSession.label().as_ref(),
+            "Restoring session…"
+        );
+    }
+
+    #[test]
+    fn timeline_steps_follow_their_delays() {
+        assert_eq!(
+            step_progress(Duration::from_millis(559), WORDMARK_DELAY, TEXT_RISE),
+            0.0
+        );
+        assert_eq!(
+            step_progress(WORDMARK_DELAY + TEXT_RISE, WORDMARK_DELAY, TEXT_RISE),
+            1.0
+        );
+        assert_eq!(step_progress(HALO_DELAY, HALO_DELAY, HALO_FADE), 0.0);
+        assert_eq!(
+            step_progress(HALO_DELAY + HALO_FADE, HALO_DELAY, HALO_FADE),
+            1.0
+        );
+    }
+
+    #[test]
+    fn stars_sparkle_once_and_rest_at_full_opacity() {
+        assert_eq!(sparkle_opacity(Duration::ZERO), 1.0);
+        let dimmest = sparkle_opacity(SPARKLE_DELAY + SPARKLE.mul_f32(0.45));
+        assert!((dimmest - 0.35).abs() < 0.001);
+        assert_eq!(sparkle_opacity(SPARKLE_DELAY + SPARKLE), 1.0);
+        assert_eq!(sparkle_opacity(Duration::from_secs(60)), 1.0);
+    }
+
+    #[test]
+    fn scenes_stop_animating_once_settled() {
+        let mut scene = SplashScene::settled();
+        assert!(!scene.is_animating());
+        scene.presentation = Presentation::Moonrise;
+        assert!(scene.is_animating());
+        scene.since_show = SPARKLE_DELAY + SPARKLE;
+        assert!(!scene.is_animating());
+        scene.reduce_motion = true;
+        scene.since_show = Duration::ZERO;
+        assert!(!scene.is_animating());
+        scene.closing = Some(Duration::from_millis(60));
+        assert!(scene.is_animating());
+        scene.closing = Some(REDUCED_DISMISS);
+        assert!(!scene.is_animating());
+    }
+
+    #[test]
+    fn startup_error_shows_at_once_and_does_not_close_when_usable() {
+        let mut app = gpui::TestApp::new();
+        let launched_at = app.background_executor().now();
+        app.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            begin(launched_at, true, cx);
+        });
+        app.background_executor()
+            .advance_clock(Duration::from_millis(100));
+        app.update(|cx| assert!(report_startup_error("An extension failed to load", cx)));
+        pump(&app);
+        app.update(|cx| assert!(is_showing(cx)));
+        app.background_executor()
+            .advance_clock(Duration::from_secs(1));
+        app.update(|cx| note_usable_for_test(cx));
+        app.background_executor()
+            .advance_clock(Duration::from_secs(20));
+        pump(&app);
+        app.update(|cx| assert!(is_showing(cx)));
+    }
+
+    #[test]
+    fn startup_error_without_an_armed_splash_is_left_to_the_caller() {
+        let mut app = gpui::TestApp::new();
+        app.update(|cx| assert!(!report_startup_error("broken", cx)));
     }
 }

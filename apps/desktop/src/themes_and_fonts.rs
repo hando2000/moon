@@ -6,6 +6,9 @@ pub(crate) async fn restore_or_create_workspace(
 ) -> Result<()> {
     let kvp = cx.update(|cx| KeyValueStore::global(cx));
     if let Some(multi_workspaces) = restorable_workspaces(cx, &app_state).await {
+        if !multi_workspaces.is_empty() {
+            cx.update(|cx| moon_splash::set_phase(moon_splash::SplashPhase::RestoringSession, cx));
+        }
         let mut error_count = 0;
         for multi_workspace in multi_workspaces {
             let result = match &multi_workspace.active_workspace.location {

@@ -25,8 +25,8 @@ use futures::{FutureExt, StreamExt, channel::oneshot};
 use git::GitHostingProviderRegistry;
 use git_ui::clone::clone_and_open;
 use gpui::{
-    App, AppContext, Application, AsyncApp, QuitMode, Task, TaskExt, UpdateGlobal as _, WeakEntity,
-    Window,
+    App, AppContext, Application, AsyncApp, QuitMode, SharedString, Task, TaskExt,
+    UpdateGlobal as _, WeakEntity, Window,
 };
 use gpui_platform;
 
@@ -155,7 +155,11 @@ fn fail_to_open_window_async(e: anyhow::Error, cx: &mut AsyncApp) {
     cx.update(|cx| fail_to_open_window(e, cx));
 }
 
-fn fail_to_open_window(e: anyhow::Error, _cx: &mut App) {
+fn fail_to_open_window(e: anyhow::Error, cx: &mut App) {
+    if moon_splash::report_startup_error(startup_error_reason(&e), cx) {
+        log::error!("Moon failed to open a window: {e:?}");
+        return;
+    }
     eprintln!(
         "Moon failed to open a window: {e:?}. See https://github.com/handonn2000/moon for troubleshooting steps."
     );
@@ -168,7 +172,7 @@ fn fail_to_open_window(e: anyhow::Error, _cx: &mut App) {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         use ashpd::desktop::notification::{Notification, NotificationProxy, Priority};
-        _cx.spawn(async move |_cx| {
+        cx.spawn(async move |_cx| {
             let Ok(proxy) = NotificationProxy::new().await else {
                 process::exit(1);
             };
@@ -195,6 +199,40 @@ fn fail_to_open_window(e: anyhow::Error, _cx: &mut App) {
             process::exit(1);
         })
         .detach();
+    }
+}
+
+fn startup_error_reason(error: &anyhow::Error) -> SharedString {
+    let message = error.to_string();
+    match message.lines().map(str::trim).find(|line| !line.is_empty()) {
+        Some(line) => SharedString::from(line.to_owned()),
+        None => SharedString::new_static("Moon could not open a window."),
+    }
+}
+
+fn splash_actions() -> moon_splash::SplashActions {
+    moon_splash::SplashActions {
+        show_log: Rc::new(|cx| {
+            if stdout_is_a_pty() {
+                log::info!("Moon is logging to the terminal it was started from, not to a file");
+                return;
+            }
+            cx.open_with_system(paths::log_file().as_path());
+        }),
+        open_without_extensions: Rc::new(restart_in_safe_mode),
+        start_in_safe_mode: Rc::new(restart_in_safe_mode),
+    }
+}
+
+fn restart_in_safe_mode(cx: &mut App) {
+    let safe_mode_flag = std::ffi::OsString::from("--safe-mode");
+    let mut arguments = cx.restart_arguments().to_vec();
+    if !arguments.contains(&safe_mode_flag) {
+        arguments.push(safe_mode_flag);
+    }
+    cx.set_restart_arguments(arguments);
+    if let Err(error) = cx.restart() {
+        log::error!("failed to restart Moon in safe mode: {error:#}");
     }
 }
 
@@ -489,10 +527,14 @@ fn main() {
         let registry = moon_kernel::init(cx);
         moon_kernel::set_runtime_profile(runtime_profile.kernel_profile(), cx);
         log::info!("starting with the {runtime_profile} runtime profile");
+        if args.safe_mode {
+            log::info!("starting in safe mode: extensions are off");
+        }
         if let Err(error) = register_bootstrap_plugins(
             &registry,
             BootstrapInputs {
                 runtime_profile,
+                safe_mode: args.safe_mode,
                 app_db,
                 app_version,
                 app_commit_sha,
@@ -512,7 +554,13 @@ fn main() {
             fail_to_open_window(anyhow::Error::from(error), cx);
             return;
         }
-        start_feature_groups(&registry, runtime_profile, agent_shell_env_rx, cx);
+        start_feature_groups(
+            &registry,
+            runtime_profile,
+            args.safe_mode,
+            agent_shell_env_rx,
+            cx,
+        );
         // docs/memory-benchmark.md times startup from this line.
         log::info!(
             "the {runtime_profile} profile's plugins were active {} ms after launch",
@@ -520,6 +568,7 @@ fn main() {
         );
         // Splash stays off the usable path: the window is created only after 600ms.
         moon_splash::arm(launched_at, cx);
+        moon_splash::set_actions(splash_actions(), cx);
         let app_state = match registry.shared(&BOOTSTRAP_APP_STATE_KEY) {
             Ok(app_state) => app_state,
             Err(error) => {
