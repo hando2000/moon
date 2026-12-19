@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use auto_update::{AutoUpdater, release_notes_url};
+use auto_update::{AutoUpdateEvent, AutoUpdater, release_notes_url};
 use gpui::{
     App, DismissEvent, EventEmitter, FocusHandle, Focusable, TaskExt, Window, actions, prelude::*,
 };
@@ -73,6 +73,12 @@ actions!(
 
 pub fn init(cx: &mut App) {
     notify_if_app_was_updated(cx);
+    if let Some(updater) = AutoUpdater::get(cx) {
+        cx.subscribe(&updater, |_, event: &AutoUpdateEvent, cx| match event {
+            AutoUpdateEvent::UpToDate { version } => show_up_to_date_notification(version, cx),
+        })
+        .detach();
+    }
     cx.observe_new(|workspace: &mut Workspace, _window, cx| {
         workspace.register_action(|workspace, _: &ViewReleaseNotesLocally, window, cx| {
             view_release_notes_locally(workspace, window, cx);
@@ -186,6 +192,28 @@ impl Render for AnnouncementToastNotification {
 }
 
 struct UpdateNotification;
+
+struct UpToDateNotification;
+
+fn show_up_to_date_notification(version: &Version, cx: &mut App) {
+    let mut version = version.clone();
+    version.pre = semver::Prerelease::EMPTY;
+    version.build = semver::BuildMetadata::EMPTY;
+    let app_name = ReleaseChannel::global(cx).display_name();
+    let message = ui_text::text!(
+        "{app_name} {version} is the latest version.",
+        app_name = app_name,
+        version = version
+    );
+    show_app_notification(
+        NotificationId::unique::<UpToDateNotification>(),
+        cx,
+        move |cx| {
+            let message = message.clone();
+            cx.new(|cx| MessageNotification::new(message, cx).show_suppress_button(false))
+        },
+    );
+}
 
 fn show_update_notification(cx: &mut App) {
     let Some(updater) = AutoUpdater::get(cx) else {

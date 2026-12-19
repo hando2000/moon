@@ -293,8 +293,7 @@ class Workload:
         self.screenshot("terminal-output")
 
     def recover(self):
-        if not self.arguments.profiles:
-            self.keys("ctrl+grave")
+        self.keys("ctrl+grave")
         self.keys("Escape", "ctrl+k", "ctrl+w" if self.vscode else "w")
         time.sleep(2)
         self.screenshot("closed-tabs")
@@ -338,7 +337,7 @@ def measure_phase(name, action, process, known, arguments, directory, started):
     return result
 
 
-def measure(binary, name, run_number, arguments, output, runtime_profile=None):
+def measure(binary, name, run_number, arguments, output):
     directory = output / f"{run_number:02d}-{name}"
     directory.mkdir()
     profile = directory / "profile"
@@ -381,9 +380,6 @@ def measure(binary, name, run_number, arguments, output, runtime_profile=None):
         # The per-profile CLI connection avoids racing the file picker's search UI.
         environment.pop("ZED_STATELESS", None)
     command = [str(binary), "--user-data-dir", str(profile)]
-    if runtime_profile:
-        command.extend(["--profile", runtime_profile])
-        environment["MOON_PROFILE"] = runtime_profile
     if vscode:
         environment["LIBGL_ALWAYS_SOFTWARE"] = "1"
         environment.pop("ELECTRON_RUN_AS_NODE", None)
@@ -453,8 +449,7 @@ def measure(binary, name, run_number, arguments, output, runtime_profile=None):
                     ("multiple_files", workload.multiple_files), ("editing", workload.edit),
                     ("project_search", workload.search), ("large_file", workload.large_file),
                 ]
-                if not runtime_profile:
-                    actions.append(("terminal", workload.terminal))
+                actions.append(("terminal", workload.terminal))
                 actions.append(("closed_tabs", workload.recover))
                 phases = [
                     measure_phase(phase_name, action, process, known, arguments, directory, started)
@@ -521,11 +516,7 @@ def main():
     parser.add_argument("--zed", type=Path, default=os.getenv("ZED_BIN", str(Path.home() / ".local/zed.app/libexec/zed-editor")))
     parser.add_argument("--vscode", type=Path, default=os.getenv("VSCODE_BIN", str(Path.home() / ".local/vscode/code")))
     parser.add_argument("--editors", nargs="+", choices=("Moon", "Zed", "VSCode"), default=["Moon", "Zed"])
-    parser.add_argument("--profiles", nargs="*", choices=("standard", "minimal", "creator"),
-                        help="Compare Moon profiles on the same workload, without the terminal phase. Defaults to standard and minimal when no profiles are given.")
     arguments = parser.parse_args()
-    if arguments.profiles == []:
-        arguments.profiles = ["standard", "minimal"]
     if arguments.runs < 1 or arguments.samples < 1 or arguments.settle < 0 or arguments.interval <= 0:
         parser.error("Runs/samples/interval must be positive; settle must be nonnegative")
     if not os.getenv("DISPLAY"):
@@ -534,9 +525,7 @@ def main():
         if not shutil.which(executable):
             parser.error(f"Missing required command: {executable}")
     available = {"Moon": arguments.moon, "Zed": arguments.zed, "VSCode": arguments.vscode}
-    profiles = {f"Moon-{profile}": profile for profile in arguments.profiles or ()}
-    binaries = ({name: arguments.moon.resolve() for name in profiles} if profiles
-                else {name: available[name].resolve() for name in arguments.editors})
+    binaries = {name: available[name].resolve() for name in arguments.editors}
     for binary in binaries.values():
         if not binary.is_file() or not os.access(binary, os.X_OK):
             parser.error(f"Not executable: {binary}")
@@ -564,7 +553,7 @@ def main():
             launcher = binary.parent / "bin/code"
             version_command = [str(launcher), "--no-sandbox", "--user-data-dir", str(output / "version-profile"), "--version"]
         else:
-            launcher = binary.parent.parent / "bin" / ("moon" if name in profiles else name.lower())
+            launcher = binary.parent.parent / "bin" / name.lower()
             version_command = [str(launcher), "--version"]
         version = subprocess.check_output(version_command, text=True, timeout=15).strip() if launcher.is_file() else None
         report["binaries"][name] = {"path": str(binary), "sha256": digest, "version": version,
@@ -576,7 +565,7 @@ def main():
         order = list(binaries) if run_number % 2 else list(reversed(binaries))
         for name in order:
             print(f"Run {run_number}/{arguments.runs}: {name}", flush=True)
-            result = measure(binaries[name], name, run_number, arguments, output, profiles.get(name))
+            result = measure(binaries[name], name, run_number, arguments, output)
             report["results"].append(result)
             report_path.write_text(json.dumps(report, indent=2) + "\n")
             if arguments.scenario == "idle":

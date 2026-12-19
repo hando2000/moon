@@ -65,10 +65,15 @@ minisign -V -p crates/auto_update/moon_update.pub -m Moon-aarch64.dmg
 
 ## Updating Moon
 
-Automatic update checks are **off by default** (`"auto_update": false`). You can:
+Moon updates itself, whether it was installed with `install.sh`, Homebrew or the DMG:
 
-- Check manually via the **Check for Updates** command (`auto_update::Check`), or enable `"auto_update": true` in settings.
-- Re-run `install.sh` or `brew upgrade --cask moon`.
+- It checks GitHub Releases at launch and every 12 hours (`"auto_update": true`, the default). Set `"auto_update": false` in settings, or turn off **Auto Update** in Settings, to stop the automatic checks.
+- **Moon → Check for Updates** (`auto_update::Check`) checks right away and says so when you already have the latest version.
+- A new release downloads in the background and shows **Restart to update** in the title bar. Moon asks first if an agent session is still working.
+- Moon 0.2.0 shipped with automatic checks off. On 0.2.0, run **Check for Updates** once; later versions check on their own.
+- Re-running `install.sh` also installs the latest release. The Homebrew cask is marked `auto_updates`, so `brew upgrade` leaves Moon's own updates alone (`brew upgrade --greedy --cask moon` forces it).
+
+Moon replaces the app in place, so the folder that holds `Moon.app` must be writable by your user. Releases are ad-hoc signed, so after an update macOS may ask once more for permission to use Moon's Keychain items.
 
 When Moon's built-in updater downloads a release (`Moon-aarch64.dmg`), it also downloads `Moon-aarch64.dmg.minisig` and verifies:
 

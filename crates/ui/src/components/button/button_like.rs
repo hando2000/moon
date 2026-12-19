@@ -4,7 +4,7 @@ use documented::Documented;
 use gpui::{
     AnyElement, AnyView, BoxShadow, ClickEvent, CursorStyle, DefiniteLength, FocusHandle, Hsla,
     MouseButton, MouseClickEvent, MouseDownEvent, MouseUpEvent, Rems, Role, StyleRefinement,
-    Toggled, point, relative, rgb, transparent_black,
+    Toggled, point, relative, transparent_black,
 };
 use smallvec::SmallVec;
 
@@ -235,14 +235,6 @@ fn element_bg_from_elevation(elevation: Option<ElevationIndex>, cx: &mut App) ->
     }
 }
 
-fn primary_foreground(is_light: bool) -> Hsla {
-    if is_light {
-        rgb(0xFAFAF7).into()
-    } else {
-        rgb(0x0E0F13).into()
-    }
-}
-
 fn shift_lightness(mut color: Hsla, delta: f32) -> Hsla {
     color.l = (color.l + delta).clamp(0.0, 1.0);
     color
@@ -267,21 +259,7 @@ impl ButtonStyle {
         cx: &mut App,
     ) -> ButtonLikeStyles {
         match self {
-            ButtonStyle::Primary => {
-                let is_light = cx.theme().appearance.is_light();
-                let foreground = primary_foreground(is_light);
-                ButtonLikeStyles {
-                    background: if is_light {
-                        rgb(0x3552C8).into()
-                    } else {
-                        rgb(0x819EFF).into()
-                    },
-                    border_color: transparent_black(),
-                    label_color: foreground,
-                    icon_color: foreground,
-                }
-            }
-            ButtonStyle::PrimaryHuman => {
+            ButtonStyle::Primary | ButtonStyle::PrimaryHuman => {
                 let moon = cx.theme().moon();
                 ButtonLikeStyles {
                     background: moon.accent_human,
@@ -378,21 +356,7 @@ impl ButtonStyle {
         cx: &mut App,
     ) -> ButtonLikeStyles {
         match self {
-            ButtonStyle::Primary => {
-                let is_light = cx.theme().appearance.is_light();
-                let foreground = primary_foreground(is_light);
-                ButtonLikeStyles {
-                    background: if is_light {
-                        rgb(0x2A43A8).into()
-                    } else {
-                        rgb(0xA9BCFF).into()
-                    },
-                    border_color: transparent_black(),
-                    label_color: foreground,
-                    icon_color: foreground,
-                }
-            }
-            ButtonStyle::PrimaryHuman => {
+            ButtonStyle::Primary | ButtonStyle::PrimaryHuman => {
                 let moon = cx.theme().moon();
                 ButtonLikeStyles {
                     background: moon.accent_human_hover,
@@ -505,21 +469,7 @@ impl ButtonStyle {
 
     pub(crate) fn active(self, cx: &mut App) -> ButtonLikeStyles {
         match self {
-            ButtonStyle::Primary => {
-                let is_light = cx.theme().appearance.is_light();
-                let foreground = primary_foreground(is_light);
-                ButtonLikeStyles {
-                    background: if is_light {
-                        rgb(0x223890).into()
-                    } else {
-                        rgb(0x6E8DF5).into()
-                    },
-                    border_color: transparent_black(),
-                    label_color: foreground,
-                    icon_color: foreground,
-                }
-            }
-            ButtonStyle::PrimaryHuman => {
+            ButtonStyle::Primary | ButtonStyle::PrimaryHuman => {
                 let moon = cx.theme().moon();
                 ButtonLikeStyles {
                     background: moon.accent_human_pressed,

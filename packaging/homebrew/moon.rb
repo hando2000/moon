@@ -13,6 +13,9 @@ cask "moon" do
   depends_on arch: :arm64
   depends_on :macos
 
+  # Moon updates itself from GitHub Releases; `brew upgrade` skips it unless --greedy.
+  auto_updates true
+
   app "Moon.app"
   binary "#{appdir}/Moon.app/Contents/MacOS/cli", target: "moon"
 
