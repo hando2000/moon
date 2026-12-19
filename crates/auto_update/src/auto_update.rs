@@ -3,8 +3,8 @@ use client::Client;
 use db::kvp::KeyValueStore;
 use futures_lite::StreamExt;
 use gpui::{
-    App, AppContext as _, AsyncApp, BackgroundExecutor, Context, Entity, Global, PromptButton,
-    Task, TaskExt, Window, actions,
+    App, AppContext as _, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, Global,
+    PromptButton, Task, TaskExt, Window, actions,
 };
 use http_client::{HttpClient, HttpClientWithUrl};
 use paths::remote_servers_dir;
@@ -404,12 +404,21 @@ struct AutoUpdateSetting(bool);
 
 /// Whether or not to automatically check for updates.
 ///
-/// Default: false
+/// Default: true
 impl Settings for AutoUpdateSetting {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         Self(content.auto_update.unwrap())
     }
 }
+
+/// Emitted when a check the user started finds no newer release, so the UI can
+/// confirm the check ran instead of staying silent.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AutoUpdateEvent {
+    UpToDate { version: Version },
+}
+
+impl EventEmitter<AutoUpdateEvent> for AutoUpdater {}
 
 #[derive(Default)]
 struct GlobalAutoUpdate(Option<Entity<AutoUpdater>>);
@@ -929,7 +938,13 @@ impl AutoUpdater {
                     AutoUpdateStatus::Updated { .. } => previous_status,
                     _ => AutoUpdateStatus::Idle,
                 };
+                let reports_up_to_date = this.update_check_type.is_manual() && !status.is_updated();
                 this.status = status;
+                if reports_up_to_date {
+                    cx.emit(AutoUpdateEvent::UpToDate {
+                        version: this.current_version.clone(),
+                    });
+                }
                 cx.notify();
             });
             return Ok(());
@@ -1594,6 +1609,7 @@ mod tests {
     use http_client::{FakeHttpClient, Response};
     use settings::default_settings;
     use std::{
+        cell::RefCell,
         rc::Rc,
         sync::{
             Arc,
@@ -1658,9 +1674,14 @@ mod tests {
     }
 
     #[test]
-    fn embedded_public_key_placeholder_fails_closed_and_parser_accepts_valid_keys() {
-        let error = parse_update_public_key(MOON_UPDATE_PUBLIC_KEY)
-            .expect_err("placeholder key must be rejected");
+    fn placeholder_public_key_fails_closed_and_parser_accepts_valid_keys() {
+        assert!(
+            parse_update_public_key(MOON_UPDATE_PUBLIC_KEY).is_ok(),
+            "the committed release key must parse"
+        );
+        let placeholder = "# Run script/release-key to generate the release key\n";
+        let error =
+            parse_update_public_key(placeholder).expect_err("placeholder key must be rejected");
         assert!(
             error.to_string().contains("not configured"),
             "unexpected error: {error:#}"
@@ -2040,7 +2061,7 @@ mod tests {
     impl Global for UpdatePublicKeyOverride {}
 
     #[gpui::test]
-    fn test_auto_update_defaults_to_false(cx: &mut TestAppContext) {
+    fn test_auto_update_defaults_to_true(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let mut store = SettingsStore::new(cx, &settings::default_settings());
             store
@@ -2050,7 +2071,7 @@ mod tests {
                 .set_user_settings("{}", cx)
                 .expect("Unable to set user settings");
             cx.set_global(store);
-            assert!(!AutoUpdateSetting::get_global(cx).0);
+            assert!(AutoUpdateSetting::get_global(cx).0);
         });
     }
 
@@ -2105,6 +2126,52 @@ mod tests {
                 .to_string()
                 .contains("release v0.1.0 has no asset named Moon-aarch64.dmg")
         }));
+    }
+
+    #[gpui::test]
+    async fn manual_check_without_newer_release_reports_up_to_date(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        let updater = cx.update(|cx| {
+            settings::init(cx);
+            let version = Version::new(0, 2, 0);
+            release_channel::init_test(version.clone(), ReleaseChannel::Stable, cx);
+            let http = FakeHttpClient::create(|_request| async move {
+                let release = serde_json::json!({
+                    "tag_name": "v0.2.0",
+                    "assets": [{
+                        "name": github_asset_name("zed", OS, ARCH)?,
+                        "browser_download_url": "https://test.example/current",
+                    }]
+                });
+                Ok(Response::new(release.to_string().into()))
+            });
+            cx.new(|cx| AutoUpdater::new(version, Client::new(http), cx))
+        });
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let events = events.clone();
+            cx.subscribe(&updater, move |_, event: &AutoUpdateEvent, _| {
+                events.borrow_mut().push(event.clone());
+            })
+        });
+
+        updater.update(cx, |updater, cx| {
+            updater.poll(UpdateCheckType::Automatic, cx)
+        });
+        cx.background_executor.run_until_parked();
+        assert!(events.borrow().is_empty(), "automatic checks stay quiet");
+
+        updater.update(cx, |updater, cx| updater.poll(UpdateCheckType::Manual, cx));
+        cx.background_executor.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            vec![AutoUpdateEvent::UpToDate {
+                version: Version::new(0, 2, 0)
+            }]
+        );
+        updater.read_with(cx, |updater, _| {
+            assert_eq!(updater.status(), AutoUpdateStatus::Idle);
+        });
     }
 
     #[gpui::test]

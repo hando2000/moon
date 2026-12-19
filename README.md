@@ -189,7 +189,7 @@ minisign -V -p crates/auto_update/moon_update.pub -m Moon-aarch64.dmg
 
 ### Updating
 
-Automatic update checks are off by default. Run **auto update: check** from the command palette, set `"auto_update": true` in settings, or re-run the install script (`brew upgrade --cask moon` for Homebrew). Moon refuses any update whose signature does not match its built-in public key.
+Moon checks GitHub Releases at launch and every 12 hours, downloads a new version in the background, and shows **Restart to update** in the title bar. **Moon → Check for Updates** checks right away. This works for the install script, Homebrew and DMG installs alike; turn it off with `"auto_update": false`. Moon 0.2.0 shipped with automatic checks off, so on 0.2.0 run **Check for Updates** once. Moon refuses any update whose signature does not match its built-in public key.
 
 ## Uninstall
 

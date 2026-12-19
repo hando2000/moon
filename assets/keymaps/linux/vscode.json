@@ -23,7 +23,7 @@
     "use_key_equivalents": true,
     "bindings": {
       // In VS Code `ctrl-k z` is Zen Mode; the word wrap toggle moves to `alt-z`.
-      "ctrl-k z": "workspace::ToggleCenteredLayout",
+      "ctrl-k z": "workspace::ToggleNightMode",
       "shift-alt-h": "call_hierarchy::ShowIncomingCalls",
     },
   },

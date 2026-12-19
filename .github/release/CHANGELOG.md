@@ -6,6 +6,7 @@ Moon's desktop manifest starts at version 0.1.0. See [NOTICE](../../NOTICE) for 
 
 - Improved Moon controls, Home, empty panels, review actions, agent tab markers, and the app icon.
 - Fixed the install script when a release only published per-platform SHA-256 checksums, and updated the Homebrew cask to 0.2.0.
+- Improved updates: Moon now checks for, downloads and installs new releases automatically, and confirms when you already have the latest version.
 
 ## 0.2.0 - 2026-12-18
 

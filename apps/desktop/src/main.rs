@@ -511,7 +511,7 @@ fn main() {
             return;
         }
         start_feature_groups(&registry, runtime_profile, agent_shell_env_rx, cx);
-        // docs/memory-benchmark.md times each profile's startup from this line.
+        // docs/memory-benchmark.md times startup from this line.
         log::info!(
             "the {runtime_profile} profile's plugins were active {} ms after launch",
             launched_at.elapsed().as_millis()

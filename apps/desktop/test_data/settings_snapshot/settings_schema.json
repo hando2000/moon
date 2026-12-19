@@ -1642,7 +1642,7 @@
         "boolean",
         "null"
       ],
-      "description": "Whether or not to automatically check for updates.\n\nDefault: false"
+      "description": "Whether or not to automatically check for updates.\n\nDefault: true"
     },
     "base_keymap": {
       "anyOf": [
@@ -12499,7 +12499,7 @@
             "boolean",
             "null"
           ],
-          "description": "Whether or not to automatically check for updates.\n\nDefault: false"
+          "description": "Whether or not to automatically check for updates.\n\nDefault: true"
         },
         "base_keymap": {
           "anyOf": [

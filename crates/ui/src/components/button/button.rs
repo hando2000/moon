@@ -463,15 +463,9 @@ impl RenderOnce for Button {
 
         let style_default_color = if !is_disabled && !is_selected && self.label_color.is_none() {
             match effective_style {
-                ButtonStyle::Primary => {
-                    let inverse_ink = if cx.theme().appearance.is_light() {
-                        gpui::rgb(0xFAFAF7).into()
-                    } else {
-                        gpui::rgb(0x0E0F13).into()
-                    };
-                    Some(Color::Custom(inverse_ink))
+                ButtonStyle::Primary | ButtonStyle::PrimaryHuman => {
+                    Some(Color::Custom(cx.theme().moon().text_on_accent))
                 }
-                ButtonStyle::PrimaryHuman => Some(Color::Custom(cx.theme().moon().text_on_accent)),
                 ButtonStyle::PrimaryAgent | ButtonStyle::DangerSolid => {
                     Some(Color::Custom(cx.theme().moon().text_on_agent))
                 }
