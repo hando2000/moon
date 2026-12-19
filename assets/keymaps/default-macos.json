@@ -1180,6 +1180,7 @@
       "cmd--": ["moon::DecreaseUiFontSize", { "persist": false }],
       "cmd-0": ["moon::ResetUiFontSize", { "persist": false }],
       "cmd-enter": "onboarding::Finish",
+      "enter": "onboarding::Finish",
     },
   },
   {
