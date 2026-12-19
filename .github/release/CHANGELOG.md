@@ -4,6 +4,7 @@ Moon's desktop manifest starts at version 0.1.0. See [NOTICE](../../NOTICE) for 
 
 ## Unreleased
 
+- Improved the startup splash: a soft moonrise with a radial glow and horizon, a phase line that names the real startup step, slow-start and startup-error states with Show log, safe mode and Quit, a crossfade into the workspace, and artwork for Daymoon and Eclipse. Added `--safe-mode` to start without extensions.
 - Improved the title bar and empty pane with the theme-aware small Moon mark, and widened the default sidebar to 320px.
 - Improved Moon controls, Home, empty panels, review actions, agent tab markers, and the app icon.
 - Fixed the install script when a release only published per-platform SHA-256 checksums, and updated the Homebrew cask to 0.2.0.
