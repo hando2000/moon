@@ -4967,10 +4967,9 @@ impl Pane {
             .items_center()
             .gap_3()
             .child(
-                gpui::img("images/moon_icon.png")
-                    .size(px(36.))
+                div()
                     .opacity(0.6)
-                    .flex_none(),
+                    .child(ui::MoonMark::small().size(px(32.))),
             )
             .child(
                 v_flex()

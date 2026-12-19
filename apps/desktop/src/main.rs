@@ -9,6 +9,8 @@ mod moon;
 mod open_requests;
 mod reliability;
 mod themes_and_fonts;
+#[cfg(test)]
+mod visual_cards;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;

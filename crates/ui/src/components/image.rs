@@ -157,6 +157,81 @@ impl Component for Vector {
     }
 }
 
+/// Which theme-specific artwork [`MoonMark`] draws.
+#[derive(Debug, PartialEq, Eq, Copy, Clone, EnumIter)]
+pub enum MoonMarkVariant {
+    /// Light crescent for dark themes (Nocturne).
+    Nocturne,
+    /// Dark ink crescent for light themes (Daymoon).
+    Daymoon,
+    /// Outlined crescent for high-contrast themes (Eclipse).
+    Eclipse,
+}
+
+impl MoonMarkVariant {
+    pub fn for_theme(cx: &App) -> Self {
+        let theme = cx.theme();
+        if theme.moon_tokens().high_contrast {
+            Self::Eclipse
+        } else if theme.appearance.is_light() {
+            Self::Daymoon
+        } else {
+            Self::Nocturne
+        }
+    }
+
+    pub fn small_path(self) -> &'static str {
+        match self {
+            Self::Nocturne => "images/moon_mark_small_nocturne.svg",
+            Self::Daymoon => "images/moon_mark_small_daymoon.svg",
+            Self::Eclipse => "images/moon_mark_small_eclipse.svg",
+        }
+    }
+}
+
+/// The Moon mark drawn at 32px or below (title bar, empty panes, toasts).
+///
+/// Use this instead of the PNG app icon anywhere in the UI (07 §17.3).
+/// The artwork follows the active theme unless a variant is set.
+#[derive(IntoElement)]
+pub struct MoonMark {
+    size: Pixels,
+    variant: Option<MoonMarkVariant>,
+}
+
+impl MoonMark {
+    pub const SMALL_SIZE: Pixels = px(16.);
+    pub const MAX_SMALL_SIZE: Pixels = px(32.);
+
+    /// The 16px mark used in the title bar.
+    pub fn small() -> Self {
+        Self {
+            size: Self::SMALL_SIZE,
+            variant: None,
+        }
+    }
+
+    /// Sets the rendered size, capped at 32px where the small artwork stops being legible.
+    pub fn size(mut self, size: Pixels) -> Self {
+        self.size = size.min(Self::MAX_SMALL_SIZE);
+        self
+    }
+
+    pub fn variant(mut self, variant: MoonMarkVariant) -> Self {
+        self.variant = Some(variant);
+        self
+    }
+}
+
+impl RenderOnce for MoonMark {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let variant = self
+            .variant
+            .unwrap_or_else(|| MoonMarkVariant::for_theme(cx));
+        gpui::img(variant.small_path()).size(self.size).flex_none()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -196,5 +271,24 @@ mod tests {
                 "Vector {vector:?} does not exist at {path:?}"
             );
         }
+    }
+
+    #[test]
+    fn all_moon_mark_assets_exist() {
+        let asset_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        for variant in MoonMarkVariant::iter() {
+            let path = asset_path.join(variant.small_path());
+            assert!(
+                path.exists(),
+                "MoonMark {variant:?} does not exist at {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn moon_mark_size_is_capped_at_small_range() {
+        assert_eq!(MoonMark::small().size, px(16.));
+        assert_eq!(MoonMark::small().size(px(22.)).size, px(22.));
+        assert_eq!(MoonMark::small().size(px(64.)).size, px(32.));
     }
 }

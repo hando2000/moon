@@ -29,6 +29,8 @@ jobs:
           fetch-depth: 0
       - name: Check visible Zed links
         run: python3 script/ci/no_zed_traces.py
+      - name: Check the Moon app icon is not used in UI code
+        run: script/check-moon-icon-usage
       - name: Test change detection
         run: python3 -m unittest discover -s script/ci -p 'test_*.py'
       - id: changes

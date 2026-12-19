@@ -14,8 +14,30 @@ impl MoonDuration {
     pub const SLOW: Duration = Duration::from_millis(400);
     pub const TIDAL: Duration = Duration::from_millis(800);
     pub const PHASE_STEP: Duration = Duration::from_millis(150);
+    /// The moon rising 12px on the splash (07 §17.1).
+    pub const MOONRISE: Duration = Duration::from_millis(480);
     pub const ORBIT: Duration = Duration::from_millis(2400);
     pub const REDUCED_CROSSFADE: Duration = Duration::from_millis(120);
+    pub const REDUCED: Duration = Self::REDUCED_CROSSFADE;
+}
+
+/// Whether macOS Reduce Motion (or a test override) is on. Callers swap translate/scale
+/// motion for a [`MoonDuration::REDUCED`] crossfade when this is true.
+pub fn reduced(cx: &App) -> bool {
+    cx.reduce_motion()
+}
+
+/// Returns `duration`, or the 120ms Reduce Motion crossfade when Reduce Motion is on.
+pub fn motion_duration(duration: Duration, cx: &App) -> Duration {
+    reduced_duration(duration, reduced(cx))
+}
+
+fn reduced_duration(duration: Duration, reduce_motion: bool) -> Duration {
+    if reduce_motion {
+        MoonDuration::REDUCED
+    } else {
+        duration
+    }
 }
 
 pub enum MoonEasing {
@@ -40,11 +62,7 @@ impl MoonEasing {
 
 /// Hover and press color changes. Motion uses 90ms; Reduce Motion uses the 120ms crossfade.
 pub fn hover_press_duration(reduce_motion: bool) -> Duration {
-    if reduce_motion {
-        MoonDuration::REDUCED_CROSSFADE
-    } else {
-        MoonDuration::QUICK
-    }
+    reduced_duration(MoonDuration::QUICK, reduce_motion)
 }
 
 pub fn moon_ease_progress(elapsed: Duration, duration: Duration) -> f32 {
@@ -302,6 +320,44 @@ mod tests {
             moon_ease_progress(MoonDuration::QUICK, MoonDuration::QUICK),
             1.0
         );
+    }
+
+    #[test]
+    fn canonical_durations_and_reduced_swap() {
+        assert_eq!(MoonDuration::PHASE_STEP, Duration::from_millis(150));
+        assert_eq!(MoonDuration::QUICK, Duration::from_millis(90));
+        assert_eq!(MoonDuration::SWIFT, Duration::from_millis(160));
+        assert_eq!(MoonDuration::SMOOTH, Duration::from_millis(240));
+        assert_eq!(MoonDuration::SLOW, Duration::from_millis(400));
+        assert_eq!(MoonDuration::MOONRISE, Duration::from_millis(480));
+        assert_eq!(MoonDuration::TIDAL, Duration::from_millis(800));
+        assert_eq!(MoonDuration::REDUCED, Duration::from_millis(120));
+        assert_eq!(
+            reduced_duration(MoonDuration::MOONRISE, false),
+            MoonDuration::MOONRISE
+        );
+        assert_eq!(
+            reduced_duration(MoonDuration::MOONRISE, true),
+            MoonDuration::REDUCED
+        );
+    }
+
+    #[gpui::test]
+    fn reduced_reads_the_accessibility_setting(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_reduce_motion_override(Some(true));
+            assert!(reduced(cx));
+            assert_eq!(
+                motion_duration(MoonDuration::SMOOTH, cx),
+                MoonDuration::REDUCED
+            );
+            cx.set_reduce_motion_override(Some(false));
+            assert!(!reduced(cx));
+            assert_eq!(
+                motion_duration(MoonDuration::SMOOTH, cx),
+                MoonDuration::SMOOTH
+            );
+        });
     }
 
     #[test]

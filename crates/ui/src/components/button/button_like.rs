@@ -1492,4 +1492,61 @@ mod tests {
             window.draw(cx).clear(cx);
         });
     }
+
+    #[gpui::test]
+    fn sweeping_across_one_hundred_buttons_does_not_panic(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, Render, point};
+
+        const BUTTON_COUNT: usize = 100;
+        const ROW_HEIGHT: f32 = 28.;
+
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+
+        struct ManyButtons;
+
+        impl Render for ManyButtons {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                v_flex()
+                    .size_full()
+                    .children((0..BUTTON_COUNT).map(|index| {
+                        Button::new(("sweep", index), "Hover")
+                            .style(if index % 2 == 0 {
+                                ButtonStyle::Secondary
+                            } else {
+                                ButtonStyle::Subtle
+                            })
+                            .full_width()
+                    }))
+            }
+        }
+
+        let (_view, cx) = cx.add_window_view(|_, _| ManyButtons);
+        cx.simulate_resize(gpui::size(px(320.), px(ROW_HEIGHT * BUTTON_COUNT as f32)));
+        let modifiers = Modifiers::default();
+
+        for _ in 0..2 {
+            for index in 0..BUTTON_COUNT {
+                let position = point(px(12.), px(ROW_HEIGHT * index as f32 + ROW_HEIGHT / 2.));
+                cx.simulate_mouse_move(position, None, modifiers);
+            }
+            for index in (0..BUTTON_COUNT).rev() {
+                let position = point(px(12.), px(ROW_HEIGHT * index as f32 + ROW_HEIGHT / 2.));
+                cx.simulate_mouse_move(position, None, modifiers);
+            }
+        }
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+    }
 }

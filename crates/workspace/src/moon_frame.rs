@@ -28,8 +28,8 @@ pub const STATUS_BAR_HEIGHT: Pixels = px(26.0);
 pub const ACTIVITY_BAR_WIDTH: Pixels = px(44.0);
 pub const ACTIVITY_BAR_SLOT_SIZE: Pixels = px(32.0);
 pub const ACTIVITY_BAR_ICON_SIZE: Pixels = px(20.0);
-pub const SIDEBAR_DEFAULT_WIDTH: Pixels = px(260.0);
-pub const SIDEBAR_MIN_WIDTH: Pixels = px(200.0);
+pub const SIDEBAR_DEFAULT_WIDTH: Pixels = px(320.0);
+pub const SIDEBAR_MIN_WIDTH: Pixels = px(260.0);
 pub const SIDEBAR_MAX_WIDTH: Pixels = px(480.0);
 pub const ORBIT_RAIL_WIDTH: Pixels = px(44.0);
 pub const ORBIT_PANEL_DEFAULT_WIDTH: Pixels = px(400.0);
@@ -679,8 +679,8 @@ mod tests {
         assert_eq!(ACTIVITY_BAR_WIDTH, px(44.0));
         assert_eq!(ACTIVITY_BAR_SLOT_SIZE, px(32.0));
         assert_eq!(ACTIVITY_BAR_ICON_SIZE, px(20.0));
-        assert_eq!(SIDEBAR_DEFAULT_WIDTH, px(260.0));
-        assert_eq!(SIDEBAR_MIN_WIDTH, px(200.0));
+        assert_eq!(SIDEBAR_DEFAULT_WIDTH, px(320.0));
+        assert_eq!(SIDEBAR_MIN_WIDTH, px(260.0));
         assert_eq!(SIDEBAR_MAX_WIDTH, px(480.0));
         assert_eq!(ORBIT_RAIL_WIDTH, px(44.0));
         assert_eq!(ORBIT_PANEL_DEFAULT_WIDTH, px(400.0));
@@ -701,10 +701,18 @@ mod tests {
         assert_eq!(clamp_bottom_dock_height(px(600.0), px(800.0)), px(480.0));
 
         // Orbit overlay switches on when remaining editor width drops below 560px.
-        // At 1440 (minus 44 activity + 44 rail = 1352): 1352 - 260 - 400 = 692 >= 560 -> docked.
-        assert!(!should_right_dock_overlay(px(1352.0), px(260.0), px(400.0)));
-        // At 1280 (minus 44 activity + 44 rail = 1192): 1192 - 260 - 400 = 532 < 560 -> overlay e3.
-        assert!(should_right_dock_overlay(px(1192.0), px(260.0), px(400.0)));
+        // At 1440 (minus 44 activity + 44 rail = 1352): 1352 - 320 - 400 = 632 >= 560 -> docked.
+        assert!(!should_right_dock_overlay(
+            px(1352.0),
+            SIDEBAR_DEFAULT_WIDTH,
+            ORBIT_PANEL_DEFAULT_WIDTH
+        ));
+        // At 1280 (minus 44 activity + 44 rail = 1192): 1192 - 320 - 400 = 472 < 560 -> overlay e3.
+        assert!(should_right_dock_overlay(
+            px(1192.0),
+            SIDEBAR_DEFAULT_WIDTH,
+            ORBIT_PANEL_DEFAULT_WIDTH
+        ));
     }
 
     #[test]
