@@ -584,6 +584,14 @@ fn main() {
             let workspace = cx.entity().downgrade();
             window.on_next_frame(move |window, cx| poll_splash_usable(workspace, window, cx));
         });
+        // Home is its own window, not a workspace, so a launch that lands on Home
+        // would otherwise leave the splash up on "Waking the editor…" forever.
+        let home_usable = cx.observe_new::<plugin_home::Home>(|_, window, _| {
+            let Some(window) = window else {
+                return;
+            };
+            window.on_next_frame(|_, cx| moon_splash::note_workspace_usable(cx));
+        });
 
         let restore_finished = cx.background_spawn(restore_task).shared();
 
@@ -628,6 +636,7 @@ fn main() {
         cx.spawn(async move |cx| {
             let _first_window_subscription = _first_window_subscription;
             let _splash_usable = splash_usable;
+            let _home_usable = home_usable;
             let first_window_placed = first_window_rx.shared();
             while let Some(urls) = open_rx.next().await {
                 // On a macOS cold launch, `zed <path>` arrives here after startup already
