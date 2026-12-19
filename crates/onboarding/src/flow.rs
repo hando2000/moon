@@ -1,22 +1,28 @@
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use agent_spi::{AgentProfileId, ProviderAvailability};
 use db::kvp::KeyValueStore;
 use fs::Fs;
 use gpui::{
-    Action, AnyElement, App, Context, Entity, Focusable, Global, IntoElement, KeyContext, Render,
-    ScrollHandle, StatefulInteractiveElement, Subscription, WeakEntity, Window,
+    Action, App, ClipboardItem, Context, Entity, Focusable, Global, IntoElement, KeyContext,
+    Render, Subscription, Task, WeakEntity, Window,
 };
 use moon_credentials::CredentialStore;
 use settings::SettingsStore;
-use ui::{WithScrollbar as _, prelude::*};
+use ui::prelude::*;
 
+use super::agents_step::{AgentsStep, ProviderCard, provider_icon};
+use super::keymap_step::{self, DetectedEditor, KeymapStep};
 use super::progress::{
-    OnboardingProgress, OnboardingStep, PROGRESS_KEY, STEPS, availability_for, decide_unreadable,
-    defaults_on_skip, first_ready_provider, ordered_provider_ids, provider_display_name,
-    ready_summary, step_label, write_choices,
+    OnboardingProgress, OnboardingStep, PROGRESS_KEY, availability_for, base_keymap_label,
+    decide_unreadable, defaults_on_skip, first_ready_provider, ordered_provider_ids, previous_step,
+    provider_display_name, write_choices,
 };
-use super::{FIRST_OPEN, Finish, ImportVsCodeSettings, Onboarding};
+use super::scene::{EventHandler, FirstLight, OnboardingEvent, OnboardingScene};
+use super::theme_step::{self, ThemeStep};
+use super::{FIRST_OPEN, Finish, ImportCursorSettings, ImportVsCodeSettings, Onboarding};
 
 const DEEPSEEK_KEY: moon_credentials::CredentialKey<'static> = moon_credentials::CredentialKey {
     service: "moon.provider",
@@ -34,6 +40,10 @@ pub(super) struct Flow {
     output_for: Option<String>,
     save_failed: bool,
     sample_clicked: bool,
+    step_entered_at: Instant,
+    editors: Vec<DetectedEditor>,
+    editor_scan: Option<Task<()>>,
+    show_import_details: bool,
 }
 
 impl Flow {
@@ -53,6 +63,10 @@ impl Flow {
             output_for: None,
             save_failed: false,
             sample_clicked: false,
+            step_entered_at: Instant::now(),
+            editors: Vec::new(),
+            editor_scan: None,
+            show_import_details: false,
         }
     }
 
@@ -68,6 +82,10 @@ impl Flow {
             output_for: None,
             save_failed: false,
             sample_clicked: self.sample_clicked,
+            step_entered_at: self.step_entered_at,
+            editors: self.editors.clone(),
+            editor_scan: None,
+            show_import_details: self.show_import_details,
         }
     }
 }
@@ -175,7 +193,6 @@ impl Onboarding {
             let mut page = Self {
                 workspace: Some(workspace.weak_handle()),
                 focus_handle: cx.focus_handle(),
-                scroll_handle: ScrollHandle::new(),
                 _settings_subscription: cx.observe_global::<SettingsStore>(|_, cx| cx.notify()),
                 flow: Flow::new(progress, credentials, Some(fs)),
             };
@@ -184,6 +201,9 @@ impl Onboarding {
                 OnboardingStep::Agents | OnboardingStep::FirstLight
             ) {
                 page.watch_providers(cx);
+            }
+            if page.step() == OnboardingStep::Keymap {
+                page.scan_editors(cx);
             }
             page
         });
@@ -201,7 +221,6 @@ impl Onboarding {
         let entity = cx.new(|cx| Self {
             workspace: None,
             focus_handle: cx.focus_handle(),
-            scroll_handle: ScrollHandle::new(),
             _settings_subscription: cx.observe_global::<SettingsStore>(|_, cx| cx.notify()),
             flow: Flow::new(progress, credentials, fs),
         });
@@ -213,7 +232,6 @@ impl Onboarding {
         let mut cloned = Self {
             workspace: self.workspace.clone(),
             focus_handle: cx.focus_handle(),
-            scroll_handle: ScrollHandle::new(),
             _settings_subscription: cx.observe_global::<SettingsStore>(|_, cx| cx.notify()),
             flow: self.flow.duplicate(),
         };
@@ -248,7 +266,7 @@ impl Onboarding {
         if self.flow.progress.step != OnboardingStep::Welcome {
             return;
         }
-        self.flow.progress.step = OnboardingStep::Theme;
+        self.set_step(OnboardingStep::Theme);
         if self.flow.progress.theme.is_none() {
             self.flow.progress.theme = Some(theme::MOON_NOCTURNE_THEME.to_string());
         }
@@ -260,21 +278,178 @@ impl Onboarding {
         match self.flow.progress.step {
             OnboardingStep::Welcome => self.begin_setup(cx),
             OnboardingStep::Theme => {
-                self.flow.progress.step = OnboardingStep::Keymap;
+                self.set_step(OnboardingStep::Keymap);
                 if self.flow.progress.keymap.is_none() {
                     self.flow.progress.keymap = Some("Moon".to_string());
                 }
+                self.scan_editors(cx);
                 self.persist_and_apply(cx);
                 cx.notify();
             }
             OnboardingStep::Keymap => self.enter_agents(cx),
             OnboardingStep::Agents => {
-                self.flow.progress.step = OnboardingStep::FirstLight;
+                self.set_step(OnboardingStep::FirstLight);
                 self.sync_default_agent(cx);
                 self.persist_and_apply(cx);
                 cx.notify();
             }
             OnboardingStep::FirstLight => self.complete(cx),
+        }
+    }
+
+    fn set_step(&mut self, step: OnboardingStep) {
+        if self.flow.progress.step != step {
+            self.flow.progress.step = step;
+            self.flow.step_entered_at = Instant::now();
+        }
+    }
+
+    pub(crate) fn go_back(&mut self, cx: &mut Context<Self>) {
+        let Some(previous) = previous_step(self.step()) else {
+            return;
+        };
+        if self.flow.progress.completed {
+            return;
+        }
+        self.set_step(previous);
+        if previous == OnboardingStep::Keymap {
+            self.scan_editors(cx);
+        }
+        self.persist_and_apply(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_event(
+        &mut self,
+        event: OnboardingEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            OnboardingEvent::BeginSetup => self.begin_setup(cx),
+            OnboardingEvent::Continue => self.primary_action(window, cx),
+            OnboardingEvent::Back => self.go_back(cx),
+            OnboardingEvent::SkipSetup => self.skip_setup(cx),
+            OnboardingEvent::ImportSettings => self.import_vscode(window, cx),
+            OnboardingEvent::SelectTheme(name) => self.select_theme(name, Some(window), cx),
+            OnboardingEvent::SetMatchSystemAppearance(enabled) => {
+                self.flow.progress.match_system_appearance = enabled;
+                self.persist_and_apply(cx);
+                cx.notify();
+            }
+            OnboardingEvent::SetBufferFontSize(size) => {
+                self.flow.progress.buffer_font_size = Some(size);
+                self.persist_and_apply(cx);
+                cx.notify();
+            }
+            OnboardingEvent::SelectImportSource(source) => self.select_import_source(source, cx),
+            OnboardingEvent::SelectBaseKeymap(keymap) => self.select_keymap(keymap, cx),
+            OnboardingEvent::SetInstallCli(enabled) => {
+                self.flow.progress.install_cli = enabled;
+                persist(&self.flow.progress, cx);
+                cx.notify();
+            }
+            OnboardingEvent::ToggleImportDetails => {
+                self.flow.show_import_details = !self.flow.show_import_details;
+                cx.notify();
+            }
+            OnboardingEvent::SignIn(id) => self.sign_in(&id, cx),
+            OnboardingEvent::HowToInstall(id) => self.how_to_install(&id, cx),
+            OnboardingEvent::RetryProvider(id) => self.retry_provider(&id, cx),
+            OnboardingEvent::CopyCommand(command) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(command));
+            }
+            OnboardingEvent::ToggleOutput(id) => self.toggle_output(&id, cx),
+            OnboardingEvent::SaveDeepSeekKey => self.activate_deepseek_button(cx),
+            OnboardingEvent::OpenFolder => self.open_folder(window, cx),
+            OnboardingEvent::CloneRepository => self.clone_repository(window, cx),
+            OnboardingEvent::ConnectRemote => self.connect_remote(window, cx),
+            OnboardingEvent::OpenSample => self.open_sample_project(cx),
+        }
+    }
+
+    pub(crate) fn select_import_source(&mut self, source: Option<String>, cx: &mut Context<Self>) {
+        let keymap = match &source {
+            Some(id) => self
+                .flow
+                .editors
+                .iter()
+                .find(|editor| &editor.id == id)
+                .map(|editor| editor.base_keymap),
+            None => Some("Moon"),
+        };
+        self.flow.progress.import_from = source;
+        if let Some(keymap) = keymap {
+            self.flow.progress.keymap = Some(keymap.to_string());
+        }
+        self.persist_and_apply(cx);
+        cx.notify();
+    }
+
+    fn scan_editors(&mut self, cx: &mut Context<Self>) {
+        if self.flow.editor_scan.is_some() || !self.flow.editors.is_empty() {
+            return;
+        }
+        let scan = cx.background_spawn(async move { keymap_step::detect_editors() });
+        self.flow.editor_scan = Some(cx.spawn(async move |this, cx| {
+            let editors = scan.await;
+            if let Err(error) = this.update(cx, |this, cx| {
+                this.flow.editor_scan = None;
+                this.flow.editors = editors;
+                cx.notify();
+            }) {
+                zlog::error!("onboarding closed before the editor scan finished: {error}");
+            }
+        }));
+    }
+
+    /// Imports from the editor picked on the Keymap step and installs the `moon` command when
+    /// the box is ticked. Other editors only set the base keymap.
+    fn leave_keymap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.flow.progress.import_from.as_deref() {
+            Some("vscode") => {
+                self.flow.progress.imported_vscode = true;
+                window
+                    .dispatch_action(ImportVsCodeSettings { skip_prompt: true }.boxed_clone(), cx);
+            }
+            Some("cursor") => {
+                window
+                    .dispatch_action(ImportCursorSettings { skip_prompt: true }.boxed_clone(), cx);
+            }
+            _ => {}
+        }
+        if self.flow.progress.install_cli {
+            window.dispatch_action(install_cli::InstallCliBinary.boxed_clone(), cx);
+        }
+    }
+
+    fn provider_status_for(&self, id: &str, cx: &App) -> ProviderAvailability {
+        let source = agent_spi::provider_status(cx);
+        availability_for(source.as_deref(), &AgentProfileId::new(id))
+    }
+
+    /// Copies the provider's login command so it can be run in a terminal, then probes again.
+    pub(crate) fn sign_in(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let ProviderAvailability::NeedsAuth {
+            login_command: Some(command),
+        } = self.provider_status_for(id, cx)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(command));
+        }
+        self.retry_provider(id, cx);
+    }
+
+    pub(crate) fn how_to_install(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let ProviderAvailability::NotInstalled {
+            install_command,
+            guide_url,
+        } = self.provider_status_for(id, cx)
+        {
+            if let Some(url) = guide_url {
+                cx.open_url(&url);
+            } else if let Some(command) = install_command {
+                cx.write_to_clipboard(ClipboardItem::new_string(command));
+            }
         }
     }
 
@@ -284,6 +459,7 @@ impl Onboarding {
         }
         let source = agent_spi::provider_status(cx);
         self.flow.progress = defaults_on_skip(source.as_deref());
+        self.flow.step_entered_at = Instant::now();
         self.watch_providers(cx);
         self.persist_and_apply(cx);
         cx.notify();
@@ -322,7 +498,7 @@ impl Onboarding {
     }
 
     pub(crate) fn enter_agents(&mut self, cx: &mut Context<Self>) {
-        self.flow.progress.step = OnboardingStep::Agents;
+        self.set_step(OnboardingStep::Agents);
         self.watch_providers(cx);
         self.persist_and_apply(cx);
         cx.notify();
@@ -368,6 +544,18 @@ impl Onboarding {
         persist(&self.flow.progress, cx);
     }
 
+    pub(crate) fn provider_cards(&self, cx: &App) -> Vec<ProviderCard> {
+        self.provider_rows(cx)
+            .into_iter()
+            .map(|row| ProviderCard {
+                name: SharedString::from(provider_display_name(&row.id).to_string()),
+                icon: provider_icon(&row.id),
+                id: row.id,
+                availability: row.availability,
+            })
+            .collect()
+    }
+
     pub(crate) fn provider_rows(&self, cx: &App) -> Vec<ProviderRow> {
         let source = agent_spi::provider_status(cx);
         let extras = source
@@ -390,38 +578,22 @@ impl Onboarding {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn agents_summary(&self, cx: &App) -> String {
-        let rows = self.provider_rows(cx);
-        let ready = rows
-            .iter()
-            .filter(|row| row.availability.is_ready())
-            .count();
-        let detecting = rows.iter().any(|row| {
-            matches!(
-                row.availability,
-                ProviderAvailability::Detecting | ProviderAvailability::CheckingVersion
-            )
-        });
-        if ready == 0 && detecting {
-            "Checking agents".to_string()
-        } else {
-            ready_summary(ready)
-        }
+        self.agents_overview(cx).ready_line()
     }
 
+    #[cfg(test)]
     pub(crate) fn continue_label(&self, cx: &App) -> &'static str {
-        if self.flow.progress.step == OnboardingStep::Agents && self.ready_count(cx) == 0 {
-            "Continue without agents"
-        } else {
-            "Continue"
-        }
+        self.agents_overview(cx).continue_label()
     }
 
-    fn ready_count(&self, cx: &App) -> usize {
-        self.provider_rows(cx)
-            .iter()
-            .filter(|row| row.availability.is_ready())
-            .count()
+    #[cfg(test)]
+    fn agents_overview(&self, cx: &App) -> AgentsStep {
+        AgentsStep {
+            providers: self.provider_cards(cx),
+            ..AgentsStep::default()
+        }
     }
 
     pub(crate) fn retry_provider(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -429,24 +601,6 @@ impl Onboarding {
             let profile = AgentProfileId::new(id);
             source.refresh(Some(&profile));
         }
-        cx.notify();
-    }
-
-    pub(crate) fn skip_provider(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(source) = agent_spi::provider_status(cx) {
-            let profile = AgentProfileId::new(id);
-            source.skip(&profile, true);
-        }
-        if !self
-            .flow
-            .progress
-            .skipped_providers
-            .iter()
-            .any(|existing| existing == id)
-        {
-            self.flow.progress.skipped_providers.push(id.to_string());
-        }
-        self.persist_and_apply(cx);
         cx.notify();
     }
 
@@ -508,6 +662,7 @@ impl Onboarding {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn deepseek_action_label(&self) -> &'static str {
         if self.flow.deepseek_saved {
             "Replace"
@@ -528,18 +683,37 @@ impl Onboarding {
             return;
         }
         self.flow.progress.completed = true;
-        self.flow.progress.step = OnboardingStep::FirstLight;
+        self.set_step(OnboardingStep::FirstLight);
         persist(&self.flow.progress, cx);
         mark_seen(cx);
         apply_settings(&self.flow.progress, &self.flow.fs, cx);
         cx.notify();
     }
 
+    /// Closing First light without opening anything finishes setup and lands on Home, rather
+    /// than leaving an empty workspace behind.
+    pub(crate) fn dismissed(&self, cx: &mut App) {
+        let progress = &self.flow.progress;
+        if progress.completed || progress.step != OnboardingStep::FirstLight {
+            return;
+        }
+        let completed = OnboardingProgress {
+            completed: true,
+            ..progress.clone()
+        };
+        persist(&completed, cx);
+        mark_seen(cx);
+        cx.defer(|cx| cx.dispatch_action(&moon_actions::workspace::OpenHome));
+    }
+
     pub(crate) fn primary_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.flow.progress.step == OnboardingStep::FirstLight {
-            self.open_folder(window, cx);
-        } else {
-            self.continue_step(cx);
+        match self.flow.progress.step {
+            OnboardingStep::FirstLight => self.open_folder(window, cx),
+            OnboardingStep::Keymap => {
+                self.leave_keymap(window, cx);
+                self.continue_step(cx);
+            }
+            _ => self.continue_step(cx),
         }
     }
 
@@ -592,58 +766,18 @@ fn show_key_field(id: &str, saved: bool, availability: &ProviderAvailability) ->
             ))
 }
 
-fn status_line(availability: &ProviderAvailability) -> String {
-    match availability {
-        ProviderAvailability::Detecting | ProviderAvailability::CheckingVersion => {
-            "Checking".to_string()
-        }
-        ProviderAvailability::Ready {
-            version,
-            account_masked,
-        } => match (account_masked.as_deref(), version.as_deref()) {
-            (Some(account), Some(version)) => format!("Ready {account} {version}"),
-            (Some(account), None) => format!("Ready {account}"),
-            (None, Some(version)) => format!("Ready {version}"),
-            (None, None) => "Ready".to_string(),
-        },
-        ProviderAvailability::NeedsAuth { .. } => "Sign in".to_string(),
-        ProviderAvailability::NotInstalled { .. } => "Not installed".to_string(),
-        ProviderAvailability::Outdated { current, minimum } => {
-            format!("Outdated {current} (needs {minimum})")
-        }
-        ProviderAvailability::NeedsKey => "Needs a key".to_string(),
-        ProviderAvailability::Error { exit_code, .. } => match exit_code {
-            Some(code) => format!("Error (exit {code})"),
-            None => "Error".to_string(),
-        },
-        ProviderAvailability::Skipped => "Skipped".to_string(),
-    }
-}
-
-fn command_line(availability: &ProviderAvailability) -> Option<&str> {
-    match availability {
-        ProviderAvailability::NeedsAuth { login_command } => login_command.as_deref(),
-        ProviderAvailability::NotInstalled {
-            install_command, ..
-        } => install_command.as_deref(),
-        _ => None,
-    }
-}
-
 pub(super) fn render(
     this: &mut Onboarding,
     window: &mut Window,
     cx: &mut Context<Onboarding>,
 ) -> impl IntoElement {
     let step = this.step();
-    let summary = this.agents_summary(cx);
-    let continue_label = this.continue_label(cx);
-    let rows = this.provider_rows(cx);
+    let providers = this.provider_cards(cx);
     let deepseek_input = if step == OnboardingStep::Agents
         && !this.flow.deepseek_saved
-        && rows
+        && providers
             .iter()
-            .any(|row| show_key_field(&row.id, false, &row.availability))
+            .any(|card| show_key_field(&card.id, false, &card.availability))
     {
         Some(
             this.flow
@@ -658,13 +792,47 @@ pub(super) fn render(
     } else {
         None
     };
-    let save_failed = this.flow.save_failed;
-    let deepseek_action = this.deepseek_action_label();
-    let saved = this.flow.deepseek_saved;
-    let output_for = this.flow.output_for.clone();
-    let selected_theme = this.flow.progress.theme.clone();
-    let selected_keymap = this.flow.progress.keymap.clone();
-    let sample_ready = this.sample_project_available();
+    let progress = &this.flow.progress;
+    let agents = AgentsStep {
+        providers,
+        deepseek_input,
+        deepseek_saved: this.flow.deepseek_saved,
+        deepseek_save_failed: this.flow.save_failed,
+        output_for: this.flow.output_for.clone(),
+    };
+    let first_light = FirstLight {
+        summary: first_light_summary(progress, &agents),
+        sample_available: this.sample_project_available(),
+    };
+    let scene = OnboardingScene {
+        step,
+        since_step: this.flow.step_entered_at.elapsed(),
+        reduce_motion: ui::reduced(cx),
+        theme: ThemeStep {
+            selected: progress.theme.clone(),
+            match_system_appearance: progress.match_system_appearance,
+            buffer_font_size: progress
+                .buffer_font_size
+                .unwrap_or(theme_step::DEFAULT_FONT_SIZE),
+        },
+        keymap: KeymapStep {
+            editors: this.flow.editors.clone(),
+            import_from: progress.import_from.clone(),
+            base_keymap: progress
+                .keymap
+                .clone()
+                .unwrap_or_else(|| "Moon".to_string()),
+            install_cli: progress.install_cli,
+            show_import_details: this.flow.show_import_details,
+            scanning: this.flow.editor_scan.is_some(),
+        },
+        agents,
+        first_light,
+        on_event: Some(event_handler(cx.weak_entity())),
+    };
+    if scene.is_animating() {
+        window.request_animation_frame();
+    }
 
     div()
         .image_cache(gpui::retain_all("onboarding-page"))
@@ -676,103 +844,8 @@ pub(super) fn render(
         })
         .track_focus(&this.focus_handle)
         .size_full()
-        .bg(cx.theme().colors().editor_background)
         .on_action(cx.listener(|this, _: &Finish, window, cx| this.primary_action(window, cx)))
-        .vertical_scrollbar_for(&this.scroll_handle, window, cx)
-        .child(
-            h_flex()
-                .id("onboarding-split")
-                .size_full()
-                .child(
-                    v_flex()
-                        .id("onboarding-steps")
-                        .w(px(420.))
-                        .h_full()
-                        .p_4()
-                        .gap_3()
-                        .overflow_y_scroll()
-                        .track_scroll(&this.scroll_handle)
-                        .child(stepper(step))
-                        .child(step_body(
-                            step,
-                            &summary,
-                            continue_label,
-                            &rows,
-                            &deepseek_input,
-                            save_failed,
-                            deepseek_action,
-                            saved,
-                            output_for.as_deref(),
-                            selected_theme.as_deref(),
-                            selected_keymap.as_deref(),
-                            sample_ready,
-                            cx,
-                        )),
-                )
-                .child(div().flex_1().h_full().p_8().when(
-                    step == OnboardingStep::Agents,
-                    |pane| {
-                        pane.child(
-                            Label::new(ui_text::text!(
-                                id = "onboarding.agents.illustration",
-                                "Your satellites."
-                            ))
-                            .size(LabelSize::Large)
-                            .color(Color::Muted),
-                        )
-                    },
-                )),
-        )
-}
-
-fn stepper(current: OnboardingStep) -> impl IntoElement {
-    h_flex().gap_2().children(STEPS.map(|step| {
-        Label::new(step_label(step))
-            .size(LabelSize::Small)
-            .color(if step == current {
-                Color::Accent
-            } else {
-                Color::Muted
-            })
-    }))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn step_body(
-    step: OnboardingStep,
-    summary: &str,
-    continue_label: &'static str,
-    rows: &[ProviderRow],
-    deepseek_input: &Option<Entity<ui_input::InputField>>,
-    save_failed: bool,
-    deepseek_action: &'static str,
-    saved: bool,
-    output_for: Option<&str>,
-    selected_theme: Option<&str>,
-    selected_keymap: Option<&str>,
-    sample_ready: bool,
-    cx: &mut Context<Onboarding>,
-) -> AnyElement {
-    match step {
-        OnboardingStep::Welcome => welcome_step(cx).into_any_element(),
-        OnboardingStep::Theme => theme_step(selected_theme, cx).into_any_element(),
-        OnboardingStep::Keymap => keymap_step(selected_keymap, cx).into_any_element(),
-        OnboardingStep::Agents => agents_step(
-            summary,
-            continue_label,
-            rows,
-            deepseek_input,
-            save_failed,
-            deepseek_action,
-            saved,
-            output_for,
-            cx,
-        )
-        .into_any_element(),
-        OnboardingStep::FirstLight => {
-            first_light_step(summary, sample_ready, cx).into_any_element()
-        }
-    }
+        .child(scene)
 }
 
 pub fn welcome_headline() -> Headline {
@@ -783,272 +856,31 @@ pub fn welcome_headline() -> Headline {
     .size(HeadlineSize::Medium)
 }
 
-fn welcome_step(cx: &mut Context<Onboarding>) -> impl IntoElement {
-    v_flex()
-        .gap_3()
-        .child(welcome_headline())
-        .child(
-            Button::new(
-                "begin-setup",
-                ui_text::text!(id = "onboarding.welcome.cta", "Begin setup"),
-            )
-            .style(ButtonStyle::PrimaryHuman)
-            .on_click(cx.listener(|this, _, _, cx| this.begin_setup(cx))),
-        )
-        .child(skip_button(cx))
-}
-
-fn theme_step(selected: Option<&str>, cx: &mut Context<Onboarding>) -> impl IntoElement {
-    let themes = [
-        theme::MOON_NOCTURNE_THEME,
-        theme::MOON_DAYMOON_THEME,
-        theme::MOON_ECLIPSE_THEME,
-    ];
-    v_flex()
-        .gap_2()
-        .child(Label::new("Theme").size(LabelSize::Small))
-        .children(themes.map(|name| {
-            let chosen = selected == Some(name);
-            Button::new(
-                SharedString::from(format!("theme-{name}")),
-                name.to_string(),
-            )
-            .style(if chosen {
-                ButtonStyle::Filled
-            } else {
-                ButtonStyle::Secondary
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.select_theme(name, Some(window), cx);
-            }))
-        }))
-        .child(continue_button(cx))
-        .child(skip_button(cx))
-}
-
-fn keymap_step(selected: Option<&str>, cx: &mut Context<Onboarding>) -> impl IntoElement {
-    v_flex()
-        .gap_2()
-        .child(Label::new("Keymap").size(LabelSize::Small))
-        .child(
-            Button::new("keymap-moon", "Moon")
-                .style(if selected == Some("Moon") {
-                    ButtonStyle::Filled
-                } else {
-                    ButtonStyle::Secondary
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.select_keymap("Moon", cx))),
-        )
-        .child(
-            Button::new("keymap-vscode", "Import VS Code")
-                .style(if selected == Some("VSCode") {
-                    ButtonStyle::Filled
-                } else {
-                    ButtonStyle::Secondary
-                })
-                .on_click(cx.listener(|this, _, window, cx| this.import_vscode(window, cx))),
-        )
-        .child(continue_button(cx))
-        .child(skip_button(cx))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn agents_step(
-    summary: &str,
-    continue_label: &'static str,
-    rows: &[ProviderRow],
-    deepseek_input: &Option<Entity<ui_input::InputField>>,
-    save_failed: bool,
-    deepseek_action: &'static str,
-    saved: bool,
-    output_for: Option<&str>,
-    cx: &mut Context<Onboarding>,
-) -> impl IntoElement {
-    v_flex()
-        .gap_2()
-        .child(
-            Headline::new(ui_text::text!(
-                id = "onboarding.agents.title",
-                "Connect your agents"
-            ))
-            .size(HeadlineSize::Medium),
-        )
-        .child(Label::new(summary.to_string()).size(LabelSize::Small))
-        .children(rows.iter().map(|row| {
-            provider_row(
-                row,
-                deepseek_input,
-                save_failed,
-                deepseek_action,
-                saved,
-                output_for,
-                cx,
-            )
-        }))
-        .child(
-            Button::new("continue-setup", continue_label)
-                .style(ButtonStyle::PrimaryHuman)
-                .on_click(cx.listener(|this, _, _, cx| this.continue_step(cx))),
-        )
-        .child(skip_button(cx))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn provider_row(
-    row: &ProviderRow,
-    deepseek_input: &Option<Entity<ui_input::InputField>>,
-    save_failed: bool,
-    deepseek_action: &'static str,
-    saved: bool,
-    output_for: Option<&str>,
-    cx: &mut Context<Onboarding>,
-) -> AnyElement {
-    let id = row.id.clone();
-    let retry_id = id.clone();
-    let skip_id = id.clone();
-    let output_id = id.clone();
-    let show_output = output_for == Some(id.as_str());
-    let mut column =
-        v_flex()
-            .gap_1()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(Label::new(provider_display_name(&row.id)))
-                    .child(
-                        Label::new(status_line(&row.availability))
-                            .color(Color::Muted)
-                            .size(LabelSize::Small),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new(SharedString::from(format!("retry-{retry_id}")), "Retry")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.retry_provider(&retry_id, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("skip-{skip_id}")), "Skip")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.skip_provider(&skip_id, cx);
-                            })),
-                    ),
-            );
-    if let Some(command) = command_line(&row.availability) {
-        column = column.child(
-            Label::new(command.to_string())
-                .size(LabelSize::Small)
-                .color(Color::Muted),
-        );
-    }
-    if let ProviderAvailability::Error { output_tail, .. } = &row.availability {
-        column = column.child(
-            Button::new(
-                SharedString::from(format!("output-{output_id}")),
-                "Show output",
-            )
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_output(&output_id, cx))),
-        );
-        if show_output {
-            for line in output_tail {
-                column = column.child(Label::new(line.clone()).size(LabelSize::XSmall));
-            }
+fn event_handler(page: WeakEntity<Onboarding>) -> EventHandler {
+    Rc::new(move |event, window, cx| {
+        let event = event.clone();
+        if let Err(error) = page.update(cx, |page, cx| page.handle_event(event, window, cx)) {
+            zlog::error!("onboarding closed before it handled a click: {error}");
         }
-    }
-    if show_key_field(&row.id, saved, &row.availability) {
-        column = column.child(deepseek_field(
-            deepseek_input,
-            save_failed,
-            deepseek_action,
-            cx,
-        ));
-    }
-    column.into_any_element()
+    })
 }
 
-fn deepseek_field(
-    input: &Option<Entity<ui_input::InputField>>,
-    save_failed: bool,
-    action: &'static str,
-    cx: &mut Context<Onboarding>,
-) -> impl IntoElement {
-    v_flex()
-        .gap_1()
-        .child(Label::new("DeepSeek key").size(LabelSize::Small))
-        .when(save_failed, |column| {
-            column.child(
-                Label::new("Unable to save the key. Check Keychain access and try again.")
-                    .color(Color::Error),
-            )
-        })
-        .child(
-            h_flex()
-                .gap_2()
-                .child(match input {
-                    Some(input) => input.clone().into_any_element(),
-                    None => Label::new("••••").into_any_element(),
-                })
-                .child(
-                    Button::new("deepseek-save", action)
-                        .style(ButtonStyle::PrimaryHuman)
-                        .on_click(cx.listener(|this, _, _, cx| this.activate_deepseek_button(cx))),
-                ),
-        )
-}
-
-fn first_light_step(
-    summary: &str,
-    sample_ready: bool,
-    cx: &mut Context<Onboarding>,
-) -> impl IntoElement {
-    v_flex()
-        .gap_2()
-        .child(
-            Headline::new(ui_text::text!(
-                id = "onboarding.first_light.title",
-                "First light."
-            ))
-            .size(HeadlineSize::Medium),
-        )
-        .child(Label::new(summary.to_string()).color(Color::Muted))
-        .child(
-            Button::new("open-folder", "Open folder")
-                .style(ButtonStyle::PrimaryHuman)
-                .on_click(cx.listener(|this, _, window, cx| this.open_folder(window, cx))),
-        )
-        .child(
-            Button::new("clone-repository", "Clone")
-                .on_click(cx.listener(|this, _, window, cx| this.clone_repository(window, cx))),
-        )
-        .child(
-            Button::new("connect-remote", "Connect to remote")
-                .on_click(cx.listener(|this, _, window, cx| this.connect_remote(window, cx))),
-        )
-        .child(
-            Button::new("open-sample", "Open a sample project")
-                .on_click(cx.listener(|this, _, _, cx| this.open_sample_project(cx))),
-        )
-        .when(!sample_ready, |column| {
-            column.child(
-                Label::new("No sample project is bundled yet")
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            )
-        })
-}
-
-fn continue_button(cx: &mut Context<Onboarding>) -> impl IntoElement {
-    Button::new("continue-setup", "Continue")
-        .style(ButtonStyle::PrimaryHuman)
-        .on_click(cx.listener(|this, _, _, cx| this.continue_step(cx)))
-}
-
-fn skip_button(cx: &mut Context<Onboarding>) -> impl IntoElement {
-    Button::new("skip-setup", ui_text::text!("Skip setup"))
-        .on_click(cx.listener(|this, _, _, cx| this.skip_setup(cx)))
+/// "Nocturne · VS Code keymap · 4 agents ready" under the First light title.
+pub(crate) fn first_light_summary(
+    progress: &OnboardingProgress,
+    agents: &AgentsStep,
+) -> Vec<SharedString> {
+    let theme = progress
+        .theme
+        .as_deref()
+        .unwrap_or(theme::MOON_NOCTURNE_THEME);
+    let theme = theme.strip_prefix("Moon ").unwrap_or(theme);
+    let keymap = base_keymap_label(progress.keymap.as_deref().unwrap_or("Moon"));
+    vec![
+        SharedString::from(theme.to_string()),
+        SharedString::from(format!("{keymap} keymap")),
+        SharedString::from(agents.ready_line()),
+    ]
 }
 
 impl Render for Onboarding {
@@ -1074,7 +906,9 @@ mod tests {
     use moon_credentials::MemoryStore;
     use settings::Settings;
 
-    use super::super::progress::{OnboardingProgress, OnboardingStep, PROGRESS_KEY};
+    use super::super::progress::{
+        OnboardingProgress, OnboardingStep, PROGRESS_KEY, STEPS, step_label,
+    };
     use super::*;
 
     struct DelayedProbe {
@@ -1154,6 +988,55 @@ mod tests {
                 assert!(!page.progress().completed);
             });
         });
+    }
+
+    #[gpui::test]
+    fn back_returns_to_the_previous_step_and_import_sets_the_keymap(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let page = fresh_page(cx, None);
+            page.update(cx, |page, cx| {
+                page.go_back(cx);
+                assert_eq!(page.step(), OnboardingStep::Welcome);
+                page.begin_setup(cx);
+                page.continue_step(cx);
+                assert_eq!(page.step(), OnboardingStep::Keymap);
+                page.flow.editors = vec![DetectedEditor {
+                    id: "vscode".to_string(),
+                    name: "VS Code".into(),
+                    detail: "2 settings".into(),
+                    icon: IconName::EditorVsCode,
+                    base_keymap: "VSCode",
+                }];
+                page.select_import_source(Some("vscode".to_string()), cx);
+                assert_eq!(page.progress().keymap.as_deref(), Some("VSCode"));
+                page.select_import_source(None, cx);
+                assert_eq!(page.progress().keymap.as_deref(), Some("Moon"));
+                assert_eq!(page.progress().import_from, None);
+                page.go_back(cx);
+                assert_eq!(page.step(), OnboardingStep::Theme);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn closing_first_light_completes_setup(cx: &mut TestAppContext) {
+        let page = cx.update(|cx| {
+            let page = fresh_page(cx, None);
+            page.update(cx, |page, cx| {
+                page.dismissed(cx);
+                page.begin_setup(cx);
+                page.skip_setup(cx);
+                assert_eq!(page.step(), OnboardingStep::FirstLight);
+            });
+            page
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!load_progress(cx).completed);
+            page.update(cx, |page, cx| page.dismissed(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert!(load_progress(cx).completed));
     }
 
     #[gpui::test]

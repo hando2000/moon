@@ -49,6 +49,12 @@ pub struct OnboardingProgress {
     pub default_agent: Option<String>,
     pub skipped_providers: Vec<String>,
     pub completed: bool,
+    /// The editor whose settings the Keymap step imports, when one was picked.
+    pub import_from: Option<String>,
+    /// "Match macOS appearance": Daymoon by day, the chosen dark theme by night.
+    pub match_system_appearance: bool,
+    pub buffer_font_size: Option<u8>,
+    pub install_cli: bool,
 }
 
 impl Default for OnboardingProgress {
@@ -62,6 +68,10 @@ impl Default for OnboardingProgress {
             default_agent: None,
             skipped_providers: Vec::new(),
             completed: false,
+            import_from: None,
+            match_system_appearance: false,
+            buffer_font_size: None,
+            install_cli: true,
         }
     }
 }
@@ -138,6 +148,10 @@ pub fn defaults_on_skip(status: Option<&dyn ProviderStatusSource>) -> Onboarding
             .map(|id| id.as_str().to_string()),
         skipped_providers: Vec::new(),
         completed: false,
+        import_from: None,
+        match_system_appearance: false,
+        buffer_font_size: None,
+        install_cli: false,
     }
 }
 
@@ -164,16 +178,75 @@ pub fn ready_summary(ready_count: usize) -> String {
 /// Writes only the choices the person has made. Moon keymap is stored as Zed.
 pub fn write_choices(progress: &OnboardingProgress, settings: &mut settings::SettingsContent) {
     if let Some(theme_name) = &progress.theme {
-        settings.theme.theme = Some(settings::ThemeSelection::Static(settings::ThemeName(
-            theme_name.as_str().into(),
-        )));
-    }
-    if let Some(keymap) = &progress.keymap {
-        settings.base_keymap = Some(match keymap.as_str() {
-            "VSCode" => settings::BaseKeymapContent::VSCode,
-            _ => settings::BaseKeymapContent::Zed,
+        settings.theme.theme = Some(if progress.match_system_appearance {
+            let dark = if theme_name == theme::MOON_DAYMOON_THEME {
+                theme::MOON_NOCTURNE_THEME
+            } else {
+                theme_name.as_str()
+            };
+            settings::ThemeSelection::Dynamic {
+                mode: settings::ThemeAppearanceMode::System,
+                light: settings::ThemeName(theme::MOON_DAYMOON_THEME.into()),
+                dark: settings::ThemeName(dark.into()),
+                follow_increase_contrast: true,
+            }
+        } else {
+            settings::ThemeSelection::Static(settings::ThemeName(theme_name.as_str().into()))
         });
     }
+    if let Some(keymap) = &progress.keymap {
+        settings.base_keymap = Some(base_keymap_content(keymap));
+    }
+    if let Some(size) = progress.buffer_font_size {
+        settings.theme.buffer_font_size = Some(settings::FontSize(f32::from(size)));
+    }
+}
+
+/// Keymap names stored in progress. "Moon" is the Zed base keymap under Moon's name.
+pub const BASE_KEYMAPS: [(&str, &str); 8] = [
+    ("Moon", "Moon"),
+    ("VSCode", "VS Code"),
+    ("Cursor", "Cursor"),
+    ("JetBrains", "JetBrains"),
+    ("SublimeText", "Sublime Text"),
+    ("Atom", "Atom"),
+    ("Emacs", "Emacs"),
+    ("TextMate", "TextMate"),
+];
+
+pub fn base_keymap_label(keymap: &str) -> &str {
+    BASE_KEYMAPS
+        .iter()
+        .find(|(name, _)| *name == keymap)
+        .map(|(_, label)| *label)
+        .unwrap_or("Moon")
+}
+
+fn base_keymap_content(keymap: &str) -> settings::BaseKeymapContent {
+    match keymap {
+        "VSCode" => settings::BaseKeymapContent::VSCode,
+        "Cursor" => settings::BaseKeymapContent::Cursor,
+        "JetBrains" => settings::BaseKeymapContent::JetBrains,
+        "SublimeText" => settings::BaseKeymapContent::SublimeText,
+        "Atom" => settings::BaseKeymapContent::Atom,
+        "Emacs" => settings::BaseKeymapContent::Emacs,
+        "TextMate" => settings::BaseKeymapContent::TextMate,
+        _ => settings::BaseKeymapContent::Zed,
+    }
+}
+
+/// Step position for the footer ("Step 2 of 5") and the stepper phases.
+pub fn step_index(step: OnboardingStep) -> usize {
+    STEPS
+        .iter()
+        .position(|candidate| *candidate == step)
+        .unwrap_or(0)
+}
+
+pub fn previous_step(step: OnboardingStep) -> Option<OnboardingStep> {
+    step_index(step)
+        .checked_sub(1)
+        .and_then(|index| STEPS.get(index).copied())
 }
 
 pub(super) fn availability_for(

@@ -2,8 +2,7 @@ use crate::multibuffer_hint::MultibufferHint;
 use fs::Fs;
 use gpui::{
     Action, App, AppContext, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, Global, PromptButton, ScrollHandle, SharedString, Subscription, Task, WeakEntity,
-    Window, actions,
+    Focusable, Global, PromptButton, SharedString, Subscription, Task, WeakEntity, Window, actions,
 };
 use notifications::status_toast::StatusToast;
 use schemars::JsonSchema;
@@ -21,16 +20,21 @@ use workspace::{
     open_new, register_serializable_item, with_active_or_new_workspace,
 };
 
+pub mod agents_step;
 mod base_keymap_picker;
 #[allow(dead_code)]
 mod basics_page;
 mod flow;
+pub mod keymap_step;
 pub mod multibuffer_hint;
 mod progress;
+pub mod scene;
 #[allow(dead_code)]
 mod theme_preview;
+pub mod theme_step;
 
 pub use flow::{begin_agents_probe_for_egress, welcome_headline};
+pub use progress::OnboardingStep;
 
 /// Imports settings from Visual Studio Code.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
@@ -185,7 +189,6 @@ pub fn show_onboarding_view(app_state: Arc<AppState>, cx: &mut App) -> Task<anyh
 pub(crate) struct Onboarding {
     workspace: Option<WeakEntity<Workspace>>,
     focus_handle: FocusHandle,
-    scroll_handle: ScrollHandle,
     _settings_subscription: Subscription,
     flow: flow::Flow,
 }
@@ -218,6 +221,10 @@ impl Item for Onboarding {
 
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(workspace::item::ItemEvent)) {
         f(*event)
+    }
+
+    fn on_removed(&self, cx: &mut Context<Self>) {
+        self.dismissed(cx);
     }
 }
 

@@ -4,6 +4,7 @@ Moon's desktop manifest starts at version 0.1.0. See [NOTICE](../../NOTICE) for 
 
 ## Unreleased
 
+- Improved first-run setup: a moonlit art column with orbiting satellites, a five-phase moon stepper with Back, Skip setup and Continue ↵, a Moonrise welcome, theme cards with live previews, Match macOS appearance and editor font size, a Keymap step that finds VS Code, Cursor, Zed, JetBrains and Sublime Text, agent cards with status pills and Sign in or How to install, and a full-window First light where ready agents dock on the orbit.
 - Improved the startup splash: a soft moonrise with a radial glow and horizon, a phase line that names the real startup step, slow-start and startup-error states with Show log, safe mode and Quit, a crossfade into the workspace, and artwork for Daymoon and Eclipse. Added `--safe-mode` to start without extensions.
 - Improved the title bar and empty pane with the theme-aware small Moon mark, and widened the default sidebar to 320px.
 - Improved Moon controls, Home, empty panels, review actions, agent tab markers, and the app icon.

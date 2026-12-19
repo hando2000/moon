@@ -314,11 +314,57 @@ static VISUAL_CARDS: &[VisualCard] = &[
             },
         ],
     },
+    VisualCard {
+        name: "Onboarding",
+        full_bleed: true,
+        reduce_motion: true,
+        cells: &[VisualCell {
+            id: "agents",
+            width: ONBOARDING_CELL_WIDTH,
+            height: ONBOARDING_CELL_HEIGHT,
+            render: render_onboarding_agents,
+        }],
+    },
+    VisualCard {
+        name: "OnboardingFlow",
+        full_bleed: true,
+        reduce_motion: true,
+        cells: &[
+            VisualCell {
+                id: "welcome",
+                width: ONBOARDING_CELL_WIDTH,
+                height: ONBOARDING_CELL_HEIGHT,
+                render: render_onboarding_welcome,
+            },
+            VisualCell {
+                id: "theme",
+                width: ONBOARDING_CELL_WIDTH,
+                height: ONBOARDING_CELL_HEIGHT,
+                render: render_onboarding_theme,
+            },
+            VisualCell {
+                id: "keymap",
+                width: ONBOARDING_CELL_WIDTH,
+                height: ONBOARDING_CELL_HEIGHT,
+                render: render_onboarding_keymap,
+            },
+            VisualCell {
+                id: "first-light",
+                width: ONBOARDING_CELL_WIDTH,
+                height: ONBOARDING_CELL_HEIGHT,
+                render: render_onboarding_first_light,
+            },
+        ],
+    },
 ];
 
 /// The splash window size from `moon_splash`.
 const SPLASH_CELL_WIDTH: f32 = 560.0;
 const SPLASH_CELL_HEIGHT: f32 = 360.0;
+
+/// The onboarding card frame (1200×680 in the Onboarding and OnboardingFlow cards).
+const ONBOARDING_CELL_WIDTH: f32 = 1200.0;
+const ONBOARDING_CELL_HEIGHT: f32 = 680.0;
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct CardSelection {
@@ -524,6 +570,124 @@ fn render_splash_settled_1300ms(
             moon_splash::Presentation::Moonrise,
             std::time::Duration::from_millis(700),
         )
+    }
+    .into_any_element()
+}
+
+fn onboarding_agents_fixture() -> onboarding::agents_step::AgentsStep {
+    use agent_spi::ProviderAvailability;
+    use onboarding::agents_step::{AgentsStep, ProviderCard, provider_icon};
+    let ready = |version: &str| ProviderAvailability::Ready {
+        version: Some(version.to_string()),
+        account_masked: None,
+    };
+    let card = |id: &str, name: &str, availability: ProviderAvailability| ProviderCard {
+        id: id.to_string(),
+        name: name.to_string().into(),
+        icon: provider_icon(id),
+        availability,
+    };
+    AgentsStep {
+        providers: vec![
+            card("claude-code", "Claude Code", ready("claude 2.1")),
+            card("codex", "Codex", ready("codex 0.48")),
+            card(
+                "antigravity",
+                "Antigravity",
+                ProviderAvailability::NeedsAuth {
+                    login_command: Some("agy login".to_string()),
+                },
+            ),
+            card(
+                "opencode",
+                "OpenCode",
+                ProviderAvailability::NotInstalled {
+                    install_command: None,
+                    guide_url: None,
+                },
+            ),
+            card("dsh-native", "DeepSeek (built in)", ready("built in")),
+            card("grok", "Grok", ready("grok 0.9")),
+        ],
+        deepseek_saved: true,
+        ..AgentsStep::default()
+    }
+}
+
+fn onboarding_scene(step: onboarding::OnboardingStep) -> onboarding::scene::OnboardingScene {
+    onboarding::scene::OnboardingScene {
+        agents: onboarding_agents_fixture(),
+        ..onboarding::scene::OnboardingScene::new(step)
+    }
+}
+
+fn render_onboarding_agents(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    onboarding_scene(onboarding::OnboardingStep::Agents).into_any_element()
+}
+
+fn render_onboarding_welcome(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    onboarding_scene(onboarding::OnboardingStep::Welcome).into_any_element()
+}
+
+fn render_onboarding_theme(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    onboarding_scene(onboarding::OnboardingStep::Theme).into_any_element()
+}
+
+fn render_onboarding_keymap(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    use onboarding::keymap_step::{DetectedEditor, KeymapStep};
+    let editor = |id: &str, name: &str, detail: &str, icon, base_keymap| DetectedEditor {
+        id: id.to_string(),
+        name: name.to_string().into(),
+        detail: detail.to_string().into(),
+        icon,
+        base_keymap,
+    };
+    onboarding::scene::OnboardingScene {
+        keymap: KeymapStep {
+            editors: vec![
+                editor(
+                    "vscode",
+                    "VS Code",
+                    "42 settings · 12 keybindings · 9 extensions",
+                    ui::IconName::EditorVsCode,
+                    "VSCode",
+                ),
+                editor(
+                    "zed",
+                    "Zed",
+                    "settings.json · keymap.json",
+                    ui::IconName::Keyboard,
+                    "Moon",
+                ),
+            ],
+            import_from: Some("vscode".to_string()),
+            base_keymap: "VSCode".to_string(),
+            ..KeymapStep::default()
+        },
+        ..onboarding_scene(onboarding::OnboardingStep::Keymap)
+    }
+    .into_any_element()
+}
+
+fn render_onboarding_first_light(
+    _window: &mut gpui::Window,
+    _cx: &mut gpui::App,
+) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    onboarding::scene::OnboardingScene {
+        first_light: onboarding::scene::FirstLight {
+            summary: vec![
+                "Nocturne".into(),
+                "VS Code keymap".into(),
+                "4 agents ready".into(),
+            ],
+            sample_available: false,
+        },
+        ..onboarding_scene(onboarding::OnboardingStep::FirstLight)
     }
     .into_any_element()
 }

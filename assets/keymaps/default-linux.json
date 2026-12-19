@@ -1121,6 +1121,7 @@
       "ctrl--": ["moon::DecreaseUiFontSize", { "persist": false }],
       "ctrl-0": ["moon::ResetUiFontSize", { "persist": false }],
       "ctrl-enter": "onboarding::Finish",
+      "enter": "onboarding::Finish",
     },
   },
   {
