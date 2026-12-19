@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+
+# moon_icon.png is the application icon. It may only be referenced by
+# packaging/bundling code, scripts and documentation, never rendered in UI code.
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.." || exit 1
+
+pattern='moon_icon.png'
+result=$(git grep -I --no-color --line-number --fixed-strings -e "$pattern" -- \
+  ':(exclude)assets/images/moon_icon.png' \
+  ':(exclude)apps/desktop/resources/' \
+  ':(exclude)packaging/' \
+  ':(exclude)script/' \
+  ':(exclude).github/workflows/release.yml' \
+  ':(exclude)docs/' \
+  ':(exclude)*.md' \
+  || true)
+
+if [[ -n "${result}" ]]; then
+  echo "${result}"
+  echo "Error: Found '${pattern}' outside packaging, scripts and docs."
+  echo "moon_icon.png is reserved for the app icon; use ui::MoonMark::small() in UI code instead."
+  exit 1
+fi

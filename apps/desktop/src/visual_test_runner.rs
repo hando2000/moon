@@ -28,16 +28,39 @@
 //!   cargo run -p moon --bin moon_visual_test_runner --features visual-tests
 //!
 //! Update baseline images (when UI intentionally changes):
-//!   UPDATE_BASELINE=1 cargo run -p moon --bin moon_visual_test_runner --features visual-tests
+//!   UPDATE_BASELINES=1 cargo run -p moon --bin moon_visual_test_runner --features visual-tests
+//!
+//! Run only one design card (see `visual_cards`), or `make visual CARD=<Name>`:
+//!   cargo run -p moon --bin moon_visual_test_runner --features visual-tests -- --card Button
 //!
 //! ## Environment Variables
 //!
-//!   UPDATE_BASELINE - Set to update baseline images instead of comparing
+//!   UPDATE_BASELINES (or UPDATE_BASELINE) - Set to update baseline images instead of comparing
+//!   VISUAL_CARD - Run only the named card; `--card <Name>` takes precedence
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
+//!
+//! ## Adding a card
+//!
+//! Each design card is a `VisualCard` in `VISUAL_CARDS`; each of its cells is a `VisualCell`
+//! with an id, a window size and a render function. Every cell is captured in the nocturne,
+//! daymoon and eclipse themes and compared against
+//! `apps/desktop/test_fixtures/visual_tests/<Card>/<cell>-<theme>.png`; a cell fails when more
+//! than `visual_cards::MAX_DIFF_RATIO` (1%) of its pixels differ.
+//!
+//! 1. Add a `VisualCard { name: "Splash", cells: &[...] }` entry with a render function per cell.
+//! 2. Create its goldens: `UPDATE_BASELINES=1 make visual CARD=Splash`.
+//! 3. Review the new PNGs, commit them, then check with `make visual CARD=Splash`.
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod visual_cards;
 
 // Stub main for non-macOS platforms
 #[cfg(not(target_os = "macos"))]
 fn main() {
+    if let Err(error) = selected_cards_from_environment() {
+        eprintln!("{error:#}");
+        std::process::exit(1);
+    }
     eprintln!("Visual test runner is only supported on macOS");
     std::process::exit(1);
 }
@@ -55,7 +78,14 @@ fn main() {
         .filter_level(log::LevelFilter::Info)
         .init();
 
-    let update_baseline = std::env::var("UPDATE_BASELINE").is_ok();
+    let update_baseline = should_update_baselines();
+    let card_selection = match selected_cards_from_environment() {
+        Ok(card_selection) => card_selection,
+        Err(error) => {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+    };
 
     // Create a temporary directory for test files
     // Canonicalize the path to resolve symlinks (on macOS, /var -> /private/var)
@@ -73,7 +103,9 @@ fn main() {
     // Create test files in the real filesystem
     create_test_files(&project_path);
 
-    let test_result = std::panic::catch_unwind(|| run_visual_tests(project_path, update_baseline));
+    let test_result = std::panic::catch_unwind(|| {
+        run_visual_tests(project_path, update_baseline, card_selection)
+    });
 
     // Note: We don't delete temp_path here because background worktree tasks may still
     // be running. The directory will be cleaned up when the process exits or by the OS.
@@ -100,7 +132,6 @@ use {
         App, AppContext as _, Bounds, KeyBinding, Modifiers, UpdateGlobal as _,
         VisualTestAppContext, WindowBounds, WindowHandle, WindowOptions, point, px, size,
     },
-    image::RgbaImage,
     moon_actions::OpenSettingsAt,
     project_panel::ProjectPanel,
     settings::{SettingsStore, ThemeName, ThemeSelection},
@@ -122,10 +153,6 @@ mod constants {
     /// Baseline images are stored relative to this file
     pub const BASELINE_DIR: &str = "apps/desktop/test_fixtures/visual_tests";
 
-    /// Threshold for image comparison (0.0 to 1.0)
-    /// Images must match at least this percentage to pass
-    pub const MATCH_THRESHOLD: f64 = 0.99;
-
     /// Tooltip show delay - must match TOOLTIP_SHOW_DELAY in gpui/src/elements/div.rs
     pub const TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(500);
 }
@@ -133,8 +160,404 @@ mod constants {
 #[cfg(target_os = "macos")]
 use constants::*;
 
+type CellRender = fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyElement;
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct VisualCard {
+    name: &'static str,
+    cells: &'static [VisualCell],
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct VisualCell {
+    id: &'static str,
+    width: f32,
+    height: f32,
+    render: CellRender,
+}
+
+static VISUAL_CARDS: &[VisualCard] = &[
+    VisualCard {
+        name: "PhaseLoader",
+        cells: &[
+            VisualCell {
+                id: "indeterminate",
+                width: 240.0,
+                height: 64.0,
+                render: render_phase_loader_indeterminate,
+            },
+            VisualCell {
+                id: "determinate",
+                width: 240.0,
+                height: 64.0,
+                render: render_phase_loader_determinate,
+            },
+        ],
+    },
+    VisualCard {
+        name: "Button",
+        cells: &[
+            VisualCell {
+                id: "styles",
+                width: 640.0,
+                height: 64.0,
+                render: render_button_styles,
+            },
+            VisualCell {
+                id: "disabled",
+                width: 640.0,
+                height: 64.0,
+                render: render_button_disabled,
+            },
+        ],
+    },
+    VisualCard {
+        name: "Dialog",
+        cells: &[
+            VisualCell {
+                id: "eclipse-confirm",
+                width: 480.0,
+                height: 320.0,
+                render: render_dialog_eclipse_confirm,
+            },
+            VisualCell {
+                id: "unsaved-confirm",
+                width: 480.0,
+                height: 240.0,
+                render: render_dialog_unsaved_confirm,
+            },
+        ],
+    },
+    VisualCard {
+        name: "Toast",
+        cells: &[VisualCell {
+            id: "announcement",
+            width: 400.0,
+            height: 240.0,
+            render: render_toast_announcement,
+        }],
+    },
+];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct CardSelection {
+    cards: Vec<&'static VisualCard>,
+    filtered: bool,
+}
+
+fn selected_cards_from_environment() -> anyhow::Result<CardSelection> {
+    let requested = visual_cards::requested_card_name(
+        std::env::args().skip(1),
+        std::env::var("VISUAL_CARD").ok(),
+    )?;
+    let cards = visual_cards::select_cards(
+        VISUAL_CARDS,
+        |card: &VisualCard| card.name,
+        requested.as_deref(),
+    )?;
+    Ok(CardSelection {
+        cards,
+        filtered: requested.is_some(),
+    })
+}
+
+fn render_phase_loader_indeterminate(
+    _window: &mut gpui::Window,
+    _cx: &mut gpui::App,
+) -> gpui::AnyElement {
+    use ui::{PhaseLoader, PhaseLoaderMode, PhaseLoaderVariant, prelude::*};
+    h_flex()
+        .gap(px(14.0))
+        .items_center()
+        .child(
+            PhaseLoader::new("phase_loader_human")
+                .size(px(16.0))
+                .phase_override(0.25),
+        )
+        .child(
+            PhaseLoader::new("phase_loader_agent")
+                .size(px(16.0))
+                .variant(PhaseLoaderVariant::Agent)
+                .phase_override(0.70),
+        )
+        .child(
+            PhaseLoader::new("phase_loader_error")
+                .mode(PhaseLoaderMode::Error)
+                .size(px(18.0)),
+        )
+        .into_any_element()
+}
+
+fn render_phase_loader_determinate(
+    _window: &mut gpui::Window,
+    _cx: &mut gpui::App,
+) -> gpui::AnyElement {
+    use ui::{PhaseLoader, prelude::*};
+    h_flex()
+        .gap(px(14.0))
+        .items_center()
+        .child(PhaseLoader::determinate("phase_loader_empty", 0.0).size(px(18.0)))
+        .child(PhaseLoader::determinate("phase_loader_half", 0.5).size(px(18.0)))
+        .child(PhaseLoader::determinate("phase_loader_full", 1.0).size(px(18.0)))
+        .into_any_element()
+}
+
+fn button_row(disabled: bool) -> gpui::AnyElement {
+    use ui::prelude::*;
+    h_flex()
+        .gap(px(8.0))
+        .items_center()
+        .children(
+            [
+                ("button_human", "Allow once", ButtonStyle::PrimaryHuman),
+                ("button_agent", "Ask Claude", ButtonStyle::PrimaryAgent),
+                ("button_secondary", "Cancel", ButtonStyle::Secondary),
+                ("button_danger", "Discard", ButtonStyle::Danger),
+                (
+                    "button_danger_solid",
+                    "Discard 7 files",
+                    ButtonStyle::DangerSolid,
+                ),
+            ]
+            .into_iter()
+            .map(|(id, label, style)| {
+                Button::new(id, label)
+                    .style(style)
+                    .size(ButtonSize::Medium)
+                    .disabled(disabled)
+            }),
+        )
+        .into_any_element()
+}
+
+fn render_button_styles(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    button_row(false)
+}
+
+fn render_button_disabled(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    button_row(true)
+}
+
+fn render_dialog_eclipse_confirm(
+    _window: &mut gpui::Window,
+    _cx: &mut gpui::App,
+) -> gpui::AnyElement {
+    use ui::{MoonDialog, prelude::*};
+    MoonDialog::eclipse_confirm(
+        "eclipse_dialog",
+        "Discard all changes in 3 files?",
+        "Discard 3 files",
+        |_, _, _| {},
+        |_, _, _| {},
+    )
+    .body("This can't be undone.")
+    .affected_items([
+        "crates/ui/src/components/modal.rs",
+        "crates/ui/src/components/button/button.rs",
+        "crates/ui/src/components/progress/phase_loader.rs",
+    ])
+    .into_any_element()
+}
+
+fn render_dialog_unsaved_confirm(
+    _window: &mut gpui::Window,
+    _cx: &mut gpui::App,
+) -> gpui::AnyElement {
+    use ui::{MoonDialog, prelude::*};
+    MoonDialog::unsaved_confirm(
+        "unsaved_dialog",
+        "main.rs",
+        |_, _, _| {},
+        |_, _, _| {},
+        |_, _, _| {},
+    )
+    .into_any_element()
+}
+
+fn render_toast_announcement(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    use ui::{AnnouncementToast, prelude::*};
+    div()
+        .w_80()
+        .child(
+            AnnouncementToast::new()
+                .heading("What's new in Moon")
+                .description("Phase loaders now follow the moon cycle."),
+        )
+        .into_any_element()
+}
+
 #[cfg(target_os = "macos")]
-fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> {
+const CARD_THEMES: [(&str, &str); 3] = [
+    ("nocturne", theme::MOON_NOCTURNE_THEME),
+    ("daymoon", theme::MOON_DAYMOON_THEME),
+    ("eclipse", theme::MOON_ECLIPSE_THEME),
+];
+
+#[cfg(target_os = "macos")]
+fn should_update_baselines() -> bool {
+    visual_cards::update_baselines_requested(|variable| std::env::var_os(variable))
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct TestCounts {
+    passed: usize,
+    updated: usize,
+    failed: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl TestCounts {
+    fn record(&mut self, test_name: &str, result: Result<TestResult>) {
+        match result {
+            Ok(TestResult::Passed) => {
+                println!("✓ {test_name}: PASSED");
+                self.passed += 1;
+            }
+            Ok(TestResult::BaselineUpdated(_)) => {
+                println!("✓ {test_name}: Baseline updated");
+                self.updated += 1;
+            }
+            Err(error) => {
+                eprintln!("✗ {test_name}: FAILED - {error:#}");
+                self.failed += 1;
+            }
+        }
+    }
+
+    fn into_summary(self) -> Result<()> {
+        println!("\n=== Test Summary ===");
+        println!("Passed: {}", self.passed);
+        println!("Failed: {}", self.failed);
+        if self.updated > 0 {
+            println!("Baselines Updated: {}", self.updated);
+        }
+        if self.failed > 0 {
+            eprintln!("\n=== Visual Tests FAILED ===");
+            Err(anyhow::anyhow!("{} tests failed", self.failed))
+        } else {
+            println!("\n=== All Visual Tests PASSED ===");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_card_visual_tests(
+    cards: &[&'static VisualCard],
+    cx: &mut VisualTestAppContext,
+    update_baseline: bool,
+) -> TestCounts {
+    let mut counts = TestCounts::default();
+    let themes_loaded = cx.update(|cx| {
+        theme_settings::load_user_theme(
+            &theme::ThemeRegistry::global(cx),
+            include_bytes!("../../../assets/themes/moon/moon.json"),
+        )
+    });
+    if let Err(error) = themes_loaded {
+        counts.record("card themes", Err(error));
+        return counts;
+    }
+
+    for card in cards {
+        println!(
+            "\n--- Card: {} ({} cells x {} themes) ---",
+            card.name,
+            card.cells.len(),
+            CARD_THEMES.len()
+        );
+        for cell in card.cells {
+            for (theme_slug, theme_name) in CARD_THEMES {
+                let test_name = format!("{}/{}-{}", card.name, cell.id, theme_slug);
+                let baseline_path =
+                    visual_cards::golden_path(&baseline_root(), card.name, cell.id, theme_slug);
+                let result = run_card_cell_visual_test(
+                    &test_name,
+                    &baseline_path,
+                    cell,
+                    theme_name,
+                    cx,
+                    update_baseline,
+                );
+                counts.record(&test_name, result);
+            }
+        }
+    }
+    counts
+}
+
+#[cfg(target_os = "macos")]
+struct CardCellView {
+    render: CellRender,
+}
+
+#[cfg(target_os = "macos")]
+impl gpui::Render for CardCellView {
+    fn render(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use ui::prelude::*;
+        let content = (self.render)(window, cx);
+        v_flex()
+            .size_full()
+            .bg(cx.theme().colors().background)
+            .p(px(16.0))
+            .child(content)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_card_cell_visual_test(
+    test_name: &str,
+    baseline_path: &Path,
+    cell: &VisualCell,
+    theme_name: &str,
+    cx: &mut VisualTestAppContext,
+    update_baseline: bool,
+) -> Result<TestResult> {
+    force_static_theme(theme_name, cx)?;
+
+    let bounds = Bounds {
+        origin: point(px(0.0), px(0.0)),
+        size: size(px(cell.width), px(cell.height)),
+    };
+    let render = cell.render;
+    let window = cx
+        .update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                |_window, cx| cx.new(|_| CardCellView { render }),
+            )
+        })
+        .with_context(|| format!("Failed to open {test_name} window"))?;
+    cx.run_until_parked();
+
+    let result =
+        run_visual_test_against(test_name, baseline_path, window.into(), cx, update_baseline);
+
+    cx.update_window(window.into(), |_, window, _cx| {
+        window.remove_window();
+    })
+    .log_err();
+    cx.run_until_parked();
+
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn run_visual_tests(
+    project_path: PathBuf,
+    update_baseline: bool,
+    card_selection: CardSelection,
+) -> Result<()> {
     // Create the visual test context with deterministic task scheduling
     // Use real Assets so that SVG icons render properly
     let mut cx = VisualTestAppContext::with_asset_source(
@@ -190,6 +613,11 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
 
     // Run until all initialization tasks complete
     cx.run_until_parked();
+
+    if card_selection.filtered {
+        let counts = run_card_visual_tests(&card_selection.cards, &mut cx, update_baseline);
+        return counts.into_summary();
+    }
 
     // Open workspace window
     let window_size = size(px(1280.0), px(800.0));
@@ -572,7 +1000,10 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     }
 
     ui_text::set_locale(ui_text::Locale::Vi);
-    match run_vietnamese_visual_test(&mut cx, update_baseline || std::env::var("UPDATE_VI_BASELINE").is_ok()) {
+    match run_vietnamese_visual_test(
+        &mut cx,
+        update_baseline || std::env::var("UPDATE_VI_BASELINE").is_ok(),
+    ) {
         Ok(TestResult::Passed) => passed += 1,
         Ok(TestResult::BaselineUpdated(_)) => updated += 1,
         Err(error) => {
@@ -581,6 +1012,11 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         }
     }
     ui_text::set_locale(ui_text::Locale::En);
+
+    let card_counts = run_card_visual_tests(&card_selection.cards, &mut cx, update_baseline);
+    passed += card_counts.passed;
+    updated += card_counts.updated;
+    failed += card_counts.failed;
 
     // Run until all cleanup tasks complete
     cx.run_until_parked();
@@ -609,10 +1045,7 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
 }
 
 #[cfg(target_os = "macos")]
-fn force_static_theme(
-    theme_name: &str,
-    cx: &mut VisualTestAppContext,
-) -> Result<()> {
+fn force_static_theme(theme_name: &str, cx: &mut VisualTestAppContext) -> Result<()> {
     // Pin a Static theme in settings. Opening a new Workspace observes window
     // appearance and calls reload_theme; with Dynamic+System that reverts to
     // Daymoon on light CI runners even after GlobalTheme was set to Nocturne.
@@ -801,6 +1234,18 @@ fn run_visual_test(
     cx: &mut VisualTestAppContext,
     update_baseline: bool,
 ) -> Result<TestResult> {
+    let baseline_path = get_baseline_path(test_name);
+    run_visual_test_against(test_name, &baseline_path, window, cx, update_baseline)
+}
+
+#[cfg(target_os = "macos")]
+fn run_visual_test_against(
+    test_name: &str,
+    baseline_path: &Path,
+    window: gpui::AnyWindowHandle,
+    cx: &mut VisualTestAppContext,
+    update_baseline: bool,
+) -> Result<TestResult> {
     // Ensure all pending work is done
     cx.run_until_parked();
 
@@ -814,14 +1259,14 @@ fn run_visual_test(
     // Capture the screenshot using direct texture capture
     let screenshot = cx.capture_screenshot(window)?;
 
-    // Get paths
-    let baseline_path = get_baseline_path(test_name);
     let output_dir = std::env::var("VISUAL_TEST_OUTPUT_DIR")
         .unwrap_or_else(|_| "target/visual_tests".to_string());
     let output_path = PathBuf::from(&output_dir).join(format!("{}.png", test_name));
 
-    // Ensure output directory exists
-    std::fs::create_dir_all(&output_dir)?;
+    // Card test names contain a `/`, so the card's own output folder must exist too.
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
 
     // Always save the current screenshot
     screenshot.save(&output_path)?;
@@ -832,20 +1277,19 @@ fn run_visual_test(
         if let Some(parent) = baseline_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        screenshot.save(&baseline_path)?;
+        screenshot.save(baseline_path)?;
         println!("  Baseline updated: {}", baseline_path.display());
-        return Ok(TestResult::BaselineUpdated(baseline_path));
+        return Ok(TestResult::BaselineUpdated(baseline_path.to_path_buf()));
     }
 
-    // Compare with baseline
     if !baseline_path.exists() {
         return Err(anyhow::anyhow!(
-            "Baseline not found: {}. Run with UPDATE_BASELINE=1 to create it.",
+            "missing baseline {}, run with UPDATE_BASELINES=1",
             baseline_path.display()
         ));
     }
 
-    let baseline = image::open(&baseline_path)?.to_rgba8();
+    let baseline = image::open(baseline_path)?.to_rgba8();
     let comparison = compare_images(&screenshot, &baseline);
 
     println!(
@@ -854,7 +1298,9 @@ fn run_visual_test(
         comparison.diff_pixel_count
     );
 
-    if comparison.match_percentage >= MATCH_THRESHOLD {
+    let diff_pixel_count = u64::from(comparison.diff_pixel_count);
+    let total_pixels = u64::from(comparison.total_pixels);
+    if visual_cards::within_diff_threshold(diff_pixel_count, total_pixels) {
         Ok(TestResult::Passed)
     } else {
         // Save diff image
@@ -863,15 +1309,15 @@ fn run_visual_test(
         println!("  Diff image saved to: {}", diff_path.display());
 
         Err(anyhow::anyhow!(
-            "Image mismatch: {:.2}% match (threshold: {:.2}%)",
-            comparison.match_percentage * 100.0,
-            MATCH_THRESHOLD * 100.0
+            "Image mismatch: {:.2}% of pixels differ (allowed: {:.2}%)",
+            visual_cards::diff_ratio(diff_pixel_count, total_pixels) * 100.0,
+            visual_cards::MAX_DIFF_RATIO * 100.0
         ))
     }
 }
 
 #[cfg(target_os = "macos")]
-fn get_baseline_path(test_name: &str) -> PathBuf {
+fn baseline_root() -> PathBuf {
     // Get the workspace root (where Cargo.toml is)
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
     let workspace_root = PathBuf::from(manifest_dir)
@@ -880,27 +1326,29 @@ fn get_baseline_path(test_name: &str) -> PathBuf {
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
 
-    workspace_root
-        .join(BASELINE_DIR)
-        .join(format!("{}.png", test_name))
+    workspace_root.join(BASELINE_DIR)
+}
+
+#[cfg(target_os = "macos")]
+fn get_baseline_path(test_name: &str) -> PathBuf {
+    baseline_root().join(format!("{}.png", test_name))
 }
 
 #[cfg(target_os = "macos")]
 struct ImageComparison {
     match_percentage: f64,
-    diff_image: RgbaImage,
+    diff_image: image::RgbaImage,
     diff_pixel_count: u32,
-    #[allow(dead_code)]
     total_pixels: u32,
 }
 
 #[cfg(target_os = "macos")]
-fn compare_images(actual: &RgbaImage, expected: &RgbaImage) -> ImageComparison {
+fn compare_images(actual: &image::RgbaImage, expected: &image::RgbaImage) -> ImageComparison {
     let width = actual.width().max(expected.width());
     let height = actual.height().max(expected.height());
     let total_pixels = width * height;
 
-    let mut diff_image = RgbaImage::new(width, height);
+    let mut diff_image = image::RgbaImage::new(width, height);
     let mut matching_pixels = 0u32;
 
     for y in 0..height {
@@ -959,9 +1407,13 @@ mod tests {
 
     #[test]
     fn different_dimensions_do_not_match() {
-        let actual = RgbaImage::new(1, 1);
-        let expected = RgbaImage::new(2, 1);
-        assert!(compare_images(&actual, &expected).match_percentage < MATCH_THRESHOLD);
+        let actual = image::RgbaImage::new(1, 1);
+        let expected = image::RgbaImage::new(2, 1);
+        let comparison = compare_images(&actual, &expected);
+        assert!(!visual_cards::within_diff_threshold(
+            u64::from(comparison.diff_pixel_count),
+            u64::from(comparison.total_pixels),
+        ));
     }
 }
 
@@ -1705,15 +2157,13 @@ impl gpui::Render for MoonComponentsTestView {
         _window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> impl gpui::IntoElement {
-        use agent_ui::{
-            AgentErrorAction, AgentErrorBlock, ToolKind, ToolRowFrame, ToolRowStatus,
-        };
+        use agent_ui::{AgentErrorAction, AgentErrorBlock, ToolKind, ToolRowFrame, ToolRowStatus};
         use std::f32::consts::FRAC_PI_2;
         use ui::{
             AgentAvatar, AgentAvatarSize, AgentAvatarState, Button, ButtonSize, ButtonStyle,
             IconName, MoonDialog, MoonStatus, PhaseLoader, PhaseLoaderMode, PhaseLoaderVariant,
-            StatusGlyph, StatusGlyphKind, StatusPill, UsageRing, UsageRingSize, h_flex,
-            prelude::*, v_flex,
+            StatusGlyph, StatusGlyphKind, StatusPill, UsageRing, UsageRingSize, h_flex, prelude::*,
+            v_flex,
         };
 
         v_flex()

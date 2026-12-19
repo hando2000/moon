@@ -17,10 +17,11 @@ PROFILE ?= standard
 DATA_DIR ?=
 PROJECT ?=
 ARGS ?=
+CARD ?=
 RUN_FLAGS = --profile $(PROFILE) $(if $(strip $(DATA_DIR)),--user-data-dir "$(DATA_DIR)",) $(ARGS) $(if $(strip $(PROJECT)),"$(PROJECT)",)
 
 .DEFAULT_GOAL := help
-.PHONY: help build run run-minimal run-creator install-cli uninstall-cli bundle-mac bundle-mac-install check test plugin-lints
+.PHONY: help build run run-minimal run-creator install-cli uninstall-cli bundle-mac bundle-mac-install check test plugin-lints visual
 
 help:
 	@printf '%s\n' \
@@ -36,11 +37,14 @@ help:
 	  '  make check               Run check-rings, fmt check, and workspace cargo check' \
 	  '  make test                Run core, cli, bootstrap, and 7-crate unit/GPUI test suites' \
 	  '  make plugin-lints        Run cargo xtask plugin-lints' \
+	  '  make visual [CARD=Name]  Run visual golden tests (macOS only), all cards or one card' \
 	  '' \
 	  'Examples:' \
 	  '  make run PROJECT=.' \
 	  '  make run PROFILE=minimal DATA_DIR=/tmp/moon-min' \
-	  '  make install-cli && moon .'
+	  '  make install-cli && moon .' \
+	  '  make visual CARD=Button' \
+	  '  UPDATE_BASELINES=1 make visual CARD=Button'
 
 build:
 	CARGO_INCREMENTAL=0 cargo build --locked -p moon --bin moon -p cli --bin cli $(FEATURES_FLAG)
@@ -86,3 +90,11 @@ test:
 
 plugin-lints:
 	CARGO_INCREMENTAL=0 cargo xtask plugin-lints
+
+visual:
+ifeq ($(UNAME_S),Darwin)
+	VISUAL_CARD="$(CARD)" cargo run --locked -p moon --bin moon_visual_test_runner --features visual-tests
+else
+	@printf '%s\n' 'make visual: the visual test runner only works on macOS (it needs the Metal renderer).' >&2
+	@exit 1
+endif

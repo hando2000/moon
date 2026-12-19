@@ -409,13 +409,7 @@ impl Render for TitleBar {
                         .h_full()
                         .items_center()
                         .gap_0p5()
-                        .child(
-                            gpui::img("images/moon_icon.png")
-                                .size(px(22.))
-                                .rounded_sm()
-                                .mr_2()
-                                .flex_none(),
-                        )
+                        .child(div().mr_2().flex_none().child(ui::MoonMark::small()))
                         .map(|title_bar| {
                             let mut render_project_items = title_bar_settings.show_branch_name
                                 || title_bar_settings.show_project_items;
