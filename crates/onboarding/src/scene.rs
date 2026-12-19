@@ -438,7 +438,9 @@ fn stepper(current: OnboardingStep, cx: &App) -> impl IntoElement {
     let moon = cx.theme().moon();
     h_flex()
         .id("onboarding-stepper")
-        .gap(px(18.))
+        // Each phase sits in an 18px box that leaves room for the current-step ring, so the
+        // gaps are 3px narrower than the card's 18px and 6px.
+        .gap(px(15.))
         .items_center()
         .children(STEPS.map(|step| {
             let state = step_state(step, current);
@@ -455,28 +457,18 @@ fn stepper(current: OnboardingStep, cx: &App) -> impl IntoElement {
             .mode(PhaseLoaderMode::Determinate(stepper_phase(step)))
             .variant(PhaseLoaderVariant::Custom(lit));
             h_flex()
-                .gap(px(6.))
+                .gap(px(3.))
                 .items_center()
                 .child(
                     div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(18.))
                         .rounded_full()
                         .when(state == StepState::Current, |this| {
-                            this.shadow(vec![
-                                BoxShadow {
-                                    color: cx.theme().colors().background,
-                                    offset: point(px(0.), px(0.)),
-                                    blur_radius: px(0.),
-                                    spread_radius: px(1.5),
-                                    inset: false,
-                                },
-                                BoxShadow {
-                                    color: moon.accent_human,
-                                    offset: point(px(0.), px(0.)),
-                                    blur_radius: px(0.),
-                                    spread_radius: px(3.),
-                                    inset: false,
-                                },
-                            ])
+                            this.border(px(1.5)).border_color(moon.accent_human)
                         })
                         .child(phase),
                 )
