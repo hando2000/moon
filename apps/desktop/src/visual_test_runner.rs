@@ -47,7 +47,8 @@
 //! `apps/desktop/test_fixtures/visual_tests/<Card>/<cell>-<theme>.png`; a cell fails when more
 //! than `visual_cards::MAX_DIFF_RATIO` (1%) of its pixels differ.
 //!
-//! 1. Add a `VisualCard { name: "Splash", cells: &[...] }` entry with a render function per cell.
+//! 1. Add a `VisualCard { name: "Splash", full_bleed, reduce_motion, cells: &[...] }` entry with a
+//!    render function per cell.
 //! 2. Create its goldens: `UPDATE_BASELINES=1 make visual CARD=Splash`.
 //! 3. Review the new PNGs, commit them, then check with `make visual CARD=Splash`.
 
@@ -165,6 +166,12 @@ type CellRender = fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyElement;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct VisualCard {
     name: &'static str,
+    /// Cells fill the window edge to edge instead of sitting in the 16px card padding,
+    /// for surfaces that are a whole window, like the splash.
+    full_bleed: bool,
+    /// Renders with Reduce Motion on, so loaders without a phase hook (the splash phase
+    /// line's `PhaseLoader`) draw their static frame instead of a wall-clock one.
+    reduce_motion: bool,
     cells: &'static [VisualCell],
 }
 
@@ -179,6 +186,8 @@ struct VisualCell {
 static VISUAL_CARDS: &[VisualCard] = &[
     VisualCard {
         name: "PhaseLoader",
+        full_bleed: false,
+        reduce_motion: false,
         cells: &[
             VisualCell {
                 id: "indeterminate",
@@ -196,6 +205,8 @@ static VISUAL_CARDS: &[VisualCard] = &[
     },
     VisualCard {
         name: "Button",
+        full_bleed: false,
+        reduce_motion: false,
         cells: &[
             VisualCell {
                 id: "styles",
@@ -213,6 +224,8 @@ static VISUAL_CARDS: &[VisualCard] = &[
     },
     VisualCard {
         name: "Dialog",
+        full_bleed: false,
+        reduce_motion: false,
         cells: &[
             VisualCell {
                 id: "eclipse-confirm",
@@ -230,6 +243,8 @@ static VISUAL_CARDS: &[VisualCard] = &[
     },
     VisualCard {
         name: "Toast",
+        full_bleed: false,
+        reduce_motion: false,
         cells: &[VisualCell {
             id: "announcement",
             width: 400.0,
@@ -237,7 +252,73 @@ static VISUAL_CARDS: &[VisualCard] = &[
             render: render_toast_announcement,
         }],
     },
+    VisualCard {
+        name: "Splash",
+        full_bleed: true,
+        reduce_motion: true,
+        cells: &[
+            VisualCell {
+                id: "moonrise-600ms",
+                width: SPLASH_CELL_WIDTH,
+                height: SPLASH_CELL_HEIGHT,
+                render: render_splash_moonrise_600ms,
+            },
+            VisualCell {
+                id: "settled-1300ms",
+                width: SPLASH_CELL_WIDTH,
+                height: SPLASH_CELL_HEIGHT,
+                render: render_splash_settled_1300ms,
+            },
+            VisualCell {
+                id: "settled",
+                width: SPLASH_CELL_WIDTH,
+                height: SPLASH_CELL_HEIGHT,
+                render: render_splash_settled,
+            },
+        ],
+    },
+    VisualCard {
+        name: "SplashStates",
+        full_bleed: true,
+        reduce_motion: true,
+        cells: &[
+            VisualCell {
+                id: "slow",
+                width: SPLASH_CELL_WIDTH,
+                height: SPLASH_CELL_HEIGHT,
+                render: render_splash_slow,
+            },
+            VisualCell {
+                id: "very-slow",
+                width: SPLASH_CELL_WIDTH,
+                height: SPLASH_CELL_HEIGHT,
+                render: render_splash_very_slow,
+            },
+            VisualCell {
+                id: "stalled",
+                width: SPLASH_CELL_WIDTH,
+                height: SPLASH_CELL_HEIGHT,
+                render: render_splash_stalled,
+            },
+            VisualCell {
+                id: "error",
+                width: SPLASH_CELL_WIDTH,
+                height: SPLASH_CELL_HEIGHT,
+                render: render_splash_error,
+            },
+            VisualCell {
+                id: "warm",
+                width: SPLASH_CELL_WIDTH,
+                height: SPLASH_CELL_HEIGHT,
+                render: render_splash_warm,
+            },
+        ],
+    },
 ];
+
+/// The splash window size from `moon_splash`.
+const SPLASH_CELL_WIDTH: f32 = 560.0;
+const SPLASH_CELL_HEIGHT: f32 = 360.0;
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct CardSelection {
@@ -386,6 +467,123 @@ fn render_toast_announcement(_window: &mut gpui::Window, _cx: &mut gpui::App) ->
         .into_any_element()
 }
 
+fn splash_scene(
+    presentation: moon_splash::Presentation,
+    since_show: std::time::Duration,
+) -> moon_splash::SplashScene {
+    moon_splash::SplashScene {
+        presentation,
+        since_show,
+        version: Some("v0.2.0".into()),
+        ..moon_splash::SplashScene::settled()
+    }
+}
+
+/// A phase line that has finished fading in, so its opacity does not depend on timing.
+fn settled_phase(
+    phase: moon_splash::SplashPhase,
+) -> Option<(moon_splash::SplashPhase, std::time::Duration)> {
+    Some((phase, moon_splash::PHASE_FADE))
+}
+
+fn slow_extensions_scene() -> moon_splash::SplashScene {
+    moon_splash::SplashScene {
+        phase: settled_phase(moon_splash::SplashPhase::LoadingExtensions {
+            loaded: 21,
+            total: 38,
+        }),
+        ..splash_scene(
+            moon_splash::Presentation::Abbreviated,
+            std::time::Duration::ZERO,
+        )
+    }
+}
+
+/// First visible Moonrise frame: the splash window appears 600ms into startup.
+fn render_splash_moonrise_600ms(
+    _window: &mut gpui::Window,
+    _cx: &mut gpui::App,
+) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    splash_scene(
+        moon_splash::Presentation::Moonrise,
+        std::time::Duration::ZERO,
+    )
+    .into_any_element()
+}
+
+/// 1.3s into startup (700ms after show), mid Moonrise, with the phase line shown.
+fn render_splash_settled_1300ms(
+    _window: &mut gpui::Window,
+    _cx: &mut gpui::App,
+) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    moon_splash::SplashScene {
+        phase: settled_phase(moon_splash::SplashPhase::Waking),
+        ..splash_scene(
+            moon_splash::Presentation::Moonrise,
+            std::time::Duration::from_millis(700),
+        )
+    }
+    .into_any_element()
+}
+
+fn render_splash_settled(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    splash_scene(
+        moon_splash::Presentation::Abbreviated,
+        std::time::Duration::ZERO,
+    )
+    .into_any_element()
+}
+
+fn render_splash_slow(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    slow_extensions_scene().into_any_element()
+}
+
+fn render_splash_very_slow(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    moon_splash::SplashScene {
+        slow_start: moon_splash::SlowStart::OfferEscape,
+        ..slow_extensions_scene()
+    }
+    .into_any_element()
+}
+
+fn render_splash_stalled(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    moon_splash::SplashScene {
+        slow_start: moon_splash::SlowStart::Stalled,
+        ..slow_extensions_scene()
+    }
+    .into_any_element()
+}
+
+fn render_splash_error(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    moon_splash::SplashScene {
+        failure: Some("An extension failed to load: html (timeout).".into()),
+        ..splash_scene(
+            moon_splash::Presentation::Abbreviated,
+            std::time::Duration::ZERO,
+        )
+    }
+    .into_any_element()
+}
+
+fn render_splash_warm(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    moon_splash::SplashScene {
+        phase: settled_phase(moon_splash::SplashPhase::RestoringSession),
+        ..splash_scene(
+            moon_splash::Presentation::Abbreviated,
+            std::time::Duration::ZERO,
+        )
+    }
+    .into_any_element()
+}
+
 #[cfg(target_os = "macos")]
 const CARD_THEMES: [(&str, &str); 3] = [
     ("nocturne", theme::MOON_NOCTURNE_THEME),
@@ -475,6 +673,7 @@ fn run_card_visual_tests(
                 let result = run_card_cell_visual_test(
                     &test_name,
                     &baseline_path,
+                    card,
                     cell,
                     theme_name,
                     cx,
@@ -490,6 +689,7 @@ fn run_card_visual_tests(
 #[cfg(target_os = "macos")]
 struct CardCellView {
     render: CellRender,
+    padding: f32,
 }
 
 #[cfg(target_os = "macos")]
@@ -504,7 +704,7 @@ impl gpui::Render for CardCellView {
         v_flex()
             .size_full()
             .bg(cx.theme().colors().background)
-            .p(px(16.0))
+            .p(px(self.padding))
             .child(content)
     }
 }
@@ -513,18 +713,38 @@ impl gpui::Render for CardCellView {
 fn run_card_cell_visual_test(
     test_name: &str,
     baseline_path: &Path,
+    card: &VisualCard,
     cell: &VisualCell,
     theme_name: &str,
     cx: &mut VisualTestAppContext,
     update_baseline: bool,
 ) -> Result<TestResult> {
     force_static_theme(theme_name, cx)?;
+    if card.reduce_motion {
+        cx.update(|cx| cx.set_reduce_motion(true));
+    }
+    let result = capture_card_cell(test_name, baseline_path, card, cell, cx, update_baseline);
+    if card.reduce_motion {
+        cx.update(|cx| cx.set_reduce_motion_override(None));
+    }
+    result
+}
 
+#[cfg(target_os = "macos")]
+fn capture_card_cell(
+    test_name: &str,
+    baseline_path: &Path,
+    card: &VisualCard,
+    cell: &VisualCell,
+    cx: &mut VisualTestAppContext,
+    update_baseline: bool,
+) -> Result<TestResult> {
     let bounds = Bounds {
         origin: point(px(0.0), px(0.0)),
         size: size(px(cell.width), px(cell.height)),
     };
     let render = cell.render;
+    let padding = if card.full_bleed { 0.0 } else { 16.0 };
     let window = cx
         .update(|cx| {
             cx.open_window(
@@ -534,7 +754,7 @@ fn run_card_cell_visual_test(
                     show: false,
                     ..Default::default()
                 },
-                |_window, cx| cx.new(|_| CardCellView { render }),
+                |_window, cx| cx.new(|_| CardCellView { render, padding }),
             )
         })
         .with_context(|| format!("Failed to open {test_name} window"))?;

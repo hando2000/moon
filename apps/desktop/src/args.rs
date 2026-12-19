@@ -25,6 +25,10 @@ pub(crate) struct Args {
     #[arg(long, value_name = "DIR", verbatim_doc_comment)]
     pub(crate) user_data_dir: Option<String>,
 
+    /// Start without extensions.
+    #[arg(long)]
+    pub(crate) safe_mode: bool,
+
     /// The username and WSL distribution to use when opening paths. If not specified,
     /// Moon will attempt to open the paths directly.
     ///
