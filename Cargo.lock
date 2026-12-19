@@ -7604,7 +7604,10 @@ dependencies = [
  "gpui",
  "log",
  "moon_metrics",
+ "release_channel",
+ "settings",
  "theme",
+ "theme_settings",
  "ui",
 ]
 
