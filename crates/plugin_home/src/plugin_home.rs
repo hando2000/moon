@@ -35,7 +35,7 @@ fn open_home(cx: &mut App) {
     }
 }
 
-pub(crate) struct Home {
+pub struct Home {
     focus_handle: FocusHandle,
     projects: Vec<RecentProject>,
     selected: usize,
