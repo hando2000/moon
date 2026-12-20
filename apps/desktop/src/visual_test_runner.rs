@@ -3123,7 +3123,14 @@ fn render_chrome_status_bar(_window: &mut gpui::Window, cx: &mut gpui::App) -> g
                     h_flex()
                         .gap(px(12.0))
                         .child(div().w(px(110.0)).child(chrome_caption(name, cx)))
-                        .child(div().flex_1().child(scene))
+                        .child(
+                            div()
+                                .flex_1()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(cx.theme().colors().border_variant)
+                                .child(scene),
+                        )
                 }),
         )
         .into_any_element()
