@@ -28,6 +28,7 @@ test-support = [
 [dependencies]
 auto_update_ui.workspace = true
 anyhow.workspace = true
+agent_spi.workspace = true
 auto_update.workspace = true
 ui_text.workspace = true
 platform_title_bar.workspace = true

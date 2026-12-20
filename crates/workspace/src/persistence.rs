@@ -97,14 +97,47 @@ struct RecoverySession {
     workspace: Option<gpui::WeakEntity<crate::Workspace>>,
     restored_buffers: HashSet<gpui::EntityId>,
     dismissed: bool,
+    recovery_notice: Option<crate::toast_stack::moon_notify::NoticeId>,
     serialization_failed: Arc<std::sync::atomic::AtomicBool>,
     initialization_error: Option<String>,
 }
 
 impl gpui::Global for RecoverySession {}
 
-struct RecoveryNotification;
 struct RecoveryInitializationFailed;
+
+const RECOVERY_NOTICE_KEY: &str = "moon:crash-recovery";
+
+/// "1 file", "3 files".
+pub fn restored_files_phrase(count: usize) -> String {
+    if count == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{count} files")
+    }
+}
+
+/// The session-recovery toast, or `None` when no file was restored: Moon never reports
+/// "0 files".
+pub fn recovery_notice(count: usize) -> Option<crate::toast_stack::moon_notify::Notice> {
+    use crate::toast_stack::moon_notify::{Notice, NoticeKind, NoticeSource};
+    (count >= 1).then(|| Notice {
+        source: NoticeSource::Moon,
+        kind: NoticeKind::Warning,
+        title: "Moon closed unexpectedly.".into(),
+        body: Some(
+            format!(
+                "Unsaved changes in {} were restored.",
+                restored_files_phrase(count)
+            )
+            .into(),
+        ),
+        actions: Default::default(),
+        dedupe_key: Some(RECOVERY_NOTICE_KEY.into()),
+        target: None,
+        created_at: std::time::Instant::now(),
+    })
+}
 
 pub(crate) fn init_recovery(cx: &mut App) {
     let store = KeyValueStore::global(cx);
@@ -132,6 +165,7 @@ pub(crate) fn init_recovery(cx: &mut App) {
         workspace: None,
         restored_buffers: HashSet::default(),
         dismissed: false,
+        recovery_notice: None,
         serialization_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         initialization_error,
     });
@@ -154,7 +188,7 @@ pub(crate) fn init_recovery(cx: &mut App) {
             );
         }
         if show_recovery {
-            show_recovery_notification(workspace, 0, cx);
+            show_recovery_notification(cx);
         }
     })
     .detach();
@@ -185,23 +219,34 @@ pub(crate) fn note_serialization_failure(cx: &mut App) {
     }
 }
 
-fn show_recovery_notification(
-    workspace: &mut crate::Workspace,
-    count: usize,
-    cx: &mut gpui::Context<crate::Workspace>,
-) {
-    use crate::notifications::{NotificationId, simple_message_notification::MessageNotification};
-    let message =
-        format!("Moon closed unexpectedly. Unsaved changes in {count} files were restored.");
-    workspace.show_notification(NotificationId::unique::<RecoveryNotification>(), cx, |cx| {
-        let notification =
-            cx.new(|cx| MessageNotification::new(message, cx).show_suppress_button(false));
-        cx.subscribe(&notification, |_, _, _: &gpui::DismissEvent, cx| {
+/// Posts (or updates) the recovery toast for the files restored so far. Nothing shows until at
+/// least one file came back, and nothing shows again once the person dismissed it.
+fn show_recovery_notification(cx: &mut App) {
+    let Some(session) = cx.try_global::<RecoverySession>() else {
+        return;
+    };
+    if session.dismissed {
+        return;
+    }
+    let Some(notice) = recovery_notice(session.restored_buffers.len()) else {
+        return;
+    };
+    let previous = session.recovery_notice;
+    if let Some(previous) = previous {
+        let still_visible = crate::toast_stack::try_notification_hub(cx)
+            .is_some_and(|hub| hub.read(cx).is_visible(previous));
+        if !still_visible {
             cx.global_mut::<RecoverySession>().dismissed = true;
-        })
-        .detach();
-        notification
-    });
+            return;
+        }
+    }
+    // Recovery runs at launch, often before the window takes focus; the toast must still show.
+    let route_context = crate::toast_stack::moon_notify::RouteContext {
+        app_focused: true,
+        ..crate::toast_stack::current_route_context(cx)
+    };
+    let id = crate::toast_stack::post_notice_with_context(cx, notice, route_context);
+    cx.global_mut::<RecoverySession>().recovery_notice = Some(id);
 }
 
 pub fn record_recovered_buffer(buffer_id: gpui::EntityId, cx: &mut App) {
@@ -215,14 +260,8 @@ pub fn record_recovered_buffer(buffer_id: gpui::EntityId, cx: &mut App) {
     if !session.restored_buffers.insert(buffer_id) {
         return;
     }
-    let count = session.restored_buffers.len();
-    let workspace = session.workspace.clone();
-    if let Some(workspace) = workspace {
-        workspace
-            .update(cx, |workspace, cx| {
-                show_recovery_notification(workspace, count, cx);
-            })
-            .log_err();
+    if session.workspace.is_some() {
+        show_recovery_notification(cx);
     }
 }
 
@@ -3126,13 +3165,38 @@ mod tests {
         let project = Project::test(fs, None, cx).await;
         let (workspace, cx) =
             cx.add_window_view(|window, cx| crate::Workspace::test_new(project, window, cx));
+        let recovery_bodies = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                crate::toast_stack::try_notification_hub(cx)
+                    .map(|hub| {
+                        hub.read(cx)
+                            .visible_notices()
+                            .iter()
+                            .filter(|stored| {
+                                stored.notice.dedupe_key.as_deref() == Some(RECOVERY_NOTICE_KEY)
+                            })
+                            .filter_map(|stored| stored.notice.body.clone())
+                            .map(|body| body.to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+        };
         assert_eq!(
             workspace.read_with(cx, |workspace, _| workspace.notification_views().len()),
-            1
+            0
+        );
+        assert!(
+            recovery_bodies(cx).is_empty(),
+            "no toast before any file was restored"
         );
         let first = cx.update(|_, cx| cx.new(|_| ())).entity_id();
         let second = cx.update(|_, cx| cx.new(|_| ())).entity_id();
         cx.update(|_, cx| record_recovered_buffer(first, cx));
+        assert_eq!(
+            recovery_bodies(cx),
+            vec!["Unsaved changes in 1 file were restored.".to_string()]
+        );
         cx.update(|_, cx| record_recovered_buffer(first, cx));
         cx.update(|_, cx| record_recovered_buffer(second, cx));
         assert_eq!(
@@ -3140,9 +3204,23 @@ mod tests {
             2
         );
         assert_eq!(
-            workspace.read_with(cx, |workspace, _| workspace.notification_views().len()),
-            1
+            recovery_bodies(cx),
+            vec!["Unsaved changes in 2 files were restored.".to_string()]
         );
+    }
+
+    #[test]
+    fn test_recovery_notice_needs_a_restored_file_and_pluralizes() {
+        assert!(recovery_notice(0).is_none());
+        assert_eq!(restored_files_phrase(1), "1 file");
+        assert_eq!(restored_files_phrase(3), "3 files");
+        let notice = recovery_notice(3).expect("three restored files");
+        assert_eq!(notice.title.as_ref(), "Moon closed unexpectedly.");
+        assert_eq!(
+            notice.body.as_deref(),
+            Some("Unsaved changes in 3 files were restored.")
+        );
+        assert!(crate::toast_stack::notice_uses_moon_mark(&notice));
     }
 
     /// Creates a unique directory in a FakeFs, returning the path.

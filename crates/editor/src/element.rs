@@ -6872,6 +6872,9 @@ impl Gutter<'_> {
     }
 }
 
+const BREADCRUMB_FONT_SIZE: f32 = 12.;
+const BREADCRUMB_LINE_HEIGHT: f32 = 16.;
+
 pub fn render_breadcrumb_text(
     mut segments: Vec<HighlightedText>,
     breadcrumb_font: Option<Font>,
@@ -6901,14 +6904,23 @@ pub fn render_breadcrumb_text(
         );
     }
 
+    // Breadcrumbs are chrome, set in the UI font at 12 (Geist UI 12), whatever font the item
+    // would use for its own content.
+    let ui_font = theme_settings::ThemeSettings::get_global(cx)
+        .ui_font
+        .clone();
+    let breadcrumb_style = breadcrumb_font.map(|font| (font.style, font.weight));
     let highlighted_segments = segments.into_iter().enumerate().map(|(index, segment)| {
         let mut text_style = window.text_style();
-        if let Some(font) = &breadcrumb_font {
-            text_style.font_family = font.family.clone();
-            text_style.font_features = font.features.clone();
-            text_style.font_style = font.style;
-            text_style.font_weight = font.weight;
+        text_style.font_family = ui_font.family.clone();
+        text_style.font_features = ui_font.features.clone();
+        text_style.font_fallbacks = ui_font.fallbacks.clone();
+        text_style.font_weight = ui_font.weight;
+        if let Some((style, _)) = breadcrumb_style {
+            text_style.font_style = style;
         }
+        text_style.font_size = px(BREADCRUMB_FONT_SIZE).into();
+        text_style.line_height = px(BREADCRUMB_LINE_HEIGHT).into();
         text_style.color = Color::Muted.color(cx);
 
         if index == 0
@@ -6925,7 +6937,12 @@ pub fn render_breadcrumb_text(
     });
 
     let breadcrumbs = Itertools::intersperse_with(highlighted_segments, || {
-        Label::new("›").color(Color::Placeholder).into_any_element()
+        div()
+            .text_size(px(BREADCRUMB_FONT_SIZE))
+            .line_height(px(BREADCRUMB_LINE_HEIGHT))
+            .text_color(Color::Placeholder.color(cx))
+            .child("›")
+            .into_any_element()
     });
 
     let breadcrumbs_stack = h_flex()

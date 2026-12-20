@@ -1,14 +1,15 @@
 use editor::{Editor, EditorEvent, MBTextSummary, MultiBufferSnapshot};
-use gpui::{App, Entity, FocusHandle, Focusable, Styled, Subscription, Task, WeakEntity};
+use gpui::{
+    App, Entity, FocusHandle, Focusable, StatefulInteractiveElement, Styled, Subscription, Task,
+    WeakEntity,
+};
 use settings::{RegisterSetting, Settings};
 use std::{num::NonZeroU32, time::Duration};
 use text::{Point, Selection};
-use ui::{
-    Button, ButtonCommon, Clickable, Context, FluentBuilder, IntoElement, LabelSize, ParentElement,
-    Render, Tooltip, Window, div,
+use ui::{Context, FluentBuilder, IntoElement, ParentElement, Render, Tooltip, Window, div};
+use workspace::{
+    HideStatusItem, StatusBarSettings, StatusItemView, Workspace, item::ItemHandle, status_bar,
 };
-use util::paths::FILE_ROW_COLUMN_DELIMITER;
-use workspace::{HideStatusItem, StatusBarSettings, StatusItemView, Workspace, item::ItemHandle};
 
 #[derive(Copy, Clone, Debug, Default, PartialOrd, PartialEq)]
 pub(crate) struct SelectionStats {
@@ -224,51 +225,51 @@ impl Render for CursorPosition {
         }
 
         div().when_some(self.position, |el, position| {
-            let mut text = format!(
-                "{}{FILE_ROW_COLUMN_DELIMITER}{}",
-                position.line, position.character,
-            );
+            let mut text =
+                status_bar::cursor_position_text(position.line.get(), position.character.get());
             self.write_position(&mut text, cx);
 
             let context = self.context.clone();
 
             el.child(
-                Button::new("go-to-line-column", text)
-                    .label_size(LabelSize::Small)
-                    .tab_index(0isize)
-                    .aria_label(ui_text::text!(
+                status_bar::status_item_button(
+                    "go-to-line-column",
+                    ui_text::text!(
                         "Line {line}, column {column}",
                         line = position.line,
                         column = position.character
-                    ))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(workspace) = this.workspace.upgrade() {
-                            workspace.update(cx, |workspace, cx| {
-                                if let Some(editor) = workspace
-                                    .active_item(cx)
-                                    .and_then(|item| item.act_as::<Editor>(cx))
-                                    && let Some(buffer) = editor.read(cx).active_buffer(cx)
-                                {
-                                    workspace.toggle_modal(window, cx, |window, cx| {
-                                        crate::GoToLine::new(editor, buffer, window, cx)
-                                    })
-                                }
-                            });
-                        }
-                    }))
-                    .tooltip(move |_window, cx| match context.as_ref() {
-                        Some(context) => Tooltip::for_action_in(
-                            ui_text::text!("Go to Line/Column"),
-                            &editor::actions::ToggleGoToLine,
-                            context,
-                            cx,
-                        ),
-                        None => Tooltip::for_action(
-                            ui_text::text!("Go to Line/Column"),
-                            &editor::actions::ToggleGoToLine,
-                            cx,
-                        ),
-                    }),
+                    ),
+                    cx,
+                )
+                .child(text)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(workspace) = this.workspace.upgrade() {
+                        workspace.update(cx, |workspace, cx| {
+                            if let Some(editor) = workspace
+                                .active_item(cx)
+                                .and_then(|item| item.act_as::<Editor>(cx))
+                                && let Some(buffer) = editor.read(cx).active_buffer(cx)
+                            {
+                                workspace.toggle_modal(window, cx, |window, cx| {
+                                    crate::GoToLine::new(editor, buffer, window, cx)
+                                })
+                            }
+                        });
+                    }
+                }))
+                .tooltip(move |_window, cx| match context.as_ref() {
+                    Some(context) => Tooltip::for_action_in(
+                        ui_text::text!("Go to Line/Column"),
+                        &editor::actions::ToggleGoToLine,
+                        context,
+                        cx,
+                    ),
+                    None => Tooltip::for_action(
+                        ui_text::text!("Go to Line/Column"),
+                        &editor::actions::ToggleGoToLine,
+                        cx,
+                    ),
+                }),
             )
         })
     }

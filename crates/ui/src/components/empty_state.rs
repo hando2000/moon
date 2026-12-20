@@ -178,29 +178,34 @@ fn illustration(kind: EmptyStateIllustration, opacity: f32, cx: &App) -> impl In
     .h(px(56.0))
 }
 
+/// The current breathing opacity for an illustration, or 1 under Reduce Motion or when the loop
+/// budget is spent.
+fn breath_opacity(window: &mut Window, cx: &mut App) -> f32 {
+    if cx.reduce_motion() {
+        return 1.0;
+    }
+    let state = window.use_keyed_state("empty_state_breath", cx, |window, cx| {
+        EmptyStateBreathState {
+            started_at: Instant::now(),
+            lease: LoopBudget::acquire(window, cx, LoopKind::EmptyStateBreath),
+        }
+    });
+    state.update(cx, |state, cx| {
+        if state.lease.is_none() {
+            state.lease = LoopBudget::acquire(window, cx, LoopKind::EmptyStateBreath);
+        }
+        if let Some(lease) = &state.lease {
+            lease.request_frame_if_due(window);
+            empty_state_breath_opacity(state.started_at.elapsed())
+        } else {
+            1.0
+        }
+    })
+}
+
 impl RenderOnce for EmptyState {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let breath_opacity = if cx.reduce_motion() {
-            1.0
-        } else {
-            let state = window.use_keyed_state("empty_state_breath", cx, |window, cx| {
-                EmptyStateBreathState {
-                    started_at: Instant::now(),
-                    lease: LoopBudget::acquire(window, cx, LoopKind::EmptyStateBreath),
-                }
-            });
-            state.update(cx, |state, cx| {
-                if state.lease.is_none() {
-                    state.lease = LoopBudget::acquire(window, cx, LoopKind::EmptyStateBreath);
-                }
-                if let Some(lease) = &state.lease {
-                    lease.request_frame_if_due(window);
-                    empty_state_breath_opacity(state.started_at.elapsed())
-                } else {
-                    1.0
-                }
-            })
-        };
+        let breath_opacity = breath_opacity(window, cx);
 
         v_flex()
             .size_full()
@@ -232,6 +237,218 @@ impl RenderOnce for EmptyState {
     }
 }
 
+/// One piece of the editor empty-state hint: running words, or a keycap with the punctuation that
+/// hugs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditorEmptyHintPart {
+    Words(&'static str),
+    Key {
+        keys: SharedString,
+        trailing: &'static str,
+    },
+}
+
+/// "Open a file with ⌘P, or ask an agent with ⌘I." A missing shortcut drops its "with …" clause.
+pub fn editor_empty_hint(
+    open_file_keys: Option<SharedString>,
+    ask_agent_keys: Option<SharedString>,
+) -> Vec<EditorEmptyHintPart> {
+    let mut parts = Vec::new();
+    match open_file_keys {
+        Some(keys) => {
+            parts.push(EditorEmptyHintPart::Words("Open a file with"));
+            parts.push(EditorEmptyHintPart::Key {
+                keys,
+                trailing: ",",
+            });
+        }
+        None => parts.push(EditorEmptyHintPart::Words("Open a file,")),
+    }
+    match ask_agent_keys {
+        Some(keys) => {
+            parts.push(EditorEmptyHintPart::Words("or ask an agent with"));
+            parts.push(EditorEmptyHintPart::Key {
+                keys,
+                trailing: ".",
+            });
+        }
+        None => parts.push(EditorEmptyHintPart::Words("or ask an agent.")),
+    }
+    parts
+}
+
+/// Empty state #3, the editor area with no file open: a 120×70 horizon with a small crescent,
+/// "Nothing *lit* yet" and keyboard hints only. No buttons.
+#[derive(IntoElement)]
+pub struct EditorEmptyState {
+    open_file_keys: Option<SharedString>,
+    ask_agent_keys: Option<SharedString>,
+}
+
+impl EditorEmptyState {
+    pub fn new(open_file_keys: Option<SharedString>, ask_agent_keys: Option<SharedString>) -> Self {
+        Self {
+            open_file_keys,
+            ask_agent_keys,
+        }
+    }
+}
+
+/// The card's `translate(46 18) scale(.028)` crescent, from `M472 212C300 200 110 340 110 540
+/// s170 330 330 330c120 0 220-60 274-147-160 40-370-80-370-273 0-120 60-210 128-238z`.
+fn paint_crescent(window: &mut Window, origin: Point<Pixels>, color: Hsla) {
+    let at = |x: f32, y: f32| {
+        point(
+            origin.x + px(46. + x * 0.028),
+            origin.y + px(18. + y * 0.028),
+        )
+    };
+    let mut builder = PathBuilder::fill();
+    builder.move_to(at(472., 212.));
+    builder.cubic_bezier_to(at(110., 540.), at(300., 200.), at(110., 340.));
+    builder.cubic_bezier_to(at(440., 870.), at(110., 740.), at(280., 870.));
+    builder.cubic_bezier_to(at(714., 723.), at(560., 870.), at(660., 810.));
+    builder.cubic_bezier_to(at(344., 450.), at(554., 763.), at(344., 643.));
+    builder.cubic_bezier_to(at(472., 212.), at(344., 330.), at(404., 240.));
+    builder.close();
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn editor_empty_illustration(opacity: f32, cx: &App) -> impl IntoElement {
+    let colors = cx.theme().colors();
+    let horizon = colors.border_selected.opacity(opacity);
+    let crescent = colors.text_muted.opacity(0.85 * opacity);
+    let star = cx.theme().moon().accent_human_hover.opacity(opacity);
+    let crater = colors.text_placeholder.opacity(opacity);
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let origin = bounds.origin;
+            let at = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
+            let mut line = PathBuilder::stroke(px(1.));
+            line.move_to(at(4., 56.));
+            line.curve_to(at(116., 56.), at(60., 50.));
+            if let Ok(path) = line.build() {
+                window.paint_path(path, horizon);
+            }
+            paint_crescent(window, origin, crescent);
+            paint_dot(window, at(78., 22.), 1.2, star);
+            paint_dot(window, at(30., 30.), 1., crater);
+        },
+    )
+    .flex_none()
+    .w(px(120.))
+    .h(px(70.))
+}
+
+fn editor_empty_title(cx: &App) -> impl IntoElement {
+    h_flex()
+        .justify_center()
+        .font_family(SharedString::new_static("Instrument Serif"))
+        .text_size(px(28.))
+        .line_height(px(34.))
+        .text_color(cx.theme().colors().text)
+        .child("Nothing\u{a0}")
+        .child(
+            div()
+                .italic()
+                .text_color(cx.theme().moon().accent_human_hover)
+                .child("lit"),
+        )
+        .child("\u{a0}yet")
+}
+
+impl RenderOnce for EditorEmptyState {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let breath_opacity = breath_opacity(window, cx);
+        let hint = editor_empty_hint(self.open_file_keys, self.ask_agent_keys);
+        v_flex()
+            .max_w(px(420.))
+            .items_center()
+            .text_center()
+            .child(editor_empty_illustration(breath_opacity, cx))
+            .child(div().mt(px(8.)).child(editor_empty_title(cx)))
+            .child(
+                h_flex()
+                    .mt(px(6.))
+                    .flex_wrap()
+                    .justify_center()
+                    .items_center()
+                    .gap_x(px(3.))
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(cx.theme().colors().text_muted)
+                    .children(hint.into_iter().flat_map(|part| {
+                        match part {
+                            EditorEmptyHintPart::Words(words) => words
+                                .split_whitespace()
+                                .map(|word| div().child(word).into_any_element())
+                                .collect::<Vec<_>>(),
+                            EditorEmptyHintPart::Key { keys, trailing } => vec![
+                                h_flex()
+                                    .items_center()
+                                    .child(crate::Kbd::new(keys))
+                                    .child(trailing)
+                                    .into_any_element(),
+                            ],
+                        }
+                    })),
+            )
+    }
+}
+
+/// The body of an editor pane with no file open, on `surface-editor`, centred a little above the
+/// middle the way the card's `padding-bottom: 8%` places it.
+pub fn editor_empty_body(
+    open_file_keys: Option<SharedString>,
+    ask_agent_keys: Option<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("editor-empty")
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .pb(relative(0.08))
+        .child(EditorEmptyState::new(open_file_keys, ask_agent_keys))
+}
+
+/// Chrome card cell "Editor area · no file open": an empty 34px tab strip over the empty-state
+/// body, drawn from plain data for visual tests. The live pane renders the same
+/// [`EditorEmptyState`] under its real tab bar.
+pub fn editor_empty_preview(
+    open_file_keys: Option<SharedString>,
+    ask_agent_keys: Option<SharedString>,
+    cx: &App,
+) -> gpui::Div {
+    let colors = cx.theme().colors();
+    v_flex()
+        .size_full()
+        .overflow_hidden()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(colors.border_variant)
+        .bg(colors.editor_background)
+        .child(
+            div()
+                .flex_none()
+                .h(px(34.))
+                .w_full()
+                .bg(cx.theme().moon().surface_panel)
+                .border_b_1()
+                .border_color(colors.border_variant),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(editor_empty_body(open_file_keys, ask_agent_keys)),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +462,36 @@ mod tests {
             "mid-cycle opacity should be ~0.7, got {mid}"
         );
         assert!((empty_state_breath_opacity(EMPTY_STATE_BREATH_CYCLE) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn editor_empty_hint_reads_like_the_card() {
+        let parts = editor_empty_hint(Some("⌘P".into()), Some("⌘I".into()));
+        assert_eq!(
+            parts,
+            vec![
+                EditorEmptyHintPart::Words("Open a file with"),
+                EditorEmptyHintPart::Key {
+                    keys: "⌘P".into(),
+                    trailing: ",",
+                },
+                EditorEmptyHintPart::Words("or ask an agent with"),
+                EditorEmptyHintPart::Key {
+                    keys: "⌘I".into(),
+                    trailing: ".",
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn editor_empty_hint_drops_missing_shortcuts() {
+        assert_eq!(
+            editor_empty_hint(None, None),
+            vec![
+                EditorEmptyHintPart::Words("Open a file,"),
+                EditorEmptyHintPart::Words("or ask an agent."),
+            ]
+        );
     }
 }

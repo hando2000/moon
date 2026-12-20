@@ -248,7 +248,37 @@ fn elevated_card_shadows(cx: &App) -> Vec<BoxShadow> {
     ui::moon_elevated_shadows(ui::MoonElevationLevel::E3, cx)
 }
 
+/// Diameter of the orbit badge that holds a toast's source logo (Toast card: 22px).
+const TOAST_SOURCE_BADGE_SIZE: Pixels = px(22.0);
+
+/// Whether a notice is drawn with Moon's own mark: notices Moon itself raises, and app updates.
+pub fn notice_uses_moon_mark(notice: &Notice) -> bool {
+    matches!(notice.source, NoticeSource::Moon | NoticeSource::Update)
+        && !matches!(notice.kind, NoticeKind::Progress { .. })
+        && !notice.kind.is_agent_kind()
+}
+
+/// The Moon mark in a 22px orbit badge on the fixed Mare-900 night, ringed in red for errors.
+fn render_moon_source_badge(kind: NoticeKind, cx: &App) -> AnyElement {
+    div()
+        .flex_none()
+        .size(TOAST_SOURCE_BADGE_SIZE)
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::rgb(0x0B0D14))
+        .when(kind == NoticeKind::Error, |this| {
+            this.border_2().border_color(cx.theme().status().error)
+        })
+        .child(ui::MoonMark::small().size(px(18.0)))
+        .into_any_element()
+}
+
 fn render_notice_icon(id: NoticeId, notice: &Notice, cx: &App) -> AnyElement {
+    if notice_uses_moon_mark(notice) {
+        return render_moon_source_badge(notice.kind, cx);
+    }
     match notice.kind {
         NoticeKind::Info => StatusGlyph::new(StatusGlyphKind::NewMoon)
             .size(px(16.0))

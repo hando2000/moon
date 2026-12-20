@@ -24,7 +24,7 @@ pub mod path_link;
 mod persistence;
 pub mod searchable;
 pub mod security_modal;
-mod status_bar;
+pub mod status_bar;
 pub mod tasks;
 mod theme_preview;
 mod toast_layer;
@@ -93,7 +93,8 @@ pub use persistence::{
         DockData, DockStructure, ItemId, MultiWorkspaceState, SerializedMultiWorkspace,
         SerializedProjectGroup, SerializedWorkspaceLocation, SessionWorkspace,
     },
-    read_serialized_multi_workspaces, record_recovered_buffer,
+    read_serialized_multi_workspaces, record_recovered_buffer, recovery_notice,
+    restored_files_phrase,
 };
 use persistence::{SerializedWindowBounds, model::SerializedWorkspace};
 use postage::stream::Stream;
@@ -7726,9 +7727,26 @@ impl Workspace {
         Some(container)
     }
 
+    /// The activity bar inside a focus-tracked tab group, so F6 region navigation can land on
+    /// its first button.
+    fn render_activity_bar_region(&self, cx: &App) -> AnyElement {
+        div()
+            .id("activity-bar-region")
+            .flex_none()
+            .h_full()
+            .flex()
+            .track_focus(&self.region_focus_handles.activity_bar)
+            .tab_group()
+            .when(night_mode::chrome_is_fading(cx), |this| {
+                this.opacity(night_mode::chrome_opacity(cx))
+            })
+            .child(self.activity_bar.clone())
+            .into_any_element()
+    }
+
     /// Returns the currently-visible major window regions ("parts"), in a stable
-    /// cyclic order: title bar, left dock, editor, right dock, bottom dock,
-    /// status bar. Closed docks are skipped. Used by
+    /// cyclic order: title bar, activity bar, left dock, editor, bottom dock,
+    /// right dock (agent panel), status bar, toasts. Closed docks are skipped. Used by
     /// [`FocusNextPart`]/[`FocusPreviousPart`] so keyboard and screen-reader
     /// users can move between regions without a mouse.
     fn focusable_parts(&self, window: &Window, cx: &App) -> Vec<FocusablePart> {
@@ -7756,6 +7774,11 @@ impl Workspace {
             // its first control rather than the toolbar container.
             parts.push(FocusablePart::toolbar(self.titlebar_focus_handle.clone()));
         }
+        if self.activity_bar_side(cx).is_some() {
+            parts.push(FocusablePart::toolbar(
+                self.region_focus_handles.activity_bar.clone(),
+            ));
+        }
         parts.extend(dock_part(
             &self.left_dock,
             &self.region_focus_handles.left_dock,
@@ -7771,13 +7794,15 @@ impl Workspace {
             center_pane.read(cx).focus_handle(cx),
         ));
 
-        parts.extend(dock_part(
-            &self.right_dock,
-            &self.region_focus_handles.right_dock,
-        ));
+        // Reading order (05 §focus): the bottom dock sits under the editor, the agent panel
+        // (right dock) comes after it.
         parts.extend(dock_part(
             &self.bottom_dock,
             &self.region_focus_handles.bottom_dock,
+        ));
+        parts.extend(dock_part(
+            &self.right_dock,
+            &self.region_focus_handles.right_dock,
         ));
         // The status bar is an ARIA toolbar, so region navigation lands on its
         // first control rather than the toolbar container.
@@ -8443,11 +8468,14 @@ struct RegionFocusHandles {
     right_dock: FocusHandle,
     bottom_dock: FocusHandle,
     editor: FocusHandle,
+    /// The activity bar's tab group, so region navigation lands on its first button.
+    activity_bar: FocusHandle,
 }
 
 impl RegionFocusHandles {
     fn new(cx: &mut App) -> Self {
         Self {
+            activity_bar: cx.focus_handle(),
             left_dock: cx.focus_handle(),
             right_dock: cx.focus_handle(),
             bottom_dock: cx.focus_handle(),
@@ -8858,17 +8886,7 @@ impl Render for Workspace {
                                     .when(
                                         self.activity_bar_side(cx)
                                             == Some(settings::ActivityBarPosition::Left),
-                                        |this| {
-                                            if night_mode::chrome_is_fading(cx) {
-                                                this.child(
-                                                    div()
-                                                        .opacity(night_mode::chrome_opacity(cx))
-                                                        .child(self.activity_bar.clone()),
-                                                )
-                                            } else {
-                                                this.child(self.activity_bar.clone())
-                                            }
-                                        },
+                                        |this| this.child(self.render_activity_bar_region(cx)),
                                     )
                                     .child({
                                         match bottom_dock_layout {
@@ -9118,17 +9136,7 @@ impl Render for Workspace {
                                     .when(
                                         self.activity_bar_side(cx)
                                             == Some(settings::ActivityBarPosition::Right),
-                                        |this| {
-                                            if night_mode::chrome_is_fading(cx) {
-                                                this.child(
-                                                    div()
-                                                        .opacity(night_mode::chrome_opacity(cx))
-                                                        .child(self.activity_bar.clone()),
-                                                )
-                                            } else {
-                                                this.child(self.activity_bar.clone())
-                                            }
-                                        },
+                                        |this| this.child(self.render_activity_bar_region(cx)),
                                     )
                                     .children(right_edge_rails),
                             )
@@ -13835,6 +13843,134 @@ mod tests {
         workspace.update_in(cx, |_workspace, window, _cx| {
             assert!(activation_focus_handle.is_focused(window));
         });
+    }
+
+    #[test]
+    fn default_keymaps_bind_f6_region_navigation_in_the_workspace() {
+        let keymaps = [
+            (
+                "macos",
+                include_str!("../../../assets/keymaps/default-macos.json"),
+            ),
+            (
+                "linux",
+                include_str!("../../../assets/keymaps/default-linux.json"),
+            ),
+            (
+                "windows",
+                include_str!("../../../assets/keymaps/default-windows.json"),
+            ),
+        ];
+        for (platform, source) in keymaps {
+            let keymap: Vec<serde_json::Value> = settings::parse_json_with_comments(source)
+                .unwrap_or_else(|error| panic!("{platform} keymap does not parse: {error}"));
+            let workspace_bindings: Vec<&serde_json::Value> = keymap
+                .iter()
+                .filter(|block| {
+                    block.get("context").and_then(|context| context.as_str()) == Some("Workspace")
+                })
+                .map(|block| &block["bindings"])
+                .collect();
+            let bound = |key: &str| {
+                workspace_bindings
+                    .iter()
+                    .rev()
+                    .find_map(|bindings| bindings.get(key))
+                    .and_then(|action| action.as_str())
+            };
+            assert_eq!(
+                bound("f6"),
+                Some("workspace::FocusNextPart"),
+                "{platform}: F6 moves to the next region"
+            );
+            assert_eq!(
+                bound("shift-f6"),
+                Some("workspace::FocusPreviousPart"),
+                "{platform}: shift-F6 moves to the previous region"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_region_navigation_follows_reading_order(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        let (left, bottom, right) = workspace.update_in(cx, |workspace, window, cx| {
+            let left = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            let bottom = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+            let right = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            workspace.add_panel(left.clone(), window, cx);
+            workspace.add_panel(bottom.clone(), window, cx);
+            workspace.add_panel(right.clone(), window, cx);
+            for position in [
+                DockPosition::Left,
+                DockPosition::Bottom,
+                DockPosition::Right,
+            ] {
+                workspace.toggle_dock(position, window, cx);
+            }
+            (left, bottom, right)
+        });
+        cx.run_until_parked();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.active_pane().focus_handle(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+
+        let step = |forward: bool, cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.move_part_focus(forward, window, cx);
+            });
+            cx.run_until_parked();
+        };
+        let focused_in = |panel: &Entity<TestPanel>, cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |_, window, cx| {
+                panel.read(cx).focus_handle(cx).contains_focused(window, cx)
+            })
+        };
+
+        step(true, cx);
+        assert!(
+            focused_in(&bottom, cx),
+            "F6 from the editor reaches the bottom dock"
+        );
+        step(true, cx);
+        assert!(focused_in(&right, cx), "then the agent panel on the right");
+        step(true, cx);
+        let in_status_bar = workspace.update_in(cx, |workspace, window, cx| {
+            workspace
+                .status_bar()
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        });
+        assert!(in_status_bar, "then the status bar");
+
+        step(false, cx);
+        assert!(
+            focused_in(&right, cx),
+            "shift-F6 walks back to the agent panel"
+        );
+        step(false, cx);
+        assert!(focused_in(&bottom, cx));
+        step(false, cx);
+        let in_editor = workspace.update_in(cx, |workspace, window, cx| {
+            workspace
+                .active_pane()
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        });
+        assert!(in_editor, "and back to the editor");
+        step(false, cx);
+        assert!(
+            focused_in(&left, cx),
+            "before the editor comes the left sidebar"
+        );
     }
 
     #[gpui::test]
