@@ -1614,10 +1614,13 @@ fn run_visual_tests(
     // Run Test 2: Workspace with Editor
     println!("\n--- Test 2: workspace_with_editor ---");
 
-    // Close project panel for this test
+    // Close project panel for this test. The dock is closed directly: `close_panel` slides it
+    // out over 240ms, which a still capture would catch halfway.
     workspace_window
         .update(&mut cx, |workspace, window, cx| {
-            workspace.close_panel::<ProjectPanel>(window, cx);
+            workspace
+                .left_dock()
+                .update(cx, |dock, cx| dock.set_open(false, window, cx));
         })
         .log_err();
 
