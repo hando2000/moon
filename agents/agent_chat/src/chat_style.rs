@@ -62,11 +62,6 @@ pub(crate) fn accent(cx: &App) -> Hsla {
     cx.theme().colors().text_accent
 }
 
-pub(crate) fn primary_accent(cx: &App) -> (Hsla, Hsla) {
-    let moon = cx.theme().moon();
-    (moon.accent_human, moon.text_on_accent)
-}
-
 pub(crate) fn tinted_surface(base: Hsla, raw_bg: Hsla, raw_border: Hsla, cx: &App) -> (Hsla, Hsla) {
     let background = if raw_bg.a < 0.99 {
         raw_bg

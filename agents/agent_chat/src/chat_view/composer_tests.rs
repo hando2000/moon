@@ -624,3 +624,123 @@ async fn slash_menu_inserts_agent_commands_and_runs_moon_commands(cx: &mut TestA
         ))
     });
 }
+
+#[gpui::test]
+async fn a_suggestion_fills_the_composer_without_sending(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        workspace::AppState::test(cx);
+        editor::init(cx);
+    });
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    store.update(cx, |store, _| store.skip_plan_usage());
+    let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let kind = plugin_agent_claude::CLAUDE_CODE_PROFILE_ID;
+    let session = store.update(cx, |store, cx| {
+        store.create_session(kind.clone(), directory.path().to_path_buf(), cx)
+    });
+    let agent_name = cx.update(|cx| agent_spi::agent_registry(cx).display_name(&kind));
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        ChatView::new(
+            session.clone(),
+            store.clone(),
+            project,
+            WeakEntity::new_invalid(),
+            window,
+            cx,
+        )
+    });
+    view.update_in(cx, |view, window, cx| {
+        assert_eq!(
+            view.composer_placeholder,
+            scene::composer_placeholder(scene::ComposerState::Ready, &agent_name)
+        );
+        assert!(view.composer_placeholder.contains(agent_name.as_ref()));
+        assert_eq!(view.composer_state(cx), scene::ComposerState::Ready);
+        assert!(!view.composer_has_content(cx));
+
+        view.fill_composer(scene::SUGGESTIONS[1], window, cx);
+        assert_eq!(view.composer.read(cx).text(cx), scene::SUGGESTIONS[1]);
+        assert!(view.composer_has_content(cx));
+        assert!(view.composer.focus_handle(cx).is_focused(window));
+
+        view.composer
+            .update(cx, |editor, cx| editor.set_text("   ", window, cx));
+        assert!(!view.composer_has_content(cx));
+        view.attachments
+            .push(std::path::PathBuf::from("/tmp/screenshot.png"));
+        assert!(view.composer_has_content(cx));
+    });
+    session.read_with(cx, |session, _| {
+        assert!(session.entries().is_empty());
+        assert!(!session.is_working());
+    });
+}
+
+#[gpui::test]
+async fn command_enter_allows_a_pending_request_once_when_the_composer_is_empty(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_tokio::init(cx);
+        workspace::AppState::test(cx);
+        editor::init(cx);
+        command_palette_hooks::init(cx);
+        crate::init(None, cx);
+    });
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    store.update(cx, |store, _| store.skip_plan_usage());
+    cx.update(|cx| AgentStore::install_as_global_for_test(store.clone(), cx));
+    let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let session = store.update(cx, |store, cx| {
+        store.create_session(
+            plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+            directory.path().to_path_buf(),
+            cx,
+        )
+    });
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        ChatView::new(
+            session.clone(),
+            store.clone(),
+            project,
+            WeakEntity::new_invalid(),
+            window,
+            cx,
+        )
+    });
+    view.read_with(cx, |view, cx| {
+        assert!(view.render_changes_card_is_hidden(cx));
+        assert!(!view.root_key_context(cx).contains("approval"));
+    });
+    session.update(cx, |session, cx| {
+        session.send_message("scenario:askuser", cx)
+    });
+    run_until(cx, |cx| {
+        session.read_with(cx, |session, _| !session.approvals.is_empty())
+    });
+    let user_messages = |session: &AgentSession| {
+        session
+            .entries()
+            .iter()
+            .filter(|entry| matches!(entry, Entry::User { .. }))
+            .count()
+    };
+    let sent_before = session.read_with(cx, |session, _| user_messages(session));
+    view.update_in(cx, |view, window, cx| {
+        let context = view.root_key_context(cx);
+        assert!(context.contains("ToolRow") && context.contains("approval"));
+        let approval = view.session.read(cx).approvals.first().expect("approval");
+        let (_, verb, target) = approval::approval_title(&approval.pending.request.kind);
+        assert_eq!((verb.as_ref(), target.as_str()), ("Run", "ls"));
+        view.send_and_interrupt(&moon_actions::agent::SendAndInterrupt, window, cx);
+    });
+    session.read_with(cx, |session, _| {
+        assert!(session.approvals.is_empty());
+        assert_eq!(user_messages(session), sent_before);
+    });
+    view.read_with(cx, |view, cx| {
+        assert!(!view.root_key_context(cx).contains("approval"));
+    });
+}

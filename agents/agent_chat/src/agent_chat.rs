@@ -18,6 +18,8 @@ pub use agent_panel::AgentPanel;
 pub use agent_spi::AgentProfileId;
 pub use chat_panel::ChatPanel;
 pub use chat_view::ChatView;
+pub use chat_view::scene as chat_scene;
+pub use orbit::scene as orbit_scene;
 pub use commit_message::{
     commit_message_agent_label, commit_message_menu, generate_commit_message,
 };

@@ -1,4 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use agent_changes::{
     AgentHunk, ConflictSource, DecisionId, HunkFilter, HunkId, HunkStatus, Resolution, ReviewEpoch,
@@ -7,20 +11,24 @@ use agent_changes::{
 use agent_spi::{SessionHandle, session_directory};
 use editor::Editor;
 use gpui::{
-    Action, App, AppContext as _, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, IntoElement, PromptButton, Render, SharedString, Styled, Subscription, WeakEntity,
-    Window, px,
+    Action, AnyWindowHandle, App, AppContext as _, AsyncWindowContext, Context, Entity,
+    EventEmitter, FocusHandle, Focusable, IntoElement, PromptButton, Render, SharedString, Styled,
+    Subscription, Task, WeakEntity, Window, px,
 };
 use moon_actions::agent_review::{
-    AcceptAll, AcceptHunk, CommentHunk, NextFile, NextHunk, OpenReview, PrevFile, PrevHunk,
-    RejectAll, RejectHunk, SendFeedback, UndoDecision,
+    AcceptAll, AcceptHunk, CommentHunk, EditHunk, NextFile, NextHunk, OpenReview, PrevFile,
+    PrevHunk, RejectAll, RejectHunk, SendFeedback, UndoDecision,
 };
 use project::ProjectPath;
-use ui::{Button, ButtonSize, ButtonStyle, IconName, StatusGlyph, StatusGlyphKind, prelude::*};
-
-/// Q24 file column. C-REV-01 (280 vs 220) stays at 220 until product decides otherwise.
-pub(crate) const REVIEW_FILE_COLUMN_WIDTH: f32 = 220.0;
+use ui::{Button, ButtonSize, ButtonStyle, IconName, prelude::*};
 use util::ResultExt as _;
+
+use crate::review_scene::{
+    AUTO_CLOSE_DELAY, DiffHunkScene, FileMark, FileRowStatus, HunkHandlers, HunkPhase,
+    REVIEW_DONE_TOAST, ReviewBody, ReviewFileRow, ReviewHandlers, ReviewStats, ReviewTabScene,
+    SceneHandler, accept_fade_duration, diff_lines, reject_collapse_duration, review_tab,
+    transition_progress,
+};
 use workspace::{
     Workspace,
     dock::{DockPosition, Panel, PanelEvent},
@@ -39,6 +47,8 @@ pub(crate) fn register(effects: &mut moon_kernel::EffectScope, cx: &mut App) {
                     panel.epochs.clear();
                     panel.ensure_epochs(&hunks, cx);
                     panel.select_first_pending(cx);
+                    panel.note_interaction();
+                    panel.had_pending = hunks.iter().any(|hunk| is_actionable(&hunk.status));
                 });
             }
             workspace.open_panel::<ReviewPanel>(window, cx);
@@ -92,7 +102,7 @@ impl ReviewUndoHistory {
     }
 }
 
-fn reject_groups(
+pub(crate) fn reject_groups(
     hunks: &[AgentHunk],
     pending: Vec<AgentHunk>,
     epochs: &HashMap<SessionKey, ReviewEpoch>,
@@ -123,7 +133,7 @@ fn reject_groups(
 }
 
 // The disk backend snapshots all layers when the task is created, not when it is polled.
-async fn reject_layers(
+pub(crate) async fn reject_layers(
     tracker: &Entity<agent_changes::AgentChangeTracker>,
     groups: Vec<(ReviewEpoch, Vec<HunkId>)>,
     cx: &mut gpui::AsyncApp,
@@ -187,9 +197,42 @@ pub(crate) struct ReviewPanel {
     feedback_editor: Entity<Editor>,
     feedback_hunk: Option<HunkId>,
     tracker_subscription: Option<Subscription>,
+    actionable_seen: HashSet<HunkId>,
+    transitions: HashMap<HunkId, Instant>,
+    had_pending: bool,
+    auto_close: Option<Task<()>>,
+    close_requested: bool,
+    window_handle: Option<AnyWindowHandle>,
 }
 
 impl ReviewPanel {
+    fn new(
+        workspace: WeakEntity<Workspace>,
+        feedback_editor: Entity<Editor>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            workspace,
+            focus_handle: cx.focus_handle(),
+            selected_path: None,
+            selected_hunk: None,
+            session_filter: None,
+            epochs: HashMap::new(),
+            undo_history: ReviewUndoHistory::default(),
+            batch_running: false,
+            batch_error: None,
+            feedback_editor,
+            feedback_hunk: None,
+            tracker_subscription: None,
+            actionable_seen: HashSet::new(),
+            transitions: HashMap::new(),
+            had_pending: false,
+            auto_close: None,
+            close_requested: false,
+            window_handle: None,
+        }
+    }
+
     async fn load(
         workspace: WeakEntity<Workspace>,
         mut cx: AsyncWindowContext,
@@ -201,25 +244,17 @@ impl ReviewPanel {
                 editor.set_show_gutter(false, cx);
                 editor
             });
-            let panel = cx.new(|cx| Self {
-                workspace: workspace.clone(),
-                focus_handle: cx.focus_handle(),
-                selected_path: None,
-                selected_hunk: None,
-                session_filter: None,
-                epochs: HashMap::new(),
-                undo_history: ReviewUndoHistory::default(),
-                batch_running: false,
-                batch_error: None,
-                feedback_editor,
-                feedback_hunk: None,
-                tracker_subscription: None,
-            });
+            let panel = cx.new(|cx| Self::new(workspace.clone(), feedback_editor, cx));
             if let Some(tracker) = agent_changes(cx) {
                 let weak_panel = panel.downgrade();
                 let subscription =
                     cx.subscribe(&tracker, move |_, _, _: &agent_changes::ChangeEvent, cx| {
-                        weak_panel.update(cx, |_, cx| cx.notify()).log_err();
+                        weak_panel
+                            .update(cx, |panel, cx| {
+                                panel.check_completion(cx);
+                                cx.notify();
+                            })
+                            .log_err();
                     });
                 panel.update(cx, |panel, _| {
                     panel.tracker_subscription = Some(subscription)
@@ -227,6 +262,120 @@ impl ReviewPanel {
             }
             Ok(panel)
         })?
+    }
+
+    /// Any key or pointer input in the tab keeps it open.
+    fn note_interaction(&mut self) {
+        self.auto_close = None;
+    }
+
+    #[cfg(test)]
+    fn auto_close_pending(&self) -> bool {
+        self.auto_close.is_some() && !self.close_requested
+    }
+
+    /// Once the last hunk is decided the tab says so and closes itself after
+    /// [`AUTO_CLOSE_DELAY`], unless the person touches it first.
+    fn check_completion(&mut self, cx: &mut Context<Self>) {
+        let hunks = self.hunks(cx);
+        if hunks.iter().any(|hunk| is_actionable(&hunk.status)) {
+            self.had_pending = true;
+            self.close_requested = false;
+            self.auto_close = None;
+            return;
+        }
+        if !self.had_pending {
+            return;
+        }
+        self.had_pending = false;
+        if hunks
+            .iter()
+            .any(|hunk| matches!(hunk.status, HunkStatus::Accepted))
+        {
+            workspace_spi::post_notice(
+                cx,
+                workspace_spi::Notice {
+                    source: workspace_spi::NoticeSource::Moon,
+                    kind: workspace_spi::NoticeKind::Success,
+                    title: REVIEW_DONE_TOAST.into(),
+                    body: None,
+                    actions: Default::default(),
+                    dedupe_key: Some("agent.review.done".into()),
+                    target: None,
+                    created_at: Instant::now(),
+                },
+            );
+        }
+        let window_handle = self.window_handle;
+        let workspace = self.workspace.clone();
+        self.close_requested = false;
+        self.auto_close = Some(cx.spawn(async move |panel, cx| {
+            cx.background_executor().timer(AUTO_CLOSE_DELAY).await;
+            let marked = panel.update(cx, |panel, cx| {
+                panel.close_requested = true;
+                cx.notify();
+            });
+            if marked.is_err() {
+                return;
+            }
+            let Some(window_handle) = window_handle else {
+                return;
+            };
+            cx.update_window(window_handle, |_, window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.close_panel::<ReviewPanel>(window, cx);
+                    })
+                    .log_err();
+            })
+            .log_err();
+        }));
+    }
+
+    fn handler(
+        cx: &mut Context<Self>,
+        callback: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> SceneHandler {
+        let panel = cx.weak_entity();
+        Rc::new(move |window, cx| {
+            panel
+                .update(cx, |panel, cx| {
+                    panel.note_interaction();
+                    callback(panel, window, cx);
+                })
+                .log_err();
+        })
+    }
+
+    /// E: the Review tab has no inline editor for a hunk, so the file opens at the hunk and the
+    /// hunk stays pending until it is accepted.
+    fn edit_hunk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hunk) = self.selected_actionable_hunk(cx) else {
+            return;
+        };
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            let Some(open) = workspace
+                .update(cx, |workspace, cx| {
+                    workspace.open_path(hunk.path.clone(), None, true, window, cx)
+                })
+                .log_err()
+            else {
+                return;
+            };
+            let range = hunk.current_range.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    let item = open.await?;
+                    if let Some(editor) = item.downcast::<Editor>() {
+                        editor.update_in(cx, |editor, window, cx| {
+                            editor.select_buffer_range(range, window, cx);
+                        })?;
+                    }
+                    anyhow::Ok(())
+                })
+                .detach_and_log_err(cx);
+        });
     }
 
     fn hunks(&self, cx: &App) -> Vec<AgentHunk> {
@@ -271,7 +420,7 @@ impl ReviewPanel {
         }
     }
 
-    fn accept_all(&mut self, hunks: &[AgentHunk], cx: &mut App) {
+    fn accept_all(&mut self, hunks: &[AgentHunk], cx: &mut Context<Self>) {
         if self.batch_running {
             return;
         }
@@ -306,6 +455,8 @@ impl ReviewPanel {
         }
         self.undo_history.record_all(action_id, decisions);
         crate::schedule_editor_notify(cx);
+        self.check_completion(cx);
+        cx.notify();
     }
 
     fn reject_all(&mut self, hunks: &[AgentHunk], cx: &mut Context<Self>) {
@@ -338,7 +489,8 @@ impl ReviewPanel {
                     panel.batch_running = false;
                     panel.batch_error = error;
                     cx.notify();
-                    panel.undo_history.record_all(action_id, decisions)
+                    panel.undo_history.record_all(action_id, decisions);
+                    panel.check_completion(cx);
                 }) {
                     log::error!("record reject all undo state failed: {error:#}");
                 }
@@ -348,7 +500,7 @@ impl ReviewPanel {
         super::remember_task(follow);
     }
 
-    fn confirm_reject_all(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_reject_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.batch_running {
             return;
         }
@@ -362,17 +514,16 @@ impl ReviewPanel {
         if files.is_empty() {
             return;
         }
+        if !reject_all_needs_confirmation(files.len()) {
+            self.reject_all(&hunks, cx);
+            return;
+        }
         let detail = ui_text::text!(
             "This will reject pending changes across {files} files.",
             files = files.len()
         );
-        let level = if files.len() > 1 {
-            gpui::PromptLevel::Critical
-        } else {
-            gpui::PromptLevel::Warning
-        };
         let answer = window.prompt(
-            level,
+            gpui::PromptLevel::Critical,
             &ui_text::text!("Reject all pending changes?"),
             Some(&detail),
             &[
@@ -416,6 +567,7 @@ impl ReviewPanel {
                     panel.batch_running = false;
                     panel.batch_error = error;
                     panel.undo_history.record_all(action_id, remaining);
+                    panel.check_completion(cx);
                     cx.notify();
                 }) {
                     log::error!("restore review undo state failed: {error:#}");
@@ -541,21 +693,37 @@ impl ReviewPanel {
         let Some(tracker) = agent_changes(cx) else {
             return;
         };
+        self.had_pending = true;
+        let next = next_after_decision(&self.hunks(cx), hunk.id).cloned();
         if accept {
             let action_id = self.undo_history.begin_action();
             match tracker.update(cx, |tracker, cx| tracker.accept(epoch, &[hunk.id], cx)) {
-                Ok(decision) => self.undo_history.record(action_id, decision),
+                Ok(decision) => {
+                    self.undo_history.record(action_id, decision);
+                    if let Some(next) = next {
+                        self.selected_hunk = Some(next.id);
+                        self.selected_path = Some(next.path);
+                    }
+                }
                 Err(error) => log::error!("accept review hunk failed: {error:#}"),
             }
             crate::schedule_editor_notify(cx);
+            self.check_completion(cx);
+            cx.notify();
         } else {
             let action_id = self.undo_history.begin_action();
             let task = tracker.update(cx, |tracker, cx| tracker.reject(epoch, &[hunk.id], cx));
             let panel = cx.weak_entity();
             super::watch_reject_with(task, cx, move |decision, cx| {
                 panel
-                    .update(cx, |panel, _| {
-                        panel.undo_history.record(action_id, decision)
+                    .update(cx, |panel, cx| {
+                        panel.undo_history.record(action_id, decision);
+                        if let Some(next) = next {
+                            panel.selected_hunk = Some(next.id);
+                            panel.selected_path = Some(next.path);
+                        }
+                        panel.check_completion(cx);
+                        cx.notify();
                     })
                     .log_err();
             });
@@ -580,8 +748,10 @@ impl ReviewPanel {
             let panel = cx.weak_entity();
             super::watch_resolve_with(task, cx, move |decision, cx| {
                 panel
-                    .update(cx, |panel, _| {
-                        panel.undo_history.record(action_id, decision)
+                    .update(cx, |panel, cx| {
+                        panel.undo_history.record(action_id, decision);
+                        panel.check_completion(cx);
+                        cx.notify();
                     })
                     .log_err();
             });
@@ -597,10 +767,117 @@ impl Focusable for ReviewPanel {
     }
 }
 
+impl ReviewPanel {
+    fn hunk_phase(
+        &mut self,
+        hunk: &AgentHunk,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> Option<HunkPhase> {
+        let elapsed = self
+            .transitions
+            .get(&hunk.id)
+            .map(|started| now.saturating_duration_since(*started));
+        let phase = hunk_phase(&hunk.status, elapsed, reduce_motion);
+        if !matches!(
+            phase,
+            Some(HunkPhase::Accepting { .. } | HunkPhase::Rejecting { .. })
+        ) {
+            self.transitions.remove(&hunk.id);
+        }
+        phase
+    }
+
+    fn track_transitions(&mut self, hunks: &[AgentHunk], now: Instant) {
+        for hunk in hunks {
+            if is_actionable(&hunk.status) {
+                self.actionable_seen.insert(hunk.id);
+                self.transitions.remove(&hunk.id);
+            } else if self.actionable_seen.remove(&hunk.id)
+                && matches!(hunk.status, HunkStatus::Accepted | HunkStatus::Rejected)
+            {
+                self.transitions.insert(hunk.id, now);
+            }
+        }
+    }
+
+    fn session_title(&self, hunks: &[AgentHunk], cx: &App) -> SharedString {
+        let Some(session) = hunks.first().map(|hunk| &hunk.session) else {
+            return ui_text::text!("Agent changes");
+        };
+        if hunks.iter().any(|hunk| &hunk.session != session) {
+            return ui_text::text!("Agent changes");
+        }
+        let handle = SessionHandle(session.session_id.clone());
+        let title = session_directory(cx).and_then(|directory| {
+            let api = directory.read(cx).0.clone();
+            api.sessions(cx)
+                .into_iter()
+                .find(|candidate| candidate.handle == handle)
+                .map(|candidate| candidate.title)
+        });
+        match title {
+            Some(title) if !title.is_empty() => title,
+            _ if !session.label.is_empty() => session.label.clone(),
+            _ => ui_text::text!("Agent changes"),
+        }
+    }
+
+    fn comment_row(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let commenting = self.feedback_hunk.is_some()
+            || self.feedback_editor.focus_handle(cx).is_focused(window);
+        if !commenting {
+            return None;
+        }
+        Some(
+            h_flex()
+                .flex_none()
+                .gap(px(8.0))
+                .px(px(20.0))
+                .py(px(8.0))
+                .child(div().flex_1().min_w_0().child(self.feedback_editor.clone()))
+                .child(
+                    Button::new("review-cancel-feedback", ui_text::text!("Cancel"))
+                        .style(ButtonStyle::Subtle)
+                        .color(Color::Muted)
+                        .size(ButtonSize::Small)
+                        .label_size(LabelSize::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.feedback_hunk = None;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("review-send-feedback", ui_text::text!("Send feedback"))
+                        .style(ButtonStyle::Secondary)
+                        .size(ButtonSize::Small)
+                        .label_size(LabelSize::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.feedback_hunk.is_none() {
+                                this.feedback_hunk =
+                                    this.selected_actionable_hunk(cx).map(|hunk| hunk.id);
+                            }
+                            this.send_feedback(window, cx);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for ReviewPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_handle = Some(window.window_handle());
         let hunks = self.hunks(cx);
         self.ensure_epochs(&hunks, cx);
+        let now = Instant::now();
+        let reduce_motion = ui::reduced(cx);
+        self.track_transitions(&hunks, now);
+        if hunks.iter().any(|hunk| is_actionable(&hunk.status)) {
+            self.had_pending = true;
+        }
         let mut files: BTreeMap<ProjectPath, Vec<AgentHunk>> = BTreeMap::new();
         for hunk in hunks.iter().cloned() {
             files.entry(hunk.path.clone()).or_default().push(hunk);
@@ -622,331 +899,149 @@ impl Render for ReviewPanel {
                         .get(path)
                         .and_then(|file_hunks| preferred_hunk(file_hunks))
                 })
-            });
+            })
+            .map(|hunk| hunk.id);
 
-        let mut file_list = v_flex()
-            .id("review-files")
-            .w(px(REVIEW_FILE_COLUMN_WIDTH))
-            .h_full()
-            .overflow_y_scroll()
-            .border_r_1();
+        let registry = agent_spi::agent_registry(cx);
+        let provider = hunks.first().map(|hunk| hunk.session.provider.clone());
+        let agent: SharedString = provider
+            .as_ref()
+            .map(|provider| registry.display_name(provider))
+            .unwrap_or_else(|| ui_text::text!("agents"));
+        let agent_icon = provider.as_ref().map(|provider| registry.icon(provider));
+
+        let mut file_rows = Vec::new();
+        let mut select_file = Vec::new();
         for (path, file_hunks) in &files {
             let selected = selected_path.as_ref() == Some(path);
-            let path_for_click = path.clone();
+            let mark = file_mark(file_hunks.iter().map(|hunk| &hunk.status));
+            let status = file_row_status(file_hunks, mark, selected, selected_hunk);
+            file_rows.push(ReviewFileRow {
+                name: path.path.as_ref().as_unix_str().to_owned().into(),
+                mark,
+                status,
+                selected,
+            });
+            let path = path.clone();
             let first_hunk = preferred_hunk(file_hunks).map(|hunk| hunk.id);
-            let count = file_hunks
-                .iter()
-                .filter(|hunk| is_actionable(&hunk.status))
-                .count();
-            file_list = file_list.child(
-                h_flex()
-                    .gap_1()
-                    .when(count > 0, |row| {
-                        row.child(StatusGlyph::new(StatusGlyphKind::AgentUnreviewed))
-                    })
-                    .child(
-                        Button::new(
-                            format!("review-file-{}", path.path.as_ref().as_unix_str()),
-                            path.path.as_ref().as_unix_str().to_owned(),
-                        )
-                        .style(if selected {
-                            ButtonStyle::Filled
-                        } else {
-                            ButtonStyle::Transparent
-                        })
-                        .size(ButtonSize::Compact)
-                        .label_size(LabelSize::Small)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected_path = Some(path_for_click.clone());
-                            this.selected_hunk = first_hunk;
-                            cx.notify();
-                        })),
-                    ),
-            );
-            if count > 0 {
-                file_list = file_list.child(
-                    div()
-                        .px_2()
-                        .text_xs()
-                        .text_color(cx.theme().colors().text_muted)
-                        .child(format!("{count} pending")),
-                );
-            }
+            select_file.push(Some(Self::handler(cx, move |this, _, cx| {
+                this.selected_path = Some(path.clone());
+                this.selected_hunk = first_hunk;
+                cx.notify();
+            })));
         }
 
-        let workspace = self.workspace.clone();
-        let review_actions = h_flex()
-            .gap_1()
-            .child(
-                Button::new("review-accept-all", "Accept all")
-                    .style(ButtonStyle::Secondary)
-                    .size(ButtonSize::Compact)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let hunks = this.hunks(cx);
-                        this.accept_all(&hunks, cx);
+        let stats = review_stats(&hunks);
+        let mut hunk_scenes = Vec::new();
+        let mut hunk_handlers = Vec::new();
+        if let Some(file_hunks) = selected_path.as_ref().and_then(|path| files.get(path)) {
+            let file_name = selected_path
+                .as_ref()
+                .and_then(|path| path.path.file_name().map(|name| name.to_owned()))
+                .unwrap_or_default();
+            for (index, hunk) in file_hunks.iter().enumerate() {
+                let Some(phase) = self.hunk_phase(hunk, now, reduce_motion) else {
+                    continue;
+                };
+                let lines = if phase == HunkPhase::Accepted {
+                    Vec::new()
+                } else {
+                    agent_changes(cx)
+                        .and_then(|tracker| tracker.read(cx).hunk_text(hunk.id, cx))
+                        .map(|text| {
+                            diff_lines(&text.before, &text.after, hunk.baseline_range.start.row + 1)
+                        })
+                        .unwrap_or_default()
+                };
+                let id = hunk.id;
+                hunk_scenes.push(DiffHunkScene {
+                    id: format!("review-hunk-{}", id.0).into(),
+                    agent: registry.display_name(&hunk.session.provider),
+                    agent_icon: Some(registry.icon(&hunk.session.provider)),
+                    show_avatar: false,
+                    title: review_hunk_title(&file_name, index + 1, &hunk.status),
+                    stats: None,
+                    lines,
+                    phase,
+                    selected: selected_hunk == Some(id),
+                    reduce_motion,
+                });
+                hunk_handlers.push(HunkHandlers {
+                    accept: Some(Self::handler(cx, move |this, _, cx| {
+                        this.decide(id, true, cx)
                     })),
-            )
-            .child(
-                Button::new("review-reject-all", "Reject all…")
-                    .style(ButtonStyle::Transparent)
-                    .size(ButtonSize::Compact)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.confirm_reject_all(window, cx);
+                    reject: Some(Self::handler(cx, move |this, _, cx| {
+                        this.decide(id, false, cx)
                     })),
-            )
-            .child(
-                Button::new("review-undo", "Undo last review")
-                    .size(ButtonSize::Compact)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.undo_review(cx);
+                    keep_mine: Some(Self::handler(cx, move |this, _, cx| {
+                        this.resolve(id, Resolution::KeepMine, cx)
                     })),
-            );
-        let panel_actions = h_flex()
-            .gap_1()
-            .child(
-                Button::new("review-commit", "Commit…")
-                    .style(ButtonStyle::PrimaryHuman)
-                    .size(ButtonSize::Compact)
-                    .on_click(|_, window, cx| {
-                        match cx.build_action("git_panel::OpenCommitWithDraft", None) {
-                            Ok(action) => window.dispatch_action(action, cx),
-                            Err(error) => {
-                                log::error!("open commit draft action unavailable: {error:#}")
-                            }
-                        }
+                    take_agent: Some(Self::handler(cx, move |this, _, cx| {
+                        this.resolve(id, Resolution::TakeAgent, cx)
+                    })),
+                    select: is_actionable(&hunk.status).then(|| {
+                        Self::handler(cx, move |this, _, cx| {
+                            this.selected_hunk = Some(id);
+                            cx.notify();
+                        })
                     }),
-            )
-            .child(
-                Button::new("review-close", "Close review")
-                    .size(ButtonSize::Compact)
-                    .on_click(move |_, window, cx| {
-                        workspace
-                            .update(cx, |workspace, cx| {
-                                workspace.close_panel::<ReviewPanel>(window, cx);
-                            })
-                            .log_err();
-                    }),
-            );
-        let mut diff_pane = v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .gap_2()
-            .p_3()
-            .child(review_actions)
-            .child(panel_actions)
-            .when_some(self.batch_error.clone(), |pane, error| {
-                pane.child(
-                    div()
-                        .id("review-error")
-                        .role(gpui::Role::Alert)
-                        .aria_label(error.clone())
-                        .child(Label::new(error).color(Color::Error)),
-                )
-            });
-        if hunks.is_empty() {
-            diff_pane = diff_pane.child(div().text_sm().child("No agent changes to review."));
-        } else if !hunks.iter().any(|hunk| is_actionable(&hunk.status)) {
-            diff_pane = diff_pane.child(div().text_sm().child("Review complete."));
-        } else if let Some(hunk) = selected_hunk {
-            let title = hunk.path.path.as_ref().as_unix_str().to_owned();
-            let status = status_label(&hunk.status);
-            let baseline_start = hunk.baseline_range.start.row + 1;
-            let baseline_range = if hunk.baseline_range.is_empty() {
-                format!("baseline insertion at line {baseline_start}")
-            } else {
-                format!(
-                    "baseline lines {baseline_start}–{}",
-                    hunk.baseline_range.end.row
-                )
-            };
-            let details = format!(
-                "{} · +{} −{} · {}",
-                status, hunk.additions, hunk.deletions, baseline_range
-            );
-            diff_pane = diff_pane
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().colors().text_muted)
-                        .child(details),
-                )
-                .child(
-                    div()
-                        .id("review-why")
-                        .p_2()
-                        .rounded_md()
-                        .bg(cx.theme().moon().accent_agent_subtle)
-                        .child(Label::new("Why").size(LabelSize::Small))
-                        .child(
-                            Label::new(if hunk.session.label.is_empty() {
-                                hunk.session.provider.to_string().into()
-                            } else {
-                                hunk.session.label.clone()
-                            })
-                            .color(Color::Muted),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .child(
-                            Button::new("review-previous", "Previous")
-                                .size(ButtonSize::Compact)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.navigate(false, cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("review-next", "Next")
-                                .size(ButtonSize::Compact)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.navigate(true, cx);
-                                    cx.notify();
-                                })),
-                        ),
-                );
-            let feedback_hunk = hunk.clone();
-            diff_pane = diff_pane.child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(
-                        Button::new("review-comment", "Comment")
-                            .size(ButtonSize::Compact)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.feedback_hunk =
-                                    this.selected_actionable_hunk(cx).map(|hunk| hunk.id);
-                                window.focus(&this.feedback_editor.focus_handle(cx), cx);
-                            })),
-                    )
-                    .child(self.feedback_editor.clone())
-                    .child(
-                        Button::new("review-send-feedback", "Send feedback")
-                            .style(ButtonStyle::PrimaryAgent)
-                            .size(ButtonSize::Compact)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.feedback_hunk.is_none() {
-                                    this.feedback_hunk = Some(feedback_hunk.id);
-                                }
-                                this.send_feedback(window, cx);
-                            })),
-                    ),
-            );
-            match hunk.status {
-                HunkStatus::Pending => {
-                    let accept_id = hunk.id;
-                    let reject_id = hunk.id;
-                    diff_pane = diff_pane.child(
-                        div()
-                            .flex()
-                            .gap_1()
-                            .child(
-                                Button::new("review-accept", "Accept")
-                                    .style(ButtonStyle::PrimaryHuman)
-                                    .size(ButtonSize::Compact)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.decide(accept_id, true, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("review-reject", "Reject")
-                                    .style(ButtonStyle::Danger)
-                                    .size(ButtonSize::Compact)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.decide(reject_id, false, cx);
-                                    })),
-                            ),
-                    );
-                }
-                HunkStatus::Conflicted { .. } => {
-                    let keep_id = hunk.id;
-                    let take_id = hunk.id;
-                    diff_pane = diff_pane.child(
-                        div()
-                            .flex()
-                            .gap_1()
-                            .child(
-                                Button::new("review-keep-mine", "Keep mine")
-                                    .size(ButtonSize::Compact)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.resolve(keep_id, Resolution::KeepMine, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("review-take-agent", "Take agent's")
-                                    .size(ButtonSize::Compact)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.resolve(take_id, Resolution::TakeAgent, cx);
-                                    })),
-                            ),
-                    );
-                }
-                _ => {}
+                    open_review: None,
+                });
             }
-            let diff_text =
-                agent_changes(cx).and_then(|tracker| tracker.read(cx).hunk_text(hunk.id, cx));
-            let diff_content = match diff_text {
-                Some(diff) => h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .p_2()
-                            .rounded_md()
-                            .bg(cx.theme().colors().editor_background)
-                            .child(
-                                div()
-                                    .mb_1()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(cx.theme().colors().text_muted)
-                                    .child("Before"),
-                            )
-                            .child(div().text_xs().child(diff.before)),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .p_2()
-                            .rounded_md()
-                            .bg(cx.theme().colors().editor_background)
-                            .child(
-                                div()
-                                    .mb_1()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(cx.theme().colors().text_muted)
-                                    .child("After"),
-                            )
-                            .child(div().text_xs().child(diff.after)),
-                    ),
-                None => v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .p_2()
-                    .rounded_md()
-                    .bg(cx.theme().colors().editor_background)
-                    .text_xs()
-                    .text_color(cx.theme().colors().text_muted)
-                    .child("Diff content is unavailable for this hunk."),
-            };
-            diff_pane = diff_pane.child(diff_content);
         }
+        if !self.transitions.is_empty() {
+            window.request_animation_frame();
+        }
+
+        let any_actionable = hunks.iter().any(|hunk| is_actionable(&hunk.status));
+        let body = if hunks.is_empty() {
+            ReviewBody::Empty
+        } else if !any_actionable && self.transitions.is_empty() {
+            ReviewBody::Complete
+        } else {
+            ReviewBody::Hunks(hunk_scenes)
+        };
+        let scene = ReviewTabScene {
+            agent,
+            agent_icon,
+            files: file_rows,
+            title: self.session_title(&hunks, cx),
+            stats,
+            // Neither `agent_changes` nor the session directory carries the agent's rationale yet.
+            why: None,
+            body,
+            error: self.batch_error.clone().map(SharedString::from),
+            hints: ReviewTabScene::default_hints(),
+            batch_actions_enabled: !self.batch_running,
+        };
+        let workspace = self.workspace.clone();
+        let handlers = ReviewHandlers {
+            accept_all: Some(Self::handler(cx, |this, _, cx| {
+                let hunks = this.hunks(cx);
+                this.accept_all(&hunks, cx);
+            })),
+            reject_all: Some(Self::handler(cx, |this, window, cx| {
+                this.confirm_reject_all(window, cx);
+            })),
+            select_file,
+            hunks: hunk_handlers,
+            undo: Some(Self::handler(cx, |this, _, cx| this.undo_review(cx))),
+            commit: Some(Rc::new(|window, cx| {
+                match cx.build_action("git_panel::OpenCommitWithDraft", None) {
+                    Ok(action) => window.dispatch_action(action, cx),
+                    Err(error) => log::error!("open commit draft action unavailable: {error:#}"),
+                }
+            })),
+            close: Some(Rc::new(move |window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.close_panel::<ReviewPanel>(window, cx);
+                    })
+                    .log_err();
+            })),
+        };
+        let comment_row = self.comment_row(window, cx);
+        let content = review_tab(&scene, &handlers, comment_row, cx);
 
         div()
             .id("agent-review")
@@ -955,67 +1050,87 @@ impl Render for ReviewPanel {
             .tab_group()
             .flex()
             .size_full()
-            .bg(cx.theme().colors().panel_background)
             .key_context("ReviewTab")
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(|this, _, _, _| this.note_interaction()))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.note_interaction()))
+            .on_mouse_move(cx.listener(|this, _, _, _| this.note_interaction()))
             .on_action(cx.listener(|this, _: &AcceptHunk, _, cx| {
+                this.note_interaction();
                 if let Some(hunk) = this.selected_actionable_hunk(cx) {
                     this.decide(hunk.id, true, cx);
                 }
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &RejectHunk, _, cx| {
+                this.note_interaction();
                 if let Some(hunk) = this.selected_actionable_hunk(cx) {
                     this.decide(hunk.id, false, cx);
                 }
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &AcceptAll, _, cx| {
+                this.note_interaction();
                 let hunks = this.hunks(cx);
                 this.accept_all(&hunks, cx);
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &RejectAll, window, cx| {
+                this.note_interaction();
                 this.confirm_reject_all(window, cx);
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &NextHunk, _, cx| {
+                this.note_interaction();
                 this.navigate(true, cx);
                 cx.stop_propagation();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &PrevHunk, _, cx| {
+                this.note_interaction();
                 this.navigate(false, cx);
                 cx.stop_propagation();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &NextFile, _, cx| {
+                this.note_interaction();
                 this.navigate_file(true, cx);
                 cx.stop_propagation();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &PrevFile, _, cx| {
+                this.note_interaction();
                 this.navigate_file(false, cx);
                 cx.stop_propagation();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &UndoDecision, _, cx| {
+                this.note_interaction();
                 this.undo_review(cx);
                 cx.stop_propagation();
             }))
-            .on_action(cx.listener(|this, _: &CommentHunk, window, cx| {
-                window.focus(&this.feedback_editor.focus_handle(cx), cx);
+            .on_action(cx.listener(|this, _: &EditHunk, window, cx| {
+                this.note_interaction();
+                this.edit_hunk(window, cx);
                 cx.stop_propagation();
             }))
+            .on_action(cx.listener(|this, _: &CommentHunk, window, cx| {
+                this.note_interaction();
+                this.feedback_hunk = this.selected_actionable_hunk(cx).map(|hunk| hunk.id);
+                window.focus(&this.feedback_editor.focus_handle(cx), cx);
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &SendFeedback, window, cx| {
+                this.note_interaction();
                 if this.feedback_hunk.is_none() {
                     this.feedback_hunk = this.selected_actionable_hunk(cx).map(|hunk| hunk.id);
                 }
                 this.send_feedback(window, cx);
                 cx.stop_propagation();
+                cx.notify();
             }))
-            .child(file_list)
-            .child(diff_pane)
+            .child(content)
     }
 }
 
@@ -1034,10 +1149,10 @@ impl Panel for ReviewPanel {
     }
     fn set_position(&mut self, _: DockPosition, _: &mut Window, _: &mut Context<Self>) {}
     fn default_size(&self, _: &Window, _: &App) -> gpui::Pixels {
-        px(640.)
+        px(960.)
     }
     fn min_size(&self, _: &Window, _: &App) -> Option<gpui::Pixels> {
-        Some(px(440.))
+        Some(px(640.))
     }
     fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
         None
@@ -1055,6 +1170,132 @@ impl Panel for ReviewPanel {
 
 fn is_actionable(status: &HunkStatus) -> bool {
     matches!(status, HunkStatus::Pending | HunkStatus::Conflicted { .. })
+}
+
+/// "client.rs · hunk 2", with the reason appended when the hunk is in conflict.
+pub(crate) fn review_hunk_title(
+    file_name: &str,
+    number: usize,
+    status: &HunkStatus,
+) -> SharedString {
+    let title = ui_text::text!("{file} · hunk {number}", file = file_name, number = number);
+    match status {
+        HunkStatus::Conflicted { .. } => format!("{title} · {}", status_label(status)).into(),
+        _ => title,
+    }
+}
+
+/// Reject all asks first whenever it reaches more than one file.
+pub(crate) fn reject_all_needs_confirmation(files: usize) -> bool {
+    files > 1
+}
+
+/// `◐` while any hunk waits for a decision, `✓` once all are decided and at least one was kept.
+pub(crate) fn file_mark<'a>(statuses: impl IntoIterator<Item = &'a HunkStatus>) -> FileMark {
+    let mut accepted = false;
+    for status in statuses {
+        if is_actionable(status) || matches!(status, HunkStatus::Applying) {
+            return FileMark::Pending;
+        }
+        accepted |= matches!(status, HunkStatus::Accepted);
+    }
+    if accepted {
+        FileMark::Accepted
+    } else {
+        FileMark::None
+    }
+}
+
+fn counts_toward_review(status: &HunkStatus) -> bool {
+    !matches!(status, HunkStatus::Rejected | HunkStatus::Stale)
+}
+
+fn file_row_status(
+    file_hunks: &[AgentHunk],
+    mark: FileMark,
+    selected: bool,
+    selected_hunk: Option<HunkId>,
+) -> FileRowStatus {
+    match mark {
+        FileMark::Accepted => FileRowStatus::Accepted,
+        FileMark::None => FileRowStatus::Empty,
+        FileMark::Pending => {
+            let reviewable: Vec<_> = file_hunks
+                .iter()
+                .filter(|hunk| counts_toward_review(&hunk.status))
+                .collect();
+            let position = selected_hunk
+                .filter(|_| selected)
+                .and_then(|id| reviewable.iter().position(|hunk| hunk.id == id));
+            match position {
+                Some(index) => FileRowStatus::Position {
+                    current: index + 1,
+                    total: reviewable.len(),
+                },
+                None => FileRowStatus::Stats {
+                    additions: reviewable.iter().map(|hunk| hunk.additions).sum(),
+                    deletions: reviewable.iter().map(|hunk| hunk.deletions).sum(),
+                },
+            }
+        }
+    }
+}
+
+pub(crate) fn review_stats(hunks: &[AgentHunk]) -> ReviewStats {
+    let reviewable: Vec<_> = hunks
+        .iter()
+        .filter(|hunk| counts_toward_review(&hunk.status))
+        .collect();
+    ReviewStats {
+        files: reviewable
+            .iter()
+            .map(|hunk| &hunk.path)
+            .collect::<HashSet<_>>()
+            .len(),
+        additions: reviewable.iter().map(|hunk| hunk.additions).sum(),
+        deletions: reviewable.iter().map(|hunk| hunk.deletions).sum(),
+        note: None,
+    }
+}
+
+/// The hunk that takes focus once `decided` leaves the queue: the next one waiting below it, or
+/// the first one above when it was the last.
+pub(crate) fn next_after_decision(hunks: &[AgentHunk], decided: HunkId) -> Option<&AgentHunk> {
+    let index = hunks.iter().position(|hunk| hunk.id == decided)?;
+    let (before, after) = hunks.split_at(index);
+    after
+        .iter()
+        .skip(1)
+        .chain(before.iter())
+        .find(|hunk| is_actionable(&hunk.status))
+}
+
+/// Maps a tracker status to what the hunk list shows. `elapsed` is the time since the decision
+/// when the panel saw it happen. Rejected and stale hunks leave the list once collapsed.
+pub(crate) fn hunk_phase(
+    status: &HunkStatus,
+    elapsed: Option<Duration>,
+    reduce_motion: bool,
+) -> Option<HunkPhase> {
+    match status {
+        HunkStatus::Pending | HunkStatus::Applying => Some(HunkPhase::Pending),
+        HunkStatus::Conflicted { .. } => Some(HunkPhase::Conflicted),
+        HunkStatus::Accepted => {
+            let progress = elapsed.map_or(1.0, |elapsed| {
+                transition_progress(elapsed, accept_fade_duration(reduce_motion))
+            });
+            if progress < 1.0 {
+                Some(HunkPhase::Accepting { progress })
+            } else {
+                Some(HunkPhase::Accepted)
+            }
+        }
+        HunkStatus::Rejected => {
+            let progress = transition_progress(elapsed?, reject_collapse_duration(reduce_motion));
+            (progress < 1.0).then_some(HunkPhase::Rejecting { progress })
+        }
+        HunkStatus::Stale => None,
+    }
 }
 
 fn preferred_hunk(hunks: &[AgentHunk]) -> Option<&AgentHunk> {
@@ -1092,9 +1333,333 @@ fn status_label(status: &HunkStatus) -> SharedString {
 mod tests {
     use super::*;
 
+    fn test_hunk(id: u64, worktree: usize, status: HunkStatus) -> AgentHunk {
+        AgentHunk {
+            id: HunkId(id),
+            session: SessionKey {
+                session_id: "review".into(),
+                provider: "test".into(),
+                label: "Add retry to HTTP client".into(),
+            },
+            path: ProjectPath::root_path(project::WorktreeId::from_usize(worktree)),
+            status,
+            baseline_range: text::Point::new(id as u32, 0)..text::Point::new(id as u32, 0),
+            current_range: text::Anchor::min_max_range_for_buffer(
+                text::BufferId::new(id).expect("buffer id"),
+            ),
+            additions: 3,
+            deletions: 1,
+            baseline_source: agent_changes::BaselineSource::PreWrite,
+            partial: false,
+        }
+    }
+
+    fn panel_with_pending_hunks(
+        count: u64,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<ReviewPanel>, &mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            crate::init(cx).expect("start review");
+            let backend = crate::review_state()
+                .and_then(|state| state.borrow().test_backend.clone())
+                .expect("in-memory tracker");
+            for id in 1..=count {
+                backend
+                    .insert_hunk(
+                        std::path::PathBuf::from("/tmp/review.txt"),
+                        test_hunk(id, 1, HunkStatus::Pending),
+                        "before".into(),
+                        "after".into(),
+                        "after".into(),
+                    )
+                    .expect("insert hunk");
+            }
+        });
+        let (panel, window_cx) = cx.add_window_view(|window, cx| {
+            let feedback_editor = cx.new(|cx| Editor::single_line(window, cx));
+            ReviewPanel::new(WeakEntity::new_invalid(), feedback_editor, cx)
+        });
+        panel.update(window_cx, |panel, cx| {
+            let hunks = panel.hunks(cx);
+            panel.ensure_epochs(&hunks, cx);
+            panel.select_first_pending(cx);
+        });
+        (panel, window_cx)
+    }
+
     #[test]
-    fn review_file_column_keeps_the_q24_width() {
-        assert_eq!(REVIEW_FILE_COLUMN_WIDTH, 220.0);
+    fn review_file_column_is_280_wide() {
+        assert_eq!(crate::review_scene::REVIEW_FILE_COLUMN_WIDTH, 280.0);
+    }
+
+    #[test]
+    fn files_show_the_half_moon_until_every_hunk_is_decided() {
+        let conflicted = HunkStatus::Conflicted {
+            by: ConflictSource::Human,
+        };
+        assert_eq!(
+            file_mark([&HunkStatus::Pending, &HunkStatus::Accepted]),
+            FileMark::Pending
+        );
+        assert_eq!(file_mark([&conflicted]), FileMark::Pending);
+        assert_eq!(
+            file_mark([&HunkStatus::Accepted, &HunkStatus::Accepted]),
+            FileMark::Accepted
+        );
+        assert_eq!(
+            file_mark([&HunkStatus::Accepted, &HunkStatus::Rejected]),
+            FileMark::Accepted
+        );
+        assert_eq!(file_mark([&HunkStatus::Rejected]), FileMark::None);
+        assert_eq!(file_mark([&HunkStatus::Pending]).glyph(), "◐");
+        assert_eq!(file_mark([&HunkStatus::Accepted]).glyph(), "✓");
+    }
+
+    #[test]
+    fn header_stats_count_files_and_lines_still_under_review() {
+        let hunks = [
+            test_hunk(1, 1, HunkStatus::Pending),
+            test_hunk(2, 1, HunkStatus::Accepted),
+            test_hunk(3, 2, HunkStatus::Pending),
+            test_hunk(4, 3, HunkStatus::Rejected),
+        ];
+        let stats = review_stats(&hunks);
+        assert_eq!(stats.label(), "2 files · +9 −3");
+        assert_eq!(review_stats(&hunks[..1]).label(), "1 file · +3 −1");
+    }
+
+    #[test]
+    fn the_selected_file_row_shows_its_position_and_others_their_stats() {
+        let hunks = [
+            test_hunk(1, 1, HunkStatus::Accepted),
+            test_hunk(2, 1, HunkStatus::Pending),
+        ];
+        assert_eq!(
+            file_row_status(&hunks, FileMark::Pending, true, Some(HunkId(2))),
+            FileRowStatus::Position {
+                current: 2,
+                total: 2
+            }
+        );
+        assert_eq!(
+            file_row_status(&hunks, FileMark::Pending, false, None),
+            FileRowStatus::Stats {
+                additions: 6,
+                deletions: 2
+            }
+        );
+        assert_eq!(
+            file_row_status(&hunks[..1], FileMark::Accepted, false, None),
+            FileRowStatus::Accepted
+        );
+    }
+
+    #[test]
+    fn focus_moves_to_the_next_waiting_hunk_and_wraps() {
+        let hunks = [
+            test_hunk(1, 1, HunkStatus::Pending),
+            test_hunk(2, 1, HunkStatus::Accepted),
+            test_hunk(3, 1, HunkStatus::Pending),
+        ];
+        assert_eq!(
+            next_after_decision(&hunks, HunkId(1)).map(|hunk| hunk.id),
+            Some(HunkId(3))
+        );
+        assert_eq!(
+            next_after_decision(&hunks, HunkId(3)).map(|hunk| hunk.id),
+            Some(HunkId(1))
+        );
+        assert_eq!(
+            next_after_decision(&hunks[..2], HunkId(1)).map(|hunk| hunk.id),
+            None
+        );
+    }
+
+    #[test]
+    fn accepted_hunks_fade_for_400ms_and_rejected_ones_collapse_for_240ms() {
+        let milliseconds = Duration::from_millis;
+        assert_eq!(
+            hunk_phase(&HunkStatus::Accepted, Some(milliseconds(200)), false),
+            Some(HunkPhase::Accepting { progress: 0.5 })
+        );
+        assert_eq!(
+            hunk_phase(&HunkStatus::Accepted, Some(milliseconds(400)), false),
+            Some(HunkPhase::Accepted)
+        );
+        assert_eq!(
+            hunk_phase(&HunkStatus::Accepted, None, false),
+            Some(HunkPhase::Accepted)
+        );
+        assert_eq!(
+            hunk_phase(&HunkStatus::Rejected, Some(milliseconds(120)), false),
+            Some(HunkPhase::Rejecting { progress: 0.5 })
+        );
+        assert_eq!(
+            hunk_phase(&HunkStatus::Rejected, Some(milliseconds(240)), false),
+            None
+        );
+        assert_eq!(hunk_phase(&HunkStatus::Rejected, None, false), None);
+        assert_eq!(
+            hunk_phase(&HunkStatus::Pending, None, false),
+            Some(HunkPhase::Pending)
+        );
+    }
+
+    #[test]
+    fn reduce_motion_ends_both_transitions_after_120ms() {
+        let milliseconds = Duration::from_millis;
+        assert_eq!(
+            hunk_phase(&HunkStatus::Accepted, Some(milliseconds(60)), true),
+            Some(HunkPhase::Accepting { progress: 0.5 })
+        );
+        assert_eq!(
+            hunk_phase(&HunkStatus::Accepted, Some(milliseconds(120)), true),
+            Some(HunkPhase::Accepted)
+        );
+        assert_eq!(
+            hunk_phase(&HunkStatus::Rejected, Some(milliseconds(120)), true),
+            None
+        );
+    }
+
+    #[test]
+    fn reject_all_asks_first_only_across_files() {
+        assert!(!reject_all_needs_confirmation(1));
+        assert!(reject_all_needs_confirmation(2));
+    }
+
+    #[test]
+    fn conflicted_hunks_carry_the_reason_in_their_title() {
+        assert_eq!(
+            review_hunk_title("client.rs", 2, &HunkStatus::Pending).as_ref(),
+            "client.rs · hunk 2"
+        );
+        assert_eq!(
+            review_hunk_title(
+                "client.rs",
+                2,
+                &HunkStatus::Conflicted {
+                    by: ConflictSource::Human
+                }
+            )
+            .as_ref(),
+            "client.rs · hunk 2 · Edited since"
+        );
+    }
+
+    #[gpui::test]
+    async fn accepting_a_hunk_moves_the_selection_to_the_next_one(cx: &mut gpui::TestAppContext) {
+        let (panel, cx) = panel_with_pending_hunks(3, cx);
+        panel.update(cx, |panel, cx| {
+            assert_eq!(panel.selected_hunk, Some(HunkId(1)));
+            panel.decide(HunkId(1), true, cx);
+            assert_eq!(panel.selected_hunk, Some(HunkId(2)));
+            assert!(!panel.auto_close_pending());
+            panel.decide(HunkId(2), true, cx);
+            assert_eq!(panel.selected_hunk, Some(HunkId(3)));
+            assert!(!panel.auto_close_pending());
+        });
+    }
+
+    #[gpui::test]
+    async fn the_tab_closes_two_seconds_after_the_last_decision(cx: &mut gpui::TestAppContext) {
+        let (panel, cx) = panel_with_pending_hunks(2, cx);
+        panel.update(cx, |panel, cx| {
+            panel.decide(HunkId(1), true, cx);
+            assert!(!panel.auto_close_pending(), "one hunk is still waiting");
+        });
+        cx.executor().advance_clock(AUTO_CLOSE_DELAY * 2);
+        cx.run_until_parked();
+        panel.update(cx, |panel, cx| {
+            assert!(!panel.close_requested);
+            panel.decide(HunkId(2), true, cx);
+            assert!(panel.auto_close_pending());
+        });
+        cx.executor()
+            .advance_clock(AUTO_CLOSE_DELAY - Duration::from_millis(100));
+        cx.run_until_parked();
+        panel.update(cx, |panel, _| {
+            assert!(panel.auto_close_pending());
+            assert!(!panel.close_requested);
+        });
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        panel.update(cx, |panel, _| assert!(panel.close_requested));
+    }
+
+    #[gpui::test]
+    async fn any_interaction_cancels_the_pending_close(cx: &mut gpui::TestAppContext) {
+        let (panel, cx) = panel_with_pending_hunks(2, cx);
+        panel.update(cx, |panel, cx| {
+            let hunks = panel.hunks(cx);
+            panel.accept_all(&hunks, cx);
+            assert!(panel.auto_close_pending());
+        });
+        cx.executor().advance_clock(AUTO_CLOSE_DELAY / 2);
+        cx.run_until_parked();
+        panel.update(cx, |panel, _| {
+            panel.note_interaction();
+            assert!(!panel.auto_close_pending());
+        });
+        cx.executor().advance_clock(AUTO_CLOSE_DELAY * 3);
+        cx.run_until_parked();
+        panel.update(cx, |panel, _| assert!(!panel.close_requested));
+    }
+
+    #[gpui::test]
+    async fn the_tab_and_every_card_cell_draw(cx: &mut gpui::TestAppContext) {
+        use crate::review_scene::{HunkSurface, diff_hunk, diff_hunk_fixture, review_tab_fixture};
+        let (panel, cx) = panel_with_pending_hunks(3, cx);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        panel.update(cx, |panel, cx| {
+            assert!(panel.had_pending);
+            panel.decide(HunkId(1), true, cx);
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        panel.update(cx, |panel, _| {
+            assert!(panel.transitions.contains_key(&HunkId(1)));
+        });
+        struct CardCells;
+        impl Render for CardCells {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let phases = [
+                    HunkPhase::Pending,
+                    HunkPhase::Conflicted,
+                    HunkPhase::Accepting { progress: 0.5 },
+                    HunkPhase::Accepted,
+                    HunkPhase::Rejecting { progress: 0.5 },
+                ];
+                let mut cells = v_flex();
+                for (index, phase) in phases.into_iter().enumerate() {
+                    let mut scene = diff_hunk_fixture(phase);
+                    scene.id = format!("cell-{index}").into();
+                    cells = cells.child(diff_hunk(
+                        &scene,
+                        &HunkHandlers::default(),
+                        HunkSurface::Editor,
+                        cx,
+                    ));
+                }
+                cells.child(review_tab(
+                    &review_tab_fixture(),
+                    &ReviewHandlers::default(),
+                    None,
+                    cx,
+                ))
+            }
+        }
+        let (_cells, cells_cx) = cx.add_window_view(|_, _| CardCells);
+        cells_cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
     }
 
     #[gpui::test]
@@ -1107,20 +1672,9 @@ mod tests {
         });
         let (_panel, window_cx) = cx.add_window_view(|window, cx| {
             let feedback_editor = cx.new(|cx| Editor::single_line(window, cx));
-            ReviewPanel {
-                workspace: WeakEntity::new_invalid(),
-                focus_handle: cx.focus_handle(),
-                selected_path: None,
-                selected_hunk: None,
-                session_filter: None,
-                epochs: HashMap::new(),
-                undo_history: ReviewUndoHistory::default(),
-                batch_running: false,
-                batch_error: Some("Review failed".into()),
-                feedback_editor,
-                feedback_hunk: None,
-                tracker_subscription: None,
-            }
+            let mut panel = ReviewPanel::new(WeakEntity::new_invalid(), feedback_editor, cx);
+            panel.batch_error = Some("Review failed".into());
+            panel
         });
         window_cx.activate_accessibility();
         window_cx.run_until_parked();
@@ -1137,7 +1691,7 @@ mod tests {
                 let label = aria["label"].as_str()?;
                 matches!(
                     label,
-                    "Review agent changes" | "Accept all" | "Reject all…" | "Review failed"
+                    "Review agent changes" | "Accept all" | "Reject all" | "Review failed"
                 )
                 .then(|| {
                     (
@@ -1153,7 +1707,7 @@ mod tests {
             [
                 ("Alert".into(), "Review failed".into()),
                 ("Button".into(), "Accept all".into()),
-                ("Button".into(), "Reject all…".into()),
+                ("Button".into(), "Reject all".into()),
                 ("Region".into(), "Review agent changes".into()),
             ]
         );

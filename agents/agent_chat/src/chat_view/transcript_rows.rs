@@ -549,11 +549,6 @@ impl ChatView {
         let group: SharedString = format!("agent-user-{index}").into();
         let toggle_group: SharedString = format!("agent-user-toggle-{index}").into();
         let colors = cx.theme().colors();
-        let bubble_background = if cx.theme().appearance.is_light() {
-            wash(0.04, cx)
-        } else {
-            wash(0.08, cx)
-        };
         let user_text = markdown.map(|markdown| MarkdownElement::new(markdown, style));
         let copy = (!text.trim().is_empty()).then(|| {
             (
@@ -569,7 +564,7 @@ impl ChatView {
         v_flex()
             .group(group.clone())
             .w_full()
-            .items_end()
+            .items_start()
             .when(!attachments.is_empty(), |this| {
                 this.child(
                     h_flex()
@@ -577,7 +572,7 @@ impl ChatView {
                         .min_w_0()
                         .flex_none()
                         .flex_wrap()
-                        .justify_end()
+                        .justify_start()
                         .items_start()
                         .gap(px(8.))
                         .px(px(4.))
@@ -612,15 +607,10 @@ impl ChatView {
                 )
             })
             .child(
-                v_flex()
+                scene::user_message_frame(cx)
                     .when(text.trim().is_empty(), |this| this.hidden())
-                    .min_w_0()
-                    .max_w(px(CONTENT_WIDTH * 0.8))
-                    .px(px(16.))
-                    .py(px(10.))
-                    .rounded(px(16.))
-                    .bg(bubble_background)
-                    .text_size(ui(14.))
+                    .max_w_full()
+                    .text_size(ui(13.))
                     .line_height(ui(USER_LINE_HEIGHT))
                     .text_color(colors.text)
                     .map(|this| {
@@ -690,31 +680,12 @@ impl ChatView {
     }
 
     fn render_assistant_turn_header(&self, cx: &App) -> AnyElement {
-        let (kind, state) = {
-            let session = self.session.read(cx);
-            (
-                session.kind().clone(),
-                crate::orbit::avatar_state(session.phase(), 0, false, false).paint_state(),
-            )
-        };
-        let registry = agent_spi::agent_registry(cx);
-        let display_name = registry.display_name(&kind);
-        let icon = crate::orbit::provider_logo(&kind, cx);
-        h_flex()
-            .gap(px(8.))
-            .pb(px(6.))
-            .items_center()
-            .child(
-                ui::AgentAvatar::new("orbit-transcript-avatar", display_name.clone())
-                    .provider_icon(Some(icon))
-                    .size(ui::AgentAvatarSize::List20)
-                    .state(state),
-            )
-            .child(
-                Label::new(display_name)
-                    .size(LabelSize::Small)
-                    .weight(FontWeight::MEDIUM),
-            )
+        let kind = self.session.read(cx).kind().clone();
+        let display_name = agent_spi::agent_registry(cx).display_name(&kind);
+        let logo = crate::orbit::provider_logo(&kind, cx);
+        div()
+            .pb(px(2.))
+            .child(scene::who_agent(&display_name, Some(logo), cx))
             .into_any_element()
     }
 
@@ -863,7 +834,8 @@ impl ChatView {
             )
             .with_animation(
                 ("agent-reply-fade", index),
-                Animation::new(FADE_IN).with_easing(ui::MoonEasing::MoonEase.curve()),
+                Animation::new(ui::motion_duration(ui::MoonDuration::SMOOTH, cx))
+                    .with_easing(ui::MoonEasing::MoonEase.curve()),
                 |this, delta| this.opacity(delta),
             )
             .child(
@@ -1029,25 +1001,15 @@ impl ChatView {
                 ui_text::SharedString::new_static(flavour_word(self.flavour_seed, elapsed))
             )
         };
-        let colors = cx.theme().colors();
-        h_flex()
-            .gap(px(SPACE_SM))
-            .pt(px(SPACE_LG))
-            .text_size(ui(11.))
-            .child(agent_loader(("agent-working", cx.entity_id()), 14.))
-            .child(
-                div()
-                    .text_size(ui(12.))
-                    .text_color(colors.text_muted)
-                    .child(label),
-            )
-            .child(
-                div()
-                    .relative()
-                    .top(px(1.))
-                    .text_color(text_faint(cx))
-                    .child(format_elapsed(elapsed)),
-            )
+        div()
+            .pt(px(SPACE_MD))
+            .child(scene::working_line(
+                ("agent-working", cx.entity_id()),
+                label,
+                format_elapsed(elapsed),
+                None,
+                cx,
+            ))
             .into_any_element()
     }
 

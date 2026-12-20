@@ -119,11 +119,13 @@ fn audible(
         moon_audio::SoundPolicy::All => Some(base),
         moon_audio::SoundPolicy::AgentOnly => {
             let threshold = Duration::from_secs(u64::from(policy.long_run_seconds));
-            if !context.app_focused
-                || context
+            // AgentError card: the error sound is for when Moon is not focused; a focused
+            // person already sees the error card and toast, however long the run was.
+            let long_run = base != Sound::Error
+                && context
                     .run_duration
-                    .is_some_and(|duration| duration > threshold)
-            {
+                    .is_some_and(|duration| duration > threshold);
+            if !context.app_focused || long_run {
                 Some(base)
             } else {
                 None
@@ -329,7 +331,159 @@ pub fn approval_resolved(session: agent_spi::SessionHandle, tool_use_id: String,
     }
 }
 
-fn approval_notice(key: &str, provider_name: &str) -> moon_notify::Notice {
+fn provider_source(kind: &agent_spi::AgentProfileId, cx: &App) -> moon_notify::NoticeSource {
+    moon_notify::NoticeSource::Provider {
+        id: kind.as_str().to_owned().into(),
+        display: agent_spi::agent_registry(cx).display_name(kind),
+        icon: crate::orbit::provider_logo(kind, cx),
+    }
+}
+
+/// The provider a session's toasts are badged with: its real logo, never Moon's mark.
+fn provider_source_for_session(
+    session_id: &str,
+    provider_name: Option<&str>,
+    cx: &App,
+) -> moon_notify::NoticeSource {
+    let session_kind = AgentStore::try_global(cx).and_then(|store| {
+        store
+            .read(cx)
+            .sessions_metadata()
+            .find(|metadata| metadata.id == session_id)
+            .map(|metadata| metadata.kind.clone())
+    });
+    let kind = session_kind.or_else(|| {
+        let provider_name = provider_name?;
+        agent_spi::agent_registry(cx)
+            .descriptors()
+            .into_iter()
+            .find(|descriptor| descriptor.display_name.as_ref() == provider_name)
+            .map(|descriptor| descriptor.id)
+    });
+    match kind {
+        Some(kind) => provider_source(&kind, cx),
+        None => {
+            let display: SharedString = match provider_name {
+                Some(provider_name) => provider_name.to_owned().into(),
+                None => ui_text::text!("Agent"),
+            };
+            moon_notify::NoticeSource::Provider {
+                id: display.clone(),
+                display,
+                icon: ui::IconName::AgentBot,
+            }
+        }
+    }
+}
+
+fn source_display(source: &moon_notify::NoticeSource) -> SharedString {
+    match source {
+        moon_notify::NoticeSource::Provider { display, .. } => display.clone(),
+        _ => ui_text::text!("Agent"),
+    }
+}
+
+/// Pending agent changes of one session, as the "agent done" toast states them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ChangeSummary {
+    files: usize,
+    additions: u32,
+    deletions: u32,
+}
+
+fn pending_change_summary(session_id: &str, cx: &App) -> Option<ChangeSummary> {
+    let tracker = agent_changes::agent_changes(cx)?;
+    let mut paths = std::collections::HashSet::new();
+    let mut summary = ChangeSummary {
+        files: 0,
+        additions: 0,
+        deletions: 0,
+    };
+    for hunk in tracker
+        .read(cx)
+        .hunks(agent_changes::HunkFilter::PendingOnly, cx)
+    {
+        if hunk.session.session_id.as_ref() != session_id
+            || !matches!(hunk.status, agent_changes::HunkStatus::Pending)
+        {
+            continue;
+        }
+        summary.additions = summary.additions.saturating_add(hunk.additions);
+        summary.deletions = summary.deletions.saturating_add(hunk.deletions);
+        paths.insert(hunk.path);
+    }
+    summary.files = paths.len();
+    (summary.files > 0).then_some(summary)
+}
+
+fn kept_changes_sentence(files: usize) -> SharedString {
+    if files == 1 {
+        ui_text::text!("Your 1 unreviewed file is kept.")
+    } else {
+        ui_text::text!("Your {count} unreviewed files are kept.", count = files)
+    }
+}
+
+/// Title and sub line of an agent toast (Toast card and `copy.csv` `toast.agent.*`): literal,
+/// naming the provider, with the session title when there is nothing more specific to say.
+fn agent_toast_copy(
+    kind: moon_notify::NoticeKind,
+    provider_name: &str,
+    session_title: &str,
+    changes: Option<ChangeSummary>,
+) -> (SharedString, SharedString) {
+    match kind {
+        moon_notify::NoticeKind::AgentDone => {
+            let title = ui_text::text!("{provider} finished.", provider = provider_name);
+            let body = match changes {
+                Some(changes) if changes.files == 1 => ui_text::text!(
+                    "1 file changed, +{additions} −{deletions} · Review",
+                    additions = changes.additions,
+                    deletions = changes.deletions
+                ),
+                Some(changes) => ui_text::text!(
+                    "{files} files changed, +{additions} −{deletions} · Review",
+                    files = changes.files,
+                    additions = changes.additions,
+                    deletions = changes.deletions
+                ),
+                None => session_title.to_owned().into(),
+            };
+            (title, body)
+        }
+        moon_notify::NoticeKind::AgentError => {
+            let title = ui_text::text!("{provider} stopped unexpectedly", provider = provider_name);
+            let body = match changes {
+                Some(changes) => format!(
+                    "{session_title} · {}",
+                    kept_changes_sentence(changes.files)
+                )
+                .into(),
+                None => session_title.to_owned().into(),
+            };
+            (title, body)
+        }
+        _ => (
+            ui_text::text!("{provider} needs your input", provider = provider_name),
+            session_title.to_owned().into(),
+        ),
+    }
+}
+
+/// "Needs you" toasts fill only the allowing action; every other one ("Deny") is a ghost.
+fn apply_needs_you_action_styles(notice: &mut moon_notify::Notice) {
+    for action in notice.actions.iter_mut() {
+        if action.style != moon_notify::NoticeActionStyle::PrimaryHuman {
+            action.style = moon_notify::NoticeActionStyle::Ghost;
+        }
+    }
+}
+
+fn approval_notice(
+    key: &str,
+    provider_name: &str,
+    source: moon_notify::NoticeSource,
+) -> moon_notify::Notice {
     let target = match approval_target(key) {
         Some(agent_spi::SessionTarget::ToolRow {
             session,
@@ -341,10 +495,10 @@ fn approval_notice(key: &str, provider_name: &str) -> moon_notify::Notice {
         _ => None,
     };
     moon_notify::Notice {
-        source: moon_notify::NoticeSource::Moon,
+        source,
         kind: moon_notify::NoticeKind::AgentNeedsYou,
-        title: provider_name.to_owned().into(),
-        body: Some("Waiting for permission".into()),
+        title: ui_text::text!("{provider} needs your call", provider = provider_name),
+        body: Some(ui_text::text!("Waiting for permission")),
         actions: Default::default(),
         dedupe_key: Some(key.to_owned().into()),
         target,
@@ -376,17 +530,18 @@ fn route_context(session_id: &str, cx: &App) -> moon_notify::RouteContext {
 
 fn show_approval(key: &str, provider_name: &str, cx: &mut App) {
     use moon_notify::ChannelRouter as _;
-    let mut notice = approval_notice(key, provider_name);
-    let session_id = match approval_target(key) {
-        Some(agent_spi::SessionTarget::ToolRow {
-            session,
-            tool_use_id,
-        }) => {
-            crate::session::approval::decorate(&mut notice, &session.0, &tool_use_id, cx);
-            session.0
-        }
-        _ => return,
+    let Some(agent_spi::SessionTarget::ToolRow {
+        session,
+        tool_use_id,
+    }) = approval_target(key)
+    else {
+        return;
     };
+    let session_id = session.0;
+    let source = provider_source_for_session(&session_id, Some(provider_name), cx);
+    let mut notice = approval_notice(key, provider_name, source);
+    crate::session::approval::decorate(&mut notice, &session_id, &tool_use_id, cx);
+    apply_needs_you_action_styles(&mut notice);
     let mut context = route_context(&session_id, cx);
     context.run_duration = AgentStore::try_global(cx)
         .and_then(|store| store.read(cx).loaded_session(&session_id))
@@ -400,7 +555,7 @@ fn show_approval(key: &str, provider_name: &str, cx: &mut App) {
         cx.show_system_notification(SystemNotification {
             tag: key.to_owned().into(),
             title: notice.title.clone(),
-            body: "Waiting for permission".into(),
+            body: ui_text::text!("Waiting for permission"),
             actions: Vec::new(),
         });
     }
@@ -420,7 +575,7 @@ fn present_agent_notice(
 ) {
     use moon_notify::ChannelRouter as _;
     let notice = moon_notify::Notice {
-        source: moon_notify::NoticeSource::Moon,
+        source: provider_source_for_session(id, None, cx),
         kind,
         title: title.clone(),
         body: Some(body.clone()),
@@ -500,18 +655,16 @@ pub(crate) fn watch(store: &Entity<AgentStore>, cx: &mut App) {
         }
     });
     cx.subscribe(store, |store, event, cx| {
-        let (id, sound, status) = match event {
+        let (id, kind) = match event {
             StoreEvent::SessionFinished { id, errored: false } => {
-                (id.clone(), Sound::Done, ui_text::text!("Run finished"))
+                (id.clone(), moon_notify::NoticeKind::AgentDone)
             }
             StoreEvent::SessionFinished { id, errored: true } => {
-                (id.clone(), Sound::Error, ui_text::text!("Run failed"))
+                (id.clone(), moon_notify::NoticeKind::AgentError)
             }
-            StoreEvent::SessionNeedsInput { id } => (
-                id.clone(),
-                Sound::Input,
-                ui_text::text!("Waiting on your input"),
-            ),
+            StoreEvent::SessionNeedsInput { id } => {
+                (id.clone(), moon_notify::NoticeKind::AgentNeedsYou)
+            }
         };
         let Some(metadata) = store
             .read(cx)
@@ -533,19 +686,14 @@ pub(crate) fn watch(store: &Entity<AgentStore>, cx: &mut App) {
             .loaded_session(&id)
             .and_then(|session| session.read(cx).last_run_started())
             .map(|started| started.elapsed());
-        let kind = match sound {
-            Sound::Done => moon_notify::NoticeKind::AgentDone,
-            Sound::Input => moon_notify::NoticeKind::AgentNeedsYou,
-            Sound::Error => moon_notify::NoticeKind::AgentError,
-        };
-        present_agent_notice(
-            &id,
-            crate::session::display_title(&metadata.title),
-            status,
+        let provider_name = source_display(&provider_source(&metadata.kind, cx));
+        let (title, body) = agent_toast_copy(
             kind,
-            context,
-            cx,
+            &provider_name,
+            &crate::session::display_title(&metadata.title),
+            pending_change_summary(&id, cx),
         );
+        present_agent_notice(&id, title, body, kind, context, cx);
     })
     .detach();
 }
@@ -625,7 +773,7 @@ mod approval_tests {
         });
         let notifications = cx.shown_system_notifications();
         assert_eq!(notifications.len(), 1);
-        assert_eq!(notifications[0].title.as_ref(), "Codex");
+        assert_eq!(notifications[0].title.as_ref(), "Codex needs your call");
         assert_eq!(
             approval_target(notifications[0].tag.as_ref()),
             Some(agent_spi::SessionTarget::ToolRow {
@@ -1014,8 +1162,17 @@ mod approval_tests {
 
     #[test]
     fn approval_notice_contains_provider_and_tool_target() {
-        let notice = approval_notice("moon-approval:[\"session\",\"tool\"]", "Codex");
-        assert_eq!(notice.title.as_ref(), "Codex");
+        let notice = approval_notice(
+            "moon-approval:[\"session\",\"tool\"]",
+            "Codex",
+            moon_notify::NoticeSource::Provider {
+                id: "codex".into(),
+                display: "Codex".into(),
+                icon: ui::IconName::AgentCodex,
+            },
+        );
+        assert_eq!(notice.title.as_ref(), "Codex needs your call");
+        assert!(notice.actions.is_empty());
         assert_eq!(notice.kind, moon_notify::NoticeKind::AgentNeedsYou);
         assert_eq!(
             notice.target,
@@ -1037,5 +1194,234 @@ mod approval_tests {
             })
         );
         assert_eq!(approval_target("ordinary-session"), None);
+    }
+
+    fn codex_source() -> moon_notify::NoticeSource {
+        moon_notify::NoticeSource::Provider {
+            id: "codex".into(),
+            display: "Codex".into(),
+            icon: ui::IconName::AgentCodex,
+        }
+    }
+
+    #[test]
+    fn agent_toast_copy_is_literal_and_names_the_provider() {
+        use moon_notify::NoticeKind;
+
+        assert_eq!(
+            agent_toast_copy(
+                NoticeKind::AgentDone,
+                "Claude",
+                "Fix the parser",
+                Some(ChangeSummary {
+                    files: 3,
+                    additions: 48,
+                    deletions: 12,
+                }),
+            ),
+            (
+                "Claude finished.".into(),
+                "3 files changed, +48 −12 · Review".into()
+            )
+        );
+        assert_eq!(
+            agent_toast_copy(
+                NoticeKind::AgentDone,
+                "Claude",
+                "Fix the parser",
+                Some(ChangeSummary {
+                    files: 1,
+                    additions: 2,
+                    deletions: 0,
+                }),
+            )
+            .1
+            .as_ref(),
+            "1 file changed, +2 −0 · Review"
+        );
+        assert_eq!(
+            agent_toast_copy(NoticeKind::AgentDone, "Claude", "Fix the parser", None),
+            ("Claude finished.".into(), "Fix the parser".into())
+        );
+        assert_eq!(
+            agent_toast_copy(
+                NoticeKind::AgentError,
+                "OpenCode",
+                "Fix the parser",
+                Some(ChangeSummary {
+                    files: 2,
+                    additions: 9,
+                    deletions: 4,
+                }),
+            ),
+            (
+                "OpenCode stopped unexpectedly".into(),
+                "Fix the parser · Your 2 unreviewed files are kept.".into()
+            )
+        );
+        assert_eq!(
+            agent_toast_copy(NoticeKind::AgentError, "OpenCode", "Fix the parser", None),
+            (
+                "OpenCode stopped unexpectedly".into(),
+                "Fix the parser".into()
+            )
+        );
+        assert_eq!(
+            agent_toast_copy(NoticeKind::AgentNeedsYou, "Codex", "Fix the parser", None),
+            ("Codex needs your input".into(), "Fix the parser".into())
+        );
+        assert_eq!(
+            kept_changes_sentence(1).as_ref(),
+            "Your 1 unreviewed file is kept."
+        );
+    }
+
+    #[test]
+    fn needs_you_toast_allows_in_human_style_denies_as_ghost_and_never_times_out() {
+        use moon_notify::{ChannelRouter as _, NoticeActionStyle};
+
+        let mut notice = approval_notice(
+            "moon-approval:[\"session\",\"tool\"]",
+            "Codex",
+            codex_source(),
+        );
+        for (label, style) in [
+            ("Allow", NoticeActionStyle::PrimaryHuman),
+            ("Deny", NoticeActionStyle::Secondary),
+        ] {
+            notice.actions.push(moon_notify::NoticeAction {
+                label: label.into(),
+                action: Box::new(menu::Cancel),
+                style,
+                keybinding_context: None,
+            });
+        }
+        apply_needs_you_action_styles(&mut notice);
+        assert_eq!(
+            notice
+                .actions
+                .iter()
+                .map(|action| (action.label.as_ref(), action.style))
+                .collect::<Vec<_>>(),
+            [
+                ("Allow", NoticeActionStyle::PrimaryHuman),
+                ("Deny", NoticeActionStyle::Ghost)
+            ]
+        );
+
+        let hidden_session = moon_notify::RouteContext::default();
+        let route = moon_notify::DefaultChannelRouter.route(&notice, &hidden_session);
+        assert_eq!(route.channels.as_slice(), [moon_notify::Channel::Toast]);
+        assert_eq!(route.auto_dismiss, None);
+
+        let done = moon_notify::Notice {
+            kind: moon_notify::NoticeKind::AgentDone,
+            actions: Default::default(),
+            ..approval_notice(
+                "moon-approval:[\"session\",\"tool\"]",
+                "Codex",
+                codex_source(),
+            )
+        };
+        assert_eq!(
+            moon_notify::DefaultChannelRouter
+                .route(&done, &hidden_session)
+                .auto_dismiss,
+            Some(Duration::from_secs(5))
+        );
+        let error = moon_notify::Notice {
+            kind: moon_notify::NoticeKind::AgentError,
+            ..done
+        };
+        assert_eq!(
+            moon_notify::DefaultChannelRouter
+                .route(&error, &hidden_session)
+                .auto_dismiss,
+            None
+        );
+    }
+
+    #[gpui::test]
+    fn error_sound_plays_only_when_moon_is_not_focused(cx: &mut gpui::TestAppContext) {
+        install_settings(cx);
+        cx.update(|cx| {
+            let long_run = Some(Duration::from_secs(600));
+            let focused = moon_notify::RouteContext {
+                app_focused: true,
+                run_duration: long_run,
+                ..moon_notify::RouteContext::default()
+            };
+            let unfocused = moon_notify::RouteContext {
+                app_focused: false,
+                run_duration: None,
+                ..moon_notify::RouteContext::default()
+            };
+            assert_eq!(
+                audible(moon_notify::NoticeKind::AgentError, &focused, cx),
+                None
+            );
+            assert_eq!(
+                audible(moon_notify::NoticeKind::AgentError, &unfocused, cx),
+                Some(Sound::Error)
+            );
+            assert_eq!(
+                audible(moon_notify::NoticeKind::AgentDone, &focused, cx),
+                Some(Sound::Done)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn agent_notices_carry_the_real_provider_logo(cx: &mut gpui::TestAppContext) {
+        install_settings(cx);
+        cx.update(|cx| {
+            crate::init_test_agents(cx);
+            let registry = agent_spi::agent_registry(cx);
+            let descriptors = registry.descriptors();
+            assert!(descriptors.len() >= 4);
+            for descriptor in descriptors {
+                match provider_source(&descriptor.id, cx) {
+                    moon_notify::NoticeSource::Provider { id, display, icon } => {
+                        assert_eq!(id.as_ref(), descriptor.id.as_str());
+                        assert_eq!(display, descriptor.display_name);
+                        assert_eq!(icon, descriptor.logo_mono);
+                    }
+                    other => panic!("expected a provider source, got {other:?}"),
+                }
+            }
+
+            let codex = registry
+                .get(&plugin_agent_codex::CODEX_PROFILE_ID)
+                .expect("codex descriptor");
+            match provider_source_for_session("unknown session", Some(&codex.display_name), cx) {
+                moon_notify::NoticeSource::Provider { icon, .. } => {
+                    assert_eq!(icon, codex.logo_mono)
+                }
+                other => panic!("expected a provider source, got {other:?}"),
+            }
+            match provider_source_for_session("unknown session", Some("Mystery"), cx) {
+                moon_notify::NoticeSource::Provider { display, icon, .. } => {
+                    assert_eq!(display.as_ref(), "Mystery");
+                    assert_eq!(icon, ui::IconName::AgentBot);
+                }
+                other => panic!("expected a provider source, got {other:?}"),
+            }
+
+            present_agent_notice(
+                "session",
+                "Agent finished.".into(),
+                "Fix the parser".into(),
+                moon_notify::NoticeKind::AgentDone,
+                moon_notify::RouteContext::default(),
+                cx,
+            );
+            let hub = moon_notify::try_global_hub(cx).expect("hub");
+            let visible = hub.read(cx).visible_notices();
+            assert_eq!(visible.len(), 1);
+            assert!(matches!(
+                visible[0].notice.source,
+                moon_notify::NoticeSource::Provider { .. }
+            ));
+        });
     }
 }

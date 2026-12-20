@@ -17,7 +17,7 @@ use gpui::{
 use project::Project;
 use serde::{Deserialize, Serialize};
 use settings::{DockSide, Settings as _};
-use std::sync::Arc;
+use std::{cell::Cell, rc::Rc, sync::Arc};
 use ui::{
     Button, ButtonCommon as _, ButtonStyle, Color, ContextMenu, ElevationIndex, Icon, IconButton,
     IconName, IconSize, LabelSize, PopoverMenu, Tooltip, prelude::*,
@@ -528,6 +528,9 @@ pub struct ChatPanel {
     workspace: WeakEntity<Workspace>,
     pane: Entity<Pane>,
     restoring: bool,
+    /// The pane decides whether to draw its tab bar while it is being updated, when it cannot
+    /// be read, so the panel keeps the count where that decision can see it.
+    chat_count: Rc<Cell<usize>>,
 }
 
 impl ChatPanel {
@@ -565,6 +568,7 @@ impl ChatPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let chat_count = Rc::new(Cell::new(0));
         let pane = cx.new(|cx| {
             let mut pane = Pane::new(
                 workspace.clone(),
@@ -578,7 +582,10 @@ impl ChatPanel {
             );
             pane.set_can_navigate(false, cx);
             pane.display_nav_history_buttons(None);
-            pane.set_should_display_tab_bar(|_, _| true);
+            pane.set_should_display_tab_bar({
+                let chat_count = chat_count.clone();
+                move |_, _| chat_count.get() > 1
+            });
             pane.set_can_split(Some(Arc::new(|_, _, _, _| false)));
             pane.set_can_toggle_zoom(false, cx);
             pane.set_close_pane_if_empty(false, cx);
@@ -597,11 +604,16 @@ impl ChatPanel {
         });
         cx.subscribe_in(&pane, window, Self::handle_pane_event)
             .detach();
-        cx.observe(&pane, |_, _, cx| cx.notify()).detach();
+        cx.observe(&pane, |panel, pane, cx| {
+            panel.chat_count.set(pane.read(cx).items_len());
+            cx.notify();
+        })
+        .detach();
         Self {
             workspace,
             pane,
             restoring: false,
+            chat_count,
         }
     }
 
@@ -855,6 +867,7 @@ impl Render for ChatPanel {
         let session = self
             .active_chat(cx)
             .map(|chat| chat.read(cx).session().clone());
+        self.chat_count.set(self.pane.read(cx).items_len());
         let mut key_context = KeyContext::default();
         key_context.add("ChatPanel");
         key_context.add("AgentChat");
@@ -864,7 +877,12 @@ impl Render for ChatPanel {
             .flex_col()
             .size_full()
             .bg(cx.theme().colors().panel_background)
-            .child(crate::orbit::panel_header(session))
+            .child(crate::orbit::panel_header(session.clone()))
+            .children(
+                session
+                    .filter(|_| self.chat_count.get() == 1)
+                    .map(|session| crate::orbit::session_strip(&session, cx)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -912,13 +930,9 @@ impl Panel for ChatPanel {
     }
 
     fn responsive_default_width(&self, available_width: Pixels) -> Option<Pixels> {
-        Some(if available_width >= px(1450.) {
-            px(crate::orbit::PANEL_WIDTH_PX)
-        } else if available_width >= px(1200.) {
-            px(340.)
-        } else {
-            px(crate::orbit::PANEL_MIN_PX)
-        })
+        Some(px(crate::orbit::panel_default_width(f32::from(
+            available_width,
+        ))))
     }
 
     fn min_size(&self, window: &Window, _: &App) -> Option<Pixels> {
@@ -1216,11 +1230,9 @@ mod tests {
         let (setup, cx) = setup(cx).await;
         let chat = open_tab(&setup, cx);
         dock(&setup, &chat, cx);
-        for (width, height, chat_width) in [
-            (1512., 982., 400.),
-            (1280., 800., 340.),
-            (1024., 768., 320.),
-        ] {
+        for (width, height, chat_width) in
+            [(1512., 982., 400.), (1280., 800., 400.), (900., 768., 320.)]
+        {
             cx.simulate_resize(gpui::size(px(width), px(height)));
             cx.update(|window, cx| window.draw(cx).clear(cx));
             cx.update(|window, cx| window.draw(cx).clear(cx));

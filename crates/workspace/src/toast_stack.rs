@@ -2,15 +2,17 @@ use std::{
     any::TypeId,
     cell::RefCell,
     collections::HashMap,
+    ops::Range,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    Action as _, AnyElement, App, BoxShadow, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, FontWeight, Global, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement, Pixels, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled, Subscription, Task, WeakEntity, Window, WindowId, div, px, relative,
+    Action as _, AnyElement, App, BoxShadow, Context, DismissEvent, Div, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, Global, HighlightStyle, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement, Pixels, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled, StyledText, Subscription, Task, WeakEntity, Window,
+    WindowId, div, px, relative,
 };
 use moon_actions::{
     agent::{AllowOnce, Deny, FocusToolRow},
@@ -23,8 +25,7 @@ use moon_notify::{
 };
 use theme::ActiveTheme;
 use ui::{
-    AgentAvatar, AgentAvatarSize, AgentAvatarState, Button, ButtonSize, ButtonStyle, FluentBuilder,
-    Icon, IconButton, IconName, IconSize, Label, LabelSize, MoonDuration, MoonEasing, PhaseLoader,
+    Button, ButtonSize, ButtonStyle, FluentBuilder, Icon, IconButton, IconName, IconSize, Label, LabelSize, MoonDuration, MoonEasing, PhaseLoader,
     PhaseLoaderMode, PhaseLoaderVariant, StatusGlyph, StatusGlyphKind, Tooltip, WithScrollbar,
     h_flex, prelude::*, v_flex,
 };
@@ -142,6 +143,17 @@ pub fn button_style_for_notice_action(style: NoticeActionStyle) -> ButtonStyle {
     }
 }
 
+/// Button style of a toast action. On agent toasts nothing is destroyed, so no action is ever
+/// drawn as danger, and on "needs you" only the allowing action is filled: "Deny" is a ghost.
+pub fn toast_action_button_style(kind: NoticeKind, style: NoticeActionStyle) -> ButtonStyle {
+    match (kind, style) {
+        (NoticeKind::AgentNeedsYou, NoticeActionStyle::PrimaryHuman) => ButtonStyle::PrimaryHuman,
+        (NoticeKind::AgentNeedsYou, _) => ButtonStyle::Subtle,
+        (kind, NoticeActionStyle::DangerGhost) if kind.is_agent_kind() => ButtonStyle::Subtle,
+        _ => button_style_for_notice_action(style),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Global initialization & workspace_spi bridge
 // ---------------------------------------------------------------------------
@@ -249,13 +261,19 @@ fn elevated_card_shadows(cx: &App) -> Vec<BoxShadow> {
 }
 
 /// Diameter of the orbit badge that holds a toast's source logo (Toast card: 22px).
-const TOAST_SOURCE_BADGE_SIZE: Pixels = px(22.0);
+pub const TOAST_SOURCE_BADGE_SIZE: Pixels = px(22.0);
+/// Width of the toast's icon column (Toast card: `grid-template-columns:24px 1fr auto`).
+pub const TOAST_ICON_COLUMN_WIDTH: Pixels = px(24.0);
 
 /// Whether a notice is drawn with Moon's own mark: notices Moon itself raises, and app updates.
 pub fn notice_uses_moon_mark(notice: &Notice) -> bool {
-    matches!(notice.source, NoticeSource::Moon | NoticeSource::Update)
-        && !matches!(notice.kind, NoticeKind::Progress { .. })
-        && !notice.kind.is_agent_kind()
+    source_uses_moon_mark(notice.kind, &notice.source)
+}
+
+fn source_uses_moon_mark(kind: NoticeKind, source: &NoticeSource) -> bool {
+    matches!(source, NoticeSource::Moon | NoticeSource::Update)
+        && !matches!(kind, NoticeKind::Progress { .. })
+        && !kind.is_agent_kind()
 }
 
 /// The Moon mark in a 22px orbit badge on the fixed Mare-900 night, ringed in red for errors.
@@ -275,11 +293,139 @@ fn render_moon_source_badge(kind: NoticeKind, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn render_notice_icon(id: NoticeId, notice: &Notice, cx: &App) -> AnyElement {
-    if notice_uses_moon_mark(notice) {
-        return render_moon_source_badge(notice.kind, cx);
+/// How the state of an agent toast colours its provider badge (07 §16: never the brand colour).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ToastBadgeTone {
+    /// Agent done: Harvest disc.
+    Done,
+    /// Agent needs you: Harvest dot parked at 12 o'clock.
+    NeedsYou,
+    /// Error: `status-error` ring plus `⊗`.
+    Error,
+    Neutral,
+}
+
+/// The real provider logo a toast shows in its 22px orbit badge.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ToastProviderBadge {
+    pub provider_name: SharedString,
+    pub icon: IconName,
+    pub tone: ToastBadgeTone,
+}
+
+impl ToastProviderBadge {
+    /// 07 §16: the glyph is 56% of the badge diameter.
+    pub fn glyph_size() -> Pixels {
+        TOAST_SOURCE_BADGE_SIZE * 0.56
     }
-    match notice.kind {
+}
+
+/// Picks the provider badge for a notice, or `None` when its source is not an agent provider.
+pub fn toast_provider_badge(kind: NoticeKind, source: &NoticeSource) -> Option<ToastProviderBadge> {
+    let provider = match source {
+        NoticeSource::Provider { display, icon, .. } => Some((display.clone(), *icon)),
+        _ => None,
+    };
+    let tone = match (kind, provider.is_some()) {
+        (NoticeKind::AgentDone, _) => ToastBadgeTone::Done,
+        (NoticeKind::AgentNeedsYou, _) => ToastBadgeTone::NeedsYou,
+        (NoticeKind::AgentError, _) => ToastBadgeTone::Error,
+        (NoticeKind::Progress { .. }, _) | (_, false) => return None,
+        (NoticeKind::Error, true) => ToastBadgeTone::Error,
+        (_, true) => ToastBadgeTone::Neutral,
+    };
+    let (provider_name, icon) =
+        provider.unwrap_or_else(|| (ui_text::text!("Agent"), IconName::AgentBot));
+    Some(ToastProviderBadge {
+        provider_name,
+        icon,
+        tone,
+    })
+}
+
+fn render_provider_badge(badge: &ToastProviderBadge, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let moon = theme.moon();
+    let colors = theme.colors();
+    let error = theme.status().error;
+    let (disc_color, glyph_color) = match badge.tone {
+        ToastBadgeTone::Done => (moon.accent_agent, moon.text_on_agent),
+        _ => (moon.surface_elevated, colors.text),
+    };
+    let ring = match badge.tone {
+        ToastBadgeTone::Done => None,
+        ToastBadgeTone::Error => Some((px(2.0), error)),
+        ToastBadgeTone::NeedsYou => Some((px(1.0), moon.accent_agent)),
+        ToastBadgeTone::Neutral => Some((px(1.0), colors.border)),
+    };
+    let glyph_size: f32 = ToastProviderBadge::glyph_size().into();
+    let needs_you_dot = px(6.0);
+
+    div()
+        .relative()
+        .flex_none()
+        .size(TOAST_SOURCE_BADGE_SIZE)
+        .when_some(ring, |this, (width, color)| {
+            this.child(
+                div()
+                    .absolute()
+                    .top(-width)
+                    .left(-width)
+                    .size(TOAST_SOURCE_BADGE_SIZE + width * 2.0)
+                    .rounded_full()
+                    .bg(color),
+            )
+        })
+        .child(
+            h_flex()
+                .absolute()
+                .inset_0()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(disc_color)
+                .child(
+                    Icon::new(badge.icon)
+                        .size(IconSize::Custom(rems_from_px(glyph_size)))
+                        .color(Color::Custom(glyph_color)),
+                ),
+        )
+        .when(badge.tone == ToastBadgeTone::NeedsYou, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .top(-needs_you_dot * 0.5)
+                    .left((TOAST_SOURCE_BADGE_SIZE - needs_you_dot) * 0.5)
+                    .size(needs_you_dot)
+                    .rounded_full()
+                    .bg(moon.accent_agent),
+            )
+        })
+        .when(badge.tone == ToastBadgeTone::Error, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .right(px(-5.0))
+                    .bottom(px(-6.0))
+                    .child(StatusGlyph::new(StatusGlyphKind::Error).size(px(10.0))),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_notice_icon(
+    id: NoticeId,
+    kind: NoticeKind,
+    source: &NoticeSource,
+    cx: &App,
+) -> AnyElement {
+    if source_uses_moon_mark(kind, source) {
+        return render_moon_source_badge(kind, cx);
+    }
+    if let Some(badge) = toast_provider_badge(kind, source) {
+        return render_provider_badge(&badge, cx);
+    }
+    match kind {
         NoticeKind::Info => StatusGlyph::new(StatusGlyphKind::NewMoon)
             .size(px(16.0))
             .color(cx.theme().status().info)
@@ -298,7 +444,7 @@ fn render_notice_icon(id: NoticeId, notice: &Notice, cx: &App) -> AnyElement {
                 Some(progress) => PhaseLoaderMode::Determinate(progress),
                 None => PhaseLoaderMode::Indeterminate,
             };
-            let variant = if notice.is_agent_notice() {
+            let variant = if matches!(source, NoticeSource::Provider { .. }) {
                 PhaseLoaderVariant::Agent
             } else {
                 PhaseLoaderVariant::Human
@@ -309,27 +455,312 @@ fn render_notice_icon(id: NoticeId, notice: &Notice, cx: &App) -> AnyElement {
                 .variant(variant)
                 .into_any_element()
         }
-        NoticeKind::AgentDone | NoticeKind::AgentNeedsYou | NoticeKind::AgentError => {
-            let state = match notice.kind {
-                NoticeKind::AgentDone => AgentAvatarState::Done,
-                NoticeKind::AgentNeedsYou => AgentAvatarState::NeedsYou,
-                NoticeKind::AgentError => AgentAvatarState::Error,
-                _ => AgentAvatarState::Idle,
-            };
-            let (display, icon) = match &notice.source {
-                NoticeSource::Provider { display, icon, .. } => (display.clone(), Some(*icon)),
-                _ => (SharedString::new_static("Agent"), None),
-            };
-            AgentAvatar::new(("notice-avatar", id.0), display)
-                .provider_icon(icon)
-                .size(AgentAvatarSize::List20)
-                .state(state)
-                .into_any_element()
-        }
         _ => Icon::new(IconName::Info)
             .size(IconSize::Small)
             .into_any_element(),
     }
+}
+
+/// Which diff count a word of an "agent done" summary is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiffStatTone {
+    Added,
+    Removed,
+}
+
+/// Finds the `+48` / `−12` counts in an "agent done" summary so they can be tinted.
+pub fn diff_stat_ranges(body: &str) -> Vec<(Range<usize>, DiffStatTone)> {
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    for word in body.split_inclusive(char::is_whitespace) {
+        let trimmed = word.trim_end();
+        let stat = if let Some(digits) = trimmed.strip_prefix('+') {
+            Some((digits, DiffStatTone::Added))
+        } else {
+            trimmed
+                .strip_prefix('−')
+                .or_else(|| trimmed.strip_prefix('-'))
+                .map(|digits| (digits, DiffStatTone::Removed))
+        };
+        if let Some((digits, tone)) = stat
+            && !digits.is_empty()
+            && digits.chars().all(|character| character.is_ascii_digit())
+        {
+            ranges.push((offset..offset + trimmed.len(), tone));
+        }
+        offset += word.len();
+    }
+    ranges
+}
+
+/// Everything one toast card draws, as plain data: the live stack and goldens share it.
+#[derive(Clone, Debug, IntoElement)]
+pub struct ToastScene {
+    pub id: u64,
+    pub kind: NoticeKind,
+    pub source: NoticeSource,
+    pub title: SharedString,
+    pub body: Option<SharedString>,
+    pub actions: Vec<(SharedString, NoticeActionStyle)>,
+    pub timer_progress: Option<f32>,
+}
+
+impl ToastScene {
+    pub fn from_notice(id: NoticeId, notice: &Notice, timer_progress: Option<f32>) -> Self {
+        Self {
+            id: id.0,
+            kind: notice.kind,
+            source: notice.source.clone(),
+            title: notice.title.clone(),
+            body: notice.body.clone(),
+            actions: notice
+                .actions
+                .iter()
+                .take(2)
+                .map(|entry| (entry.label.clone(), entry.style))
+                .collect(),
+            timer_progress,
+        }
+    }
+
+    fn provider(id: &'static str, display: &'static str, icon: IconName) -> NoticeSource {
+        NoticeSource::Provider {
+            id: id.into(),
+            display: display.into(),
+            icon,
+        }
+    }
+
+    /// Toast card cell "agent done": Claude on a Harvest badge.
+    pub fn agent_done() -> Self {
+        Self {
+            id: 1,
+            kind: NoticeKind::AgentDone,
+            source: Self::provider("claude_code", "Claude", IconName::AgentClaude),
+            title: "Claude finished.".into(),
+            body: Some("3 files changed, +48 −12 · Review".into()),
+            actions: Vec::new(),
+            timer_progress: None,
+        }
+    }
+
+    /// Toast card cell "agent needs you": sticky, "Allow" human and "Deny" ghost.
+    pub fn agent_needs_you() -> Self {
+        Self {
+            id: 2,
+            kind: NoticeKind::AgentNeedsYou,
+            source: Self::provider("codex", "Codex", IconName::AgentCodex),
+            title: "Codex needs your call".into(),
+            body: Some("Run `cargo test` in the terminal?".into()),
+            actions: vec![
+                ("Allow".into(), NoticeActionStyle::PrimaryHuman),
+                ("Deny".into(), NoticeActionStyle::Ghost),
+            ],
+            timer_progress: None,
+        }
+    }
+
+    /// Toast card cell "agent error": sticky, red ring and `⊗`, literal copy.
+    pub fn agent_error() -> Self {
+        Self {
+            id: 3,
+            kind: NoticeKind::AgentError,
+            source: Self::provider("opencode", "OpenCode", IconName::AgentOpencode),
+            title: "OpenCode stopped unexpectedly".into(),
+            body: Some("Fix the parser tests · Your 2 unreviewed changes are kept.".into()),
+            actions: Vec::new(),
+            timer_progress: None,
+        }
+    }
+
+    fn is_agent(&self) -> bool {
+        matches!(self.source, NoticeSource::Provider { .. }) || self.kind.is_agent_kind()
+    }
+
+    pub fn aria_label(&self) -> SharedString {
+        match &self.body {
+            Some(body) => format!("{}: {body}", self.title).into(),
+            None => self.title.clone(),
+        }
+    }
+}
+
+impl RenderOnce for ToastScene {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let action_buttons = self
+            .actions
+            .iter()
+            .enumerate()
+            .map(|(index, (label, style))| {
+                toast_action_button(
+                    ("toast-scene-action", self.id * 10 + index as u64),
+                    label.clone(),
+                    self.kind,
+                    *style,
+                )
+                .into_any_element()
+            })
+            .collect();
+        let dismiss = IconButton::new(("toast-scene-dismiss", self.id), IconName::Close)
+            .icon_size(IconSize::XSmall)
+            .into_any_element();
+        toast_frame(cx)
+            .child(toast_content(&self, action_buttons, dismiss, cx))
+            .when_some(self.timer_progress, |this, progress| {
+                this.child(toast_timer_bar(progress, self.is_agent(), cx))
+            })
+    }
+}
+
+fn toast_action_button(
+    id: impl Into<gpui::ElementId>,
+    label: SharedString,
+    kind: NoticeKind,
+    style: NoticeActionStyle,
+) -> Button {
+    Button::new(id, label)
+        .style(toast_action_button_style(kind, style))
+        .size(ButtonSize::Small)
+        .label_size(LabelSize::Small)
+}
+
+fn toast_frame(cx: &App) -> Div {
+    let theme = cx.theme();
+    let moon_tokens = theme.moon_tokens();
+    let border_color = if moon_tokens.high_contrast {
+        theme.moon().border_control
+    } else {
+        theme.colors().border
+    };
+    let shadows = elevated_card_shadows(cx);
+    v_flex()
+        .w(TOAST_WIDTH)
+        .min_h(TOAST_MIN_HEIGHT)
+        .rounded(TOAST_RADIUS)
+        .bg(theme.moon().surface_elevated)
+        .border(moon_tokens.border_width)
+        .border_color(border_color)
+        .when(!shadows.is_empty(), |this| this.shadow(shadows))
+        .overflow_hidden()
+}
+
+fn toast_content(
+    scene: &ToastScene,
+    action_buttons: Vec<AnyElement>,
+    dismiss: AnyElement,
+    cx: &App,
+) -> Div {
+    let colors = cx.theme().colors();
+    let status = cx.theme().status();
+    let icon = render_notice_icon(NoticeId(scene.id), scene.kind, &scene.source, cx);
+    let kind = scene.kind;
+
+    h_flex()
+        .w_full()
+        .items_start()
+        .gap(px(10.0))
+        .px(px(14.0))
+        .py(px(12.0))
+        .child(
+            h_flex()
+                .flex_none()
+                .w(TOAST_ICON_COLUMN_WIDTH)
+                .h(TOAST_SOURCE_BADGE_SIZE)
+                .items_center()
+                .child(
+                    h_flex()
+                        .size(TOAST_SOURCE_BADGE_SIZE)
+                        .items_center()
+                        .justify_center()
+                        .child(icon),
+                ),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.0))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(13.0))
+                                .line_height(px(20.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.text)
+                                .child(scene.title.clone()),
+                        )
+                        .child(dismiss),
+                )
+                .when_some(scene.body.clone(), |this, body| {
+                    let long_cli = kind == NoticeKind::AgentNeedsYou && body.chars().count() >= 80;
+                    let highlights: Vec<(Range<usize>, HighlightStyle)> =
+                        if kind == NoticeKind::AgentDone {
+                            diff_stat_ranges(&body)
+                                .into_iter()
+                                .map(|(range, tone)| {
+                                    let color = match tone {
+                                        DiffStatTone::Added => status.success,
+                                        DiffStatTone::Removed => status.error,
+                                    };
+                                    (
+                                        range,
+                                        HighlightStyle {
+                                            color: Some(color),
+                                            ..HighlightStyle::default()
+                                        },
+                                    )
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                    this.child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(colors.text_muted)
+                            .line_clamp(2)
+                            .child(StyledText::new(body).with_highlights(highlights)),
+                    )
+                    .when(long_cli, |this| {
+                        this.child(
+                            Label::new(ui_text::text!("Click to view full command in Orbit"))
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                    })
+                })
+                .when(!action_buttons.is_empty(), |this| {
+                    this.child(h_flex().mt(px(8.0)).gap(px(6.0)).children(action_buttons))
+                }),
+        )
+}
+
+fn toast_timer_bar(progress: f32, is_agent: bool, cx: &App) -> Div {
+    let moon = cx.theme().moon();
+    let fill_color = if is_agent {
+        moon.accent_agent.opacity(0.6)
+    } else {
+        moon.accent_human.opacity(0.5)
+    };
+    div()
+        .w_full()
+        .h(px(2.0))
+        .bg(cx.theme().colors().border_variant)
+        .child(
+            div()
+                .h_full()
+                .w(relative(progress.clamp(0.0, 1.0)))
+                .bg(fill_color),
+        )
 }
 
 fn notice_source_label(source: &NoticeSource) -> SharedString {
@@ -385,7 +816,6 @@ struct ExitingToast {
     id: NoticeId,
     title: SharedString,
     body: Option<SharedString>,
-    is_agent: bool,
     started_at: Instant,
     _cleanup_task: Task<()>,
 }
@@ -548,7 +978,6 @@ impl ToastStack {
                         id,
                         title: stored.notice.title.clone(),
                         body: stored.notice.body.clone(),
-                        is_agent: stored.notice.is_agent_notice(),
                         started_at: now,
                         _cleanup_task: cleanup_task,
                     });
@@ -576,11 +1005,6 @@ impl ToastStack {
             } else {
                 TypeId::of::<Deny>()
             };
-            let preferred_style = if allow {
-                NoticeActionStyle::PrimaryHuman
-            } else {
-                NoticeActionStyle::DangerGhost
-            };
             stored
                 .notice
                 .actions
@@ -591,7 +1015,7 @@ impl ToastStack {
                         .notice
                         .actions
                         .iter()
-                        .find(|entry| entry.style == preferred_style)
+                        .find(|entry| (entry.style == NoticeActionStyle::PrimaryHuman) == allow)
                 })
                 .map(|entry| (entry.action.type_id(), entry.action.boxed_clone()))
         });
@@ -618,19 +1042,7 @@ impl ToastStack {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let theme = cx.theme().clone();
-        let moon = theme.moon().clone();
-        let moon_tokens = theme.moon_tokens().clone();
-        let colors = theme.colors().clone();
-        let high_contrast = moon_tokens.high_contrast;
-        let border_color = if high_contrast {
-            moon.border_control
-        } else {
-            colors.border
-        };
-        let shadows = elevated_card_shadows(cx);
-
-        let (title, body, kind, is_agent, target, icon_el, raw_actions) = {
+        let (scene, target, raw_actions) = {
             let hub = self.hub.read(cx);
             let stored = hub.notice(id)?;
             let notice = &stored.notice;
@@ -641,22 +1053,13 @@ impl ToastStack {
                 .map(|entry| (entry.label.clone(), entry.action.boxed_clone(), entry.style))
                 .collect();
             (
-                notice.title.clone(),
-                notice.body.clone(),
-                notice.kind,
-                notice.is_agent_notice(),
+                ToastScene::from_notice(id, notice, timer_progress),
                 notice.target.clone(),
-                render_notice_icon(id, notice, cx),
                 raw_actions,
             )
         };
+        let kind = scene.kind;
 
-        let key_ctx = toast_key_context(kind);
-        let role = toast_aria_role(kind);
-        let aria_label: SharedString = match &body {
-            Some(body) => format!("{title}: {body}").into(),
-            None => title.clone(),
-        };
         let focus_handle = self
             .toast_focus_handles
             .get(&id)
@@ -666,18 +1069,27 @@ impl ToastStack {
             .into_iter()
             .enumerate()
             .map(|(index, (label, action_box, style))| {
-                let button_style = button_style_for_notice_action(style);
-                Button::new(("toast-action", id.0 * 10 + index as u64), label)
-                    .style(button_style)
-                    .size(ButtonSize::Compact)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.dismiss_notice(id, cx);
-                        window.dispatch_action(action_box.boxed_clone(), cx);
-                        cx.stop_propagation();
-                    }))
-                    .into_any_element()
+                toast_action_button(
+                    ("toast-action", id.0 * 10 + index as u64),
+                    label,
+                    kind,
+                    style,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.dismiss_notice(id, cx);
+                    window.dispatch_action(action_box.boxed_clone(), cx);
+                    cx.stop_propagation();
+                }))
+                .into_any_element()
             })
             .collect();
+        let dismiss = IconButton::new(("toast-dismiss", id.0), IconName::Close)
+            .icon_size(IconSize::XSmall)
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.dismiss_notice(id, cx);
+                cx.stop_propagation();
+            }))
+            .into_any_element();
 
         let (translate_y, opacity) = match motion {
             Some(sample) => {
@@ -687,23 +1099,15 @@ impl ToastStack {
             None => (Pixels::ZERO, 1.0),
         };
 
-        let mut card = v_flex()
+        let mut card = toast_frame(cx)
             .id(("moon-toast-card", id.0))
             .occlude()
-            .w(TOAST_WIDTH)
-            .min_h(TOAST_MIN_HEIGHT)
             .relative()
             .top(translate_y)
             .opacity(opacity)
-            .rounded(TOAST_RADIUS)
-            .bg(moon.surface_elevated)
-            .border(moon_tokens.border_width)
-            .border_color(border_color)
-            .when(!shadows.is_empty(), |this| this.shadow(shadows))
-            .overflow_hidden()
-            .role(role)
-            .aria_label(aria_label)
-            .key_context(key_ctx)
+            .role(toast_aria_role(kind))
+            .aria_label(scene.aria_label())
+            .key_context(toast_key_context(kind))
             .track_focus(&focus_handle)
             .on_action(cx.listener(move |this, _: &menu::Cancel, _window, cx| {
                 this.dismiss_notice(id, cx);
@@ -733,82 +1137,12 @@ impl ToastStack {
                 }));
         }
 
-        let content = h_flex()
-            .w_full()
-            .items_start()
-            .gap(px(10.0))
-            .px(px(14.0))
-            .py(px(12.0))
-            .child(div().pt(px(1.0)).child(icon_el))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(4.0))
-                    .child(
-                        Label::new(title)
-                            .size(LabelSize::Custom(rems_from_px(13.0_f32)))
-                            .weight(FontWeight::SEMIBOLD)
-                            .color(Color::Default),
-                    )
-                    .when_some(body, |this, body| {
-                        let long_cli =
-                            kind == NoticeKind::AgentNeedsYou && body.chars().count() >= 80;
-                        this.child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_size(px(12.0))
-                                .text_color(colors.text_muted)
-                                .line_clamp(2)
-                                .child(body),
-                        )
-                        .when(long_cli, |this| {
-                            this.child(
-                                Label::new("Click to view full command in Orbit")
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
-                            )
-                        })
-                    })
-                    .when(!action_buttons.is_empty(), |this| {
-                        this.child(h_flex().pt(px(4.0)).gap(px(6.0)).children(action_buttons))
-                    }),
-            )
-            .child(
-                IconButton::new(("toast-dismiss", id.0), IconName::Close)
-                    .icon_size(IconSize::XSmall)
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.dismiss_notice(id, cx);
-                        cx.stop_propagation();
-                    })),
-            );
-
         Some(
-            card.child(
-                h_flex()
-                    .w_full()
-                    .when(is_agent, |this| {
-                        this.border_l(px(2.0)).border_color(moon.accent_agent)
-                    })
-                    .child(content),
-            )
-            .when_some(timer_progress, |this, progress| {
-                let fill_color = if is_agent {
-                    moon.accent_agent.opacity(0.6)
-                } else {
-                    moon.accent_human.opacity(0.5)
-                };
-                this.child(
-                    div().w_full().h(px(2.0)).bg(colors.border_variant).child(
-                        div()
-                            .h_full()
-                            .w(relative(progress.clamp(0.0, 1.0)))
-                            .bg(fill_color),
-                    ),
-                )
-            })
-            .into_any_element(),
+            card.child(toast_content(&scene, action_buttons, dismiss, cx))
+                .when_some(timer_progress, |this, progress| {
+                    this.child(toast_timer_bar(progress, scene.is_agent(), cx))
+                })
+                .into_any_element(),
         )
     }
 
@@ -818,48 +1152,38 @@ impl ToastStack {
         sample: ToastMotionSample,
         cx: &App,
     ) -> AnyElement {
-        let theme = cx.theme();
-        let moon = theme.moon();
-        let moon_tokens = theme.moon_tokens();
-        let colors = theme.colors();
-        let shadows = elevated_card_shadows(cx);
+        let colors = cx.theme().colors();
 
-        v_flex()
+        toast_frame(cx)
             .id(("moon-toast-exiting", item.id.0))
-            .w(TOAST_WIDTH)
-            .min_h(TOAST_MIN_HEIGHT)
             .relative()
             .top(sample.translate_y)
             .opacity(sample.opacity)
-            .rounded(TOAST_RADIUS)
-            .bg(moon.surface_elevated)
-            .border(moon_tokens.border_width)
-            .border_color(colors.border)
-            .when(!shadows.is_empty(), |this| this.shadow(shadows))
-            .overflow_hidden()
             .child(
                 h_flex()
                     .w_full()
-                    .when(item.is_agent, |this| {
-                        this.border_l(px(2.0)).border_color(moon.accent_agent)
-                    })
                     .px(px(14.0))
                     .py(px(12.0))
                     .gap(px(10.0))
+                    .child(div().flex_none().w(TOAST_ICON_COLUMN_WIDTH))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
                             .gap(px(2.0))
                             .child(
-                                Label::new(item.title.clone())
-                                    .size(LabelSize::Custom(rems_from_px(13.0_f32)))
-                                    .weight(FontWeight::SEMIBOLD),
+                                div()
+                                    .text_size(px(13.0))
+                                    .line_height(px(20.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.text)
+                                    .child(item.title.clone()),
                             )
                             .when_some(item.body.clone(), |this, body| {
                                 this.child(
                                     div()
                                         .text_size(px(12.0))
+                                        .line_height(px(18.0))
                                         .text_color(colors.text_muted)
                                         .line_clamp(2)
                                         .child(body),
@@ -1160,7 +1484,7 @@ impl NotificationCenter {
                 source_label,
                 notice.is_agent_notice(),
                 notice.target.clone(),
-                render_notice_icon(id, notice, cx),
+                render_notice_icon(id, notice.kind, &notice.source, cx),
                 raw_actions,
             )
         };
@@ -1685,6 +2009,266 @@ mod tests {
             button_style_for_notice_action(NoticeActionStyle::DangerGhost),
             ButtonStyle::Danger
         );
+    }
+
+    fn provider(display: &'static str, icon: IconName) -> NoticeSource {
+        NoticeSource::Provider {
+            id: display.to_lowercase().into(),
+            display: display.into(),
+            icon,
+        }
+    }
+
+    #[test]
+    fn agent_toast_actions_are_never_danger_and_deny_is_ghost() {
+        assert_eq!(
+            toast_action_button_style(NoticeKind::AgentNeedsYou, NoticeActionStyle::PrimaryHuman),
+            ButtonStyle::PrimaryHuman
+        );
+        for style in [
+            NoticeActionStyle::Secondary,
+            NoticeActionStyle::Ghost,
+            NoticeActionStyle::DangerGhost,
+        ] {
+            assert_eq!(
+                toast_action_button_style(NoticeKind::AgentNeedsYou, style),
+                ButtonStyle::Subtle
+            );
+        }
+        for kind in [
+            NoticeKind::AgentDone,
+            NoticeKind::AgentNeedsYou,
+            NoticeKind::AgentError,
+        ] {
+            for style in [
+                NoticeActionStyle::PrimaryHuman,
+                NoticeActionStyle::Secondary,
+                NoticeActionStyle::Ghost,
+                NoticeActionStyle::DangerGhost,
+            ] {
+                let button_style = toast_action_button_style(kind, style);
+                assert_ne!(button_style, ButtonStyle::Danger);
+                assert_ne!(button_style, ButtonStyle::DangerSolid);
+                assert_ne!(button_style, ButtonStyle::Destructive);
+            }
+        }
+        assert_eq!(
+            toast_action_button_style(NoticeKind::Warning, NoticeActionStyle::DangerGhost),
+            ButtonStyle::Danger
+        );
+
+        let needs_you = ToastScene::agent_needs_you();
+        assert_eq!(
+            needs_you
+                .actions
+                .iter()
+                .map(|(label, style)| (
+                    label.as_ref(),
+                    toast_action_button_style(needs_you.kind, *style)
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("Allow", ButtonStyle::PrimaryHuman),
+                ("Deny", ButtonStyle::Subtle)
+            ]
+        );
+    }
+
+    #[test]
+    fn toast_durations_follow_the_card_by_kind() {
+        use moon_notify::ChannelRouter as _;
+
+        let route = |kind: NoticeKind, with_action: bool| {
+            let mut notice = make_notice(kind, "notice");
+            if with_action {
+                notice.actions.push(NoticeAction {
+                    label: "Review".into(),
+                    action: Box::new(CustomToastAction),
+                    style: NoticeActionStyle::Secondary,
+                    keybinding_context: None,
+                });
+            }
+            DefaultChannelRouter
+                .route(&notice, &RouteContext::default())
+                .auto_dismiss
+        };
+
+        for kind in [
+            NoticeKind::Info,
+            NoticeKind::Success,
+            NoticeKind::AgentDone,
+        ] {
+            assert_eq!(route(kind, false), Some(Duration::from_secs(5)));
+            assert_eq!(route(kind, true), Some(Duration::from_secs(8)));
+        }
+        for kind in [
+            NoticeKind::Warning,
+            NoticeKind::Error,
+            NoticeKind::AgentNeedsYou,
+            NoticeKind::AgentError,
+        ] {
+            assert_eq!(route(kind, false), None);
+            assert_eq!(route(kind, true), None);
+        }
+    }
+
+    #[test]
+    fn provider_badge_uses_the_real_logo_and_a_state_tone() {
+        for (kind, display, icon, tone) in [
+            (
+                NoticeKind::AgentDone,
+                "Claude",
+                IconName::AgentClaude,
+                ToastBadgeTone::Done,
+            ),
+            (
+                NoticeKind::AgentNeedsYou,
+                "Codex",
+                IconName::AgentCodex,
+                ToastBadgeTone::NeedsYou,
+            ),
+            (
+                NoticeKind::AgentError,
+                "OpenCode",
+                IconName::AgentOpencode,
+                ToastBadgeTone::Error,
+            ),
+            (
+                NoticeKind::Error,
+                "Claude",
+                IconName::AgentClaude,
+                ToastBadgeTone::Error,
+            ),
+            (
+                NoticeKind::Info,
+                "Codex",
+                IconName::AgentCodex,
+                ToastBadgeTone::Neutral,
+            ),
+        ] {
+            assert_eq!(
+                toast_provider_badge(kind, &provider(display, icon)),
+                Some(ToastProviderBadge {
+                    provider_name: display.into(),
+                    icon,
+                    tone,
+                })
+            );
+        }
+
+        let unknown_provider = toast_provider_badge(NoticeKind::AgentDone, &NoticeSource::Moon)
+            .expect("agent kinds always get a provider badge");
+        assert_eq!(unknown_provider.icon, IconName::AgentBot);
+        assert_eq!(unknown_provider.tone, ToastBadgeTone::Done);
+
+        assert_eq!(
+            toast_provider_badge(NoticeKind::Info, &NoticeSource::Moon),
+            None
+        );
+        assert_eq!(
+            toast_provider_badge(
+                NoticeKind::Progress { fraction: None },
+                &provider("Claude", IconName::AgentClaude)
+            ),
+            None
+        );
+
+        assert_eq!(TOAST_SOURCE_BADGE_SIZE, px(22.0));
+        let glyph: f32 = ToastProviderBadge::glyph_size().into();
+        assert!((glyph - 12.32).abs() < 0.01);
+
+        for scene in [
+            ToastScene::agent_done(),
+            ToastScene::agent_needs_you(),
+            ToastScene::agent_error(),
+        ] {
+            let notice = Notice {
+                source: scene.source.clone(),
+                ..make_notice(scene.kind, "agent")
+            };
+            assert!(!notice_uses_moon_mark(&notice));
+            assert!(toast_provider_badge(scene.kind, &scene.source).is_some());
+        }
+    }
+
+    #[test]
+    fn diff_counts_in_a_done_summary_are_found_for_tinting() {
+        let body = "3 files changed, +48 −12 · Review";
+        let ranges = diff_stat_ranges(body);
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|(range, tone)| (&body[range.clone()], *tone))
+                .collect::<Vec<_>>(),
+            [("+48", DiffStatTone::Added), ("−12", DiffStatTone::Removed)]
+        );
+        assert_eq!(
+            diff_stat_ranges("+7 -3"),
+            [(0..2, DiffStatTone::Added), (3..5, DiffStatTone::Removed)]
+        );
+        assert!(diff_stat_ranges("Run finished - no changes + nothing").is_empty());
+        assert!(diff_stat_ranges("").is_empty());
+    }
+
+    #[gpui::test]
+    async fn agent_toast_scenes_render_and_needs_you_and_error_stay(cx: &mut TestAppContext) {
+        init_test(cx);
+        let hub = cx.update(|cx| cx.new(|_| NotificationHub::new(Box::new(DefaultChannelRouter))));
+        let (stack, window_cx) =
+            cx.add_window_view(|window, cx| ToastStack::new(hub.clone(), window, cx));
+
+        let scenes = [
+            ToastScene::agent_done(),
+            ToastScene::agent_needs_you(),
+            ToastScene::agent_error(),
+        ];
+        let ids = window_cx.update(|_, cx| {
+            hub.update(cx, |hub, cx| {
+                scenes
+                    .iter()
+                    .map(|scene| {
+                        let notice = Notice {
+                            source: scene.source.clone(),
+                            body: scene.body.clone(),
+                            actions: scene
+                                .actions
+                                .iter()
+                                .map(|(label, style)| NoticeAction {
+                                    label: label.clone(),
+                                    action: Box::new(CustomToastAction),
+                                    style: *style,
+                                    keybinding_context: None,
+                                })
+                                .collect(),
+                            ..make_notice(scene.kind, "agent")
+                        };
+                        hub.post(notice, RouteContext::default(), cx)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        });
+        window_cx.run_until_parked();
+        window_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        stack.update(window_cx, |stack, cx| {
+            stack.set_window_active(true, cx);
+            stack.set_hovered(false, cx);
+        });
+
+        window_cx.executor().advance_clock(Duration::from_secs(4));
+        window_cx.run_until_parked();
+        assert!(hub.read_with(window_cx, |hub, _| hub.is_visible(ids[0])));
+
+        window_cx
+            .executor()
+            .advance_clock(Duration::from_secs(600));
+        window_cx.run_until_parked();
+        hub.read_with(window_cx, |hub, _| {
+            assert!(!hub.is_visible(ids[0]));
+            assert!(hub.is_visible(ids[1]));
+            assert!(hub.is_visible(ids[2]));
+        });
     }
 
     #[gpui::test]

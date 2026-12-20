@@ -1,6 +1,7 @@
 mod editor_hunks;
 mod markers;
 mod review_panel;
+pub mod review_scene;
 
 use std::{
     cell::RefCell,
@@ -37,7 +38,7 @@ use crate::markers::marker_for;
 
 pub const HUNK_LATENCY_SPAN: &str = "agent.hunk_latency";
 const REVIEW_PLUGIN_ID: PluginId = PluginId::new_static("moon.agent.review");
-const UNDO_WINDOW: Duration = Duration::from_secs(5);
+use crate::review_scene::UNDO_WINDOW;
 
 #[derive(Clone)]
 pub(crate) struct ShownHunk {
@@ -47,6 +48,10 @@ pub(crate) struct ShownHunk {
     pub range: Range<Anchor>,
     pub buffer_id: text::BufferId,
     pub status: HunkStatus,
+    pub additions: u32,
+    pub deletions: u32,
+    pub ordinal: usize,
+    pub total: usize,
 }
 
 #[derive(Clone)]
@@ -246,7 +251,10 @@ impl Plugin for ReviewPlugin {
                 .collect::<HashSet<_>>()
                 .len();
             Some(GuardBlock {
-                title: ui_text::text!(id = "review.commit_guard.title", "Review agent changes before committing"),
+                title: ui_text::text!(
+                    id = "review.commit_guard.title",
+                    "Review agent changes before committing"
+                ),
                 detail: ui_text::text!(
                     id = "review.commit_guard.detail",
                     "{count} unreviewed agent changes across {files} files.",
@@ -261,7 +269,10 @@ impl Plugin for ReviewPlugin {
                 FormatDecision::Allow
             } else {
                 FormatDecision::Skip {
-                    reason: ui_text::text!(id = "review.format_guard.reason", "Agent changes are pending review."),
+                    reason: ui_text::text!(
+                        id = "review.format_guard.reason",
+                        "Agent changes are pending review."
+                    ),
                 }
             }
         });
@@ -421,8 +432,8 @@ fn offer_undo(id: DecisionId, cx: &mut App) {
         Notice {
             source: NoticeSource::Moon,
             kind: NoticeKind::Info,
-            title: "Edit rejected".into(),
-            body: Some("Undo is available for 5 seconds.".into()),
+            title: ui_text::text!(id = "toast.reject.undo", "Change rejected"),
+            body: None,
             actions,
             dedupe_key: Some("agent.hunk.undo".into()),
             target: None,
@@ -535,8 +546,12 @@ fn act_all(accept: bool, cx: &mut App) {
     if agent_changes(cx).is_none() {
         return;
     }
-    with_focused_editor(cx, |editor, _window, cx| {
+    with_focused_editor(cx, |editor, window, cx| {
         let hunks = editor.update(cx, |editor, cx| pending_in_active_buffer(editor, cx));
+        if !accept && editor_hunks::reject_spans_files(&hunks, cx) {
+            editor_hunks::confirm_reject_all(&hunks, window, cx);
+            return;
+        }
         decide_all(&hunks, accept, cx);
     });
 }
@@ -994,6 +1009,39 @@ mod tests {
                     .any(|change| change.id == id && matches!(change.status, HunkStatus::Pending))
             );
         });
+    }
+
+    #[gpui::test]
+    fn undo_is_offered_for_five_seconds_after_a_reject(cx: &mut TestAppContext) {
+        let id = HunkId(42);
+        cx.update(|cx| {
+            init(cx).expect("start review");
+            let backend = review_state()
+                .and_then(|state| state.borrow().test_backend.clone())
+                .expect("backend");
+            let path = ProjectPath::root_path(WorktreeId::from_usize(3));
+            backend
+                .insert_hunk(
+                    PathBuf::from("/tmp/undo-window.txt"),
+                    hunk(id.0, &session(), path),
+                    "before".into(),
+                    "after".into(),
+                    "after".into(),
+                )
+                .expect("insert");
+            decide_one(&session(), id, &HunkStatus::Pending, false, cx);
+        });
+        cx.executor().run_until_parked();
+        let state = review_state().expect("review state");
+        assert!(state.borrow().last_reject.is_some());
+        cx.executor()
+            .advance_clock(Duration::from_secs(5) - Duration::from_millis(100));
+        cx.run_until_parked();
+        assert!(state.borrow().last_reject.is_some());
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert!(state.borrow().last_reject.is_none());
+        assert_eq!(review_scene::UNDO_WINDOW, Duration::from_secs(5));
     }
 
     #[gpui::test]

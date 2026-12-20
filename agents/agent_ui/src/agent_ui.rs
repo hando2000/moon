@@ -102,8 +102,13 @@ mod tests {
                     .reassurance("Your unreviewed changes are safe.")
                     .log_lines(["exec: opencode: ENOENT"])
                     .action(AgentErrorAction::restart_agent("restart", "Restart session"))
-                    .action(AgentErrorAction::secondary("settings", "Open settings")),
+                    .action(AgentErrorAction::secondary("settings", "Open settings"))
+                    .in_session_list(true),
                 )
+                .child(agent_error_card_cell(AgentErrorCardCell::CouldNotStart))
+                .child(agent_error_card_cell(
+                    AgentErrorCardCell::StoppedUnexpectedly,
+                ))
                 .child(
                     MoonDialog::eclipse_confirm(
                         "eclipse_modal",
