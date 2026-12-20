@@ -4351,7 +4351,7 @@ impl Workspace {
 
         let dock = self.dock_at_position(dock_side);
         dock.update(cx, |dock, cx| {
-            dock.set_open(!was_visible, window, cx);
+            dock.set_open_sliding(!was_visible, window, cx);
 
             if dock.active_panel().is_none() {
                 let Some(panel_ix) = dock
@@ -4541,7 +4541,7 @@ impl Workspace {
                     let panel = dock.active_panel().cloned();
                     if let Some(panel) = panel.as_ref() {
                         if should_focus(&**panel, window, cx) {
-                            dock.set_open(true, window, cx);
+                            dock.set_open_sliding(true, window, cx);
                             panel.activation_focus_handle(cx).focus(window, cx);
                         } else {
                             focus_center = true;
@@ -4596,7 +4596,7 @@ impl Workspace {
         for dock in self.all_docks().iter() {
             dock.update(cx, |dock, cx| {
                 if dock.panel::<T>().is_some() {
-                    dock.set_open(false, window, cx)
+                    dock.set_open_sliding(false, window, cx)
                 }
             })
         }
@@ -7734,7 +7734,7 @@ impl Workspace {
         // included in the element tree so its focus handle remains mounted — without
         // this, toggle_panel_focus cannot focus the panel when the dock is closed.
         let dock = dock.read(cx);
-        if let Some(panel) = dock.visible_panel() {
+        if let Some(panel) = dock.visible_panel().or_else(|| dock.closing_panel(cx)) {
             let size_state = dock.stored_panel_size_state(panel.as_ref());
             let min_size = panel.min_size(window, cx);
             if let SideDockWidth::Fixed(width) = width {
@@ -7774,6 +7774,19 @@ impl Workspace {
                     .and_then(|state| state.size)
                     .unwrap_or_else(|| panel.default_size(window, cx));
                 container = container.h(size);
+            }
+            if position.axis() == Axis::Horizontal
+                && let Some(progress) = dock.open_progress(cx).or_else(|| dock.close_progress(cx))
+            {
+                let target = match width {
+                    SideDockWidth::Fixed(width) => width,
+                    _ => size_state
+                        .and_then(|state| state.size)
+                        .unwrap_or_else(|| panel.default_size(window, cx)),
+                };
+                // The editor beside it reflows in the same frame as the dock grows.
+                container = container.min_w_0().w(target * progress);
+                window.request_animation_frame();
             }
         }
 
@@ -15190,6 +15203,46 @@ mod tests {
         );
     }
 
+    /// WorkspaceFlows #1: the sidebar slides 0 → width over 240ms when opened and back to 0
+    /// when closed, and the dock is gone once the slide ends.
+    #[gpui::test]
+    async fn test_side_dock_slides_open_and_closed(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let files = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(files, window, cx);
+        });
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        let width = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.debug_bounds("left-dock")
+                .map_or(px(0.), |bounds| bounds.size.width)
+        };
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+        });
+        let start = width(cx);
+        assert!(start < px(150.), "the sidebar starts from 0, got {start:?}");
+        std::thread::sleep(ui::MoonDuration::SMOOTH + Duration::from_millis(20));
+        assert_eq!(width(cx), px(300.), "and reaches its width after 240ms");
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+        });
+        let closing = width(cx);
+        assert!(
+            closing > px(150.),
+            "closing starts from the full width, got {closing:?}"
+        );
+        std::thread::sleep(ui::MoonDuration::SMOOTH + Duration::from_millis(20));
+        assert!(width(cx) < px(1.), "and is gone after 240ms");
+    }
+
     /// Orbit card: under a 560 editor the agent panel floats over the editor at its own 400
     /// instead of pushing the editor or collapsing the sidebar.
     #[gpui::test]
@@ -15197,6 +15250,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
         let (workspace, cx) =
@@ -15257,6 +15311,8 @@ mod tests {
     #[gpui::test]
     async fn test_responsive_docks_restore_width_and_honor_explicit_close(cx: &mut TestAppContext) {
         init_test(cx);
+        // Widths are measured right after toggling, so the 240ms slide is turned off.
+        cx.update(|cx| cx.set_reduce_motion(true));
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
         let (workspace, cx) =
