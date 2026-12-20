@@ -1602,6 +1602,8 @@ impl Render for Dock {
         if let Some(entry) = self.visible_entry() {
             let position = self.position;
             let create_resize_handle = || {
+                let sidebar_resize_handle_size = px(4.);
+                let sidebar_resize_hover_line = cx.theme().moon().accent_human.opacity(0.4);
                 let handle = div()
                     .id("resize-handle")
                     .on_drag(DraggedDock(position), |dock, _, _, cx| {
@@ -1618,7 +1620,16 @@ impl Render for Dock {
                         MouseButton::Left,
                         cx.listener(|dock, e: &MouseUpEvent, window, cx| {
                             if e.click_count == 2 {
-                                dock.reset_panel_sizes(window, cx);
+                                if dock.position == DockPosition::Left {
+                                    dock.resize_panel_sizes(
+                                        Some(crate::moon_frame::SIDEBAR_DEFAULT_WIDTH),
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    dock.reset_panel_sizes(window, cx);
+                                }
                                 dock.workspace
                                     .update(cx, |workspace, cx| {
                                         workspace.serialize_workspace(window, cx);
@@ -1633,11 +1644,21 @@ impl Render for Dock {
                     DockPosition::Left => deferred(
                         handle
                             .absolute()
-                            .right(-RESIZE_HANDLE_SIZE / 2.)
+                            .right(-sidebar_resize_handle_size / 2.)
                             .top(px(0.))
                             .h_full()
-                            .w(RESIZE_HANDLE_SIZE)
-                            .cursor_col_resize(),
+                            .w(sidebar_resize_handle_size)
+                            .cursor_col_resize()
+                            .group("sidebar-resize-handle")
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(1.))
+                                    .h_full()
+                                    .bg(sidebar_resize_hover_line)
+                                    .visible_on_hover("sidebar-resize-handle"),
+                            ),
                     ),
                     DockPosition::Bottom => deferred(
                         handle

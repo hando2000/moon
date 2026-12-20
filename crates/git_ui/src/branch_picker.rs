@@ -7,10 +7,10 @@ use git::repository::{Branch, delete_branch_flag};
 use git::{GitHostingProviderRegistry, parse_git_remote_url};
 use gpui::http_client::Url;
 use gpui::{
-    Action, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Global,
-    InteractiveElement, IntoElement, Modifiers, ModifiersChangedEvent, ParentElement, PromptButton,
-    PromptLevel, Render, SharedString, Styled, Subscription, Task, TaskExt, WeakEntity, Window,
-    actions, rems,
+    Action, App, ClickEvent, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    Global, InteractiveElement, IntoElement, Modifiers, ModifiersChangedEvent, ParentElement,
+    PromptButton, PromptLevel, Render, SharedString, Styled, Subscription, Task, TaskExt,
+    WeakEntity, Window, actions, rems,
 };
 use picker::{Picker, PickerDelegate, PickerEditorPosition};
 use project::git_store::{Repository, RepositoryEvent};
@@ -29,6 +29,7 @@ use workspace::notifications::DetachAndPromptErr;
 use workspace::{ModalView, Workspace};
 
 use crate::branch_picker;
+use git_ui_core::branch_switch_notice::{BranchSwitchHandlers, branch_switch_notice};
 use git_ui_core::notifications::show_error_toast;
 
 actions!(
@@ -677,6 +678,13 @@ pub struct BranchListDelegate {
     show_footer: bool,
     hovered_delete_index: Option<usize>,
     remote_provider_icons: HashMap<String, IconName>,
+    /// A checkout waiting on the inline "uncommitted changes" choice.
+    pending_switch: Option<PendingSwitch>,
+}
+
+struct PendingSwitch {
+    branch: Branch,
+    uncommitted_changes: usize,
 }
 
 enum BranchSelectionBehavior {
@@ -1019,7 +1027,37 @@ impl BranchListDelegate {
             show_footer: false,
             hovered_delete_index: None,
             remote_provider_icons: HashMap::default(),
+            pending_switch: None,
         }
+    }
+
+    fn switch_to_branch(
+        &mut self,
+        branch: Branch,
+        stash_first: bool,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        self.pending_switch = None;
+        cx.spawn(async move |_, cx| {
+            if stash_first {
+                repo.update(cx, |repo, cx| repo.stash_all(None, cx)).await?;
+            }
+            repo.update(cx, |repo, _| repo.change_branch(branch.name().to_string()))
+                .await??;
+
+            anyhow::Ok(())
+        })
+        .detach_and_prompt_err(
+            &ui_text::text!("Failed to change branch"),
+            window,
+            cx,
+            |_, _, _| None,
+        );
+        cx.emit(DismissEvent);
     }
 
     fn is_select_only(&self) -> bool {
@@ -1275,7 +1313,7 @@ impl PickerDelegate for BranchListDelegate {
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
         match self.state {
             PickerState::List | PickerState::NewRemote | PickerState::NewBranch => {
-                ui_text::text!("Switch or type to create a branch…")
+                ui_text::text!("Switch branch or create one")
             }
             PickerState::CreateRemote(_) => ui_text::text!("Enter a name for this remote…"),
         }
@@ -1380,15 +1418,53 @@ impl PickerDelegate for BranchListDelegate {
 
         match self.style {
             BranchListStyle::Modal => PickerEditorPosition::Start,
-            BranchListStyle::Popover => PickerEditorPosition::End,
+            BranchListStyle::Popover => PickerEditorPosition::Start,
         }
     }
 
     fn render_header(
         &self,
         _window: &mut Window,
-        _cx: &mut Context<Picker<Self>>,
+        cx: &mut Context<Picker<Self>>,
     ) -> Option<AnyElement> {
+        if let Some(pending) = &self.pending_switch {
+            let picker = cx.entity().downgrade();
+            let handler = |stash_first: Option<bool>| {
+                let picker = picker.clone();
+                let branch = pending.branch.clone();
+                Box::new(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    picker
+                        .update(cx, |picker, cx| match stash_first {
+                            Some(stash_first) => picker.delegate.switch_to_branch(
+                                branch.clone(),
+                                stash_first,
+                                window,
+                                cx,
+                            ),
+                            None => {
+                                picker.delegate.pending_switch = None;
+                                cx.notify();
+                            }
+                        })
+                        .log_err();
+                }) as Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>
+            };
+            let handlers = BranchSwitchHandlers {
+                switch_anyway: handler(Some(false)),
+                stash_and_switch: handler(Some(true)),
+                cancel: handler(None),
+            };
+            return Some(
+                div()
+                    .p_1()
+                    .child(branch_switch_notice(
+                        pending.uncommitted_changes,
+                        Some(handlers),
+                    ))
+                    .into_any_element(),
+            );
+        }
+
         if self.branch_filter == BranchFilter::All
             || !self
                 .matches
@@ -1598,19 +1674,22 @@ impl PickerDelegate for BranchListDelegate {
                     return;
                 };
 
-                let branch = branch.clone();
-                cx.spawn(async move |_, cx| {
-                    repo.update(cx, |repo, _| repo.change_branch(branch.name().to_string()))
-                        .await??;
+                let uncommitted_changes = repo.read(cx).status_summary().count;
+                let already_warned = self
+                    .pending_switch
+                    .as_ref()
+                    .is_some_and(|pending| pending.branch.ref_name == branch.ref_name);
+                if uncommitted_changes > 0 && !already_warned {
+                    self.pending_switch = Some(PendingSwitch {
+                        branch: branch.clone(),
+                        uncommitted_changes,
+                    });
+                    cx.notify();
+                    return;
+                }
 
-                    anyhow::Ok(())
-                })
-                .detach_and_prompt_err(
-                    &ui_text::text!("Failed to change branch"),
-                    window,
-                    cx,
-                    |_, _, _| None,
-                );
+                self.switch_to_branch(branch.clone(), false, window, cx);
+                return;
             }
             Entry::NewUrl { url } => {
                 self.state = PickerState::CreateRemote(url.clone().into());
@@ -1725,7 +1804,7 @@ impl PickerDelegate for BranchListDelegate {
                 .truncate()
                 .into_any_element(),
             Entry::NewBranch { name } => {
-                Label::new(ui_text::text!("Create Branch: \"{name}\"…", name = name))
+                Label::new(ui_text::text!("Create branch “{name}”", name = name))
                     .single_line()
                     .truncate()
                     .into_any_element()

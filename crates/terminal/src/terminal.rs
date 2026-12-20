@@ -3254,6 +3254,11 @@ impl Terminal {
         self.task.as_ref()
     }
 
+    /// The exit code of the terminal's process, once it has exited with one.
+    pub fn exit_code(&self) -> Option<i32> {
+        self.child_exited.and_then(|status| status.code())
+    }
+
     pub fn wait_for_completed_task(&self, cx: &App) -> Task<Option<ExitStatus>> {
         if let Some(task) = self.task() {
             if task.status == TaskStatus::Running {

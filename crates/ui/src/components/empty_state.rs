@@ -40,6 +40,7 @@ pub struct EmptyState {
     subtitle: Option<AnyElement>,
     illustration: EmptyStateIllustration,
     action: Option<AnyElement>,
+    compact: bool,
 }
 
 impl EmptyState {
@@ -49,12 +50,22 @@ impl EmptyState {
             subtitle: None,
             illustration: EmptyStateIllustration::default(),
             action: None,
+            compact: false,
         }
+    }
+
+    /// The sidebar size (Files, Search, Git, Outline, dock): a 14px UI title instead of the
+    /// display title, 12px body and tighter padding, as the panel state cards draw it.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
 
     pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
         self.subtitle = Some(
             div()
+                .flex_1()
+                .min_w_0()
                 .text_center()
                 .child(subtitle.into())
                 .into_any_element(),
@@ -206,34 +217,49 @@ fn breath_opacity(window: &mut Window, cx: &mut App) -> f32 {
 impl RenderOnce for EmptyState {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let breath_opacity = breath_opacity(window, cx);
+        let compact = self.compact;
+        let title = if compact {
+            div()
+                .mt(px(2.0))
+                .text_size(px(14.0))
+                .line_height(px(20.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(cx.theme().colors().text)
+                .child(self.title)
+                .into_any_element()
+        } else {
+            div()
+                .mt(px(6.0))
+                .child(DisplayText::new(self.title).size(DisplaySize::Medium))
+                .into_any_element()
+        };
 
         v_flex()
             .size_full()
             .items_center()
             .justify_center()
-            .p(px(40.0))
-            .gap(px(10.0))
+            .p(px(if compact { 16.0 } else { 40.0 }))
+            .gap(px(if compact { 6.0 } else { 10.0 }))
             .text_center()
             .child(illustration(self.illustration, breath_opacity, cx))
-            .child(
-                div()
-                    .mt(px(6.0))
-                    .child(DisplayText::new(self.title).size(DisplaySize::Medium)),
-            )
+            .child(title)
             .when_some(self.subtitle, |this, subtitle| {
                 this.child(
                     h_flex()
+                        .w_full()
                         .max_w(px(300.0))
                         .flex_wrap()
                         .justify_center()
                         .items_center()
-                        .text_size(px(13.0))
-                        .line_height(px(20.0))
+                        .text_size(px(if compact { 12.0 } else { 13.0 }))
+                        .line_height(px(if compact { 18.0 } else { 20.0 }))
                         .text_color(cx.theme().colors().text_muted)
                         .child(subtitle),
                 )
             })
-            .children(self.action)
+            .when_some(self.action, |this, action| {
+                this.child(div().when(compact, |this| this.mt(px(4.0))).child(action))
+            })
     }
 }
 

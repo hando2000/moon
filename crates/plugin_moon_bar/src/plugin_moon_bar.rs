@@ -3,10 +3,9 @@ mod providers;
 
 use std::rc::Rc;
 
-use gpui::{App, KeyBinding, SharedString};
+use gpui::{AnyElement, App, KeyBinding, SharedString, Window};
 use moon_actions::{OpenSettingsPage, moon_bar::MoonBarMode};
 use workspace_spi::{MoonBarItem, MoonBarProvider, moon_bar_providers};
-
 
 pub const ASK_SETUP_ID: &str = "moon-bar.ask.setup";
 pub const ASK_SETUP_LABEL: &str = "No agent ready. Set up agents…";
@@ -23,10 +22,8 @@ pub fn init(cx: &mut App) {
             for provider in providers::builtin_providers() {
                 workspace_spi::register_moon_bar_provider(effects, cx, provider);
             }
-            let subscription = workspace::moon_frame::register_moon_bar_handler(
-                cx,
-                modal::handle_toggle,
-            );
+            let subscription =
+                workspace::moon_frame::register_moon_bar_handler(cx, modal::handle_toggle);
             effects.retain_subscription(subscription);
         },
         cx,
@@ -35,11 +32,93 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", menu::Cancel, Some("MoonBar")),
         KeyBinding::new("escape", menu::Cancel, Some("MoonBar > Editor")),
         KeyBinding::new("enter", menu::Confirm, Some("MoonBar > Editor")),
-        KeyBinding::new("cmd-enter", menu::SecondaryConfirm, Some("MoonBar > Editor")),
+        KeyBinding::new(
+            "cmd-enter",
+            menu::SecondaryConfirm,
+            Some("MoonBar > Editor"),
+        ),
         KeyBinding::new("up", menu::SelectPrevious, Some("MoonBar > Editor")),
         KeyBinding::new("down", menu::SelectNext, Some("MoonBar > Editor")),
         KeyBinding::new("tab", TogglePreview, Some("MoonBar > Editor")),
     ]);
+}
+
+/// Cells of the MoonBar design card: id, width, height.
+pub const MOON_BAR_CELLS: &[(&str, f32, f32)] = &[
+    ("open", 680., 300.),
+    ("commands", 680., 300.),
+    ("empty", 680., 320.),
+];
+
+fn preview_file(
+    name: &str,
+    directory: Option<&str>,
+    highlights: Vec<std::ops::Range<usize>>,
+) -> MoonBarItem {
+    let item = MoonBarItem::new(format!("file:0:{name}"), name.to_string())
+        .with_highlights(highlights)
+        .with_group(providers::FILES_GROUP);
+    match directory {
+        Some(directory) => item.with_detail(directory.to_string()),
+        None => item,
+    }
+}
+
+fn preview_command(
+    label: &str,
+    namespace: &str,
+    highlights: Vec<std::ops::Range<usize>>,
+) -> MoonBarItem {
+    MoonBarItem::new(format!("{namespace}::{label}"), label.to_string())
+        .with_highlights(highlights)
+        .with_detail(namespace.to_string())
+        .with_group(providers::COMMANDS_GROUP)
+}
+
+/// Fixed rows for each card cell, built through the same item helpers as live results.
+fn preview_cell(id: &str) -> Option<(MoonBarMode, Option<&'static str>, Vec<MoonBarItem>)> {
+    match id {
+        "open" => {
+            let query = "retr";
+            let ask_results = [MoonBarItem::new("inline-ask", query)
+                .with_icon(ui::IconName::AgentClaude)
+                .with_detail("↵ Edit here · ⌘↵ Send to Claude")];
+            let mut items = vec![
+                preview_file("retry.rs", Some("crates/client"), vec![0..4]),
+                preview_file("test_retry.rs", Some("crates/client/tests"), vec![5..9]),
+            ];
+            items.extend(trailing_ask_item(query, Some(&ask_results)));
+            Some((MoonBarMode::Files, Some(query), items))
+        }
+        "commands" => Some((
+            MoonBarMode::Commands,
+            Some(">split"),
+            vec![
+                preview_command("Split Right", "pane", vec![0..5]),
+                preview_command("Split Left", "pane", vec![0..5]),
+                preview_command("Split Down", "pane", vec![0..5]),
+                preview_command("Split Up", "pane", vec![0..5]),
+            ],
+        )),
+        "empty" => Some((
+            MoonBarMode::Files,
+            None,
+            vec![
+                preview_file("main.rs", Some("crates/moon/src"), Vec::new()),
+                preview_file("retry.rs", Some("crates/client"), Vec::new()),
+                preview_file("lib.rs", Some("crates/client/src"), Vec::new()),
+                preview_file("Cargo.toml", None, Vec::new()),
+                preview_file("README.md", None, Vec::new()),
+            ],
+        )),
+        _ => None,
+    }
+}
+
+/// Renders one MoonBar card cell, settled at the end of the open motion.
+pub fn moon_bar_cell(id: &str, _window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    let (mode, typed, items) = preview_cell(id)?;
+    Some(modal::render_preview(&mode, typed, &items, 0, cx))
 }
 
 /// Splits the editor text into a mode and the query after the prefix.
@@ -49,7 +128,10 @@ pub fn parse_moon_bar_input(raw: &str) -> (MoonBarMode, String) {
     for name in ["branch:", "project:", "theme:"] {
         if let Some(rest) = trimmed.strip_prefix(name) {
             let picker = name.trim_end_matches(':');
-            return (MoonBarMode::Picker(SharedString::from(picker)), rest.trim().to_string());
+            return (
+                MoonBarMode::Picker(SharedString::from(picker)),
+                rest.trim().to_string(),
+            );
         }
     }
     let Some(first) = trimmed.chars().next() else {
@@ -109,21 +191,60 @@ pub fn ask_mode_available(cx: &App) -> bool {
     provider_for_mode(&MoonBarMode::Ask, cx).is_some()
 }
 
-/// Trailing Ask row for Files results: live Ask when Agents is on, setup CTA when off.
-pub fn trailing_ask_item(query: &str, cx: &App) -> Option<MoonBarItem> {
+pub const ASK_GROUP: &str = "Ask an agent";
+/// Item id the Ask provider uses for a ready agent. Its detail names the agent.
+const ASK_PROVIDER_ITEM_ID: &str = "inline-ask";
+const ASK_PROVIDER_DETAIL_PREFIX: &str = "↵ Edit here · ⌘↵ Send to ";
+
+/// Agent name the Ask provider put in its row detail, if it named one.
+fn agent_name_from_ask_detail(detail: Option<&str>) -> Option<&str> {
+    detail?
+        .strip_prefix(ASK_PROVIDER_DETAIL_PREFIX)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+/// The trailing Ask row label, and the byte range of the query inside it.
+pub fn ask_row_label(agent_name: Option<&str>, query: &str) -> (String, std::ops::Range<usize>) {
+    let head = match agent_name {
+        Some(name) => format!("Ask {name}: “"),
+        None => "Ask an agent: “".to_string(),
+    };
+    let start = head.len();
+    (format!("{head}{query}…”"), start..start + query.len())
+}
+
+/// Trailing Ask row for Files results. `ask_results` is what the Ask provider
+/// returned for the query, or `None` when no Ask provider is registered.
+pub fn trailing_ask_item(query: &str, ask_results: Option<&[MoonBarItem]>) -> Option<MoonBarItem> {
     let query = query.trim();
     if query.is_empty() {
         return None;
     }
-    if provider_for_mode(&MoonBarMode::Ask, cx).is_some() {
-        Some(
-            MoonBarItem::new(ASK_TRAILING_ID, format!("Ask an agent: \"{query}\"…"))
-                .with_group("Ask an agent")
-                .with_icon(ui::IconName::Sparkle),
-        )
-    } else {
-        fallback_ask_item(cx).map(|item| item.with_group("Ask an agent"))
+    let Some(results) = ask_results else {
+        return Some(
+            ask_setup_item()
+                .with_icon(ui::IconName::Settings)
+                .with_group(ASK_GROUP),
+        );
+    };
+    let first = results.first()?;
+    if first.id.as_ref() != ASK_PROVIDER_ITEM_ID {
+        return Some(
+            ask_setup_item()
+                .with_icon(ui::IconName::Settings)
+                .with_group(ASK_GROUP),
+        );
     }
+    let (label, query_range) =
+        ask_row_label(agent_name_from_ask_detail(first.detail.as_deref()), query);
+    let item = MoonBarItem::new(ASK_TRAILING_ID, label)
+        .with_highlights(vec![query_range])
+        .with_group(ASK_GROUP);
+    Some(match first.icon {
+        Some(icon) => item.with_icon(icon),
+        None => item.with_icon(ui::IconName::Sparkle),
+    })
 }
 
 /// Results currently on screen. A refresh bumps the generation and leaves the
@@ -208,9 +329,64 @@ mod tests {
         assert_eq!(query, "main");
         assert_eq!(picker.prefix(), None);
 
-        assert_eq!(parse_moon_bar_input("project:moon").0, MoonBarMode::Picker("project".into()));
-        assert_eq!(parse_moon_bar_input("theme:nocturne").0, MoonBarMode::Picker("theme".into()));
+        assert_eq!(
+            parse_moon_bar_input("project:moon").0,
+            MoonBarMode::Picker("project".into())
+        );
+        assert_eq!(
+            parse_moon_bar_input("theme:nocturne").0,
+            MoonBarMode::Picker("theme".into())
+        );
         assert_eq!(parse_moon_bar_input(":").0, MoonBarMode::Line);
+    }
+
+    #[test]
+    fn trailing_ask_row_names_the_agent_and_stays_in_one_group() {
+        assert!(trailing_ask_item("  ", None).is_none());
+
+        let setup = trailing_ask_item("retr", None).expect("setup row without provider");
+        assert_eq!(setup.id.as_ref(), ASK_SETUP_ID);
+        assert_eq!(setup.group.as_deref(), Some(ASK_GROUP));
+
+        let ready = [MoonBarItem::new("inline-ask", "retr")
+            .with_icon(ui::IconName::AgentClaude)
+            .with_detail("↵ Edit here · ⌘↵ Send to Claude")];
+        let row = trailing_ask_item("retr", Some(&ready)).expect("ask row");
+        assert_eq!(row.id.as_ref(), ASK_TRAILING_ID);
+        assert_eq!(row.label.as_ref(), "Ask Claude: “retr…”");
+        assert_eq!(row.icon, Some(ui::IconName::AgentClaude));
+        let range = row.label_highlights.first().cloned().expect("query range");
+        assert_eq!(&row.label[range], "retr");
+
+        let unnamed = [MoonBarItem::new("inline-ask", "retr")];
+        let row = trailing_ask_item("retr", Some(&unnamed)).expect("ask row");
+        assert_eq!(row.label.as_ref(), "Ask an agent: “retr…”");
+        assert_eq!(row.icon, Some(ui::IconName::Sparkle));
+
+        let not_ready = [MoonBarItem::new(
+            "inline-ask.setup",
+            "No agent ready. Set up agents…",
+        )];
+        let row = trailing_ask_item("retr", Some(&not_ready)).expect("setup row");
+        assert_eq!(row.id.as_ref(), ASK_SETUP_ID);
+
+        assert!(trailing_ask_item("retr", Some(&[])).is_none());
+    }
+
+    #[test]
+    fn every_card_cell_has_rows_and_open_ends_with_ask() {
+        for (id, width, height) in MOON_BAR_CELLS {
+            let (_, _, items) = preview_cell(id).expect("cell data");
+            assert!(!items.is_empty(), "{id}");
+            assert!(*width >= 640. && *height <= 480., "{id}");
+        }
+        let (mode, typed, items) = preview_cell("open").expect("open");
+        assert_eq!(mode, MoonBarMode::Files);
+        assert_eq!(typed, Some("retr"));
+        let labels: Vec<_> = items.iter().map(|item| item.label.to_string()).collect();
+        assert_eq!(labels, ["retry.rs", "test_retry.rs", "Ask Claude: “retr…”"]);
+        assert_eq!(items[1].detail.as_deref(), Some("crates/client/tests"));
+        assert!(preview_cell("missing").is_none());
     }
 
     #[test]
@@ -277,7 +453,10 @@ mod tests {
         let fallback = fallback_ask_item(cx).expect("ask fallback");
         assert_eq!(fallback.label.as_ref(), ASK_SETUP_LABEL);
         assert_eq!(ask_setup_action().page, "Agents");
-        assert_eq!(confirmation_action(ASK_SETUP_ID).map(|action| action.page), Some("Agents".into()));
+        assert_eq!(
+            confirmation_action(ASK_SETUP_ID).map(|action| action.page),
+            Some("Agents".into())
+        );
 
         let mut scope = EffectScope::default();
         register_moon_bar_provider(&mut scope, cx, Rc::new(FakeAsk));

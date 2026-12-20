@@ -312,7 +312,10 @@ impl RenderOnce for TitleBarScene {
             Some(project) => h_flex()
                 .gap(px(8.0))
                 .child(ui::MoonMark::small())
-                .child(project_name_label(project.name.clone(), cx))
+                .child(crate::title_controls::ProjectButton::new(
+                    "title-bar-scene-project",
+                    project.name.clone(),
+                ))
                 .when_some(project.branch.clone(), |this, branch| {
                     this.child(branch_label(branch, project.dirty, cx))
                 })

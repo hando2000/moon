@@ -174,7 +174,7 @@ impl LanguageSelectorDelegate {
         }
     }
 
-    fn language_data_for_match(&self, mat: &StringMatch, cx: &App) -> (String, Option<Icon>) {
+    fn language_data_for_match(&self, mat: &StringMatch, cx: &App) -> (String, Option<Icon>, bool) {
         let label = mat.string.clone();
         let language_name = self.language_names.get(mat.candidate_id);
         let buffer_language = self.buffer.read(cx).language();
@@ -183,11 +183,10 @@ impl LanguageSelectorDelegate {
         if let Some(buffer_language) = buffer_language.filter(|buffer_language| {
             language_name.is_some_and(|language_name| buffer_language.name() == *language_name)
         }) {
-            let label = ui_text::text!("{name} (current)", name = label).to_string();
             let icon = need_icon
                 .then(|| self.language_icon(&buffer_language.config().matcher, cx))
                 .flatten();
-            (label, icon)
+            (label, icon, true)
         } else {
             let icon = need_icon
                 .then(|| {
@@ -198,7 +197,7 @@ impl LanguageSelectorDelegate {
                         })
                 })
                 .flatten();
-            (label, icon)
+            (label, icon, false)
         }
     }
 
@@ -227,7 +226,7 @@ impl PickerDelegate for LanguageSelectorDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        ui_text::text!("Select a language…").as_ref().into()
+        ui_text::text!("Select language mode").as_ref().into()
     }
 
     fn match_count(&self) -> usize {
@@ -349,14 +348,21 @@ impl PickerDelegate for LanguageSelectorDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
         let mat = &self.matches.get(ix)?;
-        let (label, language_icon) = self.language_data_for_match(mat, cx);
+        let (label, language_icon, is_current) = self.language_data_for_match(mat, cx);
         Some(
             ListItem::new(ix)
                 .inset(true)
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)
                 .start_slot::<Icon>(language_icon)
-                .child(HighlightedLabel::new(label, mat.positions.clone())),
+                .child(HighlightedLabel::new(label, mat.positions.clone()))
+                .when(is_current, |item| {
+                    item.end_slot(
+                        Label::new(ui_text::text!("current"))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Placeholder),
+                    )
+                }),
         )
     }
 }

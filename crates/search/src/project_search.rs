@@ -595,6 +595,22 @@ impl ProjectSearch {
         self.last_search_query_text.as_deref()
     }
 
+    /// Drops the running search; the results found so far stay.
+    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.pending_search.take().is_none() {
+            return;
+        }
+        self.search_state = if self.match_ranges.is_empty() {
+            SearchState::Completed(SearchCompletion::NoResults)
+        } else {
+            SearchState::Completed(SearchCompletion::Results {
+                limit_reached: false,
+            })
+        };
+        self.phase = SearchPhase::Idle;
+        cx.notify();
+    }
+
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
         self.pending_search = None;
         self.match_ranges.clear();
@@ -1720,11 +1736,7 @@ impl ProjectSearchView {
         cx: &mut Context<Workspace>,
     ) {
         if workspace.panel::<SearchPanel>(cx).is_some() {
-            let action = DeploySearch {
-                included_files: Some(filter_str),
-                ..DeploySearch::default()
-            };
-            SearchPanel::deploy(workspace, &action, window, cx);
+            SearchPanel::deploy_in_directory(workspace, filter_str, window, cx);
             return;
         }
         let weak_workspace = cx.entity().downgrade();

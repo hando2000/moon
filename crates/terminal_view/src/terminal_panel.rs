@@ -1503,6 +1503,28 @@ impl Render for TerminalPanel {
                 .child(ui::PhaseLoader::new("terminal-start-progress"))
                 .child(Label::new(label).color(Color::Muted))
         });
+        let no_terminals = (no_items_in_panes && !waiting_for_terminals).then(|| {
+            let project_name = self.workspace.upgrade().and_then(|workspace| {
+                workspace
+                    .read(cx)
+                    .project()
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .next()
+                    .map(|worktree| worktree.read(cx).root_name_str().to_string())
+            });
+            let keys = ui::KeyBinding::for_action(&workspace::NewTerminal::default(), cx);
+            div()
+                .absolute()
+                .inset_0()
+                .child(crate::dock_scene::no_terminals_state(
+                    project_name.as_deref(),
+                    Some(keys.into_any_element()),
+                    Some(std::rc::Rc::new(|_, window, cx| {
+                        window.dispatch_action(workspace::NewTerminal::default().boxed_clone(), cx);
+                    })),
+                ))
+        });
         self.workspace
             .update(cx, |workspace, cx| {
                 registrar
@@ -1522,6 +1544,7 @@ impl Render for TerminalPanel {
                         cx,
                     ))
                     .children(restoring_placeholder)
+                    .children(no_terminals)
             })
             .ok()
             .map(|div| {
@@ -1827,6 +1850,18 @@ impl Panel for TerminalPanel {
             .active_item()?
             .downcast::<TerminalView>()?;
         let terminal = terminal_view.read(cx).terminal().read(cx);
+        let terminal_count: usize = self
+            .center
+            .panes()
+            .iter()
+            .map(|pane| pane.read(cx).items_len())
+            .sum();
+        if let Some(picker) = terminal
+            .foreground_process_command_name()
+            .and_then(|command| crate::dock_scene::shell_picker_label(&command, terminal_count))
+        {
+            return Some(picker);
+        }
         let directory = terminal.working_directory().and_then(|directory| {
             directory
                 .file_name()

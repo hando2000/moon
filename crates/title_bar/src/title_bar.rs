@@ -2,6 +2,7 @@ mod application_menu;
 mod onboarding_banner;
 pub mod title_bar_scene;
 mod title_bar_settings;
+pub mod title_controls;
 mod update_version;
 
 use crate::application_menu::{ApplicationMenu, show_menus};
@@ -35,12 +36,13 @@ use std::path::Path;
 use theme::ActiveTheme;
 use title_bar_scene::{
     AgentStatus, agent_status_aria_label, agent_status_from_sessions, agent_status_pill,
-    branch_label, moon_bar_trigger, no_project_label, project_name_label,
+    branch_label, moon_bar_trigger, no_project_label,
 };
 use title_bar_settings::TitleBarSettings;
+use title_controls::ProjectButton;
 use ui::{
-    ButtonLike, IconWithIndicator, Indicator, PopoverMenu, TintColor, Tooltip, prelude::*,
-    utils::platform_title_bar_height,
+    ButtonLike, IconWithIndicator, Indicator, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip,
+    prelude::*, utils::platform_title_bar_height,
 };
 use update_version::UpdateVersion;
 use util::ResultExt;
@@ -74,7 +76,7 @@ fn linked_worktree_name_anchor<'a>(
 actions!(
     title_bar,
     [
-        /// Toggles the project menu dropdown.
+        /// Opens the project switcher from the title bar's project button.
         ToggleProjectMenu,
         /// Switches to a different git branch.
         SwitchBranch,
@@ -93,6 +95,16 @@ pub fn init(cx: &mut App) {
         let multi_workspace = workspace.multi_workspace().cloned();
         let item = cx.new(|cx| TitleBar::new("title-bar", workspace, multi_workspace, window, cx));
         workspace.set_titlebar_item(item.into(), window, cx);
+
+        workspace.register_action(|workspace, _: &ToggleProjectMenu, window, cx| {
+            if let Some(titlebar) = workspace
+                .titlebar_item()
+                .and_then(|item| item.downcast::<TitleBar>().ok())
+            {
+                let handle = titlebar.read(cx).project_switcher_handle.clone();
+                handle.toggle(window, cx);
+            }
+        });
 
         workspace.register_action(|workspace, _: &SimulateUpdateAvailable, _window, cx| {
             if let Some(titlebar) = workspace
@@ -300,6 +312,7 @@ pub struct TitleBar {
     _subscriptions: Vec<Subscription>,
     banner: Option<Entity<OnboardingBanner>>,
     update_version: Entity<UpdateVersion>,
+    project_switcher_handle: PopoverMenuHandle<recent_projects::RecentProjects>,
 }
 
 impl Render for TitleBar {
@@ -640,6 +653,7 @@ impl TitleBar {
             _subscriptions: subscriptions,
             banner,
             update_version,
+            project_switcher_handle: PopoverMenuHandle::default(),
         };
         if let Some(multi_workspace) = multi_workspace {
             this.observe_multi_workspace(&multi_workspace, cx);
@@ -1112,35 +1126,11 @@ impl TitleBar {
                     cx,
                 ))
             })
-            .trigger_with_tooltip(
-                ButtonLike::new("project_name_trigger")
-                    .tab_index(0isize)
-                    .aria_label(display_name.clone())
-                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                project_name_label(display_name, cx)
-                                    .when(!is_project_selected, |label| {
-                                        label.text_color(cx.theme().colors().text_muted)
-                                    }),
-                            )
-                            .when(self.worktree_count(cx) > 1, |this| {
-                                this.child(
-                                    Icon::new(IconName::ChevronDown)
-                                        .size(IconSize::XSmall)
-                                        .color(Color::Muted),
-                                )
-                            }),
-                    ),
-                move |_window, cx| {
-                    Tooltip::for_action(
-                        ui_text::text!("Recent Projects"),
-                        &moon_actions::OpenRecent::default(),
-                        cx,
-                    )
-                },
+            .with_handle(self.project_switcher_handle.clone())
+            .trigger(
+                ProjectButton::new("project_name_trigger", display_name)
+                    .muted(!is_project_selected)
+                    .tooltip(title_controls::project_button_tooltip),
             )
             .anchor(gpui::Anchor::TopLeft)
             .into_any_element()

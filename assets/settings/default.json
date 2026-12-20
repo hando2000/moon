@@ -1010,7 +1010,7 @@
     // Whether to show the search panel button in the activity bar
     "button": true,
     // Default width of the search panel.
-    "default_width": 300,
+    "default_width": 320,
     // Where to dock the search panel. Can be 'left' or 'right'.
     "dock": "left",
   },

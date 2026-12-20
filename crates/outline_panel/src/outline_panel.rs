@@ -1,4 +1,5 @@
 mod outline_panel_settings;
+pub mod outline_scene;
 
 use anyhow::Context as _;
 use collections::{BTreeMap, BTreeSet, HashMap, HashSet, IndexMap};
@@ -11,6 +12,7 @@ use editor::{
     scroll::{Autoscroll, ScrollAnchor},
 };
 use file_icons::FileIcons;
+use std::rc::Rc;
 
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use git::status::{FileStatus, GitSummary};
@@ -137,6 +139,8 @@ pub struct OutlinePanel {
     cached_entries_update_pending: Option<CachedEntriesUpdate>,
     reveal_selection_task: Task<anyhow::Result<()>>,
     lsp_outline_refresh_task: Task<()>,
+    outline_loading_since: Option<std::time::Instant>,
+    outline_skeleton_timer: Task<()>,
     outline_fetch_tasks: HashMap<BufferId, Task<()>>,
     search_buffers_awaiting_parse: HashSet<BufferId>,
     buffers: HashMap<BufferId, BufferOutlines>,
@@ -1284,6 +1288,8 @@ impl OutlinePanel {
                 cached_entries_update_pending: None,
                 reveal_selection_task: Task::ready(Ok(())),
                 lsp_outline_refresh_task: Task::ready(()),
+                outline_loading_since: None,
+                outline_skeleton_timer: Task::ready(()),
                 outline_fetch_tasks: HashMap::default(),
                 search_buffers_awaiting_parse: HashSet::default(),
                 buffers: HashMap::default(),
@@ -3163,6 +3169,10 @@ impl OutlinePanel {
                         },
                     )),
             )
+            .relative()
+            .when(is_active, |this| {
+                this.child(outline_scene::selection_bar(cx))
+            })
             .border_1()
             .border_r_2()
             .rounded_none()
@@ -5342,7 +5352,19 @@ impl OutlinePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let contents = if self.cached_entries.is_empty() {
+        let special_state = if self.cached_entries.is_empty() && query.is_none() {
+            self.render_outline_status(window, cx)
+        } else {
+            self.outline_loading_since = None;
+            None
+        };
+        let contents = if let Some(special_state) = special_state {
+            v_flex()
+                .id("empty-outline-state")
+                .flex_1()
+                .size_full()
+                .child(special_state)
+        } else if self.cached_entries.is_empty() {
             let header = if query.is_some() {
                 ui_text::text!("No matches for query")
             } else {
@@ -5538,6 +5560,143 @@ impl OutlinePanel {
         }));
 
         v_flex().w_full().flex_1().overflow_hidden().child(contents)
+    }
+
+    fn active_buffer(&self, cx: &App) -> Option<Entity<language::Buffer>> {
+        self.active_editor()?
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .as_singleton()
+    }
+
+    /// What the card's states need to know about the active file.
+    fn outline_status(&self, cx: &App) -> Option<OutlineStatus> {
+        let buffer = self.active_buffer(cx)?;
+        let buffer = buffer.read(cx);
+        let Some(language) = buffer.language() else {
+            return Some(OutlineStatus::Unsupported(SharedString::new_static(
+                "Plain Text",
+            )));
+        };
+        let language_name = language.name();
+        let server = self
+            .project
+            .read(cx)
+            .language_server_statuses(cx)
+            .find(|(_, status)| status.language_name.as_ref() == Some(&language_name))
+            .map(|(_, status)| SharedString::from(status.name.to_string()));
+        let has_grammar_outline = language
+            .grammar()
+            .is_some_and(|grammar| grammar.outline_config.is_some());
+        if !has_grammar_outline && server.is_none() {
+            return Some(OutlineStatus::Unsupported(SharedString::from(
+                language_name.to_string(),
+            )));
+        }
+        let loading = !self.outline_fetch_tasks.is_empty() || self.fs_entries_update_pending;
+        loading.then_some(OutlineStatus::Loading { server })
+    }
+
+    fn render_outline_status(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let Some(status) = self.outline_status(cx) else {
+            self.outline_loading_since = None;
+            return None;
+        };
+        match status {
+            OutlineStatus::Unsupported(language) => {
+                self.outline_loading_since = None;
+                Some(
+                    outline_scene::outline_unsupported_state(
+                        &language,
+                        Some(Rc::new(|_, window, cx| {
+                            window.dispatch_action(
+                                moon_actions::Extensions::default().boxed_clone(),
+                                cx,
+                            );
+                        })),
+                    )
+                    .into_any_element(),
+                )
+            }
+            OutlineStatus::Loading { server } => {
+                let now = std::time::Instant::now();
+                let since = *self.outline_loading_since.get_or_insert_with(|| {
+                    self.outline_skeleton_timer = cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor()
+                            .timer(outline_scene::SKELETON_DELAY)
+                            .await;
+                        this.update(cx, |_, cx| cx.notify()).log_err();
+                    });
+                    now
+                });
+                if !outline_scene::shows_skeleton(now.saturating_duration_since(since)) {
+                    return Some(gpui::Empty.into_any_element());
+                }
+                Some(
+                    v_flex()
+                        .size_full()
+                        .child(outline_scene::outline_loading_body())
+                        .child(div().flex_1())
+                        .child(outline_scene::outline_loading_footer(
+                            server.as_deref(),
+                            None,
+                        ))
+                        .into_any_element(),
+                )
+            }
+        }
+    }
+
+    fn render_panel_header(&self, cx: &App) -> outline_scene::OutlinePanelHeader {
+        let file_name = self.active_buffer(cx).and_then(|buffer| {
+            buffer
+                .read(cx)
+                .file()
+                .map(|file| SharedString::from(file.file_name(cx).to_string()))
+        });
+        let show_tools = !matches!(self.outline_status(cx), Some(OutlineStatus::Unsupported(_)));
+        let filter_focus = self.filter_editor.focus_handle(cx);
+        let pinned = self.pinned;
+        let menu = ui::PopoverMenu::new("outline-more-menu")
+            .trigger_with_tooltip(
+                IconButton::new("outline-more", IconName::Ellipsis)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted),
+                Tooltip::text(ui_text::text!("More outline actions")),
+            )
+            .menu(move |window, cx| {
+                Some(ContextMenu::build(window, cx, |menu, _, _| {
+                    menu.action(ui_text::text!("Expand all"), ExpandAllEntries.boxed_clone())
+                        .action(
+                            ui_text::text!("Collapse all"),
+                            CollapseAllEntries.boxed_clone(),
+                        )
+                        .separator()
+                        .action(
+                            if pinned {
+                                ui_text::text!("Unpin outline")
+                            } else {
+                                ui_text::text!("Pin to this file")
+                            },
+                            ToggleActiveEditorPin.boxed_clone(),
+                        )
+                }))
+            })
+            .anchor(gpui::Anchor::TopRight);
+        outline_scene::OutlinePanelHeader::new(file_name)
+            .show_tools(show_tools)
+            .on_filter(Rc::new(move |_, window, cx| {
+                window.focus(&filter_focus, cx);
+            }))
+            .on_collapse(Rc::new(|_, window, cx| {
+                window.dispatch_action(CollapseAllEntries.boxed_clone(), cx);
+            }))
+            .menu(menu)
     }
 
     fn render_filter_footer(&mut self, pinned: bool, cx: &mut Context<Self>) -> Div {
@@ -5790,6 +5949,15 @@ impl EventEmitter<Event> for OutlinePanel {}
 
 impl EventEmitter<PanelEvent> for OutlinePanel {}
 
+/// The active file's outline, when it is not a list of symbols yet.
+enum OutlineStatus {
+    /// The language has neither an outline grammar nor a language server.
+    Unsupported(SharedString),
+    Loading {
+        server: Option<SharedString>,
+    },
+}
+
 impl Render for OutlinePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (is_local, is_via_ssh) = self.project.read_with(cx, |project, _| {
@@ -5860,6 +6028,7 @@ impl Render for OutlinePanel {
                 }),
             )
             .track_focus(&self.focus_handle)
+            .child(self.render_panel_header(cx))
             .child(self.render_filter_footer(pinned, cx))
             .when_some(search_query_text, |outline_panel, query_text| {
                 outline_panel.child(
