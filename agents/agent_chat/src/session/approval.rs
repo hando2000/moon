@@ -75,7 +75,7 @@ pub(crate) fn decorate(notice: &mut moon_notify::Notice, session_id: &str, tool:
     notice.body = Some(approval.description().into());
     for (label, allow, style) in [
         ("Allow", true, moon_notify::NoticeActionStyle::PrimaryHuman),
-        ("Deny", false, moon_notify::NoticeActionStyle::Secondary),
+        ("Deny", false, moon_notify::NoticeActionStyle::Ghost),
     ] {
         notice.actions.push(moon_notify::NoticeAction {
             label: label.into(),

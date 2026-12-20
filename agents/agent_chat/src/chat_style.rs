@@ -18,10 +18,6 @@ pub(crate) fn ui(pixels_at_default: f32) -> Rems {
     rems(pixels_at_default / 16.0)
 }
 
-fn is_dark(cx: &App) -> bool {
-    !cx.theme().appearance.is_light()
-}
-
 /// `text` at the caller's alpha (C.9: no hand-mixed ink).
 pub(crate) fn ink(alpha: f32, cx: &App) -> Hsla {
     cx.theme().colors().text.opacity(alpha)
@@ -60,20 +56,6 @@ pub(crate) fn text_faint(cx: &App) -> Hsla {
 
 pub(crate) fn accent(cx: &App) -> Hsla {
     cx.theme().colors().text_accent
-}
-
-pub(crate) fn tinted_surface(base: Hsla, raw_bg: Hsla, raw_border: Hsla, cx: &App) -> (Hsla, Hsla) {
-    let background = if raw_bg.a < 0.99 {
-        raw_bg
-    } else {
-        base.opacity(if is_dark(cx) { 0.14 } else { 0.10 })
-    };
-    let border = if raw_border.a < 0.99 {
-        raw_border
-    } else {
-        base.opacity(0.32)
-    };
-    (background, border)
 }
 
 pub(crate) fn selected_row(cx: &App) -> Hsla {

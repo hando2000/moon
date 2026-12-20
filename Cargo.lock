@@ -188,6 +188,7 @@ dependencies = [
  "agent_harness",
  "agent_permissions",
  "agent_spi",
+ "agent_ui",
  "anyhow",
  "async-trait",
  "chrono",

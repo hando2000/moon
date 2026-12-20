@@ -25,9 +25,9 @@ use moon_notify::{
 };
 use theme::ActiveTheme;
 use ui::{
-    Button, ButtonSize, ButtonStyle, FluentBuilder, Icon, IconButton, IconName, IconSize, Label, LabelSize, MoonDuration, MoonEasing, PhaseLoader,
-    PhaseLoaderMode, PhaseLoaderVariant, StatusGlyph, StatusGlyphKind, Tooltip, WithScrollbar,
-    h_flex, prelude::*, v_flex,
+    Button, ButtonSize, ButtonStyle, FluentBuilder, Icon, IconButton, IconName, IconSize, Label,
+    LabelSize, MoonDuration, MoonEasing, PhaseLoader, PhaseLoaderMode, PhaseLoaderVariant,
+    StatusGlyph, StatusGlyphKind, Tooltip, WithScrollbar, h_flex, prelude::*, v_flex,
 };
 
 use crate::{
@@ -2093,11 +2093,7 @@ mod tests {
                 .auto_dismiss
         };
 
-        for kind in [
-            NoticeKind::Info,
-            NoticeKind::Success,
-            NoticeKind::AgentDone,
-        ] {
+        for kind in [NoticeKind::Info, NoticeKind::Success, NoticeKind::AgentDone] {
             assert_eq!(route(kind, false), Some(Duration::from_secs(5)));
             assert_eq!(route(kind, true), Some(Duration::from_secs(8)));
         }
@@ -2260,9 +2256,7 @@ mod tests {
         window_cx.run_until_parked();
         assert!(hub.read_with(window_cx, |hub, _| hub.is_visible(ids[0])));
 
-        window_cx
-            .executor()
-            .advance_clock(Duration::from_secs(600));
+        window_cx.executor().advance_clock(Duration::from_secs(600));
         window_cx.run_until_parked();
         hub.read_with(window_cx, |hub, _| {
             assert!(!hub.is_visible(ids[0]));

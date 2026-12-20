@@ -73,11 +73,7 @@ mod tests {
                         )
                         .child(UsageRing::new(0.42).id("ur_42"))
                         .child(UsageRing::new(0.82).id("ur_82"))
-                        .child(
-                            UsageRing::new(0.95)
-                                .id("ur_95")
-                                .size(UsageRingSize::Lg32),
-                        )
+                        .child(UsageRing::new(0.95).id("ur_95").size(UsageRingSize::Lg32))
                         .child(StatusPill::from_status(MoonStatus::NeedsSignIn))
                         .child(StatusPill::from_status(MoonStatus::NeedsYou))
                         .child(StatusGlyph::new(StatusGlyphKind::AgentConflicted)),
@@ -101,7 +97,10 @@ mod tests {
                     .provider_icon(IconName::AgentOpencode)
                     .reassurance("Your unreviewed changes are safe.")
                     .log_lines(["exec: opencode: ENOENT"])
-                    .action(AgentErrorAction::restart_agent("restart", "Restart session"))
+                    .action(AgentErrorAction::restart_agent(
+                        "restart",
+                        "Restart session",
+                    ))
                     .action(AgentErrorAction::secondary("settings", "Open settings"))
                     .in_session_list(true),
                 )

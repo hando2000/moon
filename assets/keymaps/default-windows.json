@@ -1288,6 +1288,14 @@
     "bindings": {
       "find": "buffer_search::Deploy",
       "ctrl-f": "buffer_search::Deploy",
+      "ctrl-r": ["agent_review::OpenReview", { "session_id": null }],
+    },
+  },
+  {
+    "context": "ToolRow && approval",
+    "bindings": {
+      "ctrl-enter": "agent::AllowOnce",
+      "ctrl-shift-backspace": "agent::Deny",
     },
   },
   {

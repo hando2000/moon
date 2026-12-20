@@ -523,39 +523,6 @@ impl ChatView {
                         .icon(IconName::Stop)
                         .into_any_element(),
                 )
-            } else if session.run_failed() {
-                let error_kind = session
-                    .entries()
-                    .iter()
-                    .rev()
-                    .find_map(|entry| match entry {
-                        Entry::Notice {
-                            text,
-                            is_error: true,
-                        } => Some(transcript_rows::classify_error_notice(text)),
-                        _ => None,
-                    })
-                    .unwrap_or(transcript_rows::ErrorKind::RunOrNetwork);
-                Some(match error_kind {
-                    transcript_rows::ErrorKind::AuthRequired => {
-                        ui::StatusPill::new(ui_text::text!("Authentication required"))
-                            .tone(ui::StatusTone::Warning)
-                            .icon(IconName::Warning)
-                            .into_any_element()
-                    }
-                    transcript_rows::ErrorKind::MissingExecutable => {
-                        ui::StatusPill::new(ui_text::text!("Executable not found"))
-                            .tone(ui::StatusTone::Error)
-                            .icon(IconName::AgentDangerTriangle)
-                            .into_any_element()
-                    }
-                    transcript_rows::ErrorKind::RunOrNetwork => {
-                        ui::StatusPill::new(ui_text::text!("Run failed"))
-                            .tone(ui::StatusTone::Error)
-                            .icon(IconName::AgentDangerTriangle)
-                            .into_any_element()
-                    }
-                })
             } else {
                 None
             };

@@ -220,6 +220,22 @@ impl ChatView {
         )
     }
 
+    pub(super) fn pending_change_count(&self, cx: &App) -> usize {
+        let Some(tracker) = agent_changes::agent_changes(cx) else {
+            return 0;
+        };
+        let session_id = self.session.read(cx).metadata().id.clone();
+        tracker
+            .read(cx)
+            .hunks(agent_changes::HunkFilter::PendingOnly, cx)
+            .into_iter()
+            .filter(|hunk| {
+                hunk.session.session_id.as_ref() == session_id.as_str()
+                    && matches!(hunk.status, agent_changes::HunkStatus::Pending)
+            })
+            .count()
+    }
+
     #[cfg(test)]
     pub(super) fn render_changes_card_is_hidden(&self, cx: &App) -> bool {
         self.subagent.is_some() || self.changes_summary(cx).is_empty()

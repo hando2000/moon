@@ -454,11 +454,9 @@ fn agent_toast_copy(
         moon_notify::NoticeKind::AgentError => {
             let title = ui_text::text!("{provider} stopped unexpectedly", provider = provider_name);
             let body = match changes {
-                Some(changes) => format!(
-                    "{session_title} · {}",
-                    kept_changes_sentence(changes.files)
-                )
-                .into(),
+                Some(changes) => {
+                    format!("{session_title} · {}", kept_changes_sentence(changes.files)).into()
+                }
                 None => session_title.to_owned().into(),
             };
             (title, body)

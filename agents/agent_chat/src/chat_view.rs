@@ -29,7 +29,7 @@ use crate::agent_chat_settings::AgentChatSendKey;
 use crate::{
     AgentChatSettings, MoveChatToPanel, MoveChatToTab, RenameChat, Send, Stop, SubmitAnswer,
     chat_style::{
-        Chip, accent, agent_loader, flavour_seed, flavour_word, format_elapsed, hairline, ink, mix,
+        Chip, accent, agent_loader, flavour_seed, flavour_word, format_elapsed, hairline, ink,
         page, text_faint, ui,
     },
     model_picker::{ModelPicker, Selection, agent_icon},
@@ -429,6 +429,7 @@ pub struct ChatView {
     command_scroll: ScrollHandle,
     model_picker: PopoverMenuHandle<ModelPicker>,
     copied: Option<SharedString>,
+    install_help: Option<usize>,
     revealed_turn: Option<usize>,
     flavour_seed: u64,
     _copied_reset: Task<()>,
@@ -654,6 +655,7 @@ impl ChatView {
             command_scroll: ScrollHandle::new(),
             model_picker: PopoverMenuHandle::default(),
             copied: None,
+            install_help: None,
             revealed_turn: None,
             flavour_seed: flavour,
             _copied_reset: Task::ready(()),
@@ -2003,6 +2005,54 @@ mod context_tests {
         assert_eq!(
             transcript_rows::classify_error_notice("connection reset by peer"),
             transcript_rows::ErrorKind::RunOrNetwork
+        );
+    }
+
+    #[test]
+    fn error_card_offers_at_most_two_actions_and_leads_with_the_way_forward() {
+        use transcript_rows::{ErrorCardAction, ErrorSituation, error_card_actions};
+
+        assert_eq!(
+            error_card_actions(
+                ErrorSituation::Crashed { exit_code: Some(1) },
+                true,
+                false,
+                false
+            ),
+            [ErrorCardAction::RestartSession, ErrorCardAction::ViewLog]
+        );
+        assert_eq!(
+            error_card_actions(
+                ErrorSituation::Crashed { exit_code: None },
+                false,
+                false,
+                false
+            ),
+            [ErrorCardAction::OpenSettings, ErrorCardAction::ViewLog]
+        );
+        assert_eq!(
+            error_card_actions(ErrorSituation::MissingExecutable, true, true, true),
+            [ErrorCardAction::OpenSettings, ErrorCardAction::HowToInstall]
+        );
+        assert_eq!(
+            error_card_actions(ErrorSituation::MissingExecutable, true, true, false),
+            [ErrorCardAction::OpenSettings, ErrorCardAction::Retry]
+        );
+        assert_eq!(
+            error_card_actions(ErrorSituation::AuthRequired, true, true, false),
+            [ErrorCardAction::Retry, ErrorCardAction::OpenSettings]
+        );
+        assert_eq!(
+            error_card_actions(ErrorSituation::RunOrNetwork, true, true, false),
+            [ErrorCardAction::Retry]
+        );
+        assert_eq!(
+            error_card_actions(ErrorSituation::RunOrNetwork, true, false, false),
+            [ErrorCardAction::OpenSettings]
+        );
+        assert_eq!(
+            error_card_actions(ErrorSituation::Offline, false, false, true),
+            [ErrorCardAction::OpenSettings]
         );
     }
 

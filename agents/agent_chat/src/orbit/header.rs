@@ -41,7 +41,7 @@ fn model_label(
     ) {
         (Some(model), _) => model.label.into(),
         (None, Some(id)) => id.clone().into(),
-        (None, None) => ui_text::text!("Default model").into(),
+        (None, None) => ui_text::text!("Default model"),
     }
 }
 

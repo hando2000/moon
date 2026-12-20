@@ -1,5 +1,5 @@
 use super::*;
-use crate::{agent_panel::open_agent_chat_settings, chat_style::tinted_surface};
+use crate::agent_panel::open_agent_chat_settings;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ErrorKind {
@@ -28,6 +28,90 @@ pub(super) fn classify_error_notice(text: &str) -> ErrorKind {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ErrorSituation {
+    Crashed { exit_code: Option<i32> },
+    Offline,
+    AuthRequired,
+    MissingExecutable,
+    RunOrNetwork,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ErrorCardAction {
+    RestartSession,
+    ViewLog,
+    Retry,
+    OpenSettings,
+    HowToInstall,
+}
+
+impl ErrorCardAction {
+    fn label(self) -> SharedString {
+        match self {
+            Self::RestartSession => ui_text::text!("Restart session"),
+            Self::ViewLog => ui_text::text!("View log"),
+            Self::Retry => ui_text::text!("Retry"),
+            Self::OpenSettings => ui_text::text!("Open settings"),
+            Self::HowToInstall => ui_text::text!("How to install"),
+        }
+    }
+
+    fn element_id(self) -> &'static str {
+        match self {
+            Self::RestartSession => "error-restart-session",
+            Self::ViewLog => "error-view-log",
+            Self::Retry => "error-retry",
+            Self::OpenSettings => "error-open-settings",
+            Self::HowToInstall => "error-how-to-install",
+        }
+    }
+}
+
+/// The AgentError card keeps at most two actions: the one that moves the work forward first.
+pub(super) fn error_card_actions(
+    situation: ErrorSituation,
+    provider_registered: bool,
+    can_retry: bool,
+    has_install_command: bool,
+) -> Vec<ErrorCardAction> {
+    let mut actions = Vec::new();
+    match situation {
+        ErrorSituation::Crashed { .. } => {
+            if provider_registered {
+                actions.push(ErrorCardAction::RestartSession);
+            } else {
+                actions.push(ErrorCardAction::OpenSettings);
+            }
+            actions.push(ErrorCardAction::ViewLog);
+        }
+        ErrorSituation::MissingExecutable => {
+            actions.push(ErrorCardAction::OpenSettings);
+            if has_install_command {
+                actions.push(ErrorCardAction::HowToInstall);
+            } else if can_retry {
+                actions.push(ErrorCardAction::Retry);
+            }
+        }
+        ErrorSituation::AuthRequired => {
+            if can_retry {
+                actions.push(ErrorCardAction::Retry);
+            }
+            actions.push(ErrorCardAction::OpenSettings);
+        }
+        ErrorSituation::Offline | ErrorSituation::RunOrNetwork => {
+            if can_retry {
+                actions.push(ErrorCardAction::Retry);
+            }
+            if !provider_registered || !can_retry {
+                actions.push(ErrorCardAction::OpenSettings);
+            }
+        }
+    }
+    actions.truncate(agent_ui::AGENT_ERROR_MAX_ACTIONS);
+    actions
 }
 
 impl ChatView {
@@ -1020,36 +1104,25 @@ impl ChatView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let kind = classify_error_notice(text.as_ref());
-        let status = cx.theme().status();
-        let is_warning = matches!(kind, ErrorKind::AuthRequired | ErrorKind::MissingExecutable);
-        let (base_color, raw_bg, raw_border) = if is_warning {
-            (
-                status.warning,
-                status.warning_background,
-                status.warning_border,
-            )
-        } else {
-            (status.error, status.error_background, status.error_border)
-        };
-        let (card_bg, card_border) = tinted_surface(base_color, raw_bg, raw_border, cx);
-        let accent_color = mix(base_color, cx.theme().colors().text, 0.2).opacity(0.9);
-        let label_color = if is_warning {
-            Color::Warning
-        } else {
-            Color::Error
-        };
-        let copy_key: SharedString = format!("copy-error-{index}").into();
-        let is_copied = self.copied.as_ref() == Some(&copy_key);
         let session = self.session.read(cx);
         let agent_name = agent_spi::agent_registry(cx).display_name(session.kind());
+        let provider_registered = session.provider_registered(cx);
         let current = self.subagent.is_none()
             && self
                 .entries(cx)
                 .iter()
                 .rposition(|entry| matches!(entry, Entry::Notice { is_error: true, .. }))
                 == Some(index);
-        let crash = current && matches!(session.phase(), agent_spi::SessionPhase::Crashed { .. });
-        let retry_user_index = (!crash && !session.is_working() && session.provider_registered(cx))
+        let crash = match session.phase() {
+            agent_spi::SessionPhase::Crashed {
+                exit_code,
+                output_tail,
+                ..
+            } if current => Some((*exit_code, output_tail.clone())),
+            _ => None,
+        };
+        let offline = current && matches!(session.phase(), agent_spi::SessionPhase::Offline { .. });
+        let retry_user_index = (crash.is_none() && !session.is_working() && provider_registered)
             .then(|| {
                 let turn_index = self.transcript.turn_for_entry(index)?;
                 if turn_index + 1 != self.transcript.turns.len() {
@@ -1066,207 +1139,155 @@ impl ChatView {
                 (!is_undelivered).then_some(user_index)
             })
             .flatten();
-        let (title, note): (SharedString, Option<SharedString>) = match kind {
-            ErrorKind::AuthRequired => (
-                ui_text::text!("Authentication required"),
-                Some(ui_text::text!(
+        let install_command = agent_spi::agent_registry(cx)
+            .get(session.kind())
+            .and_then(|descriptor| descriptor.install_command);
+        let situation = match (&crash, offline, kind) {
+            (Some((exit_code, _)), _, _) => ErrorSituation::Crashed {
+                exit_code: *exit_code,
+            },
+            (None, true, _) => ErrorSituation::Offline,
+            (None, false, ErrorKind::AuthRequired) => ErrorSituation::AuthRequired,
+            (None, false, ErrorKind::MissingExecutable) => ErrorSituation::MissingExecutable,
+            (None, false, ErrorKind::RunOrNetwork) => ErrorSituation::RunOrNetwork,
+        };
+        let actions = error_card_actions(
+            situation,
+            provider_registered,
+            retry_user_index.is_some(),
+            install_command.is_some(),
+        );
+        // Only the latest failure can speak for what is still waiting in Review.
+        let unreviewed_changes = if current {
+            self.pending_change_count(cx)
+        } else {
+            0
+        };
+        let block_id = ("agent-error", index);
+        let install_shown = self.install_help == Some(index);
+        let full_log = match &crash {
+            Some((_, output_tail)) => format!("{text}\n{}", output_tail.join("\n")),
+            None => text.to_string(),
+        };
+        let mut block = match situation {
+            ErrorSituation::Crashed { exit_code } => agent_ui::AgentErrorBlock::from_cause(
+                block_id,
+                agent_name,
+                &agent_ui::AgentErrorCause::ProcessExited {
+                    exit_code,
+                    ran_for: None,
+                },
+                unreviewed_changes,
+            )
+            .log_lines(
+                crash
+                    .iter()
+                    .flat_map(|(_, output_tail)| output_tail.iter().cloned()),
+            ),
+            ErrorSituation::MissingExecutable => agent_ui::AgentErrorBlock::from_cause(
+                block_id,
+                agent_name.clone(),
+                &agent_ui::AgentErrorCause::BinaryNotFound {
+                    binary: ui_text::text!("The {agent} CLI", agent = agent_name),
+                },
+                unreviewed_changes,
+            )
+            .log_lines(install_command.filter(|_| install_shown)),
+            ErrorSituation::AuthRequired => agent_ui::AgentErrorBlock::new(
+                block_id,
+                agent_name.clone(),
+                ui_text::text!("Couldn't authenticate with {agent}", agent = agent_name),
+                ui_text::text!(
                     "Sign in using {agent}'s CLI in your terminal, then retry.",
                     agent = agent_name
-                )),
-            ),
-            ErrorKind::MissingExecutable => (
-                ui_text::text!("Executable not found"),
-                Some(ui_text::text!(
-                    "Install {agent} or verify its executable path in Agent Settings.",
-                    agent = agent_name
-                )),
-            ),
-            ErrorKind::RunOrNetwork => (
-                ui_text::text!("The agent could not finish this request"),
-                Some(ui_text::text!(
-                    "Check your connection and agent settings, then try again."
-                )),
-            ),
-        };
-        let (title, note, log) = match session.phase() {
-            agent_spi::SessionPhase::Crashed {
-                exit_code,
-                at,
-                output_tail,
-            } if crash => {
-                let code = exit_code
-                    .map(|value| format!("Exit code {value}"))
-                    .unwrap_or_else(|| "Exit code unavailable".into());
-                let details = format!("{code} · {}", at.to_rfc3339());
-                let tail = output_tail
-                    .get(output_tail.len().saturating_sub(20)..)
-                    .unwrap_or_default()
-                    .join("\n");
-                (
-                    ui_text::text!("The session ended unexpectedly"),
-                    Some(SharedString::from(details.clone())),
-                    format!("{details}\n{text}\n{tail}"),
-                )
-            }
-            agent_spi::SessionPhase::Offline { .. } if current => (
-                ui_text::text!("Offline"),
-                Some(ui_text::text!(
-                    "New messages will be queued until the connection returns."
-                )),
-                text.to_string(),
-            ),
-            _ => (title, note, text.to_string()),
-        };
-        let show_settings = !session.provider_registered(cx)
-            || (!crash && retry_user_index.is_none())
-            || is_warning;
-        div()
-            .py(px(4.))
-            .w_full()
-            .child(
-                v_flex()
-                    .id(("agent-error", index))
-                    .role(gpui::Role::Alert)
-                    .aria_label(format!("{title}: {text}"))
-                    .w_full()
-                    .overflow_hidden()
-                    .gap(px(6.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(card_border)
-                    .bg(card_bg)
-                    .px(px(10.))
-                    .py(px(8.))
-                    .text_size(px(12.))
-                    .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .size(px(20.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.))
-                                    .bg(base_color.opacity(0.14))
-                                    .child(
-                                        icon(
-                                            if is_warning {
-                                                IconName::Warning
-                                            } else {
-                                                IconName::AgentDangerTriangle
-                                            },
-                                            12.,
-                                        )
-                                        .text_color(accent_color),
-                                    ),
-                            )
-                            .child(
-                                Label::new(title)
-                                    .size(LabelSize::Small)
-                                    .weight(FontWeight::MEDIUM)
-                                    .color(label_color),
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .id(ElementId::Name(copy_key.clone()))
-                                    .flex_none()
-                                    .size(px(20.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(base_color.opacity(0.14)))
-                                    .tooltip(Tooltip::text(ui_text::text!("Copy message")))
-                                    .child(
-                                        icon(
-                                            if is_copied {
-                                                IconName::AgentCheck
-                                            } else {
-                                                IconName::AgentCopy
-                                            },
-                                            12.,
-                                        )
-                                        .text_color(accent_color),
-                                    )
-                                    .on_click(cx.listener({
-                                        move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.copy(copy_key.clone(), log.clone(), cx)
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .w_full()
-                            .text_color(cx.theme().colors().text.opacity(0.85))
-                            .child(text),
-                    )
-                    .when_some(note, |this, note| {
-                        this.child(Label::new(note).size(LabelSize::XSmall).color(Color::Muted))
-                    })
-                    .when(crash && session.provider_registered(cx), |this| {
-                        this.child(h_flex().flex_wrap().gap_1()
-                            .child(ui::Button::new(("resume-session",index),ui_text::text!("Resume session"))
-                                .style(ui::ButtonStyle::Primary).on_click(cx.listener(|this,_,_,cx| {
-                                    this.session.update(cx,|session,cx|session.resume_after_crash("Continue the interrupted task. Check existing changes before proceeding.",cx));
-                                })))
-                            .child(ui::Button::new(("fresh-session",index),ui_text::text!("Start fresh with summary"))
-                                .on_click(cx.listener(|this,_,_,cx| {
-                                    this.session.update(cx,|session,cx|session.restart_from_last_request(cx));
-                                }))))
-                    })
-                    .when(show_settings || retry_user_index.is_some(), |this| {
-                        this.child(
-                            h_flex()
-                                .pt(px(2.))
-                                .gap(px(8.))
-                                .flex_wrap()
-                                .when(show_settings, |this| {
-                                    this.child(
-                                        ui::Button::new(
-                                            ("error-open-settings", index),
-                                            ui_text::text!("Open Agent Settings"),
-                                        )
-                                        .style(if kind == ErrorKind::AuthRequired {
-                                            ui::ButtonStyle::Outlined
-                                        } else {
-                                            ui::ButtonStyle::Primary
-                                        })
-                                        .label_size(LabelSize::Small)
-                                        .on_click(
-                                            |_, window, cx| {
-                                                open_agent_chat_settings(window, cx);
-                                            },
-                                        ),
-                                    )
-                                })
-                                .when_some(retry_user_index, |this, user_index| {
-                                    this.child(
-                                        ui::Button::new(
-                                            ("error-retry", index),
-                                            ui_text::text!("Retry"),
-                                        )
-                                        .style(ui::ButtonStyle::Outlined)
-                                        .label_size(LabelSize::Small)
-                                        .start_icon(
-                                            Icon::new(IconName::RotateCw).size(IconSize::XSmall),
-                                        )
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.retry_turn(user_index, cx);
-                                            }),
-                                        ),
-                                    )
-                                }),
-                        )
-                    }),
+                ),
             )
-            .into_any_element()
+            .log_lines(text.lines().map(str::to_string)),
+            ErrorSituation::Offline => agent_ui::AgentErrorBlock::new(
+                block_id,
+                agent_name.clone(),
+                ui_text::text!("Couldn't reach {agent}", agent = agent_name),
+                ui_text::text!("New messages will be queued until the connection returns."),
+            )
+            .log_lines(text.lines().map(str::to_string)),
+            ErrorSituation::RunOrNetwork => agent_ui::AgentErrorBlock::new(
+                block_id,
+                agent_name,
+                ui_text::text!("Couldn't finish this request"),
+                text,
+            ),
+        }
+        .provider_icon(crate::orbit::provider_logo(session.kind(), cx));
+        if !matches!(
+            situation,
+            ErrorSituation::Crashed { .. } | ErrorSituation::MissingExecutable
+        ) && let Some(reassurance) = agent_ui::agent_error_reassurance(unreviewed_changes)
+        {
+            block = block.reassurance(reassurance);
+        }
+        for action in actions {
+            let action_id = (action.element_id(), index);
+            block = block.action(match action {
+                ErrorCardAction::RestartSession => {
+                    agent_ui::AgentErrorAction::restart_agent(action_id, action.label()).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.session.update(cx, |session, cx| {
+                                session.resume_after_crash(
+                                    "Continue the interrupted task. Check existing changes before proceeding.",
+                                    cx,
+                                )
+                            });
+                        }),
+                    )
+                }
+                ErrorCardAction::Retry => {
+                    let user_index = retry_user_index;
+                    agent_ui::AgentErrorAction::restart_agent(action_id, action.label()).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(user_index) = user_index {
+                                this.retry_turn(user_index, cx);
+                            }
+                        }),
+                    )
+                }
+                ErrorCardAction::OpenSettings => {
+                    agent_ui::AgentErrorAction::secondary(action_id, action.label())
+                        .on_click(|_, window, cx| open_agent_chat_settings(window, cx))
+                }
+                ErrorCardAction::ViewLog => {
+                    let full_log = full_log.clone();
+                    agent_ui::AgentErrorAction::ghost(action_id, action.label()).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.open_error_log(full_log.clone(), window, cx)
+                        }),
+                    )
+                }
+                ErrorCardAction::HowToInstall => {
+                    agent_ui::AgentErrorAction::ghost(action_id, action.label()).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.install_help = (this.install_help != Some(index)).then_some(index);
+                            if let Some(row) = this.transcript.row_for_entry(index) {
+                                this.list.remeasure_items(row..row + 1);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                }
+            });
+        }
+        div().py(px(4.)).w_full().child(block).into_any_element()
+    }
+
+    fn open_error_log(&mut self, log: String, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.project.clone();
+        let buffer = project.update(cx, |project, cx| {
+            project.create_local_buffer(&log, None, false, cx)
+        });
+        self.workspace
+            .update(cx, |workspace, cx| {
+                let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx));
+                workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
+            })
+            .log_err();
     }
 }

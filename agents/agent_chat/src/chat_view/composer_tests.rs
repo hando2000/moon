@@ -744,3 +744,335 @@ async fn command_enter_allows_a_pending_request_once_when_the_composer_is_empty(
         assert!(!view.root_key_context(cx).contains("approval"));
     });
 }
+
+/// Runs whatever script the test has put in `script` by the time the session starts a turn, so
+/// the script can name the session it runs in.
+#[derive(Clone)]
+struct LateScriptedHarness {
+    script: std::sync::Arc<std::sync::Mutex<plugin_agent_fake::Script>>,
+}
+
+#[async_trait::async_trait]
+impl agent_harness::Harness for LateScriptedHarness {
+    fn id(&self) -> agent_spi::AgentProfileId {
+        FLOW_PROFILE_ID
+    }
+
+    fn display_name(&self) -> &str {
+        "Fake"
+    }
+
+    fn supports_steering(&self) -> bool {
+        false
+    }
+
+    fn steering_mode(&self) -> agent_harness::SteeringMode {
+        agent_harness::SteeringMode::TurnBoundary
+    }
+
+    fn reasoning_levels(&self) -> &[agent_harness::ReasoningLevel] {
+        &[]
+    }
+
+    async fn models(&self) -> Result<Vec<agent_harness::Model>, agent_harness::HarnessError> {
+        Ok(Vec::new())
+    }
+
+    async fn run(
+        &self,
+        request: agent_harness::RunRequest,
+        controls: agent_harness::RunControls,
+    ) -> Result<
+        futures::stream::BoxStream<
+            'static,
+            Result<agent_harness::AgentEvent, agent_harness::HarnessError>,
+        >,
+        agent_harness::HarnessError,
+    > {
+        let script = self.script.lock().expect("lock flow script").clone();
+        plugin_agent_fake::FakeHarness::from_script(script)
+            .run(request, controls)
+            .await
+    }
+}
+
+const FLOW_PROFILE_ID: agent_spi::AgentProfileId = agent_spi::AgentProfileId::new_static("fake");
+
+/// Roadmap 5i, first half: prompt → approval → Allow once → the agent's change reaches the
+/// Changes card. `plugin_agent_review` picks the flow up from the same `agent_changes` hunk in
+/// `fake_agent_changes_are_reviewed_accepted_and_the_review_closes`.
+#[gpui::test]
+async fn fake_agent_flow_from_prompt_through_allow_once_to_the_changes_card(
+    cx: &mut TestAppContext,
+) {
+    use agent_changes::{
+        AGENT_CHANGES_SERVICE, AgentChangeTracker, AgentHunk, BaselineSource, HunkId, HunkStatus,
+        SessionKey, in_memory::InMemoryBackend,
+    };
+    use agent_harness::{AgentEvent, DoneStatus};
+    use moon_kernel::{EffectScope, Plugin, PluginContext, PluginId, PluginManifest};
+    use plugin_agent_fake::{Script, Step};
+    use std::{cell::RefCell, rc::Rc};
+
+    const PROMPT: &str = "Add retry with exponential backoff to client.rs";
+    const BEFORE: &str = "self.inner.execute(req).await\n";
+    const AFTER: &str = "policy.run(|| self.inner.execute(req.clone())).await\n";
+    const TRACKER_PLUGIN: PluginId = PluginId::new_static("test.flow_changes");
+
+    thread_local! {
+        static BACKEND: RefCell<Option<Rc<InMemoryBackend>>> = const { RefCell::new(None) };
+    }
+    struct FlowChangesPlugin;
+    impl Plugin for FlowChangesPlugin {
+        fn manifest(&self) -> PluginManifest {
+            PluginManifest::new(TRACKER_PLUGIN, SharedString::new_static("Flow Changes"))
+                .provides_foreground(&AGENT_CHANGES_SERVICE)
+        }
+
+        fn activate(
+            &self,
+            plugin_context: &mut PluginContext<'_>,
+            cx: &mut App,
+        ) -> anyhow::Result<()> {
+            let backend = Rc::new(InMemoryBackend::default());
+            BACKEND.with(|slot| *slot.borrow_mut() = Some(backend.clone()));
+            let tracker = cx.new(|_| AgentChangeTracker::new(backend));
+            plugin_context.provide_foreground(&AGENT_CHANGES_SERVICE, tracker)?;
+            Ok(())
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_tokio::init(cx);
+        workspace::AppState::test(cx);
+        editor::init(cx);
+        command_palette_hooks::init(cx);
+        crate::init(None, cx);
+    });
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let root = directory
+        .path()
+        .canonicalize()
+        .expect("canonical project directory");
+    let edited_path = root.join("client.rs");
+    std::fs::write(&edited_path, BEFORE).expect("write the file the agent will edit");
+    let store = new_store(&root, cx);
+    store.update(cx, |store, _| store.skip_plan_usage());
+    cx.update(|cx| AgentStore::install_as_global_for_test(store.clone(), cx));
+    cx.update(|cx| {
+        let kernel = moon_kernel::init(cx);
+        kernel
+            .register(FlowChangesPlugin)
+            .expect("register the change tracker");
+        kernel
+            .activate_plugin(&TRACKER_PLUGIN, cx)
+            .expect("activate the change tracker");
+    });
+    let backend = BACKEND
+        .with(|slot| slot.borrow().clone())
+        .expect("in-memory change tracker");
+
+    let script = std::sync::Arc::new(std::sync::Mutex::new(Script::default()));
+    let mut scope = EffectScope::default();
+    cx.update(|cx| {
+        let registry = agent_spi::ensure_agent_registry(cx);
+        let harness = LateScriptedHarness {
+            script: script.clone(),
+        };
+        let descriptor =
+            agent_harness::HarnessDescriptor::new(FLOW_PROFILE_ID, "Fake", move || {
+                std::sync::Arc::new(harness.clone())
+            })
+            .with_priority(1);
+        agent_spi::register_agent_profile_in(&registry, &mut scope, cx, descriptor);
+    });
+    let session = store.update(cx, |store, cx| {
+        store.create_session(FLOW_PROFILE_ID, root.clone(), cx)
+    });
+    let session_id = session.read_with(cx, |session, _| session.metadata().id.clone());
+    let session_key = SessionKey {
+        session_id: session_id.clone().into(),
+        provider: FLOW_PROFILE_ID,
+        label: crate::session::title_from(PROMPT).into(),
+    };
+    let hunk = |id: u64, status: HunkStatus| AgentHunk {
+        id: HunkId(id),
+        session: session_key.clone(),
+        path: project::ProjectPath {
+            worktree_id: project::WorktreeId::from_usize(1),
+            path: util::rel_path::rel_path("client.rs").into(),
+        },
+        status,
+        baseline_range: language::Point::zero()..language::Point::zero(),
+        current_range: language::Anchor::min_max_range_for_buffer(
+            language::BufferId::new(id).expect("buffer id"),
+        ),
+        additions: 1,
+        deletions: 1,
+        baseline_source: BaselineSource::PreWrite,
+        partial: false,
+    };
+    // The in-memory tracker captures a baseline only for a path it already knows, so a stale
+    // placeholder stands in for the file before the agent asks to edit it.
+    backend
+        .insert_hunk(
+            edited_path.clone(),
+            hunk(1, HunkStatus::Stale),
+            BEFORE.into(),
+            BEFORE.into(),
+            BEFORE.into(),
+        )
+        .expect("insert the baseline placeholder");
+    *script.lock().expect("lock flow script") = Script {
+        steps: vec![
+            Step::Emit(AgentEvent::SessionStarted {
+                harness: FLOW_PROFILE_ID,
+                model: "fake-1".into(),
+                tools: Vec::new(),
+                cwd: String::new(),
+                session_id: "flow".into(),
+                assistant_message_id: String::new(),
+            }),
+            Step::Emit(AgentEvent::TextDelta {
+                text: "I'll wrap send in a RetryPolicy.".into(),
+            }),
+            Step::Permission(
+                agent_spi::PermissionRequest::new(
+                    "edit-1",
+                    session_id.clone(),
+                    FLOW_PROFILE_ID,
+                    agent_spi::PermissionKind::Edit {
+                        paths: vec![std::path::PathBuf::from("client.rs")],
+                    },
+                    root.clone(),
+                )
+                .with_tool_use_id("tool-edit-1"),
+            ),
+            Step::Write {
+                path: "client.rs".into(),
+                contents: AFTER.into(),
+            },
+            Step::Emit(AgentEvent::TextDelta {
+                text: " Retries are in.".into(),
+            }),
+            Step::Emit(AgentEvent::Done {
+                status: DoneStatus::Completed,
+                result: None,
+                error: None,
+                session_id: None,
+            }),
+        ],
+    };
+
+    let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        ChatView::new(
+            session.clone(),
+            store.clone(),
+            project,
+            WeakEntity::new_invalid(),
+            window,
+            cx,
+        )
+    });
+    view.read_with(cx, |view, cx| {
+        assert!(view.render_changes_card_is_hidden(cx));
+        assert_eq!(view.pending_change_count(cx), 0);
+    });
+
+    view.update_in(cx, |view, window, cx| {
+        view.fill_composer(PROMPT, window, cx);
+        view.send(&Send, window, cx);
+    });
+    run_until(cx, |cx| {
+        session.read_with(cx, |session, _| !session.approvals.is_empty())
+    });
+    session.read_with(cx, |session, _| {
+        assert!(session.is_working());
+        assert!(
+            session
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry, Entry::User { text, .. } if text.as_ref() == PROMPT))
+        );
+    });
+    assert_eq!(
+        std::fs::read_to_string(&edited_path).expect("the file before the edit"),
+        BEFORE,
+        "the agent must not write before it is allowed"
+    );
+    view.update_in(cx, |view, window, cx| {
+        let context = view.root_key_context(cx);
+        assert!(context.contains("ToolRow") && context.contains("approval"));
+        let approval = view.session.read(cx).approvals.first().expect("approval");
+        let (_, verb, target) = approval::approval_title(&approval.pending.request.kind);
+        assert_eq!((verb.as_ref(), target.as_str()), ("Edit", "client.rs"));
+        view.allow_once(&moon_actions::agent::AllowOnce, window, cx);
+    });
+    run_until(cx, |cx| {
+        session.read_with(cx, |session, _| !session.is_working())
+    });
+    session.read_with(cx, |session, _| {
+        assert!(session.approvals.is_empty());
+        assert!(!session.run_failed());
+        assert!(
+            !session
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry, Entry::Notice { is_error: true, .. })),
+            "the allowed turn ends without an error"
+        );
+    });
+    assert_eq!(
+        std::fs::read_to_string(&edited_path).expect("the agent's file"),
+        AFTER
+    );
+    assert!(
+        crate::session::tests::last_reply(&session, cx).contains("Retries are in."),
+        "the agent finishes its reply after the allowed write"
+    );
+
+    // The in-memory tracker does not read the disk, so the hunk the disk tracker would derive
+    // from the write above is handed to it here.
+    let tracker = cx.update(|_, cx| agent_changes::agent_changes(cx).expect("change tracker"));
+    backend
+        .insert_hunk(
+            edited_path.clone(),
+            hunk(2, HunkStatus::Pending),
+            BEFORE.into(),
+            AFTER.into(),
+            AFTER.into(),
+        )
+        .expect("insert the agent's hunk");
+    tracker.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+
+    let opened_reviews = Rc::new(RefCell::new(Vec::new()));
+    cx.update(|_, cx| {
+        let opened_reviews = opened_reviews.clone();
+        cx.on_action(move |action: &moon_actions::agent_review::OpenReview, _| {
+            opened_reviews.borrow_mut().push(action.session_id.clone());
+        });
+    });
+    view.update_in(cx, |view, _, cx| {
+        assert!(!view.render_changes_card_is_hidden(cx));
+        assert_eq!(view.pending_change_count(cx), 1);
+        let summary = view.changes_summary(cx);
+        assert_eq!(
+            summary.files,
+            [scene::ChangedFile {
+                path: "client.rs".into(),
+                additions: 1,
+                deletions: 1,
+            }]
+        );
+        assert_eq!(summary.files_label().as_ref(), "1 file");
+        assert!(view.render_changes_card(cx).is_some());
+    });
+    cx.dispatch_action(moon_actions::agent_review::OpenReview {
+        session_id: Some(session_id.clone()),
+    });
+    cx.run_until_parked();
+    assert_eq!(*opened_reviews.borrow(), [Some(session_id)]);
+    cx.update(|_, cx| scope.dispose(cx));
+}

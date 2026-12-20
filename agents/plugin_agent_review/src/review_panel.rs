@@ -1591,6 +1591,141 @@ mod tests {
         panel.update(cx, |panel, _| assert!(panel.close_requested));
     }
 
+    /// Roadmap 5i, second half: the hunks a fake agent's writes leave in `agent_changes` are
+    /// opened in Review, accepted, announced and the review closes. The first half, from the
+    /// prompt to those hunks, is `agent_chat`'s
+    /// `fake_agent_flow_from_prompt_through_allow_once_to_the_changes_card`.
+    #[gpui::test]
+    async fn fake_agent_changes_are_reviewed_accepted_and_the_review_closes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use plugin_agent_fake::{FakeHarness, Script, Step};
+
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+            crate::init(cx).expect("start review");
+        });
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let files = [
+            (
+                "client.rs",
+                "policy.run(|| self.inner.execute(req.clone())).await\n",
+            ),
+            ("retry.rs", "pub struct RetryPolicy;\n"),
+        ];
+        FakeHarness::from_script(Script {
+            steps: files
+                .iter()
+                .map(|(name, contents)| Step::Write {
+                    path: name.into(),
+                    contents: (*contents).into(),
+                })
+                .collect(),
+        })
+        .execute(
+            directory.path(),
+            None,
+            agent_spi::AgentMode::Agent,
+            agent_spi::CancellationToken::new(),
+        )
+        .await
+        .expect("fake agent writes");
+
+        let session = SessionKey {
+            session_id: "flow".into(),
+            provider: "fake".into(),
+            label: "Add retry with exponential backoff to client.rs".into(),
+        };
+        // The in-memory tracker does not read the disk, so each file the fake agent wrote is
+        // handed to it as the hunk the disk tracker would derive.
+        cx.update(|_| {
+            let backend = crate::review_state()
+                .and_then(|state| state.borrow().test_backend.clone())
+                .expect("in-memory tracker");
+            for (index, (name, _)) in files.iter().enumerate() {
+                let absolute = directory.path().join(name);
+                let written = std::fs::read_to_string(&absolute).expect("the agent's file");
+                let mut hunk = test_hunk(index as u64 + 1, index + 1, HunkStatus::Pending);
+                hunk.session = session.clone();
+                backend
+                    .insert_hunk(absolute, hunk, String::new(), written.clone(), written)
+                    .expect("insert the agent's hunk");
+            }
+        });
+
+        let project = project::Project::test(project::FakeFs::new(cx.executor()), [], cx).await;
+        let (multi_workspace, cx) = cx
+            .add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let panel = ReviewPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .expect("load the review panel");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            assert!(!workspace.right_dock().read(cx).is_open());
+            let focus_handle = workspace.focus_handle(cx);
+            window.focus(&focus_handle, cx);
+        });
+        cx.run_until_parked();
+
+        cx.dispatch_action(OpenReview {
+            session_id: Some("flow".into()),
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(
+                workspace.right_dock().read(cx).is_open(),
+                "Review opens for the session"
+            );
+        });
+        panel.update(cx, |panel, cx| {
+            let hunks = panel.hunks(cx);
+            assert_eq!(hunks.len(), 2);
+            assert!(hunks.iter().all(|hunk| hunk.session == session));
+            assert_eq!(review_stats(&hunks).files, 2);
+            assert!(!panel.auto_close_pending());
+            panel.accept_all(&hunks, cx);
+            assert!(
+                panel
+                    .hunks(cx)
+                    .iter()
+                    .all(|hunk| matches!(hunk.status, HunkStatus::Accepted))
+            );
+            assert!(panel.auto_close_pending());
+        });
+        cx.run_until_parked();
+        let announced = cx.update(|_, cx| {
+            workspace_spi::with_notices(cx, |notices| {
+                notices
+                    .values()
+                    .filter(|notice| {
+                        notice.title.as_ref() == "Changes accepted. They're yours now."
+                    })
+                    .count()
+            })
+        });
+        assert_eq!(announced, Some(1));
+
+        cx.executor()
+            .advance_clock(AUTO_CLOSE_DELAY - Duration::from_millis(100));
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.right_dock().read(cx).is_open());
+        });
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| assert!(panel.close_requested));
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(
+                !workspace.right_dock().read(cx).is_open(),
+                "Review closes two seconds after the last decision"
+            );
+        });
+        assert_eq!(AUTO_CLOSE_DELAY, Duration::from_secs(2));
+    }
+
     #[gpui::test]
     async fn any_interaction_cancels_the_pending_close(cx: &mut gpui::TestAppContext) {
         let (panel, cx) = panel_with_pending_hunks(2, cx);

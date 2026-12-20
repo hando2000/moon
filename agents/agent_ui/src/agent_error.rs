@@ -55,7 +55,7 @@ pub struct AgentErrorAction {
 }
 
 impl AgentErrorAction {
-    fn with_kind(
+    pub fn with_kind(
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
         kind: AgentErrorActionKind,
@@ -501,7 +501,11 @@ impl RenderOnce for AgentErrorBlock {
         h_flex()
             .id(self.id)
             .role(Role::Alert)
-            .aria_label(self.title.clone())
+            .aria_label(if paragraph.is_empty() {
+                self.title.clone()
+            } else {
+                SharedString::from(format!("{}: {paragraph}", self.title))
+            })
             .w_full()
             .px(CARD_PADDING_X)
             .py(CARD_PADDING_Y)
@@ -656,7 +660,10 @@ mod tests {
             "opencode was not found in PATH.",
         )
         .log_lines(["line 1", "line 2", "line 3", "line 4"])
-        .action(AgentErrorAction::restart_agent("restart", "Restart session"))
+        .action(AgentErrorAction::restart_agent(
+            "restart",
+            "Restart session",
+        ))
         .action(AgentErrorAction::secondary("settings", "Open settings"))
         .action(AgentErrorAction::secondary("extra", "Ignored third"));
 
