@@ -886,6 +886,7 @@ async fn plain_editor_installs_only_core_toolbar_items(cx: &mut TestAppContext) 
             let status = workspace.status_bar().read(cx);
             assert_eq!(
                 [
+                    status.position_of_item::<activity_indicator::AgentRunIndicator>(),
                     status.position_of_item::<language_tools::lsp_button::LspButton>(),
                     status.position_of_item::<diagnostics::items::DiagnosticIndicator>(),
                     status.position_of_item::<workspace::active_file_name::ActiveFileName>(),
@@ -904,12 +905,13 @@ async fn plain_editor_installs_only_core_toolbar_items(cx: &mut TestAppContext) 
                     Some(3),
                     Some(4),
                     Some(5),
-                    Some(8),
+                    Some(6),
                     Some(9),
                     Some(10),
                     Some(11),
                     Some(12),
-                    Some(13)
+                    Some(13),
+                    Some(14)
                 ]
             );
             assert!(toolbar.item_of_type::<search::BufferSearchBar>().is_some());

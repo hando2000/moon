@@ -46,8 +46,9 @@ use std::{
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, ContextMenuEntry, ContextMenuItem, DecoratedIcon, IconButtonShape, IconDecoration,
-    IconDecorationKind, Indicator, PopoverMenu, PopoverMenuHandle, Tab, TabBar, Tooltip,
-    prelude::*, right_click_menu,
+    IconDecorationKind, Indicator, PopoverMenu, PopoverMenuHandle, SlideTrack, Tab,
+    TabAccessibility, TabBar, TabFileState, TabIndicator, TerminatorVariant, Tooltip, prelude::*,
+    right_click_menu,
 };
 use util::{
     ResultExt, debug_panic, markdown::MarkdownInlineCode, maybe, paths::PathStyle,
@@ -2913,6 +2914,7 @@ impl Pane {
         item: &dyn ItemHandle,
         detail: usize,
         focus_handle: &FocusHandle,
+        underline_track: Option<&SlideTrack>,
         window: &mut Window,
         cx: &mut Context<Pane>,
     ) -> impl IntoElement + use<> {
@@ -2921,32 +2923,65 @@ impl Pane {
             .preview_item_id
             .map(|id| id == item.item_id())
             .unwrap_or(false);
+        let has_errors = item
+            .project_path(cx)
+            .and_then(|project_path| self.diagnostics.get(&project_path))
+            .is_some_and(|severity| *severity == DiagnosticSeverity::ERROR);
+        let tab_name = item.tab_content_text(0, cx);
+        let tab_detail = (detail > 0)
+            .then(|| tab_detail_text(&item.tab_content_text(detail, cx), &tab_name))
+            .flatten();
 
-        let label = item.tab_content(
-            TabContentParams {
-                detail: Some(detail),
-                selected: is_active,
-                preview: is_preview,
-                deemphasized: !self.has_focus(window, cx),
-                max_title_len: None,
-                truncate_title_middle: false,
-            },
-            window,
-            cx,
-        );
+        let label = if has_errors {
+            ui::tab_label(
+                tab_name.clone(),
+                tab_detail.clone(),
+                is_preview,
+                true,
+                is_active,
+            )
+            .into_any_element()
+        } else {
+            item.tab_content(
+                TabContentParams {
+                    detail: Some(detail),
+                    selected: is_active,
+                    preview: is_preview,
+                    deemphasized: !self.has_focus(window, cx),
+                    max_title_len: None,
+                    truncate_title_middle: false,
+                },
+                window,
+                cx,
+            )
+        };
 
         let icon = self.tab_icon_element(item, is_active, window, cx);
 
         let settings = ItemSettings::get_global(cx);
         let close_side = &settings.close_position;
         let show_close_button = &settings.show_close_button;
-        let indicator = render_item_indicator(item.boxed_clone(), cx);
         let agent_file_markers = item
             .project_path(cx)
             .map(|path| crate::markers::file_markers(&path, cx))
             .unwrap_or_default();
-        let agent_marker_element =
-            crate::markers::render_tab_file_markers(item.item_id(), &agent_file_markers, cx);
+        let indicator = tab_indicator(item, &agent_file_markers, cx);
+        // Agent markers keep their own element, which carries the "not reviewed" tooltip.
+        let agent_marker_element = matches!(
+            indicator,
+            Some(TabIndicator::AgentPendingReview | TabIndicator::AgentConflicted)
+        )
+        .then(|| crate::markers::render_tab_file_markers(item.item_id(), &agent_file_markers, cx))
+        .flatten();
+        let accessibility_label = TabAccessibility {
+            name: &tab_name,
+            detail: tab_detail.as_deref(),
+            indicator,
+            agent_name: None,
+            preview: is_preview,
+            has_errors,
+        }
+        .label();
         let tab_tooltip_content = item.tab_tooltip_content(cx);
         let item_id = item.item_id();
         let is_pinned = self.is_tab_pinned(ix);
@@ -2992,7 +3027,10 @@ impl Pane {
                 ClosePosition::Right => ui::TabCloseSide::End,
             })
             .toggle_state(is_active)
-            .inactive(!self.has_focus(window, cx))
+            .indicator(indicator.filter(|_| agent_marker_element.is_none()))
+            .start_slot::<AnyElement>(agent_marker_element)
+            .underline_anchor(underline_track.filter(|_| is_active).cloned())
+            .aria_label(accessibility_label)
             .on_click(cx.listener({
                 let item_handle = item.boxed_clone();
                 move |pane: &mut Self, event: &ClickEvent, window, cx| {
@@ -3072,7 +3110,6 @@ impl Pane {
                 this.drag_split_direction = None;
                 this.handle_external_paths_drop(paths, window, cx)
             }))
-            .start_slot::<Indicator>(indicator)
             .map(|this| {
                 let end_slot_action: &'static dyn Action;
                 let end_slot_tooltip_text: SharedString;
@@ -3095,17 +3132,14 @@ impl Pane {
                     };
                     end_slot_tooltip_text = ui_text::text!("Close Tab");
                     match show_close_button {
-                        ShowCloseButton::Always => IconButton::new("close tab", IconName::Close)
+                        ShowCloseButton::Always => ui::tab_close_button("close tab")
                             .when(has_indicator, |button| button.visible_on_hover("")),
-                        ShowCloseButton::Hover => {
-                            IconButton::new("close tab", IconName::Close).visible_on_hover("")
-                        }
+                        ShowCloseButton::Hover => ui::tab_close_button("close tab")
+                            .when(!is_active || has_indicator, |button| {
+                                button.visible_on_hover("")
+                            }),
                         ShowCloseButton::Hidden => return this,
                     }
-                    .shape(IconButtonShape::Square)
-                    .icon_color(Color::Muted)
-                    .size(ButtonSize::None)
-                    .icon_size(IconSize::Small)
                     .on_click(cx.listener(move |pane, _, window, cx| {
                         pane.close_item_by_id(item_id, SaveIntent::Close, window, cx)
                             .detach_and_log_err(cx);
@@ -3133,7 +3167,7 @@ impl Pane {
                     .id(("pane-tab-content", ix))
                     .flex_1()
                     .min_w_0()
-                    .gap(px(3.))
+                    .gap(px(6.))
                     .children(if let Some(icon) = icon {
                         Some(tab_icon_slot(icon, is_active).into_any_element())
                     } else if !capability.editable() {
@@ -3142,7 +3176,6 @@ impl Pane {
                         None
                     })
                     .child(label)
-                    .children(agent_marker_element)
                     .map(|this| match tab_tooltip_content {
                         Some(TabTooltipContent::Text(text)) => {
                             if capability.editable() {
@@ -3603,14 +3636,23 @@ impl Pane {
                 }
             });
 
+        let underline_track = SlideTrack::keyed(("pane-terminator", cx.entity_id()), window, cx);
         let mut tab_items = self
             .items
             .iter()
             .enumerate()
             .zip(tab_details(&self.items, window, cx))
             .map(|((ix, item), detail)| {
-                self.render_tab(ix, &**item, detail, &focus_handle, window, cx)
-                    .into_any_element()
+                self.render_tab(
+                    ix,
+                    &**item,
+                    detail,
+                    &focus_handle,
+                    Some(&underline_track),
+                    window,
+                    cx,
+                )
+                .into_any_element()
             })
             .collect::<Vec<_>>();
         let tab_count = tab_items.len();
@@ -3627,6 +3669,18 @@ impl Pane {
         let unpinned_tabs = tab_items.split_off(self.pinned_tab_count);
         let pinned_tabs = tab_items;
 
+        let active_indicator = self.items.get(self.active_item_index).and_then(|item| {
+            let markers = item
+                .project_path(cx)
+                .map(|path| crate::markers::file_markers(&path, cx))
+                .unwrap_or_default();
+            tab_indicator(item.as_ref(), &markers, cx)
+        });
+        let terminator = (
+            underline_track,
+            TabIndicator::terminator_variant(active_indicator, self.has_focus(window, cx)),
+        );
+
         let tab_bar_settings = TabBarSettings::get_global(cx);
         let use_separate_rows = tab_bar_settings.show_pinned_tabs_in_separate_row;
 
@@ -3635,6 +3689,7 @@ impl Pane {
                 pinned_tabs,
                 unpinned_tabs,
                 tab_count,
+                terminator,
                 navigate_backward,
                 navigate_forward,
                 window,
@@ -3645,6 +3700,7 @@ impl Pane {
                 pinned_tabs,
                 unpinned_tabs,
                 tab_count,
+                terminator,
                 navigate_backward,
                 navigate_forward,
                 window,
@@ -3688,6 +3744,7 @@ impl Pane {
         pinned_tabs: Vec<AnyElement>,
         unpinned_tabs: Vec<AnyElement>,
         tab_count: usize,
+        (underline_track, terminator_variant): (SlideTrack, TerminatorVariant),
         navigate_backward: IconButton,
         navigate_forward: IconButton,
         window: &mut Window,
@@ -3697,7 +3754,7 @@ impl Pane {
         let trailing_button = render_trailing_tab_button(self, window, cx);
         let tab_bar = self
             .configure_tab_bar_start(
-                TabBar::new("tab_bar"),
+                TabBar::new("tab_bar").terminator(underline_track, terminator_variant),
                 navigate_backward,
                 navigate_forward,
                 window,
@@ -3734,6 +3791,7 @@ impl Pane {
         pinned_tabs: Vec<AnyElement>,
         unpinned_tabs: Vec<AnyElement>,
         tab_count: usize,
+        (underline_track, terminator_variant): (SlideTrack, TerminatorVariant),
         navigate_backward: IconButton,
         navigate_forward: IconButton,
         window: &mut Window,
@@ -3741,9 +3799,17 @@ impl Pane {
     ) -> AnyElement {
         let render_trailing_tab_button = self.render_trailing_tab_button.clone();
         let trailing_button = render_trailing_tab_button(self, window, cx);
+        let active_tab_is_pinned = self.active_item_index < self.pinned_tab_count;
+        let pinned_terminator =
+            active_tab_is_pinned.then(|| (underline_track.clone(), terminator_variant));
+        let unpinned_terminator =
+            (!active_tab_is_pinned).then_some((underline_track, terminator_variant));
         let pinned_tab_bar = self
             .configure_tab_bar_start(
-                TabBar::new("pinned_tab_bar"),
+                TabBar::new("pinned_tab_bar")
+                    .when_some(pinned_terminator, |tab_bar, (track, variant)| {
+                        tab_bar.terminator(track, variant)
+                    }),
                 navigate_backward,
                 navigate_forward,
                 window,
@@ -3765,12 +3831,16 @@ impl Pane {
             .flex_none()
             .child(pinned_tab_bar)
             .child(
-                TabBar::new("unpinned_tab_bar").child(self.render_unpinned_tabs_container(
-                    unpinned_tabs,
-                    trailing_button,
-                    tab_count,
-                    cx,
-                )),
+                TabBar::new("unpinned_tab_bar")
+                    .when_some(unpinned_terminator, |tab_bar, (track, variant)| {
+                        tab_bar.terminator(track, variant)
+                    })
+                    .child(self.render_unpinned_tabs_container(
+                        unpinned_tabs,
+                        trailing_button,
+                        tab_count,
+                        cx,
+                    )),
             )
             .into_any_element()
     }
@@ -4795,7 +4865,7 @@ impl Render for Pane {
                             if has_worktrees
                                 && (self.should_display_welcome_page || self.in_center_group)
                             {
-                                placeholder.child(self.render_empty_project_state(&project, cx))
+                                placeholder.child(Self::render_empty_project_state(cx))
                             } else if has_worktrees || !self.should_display_welcome_page {
                                 placeholder
                             } else {
@@ -4901,126 +4971,28 @@ impl Pane {
             )
     }
 
-    fn render_empty_project_state(&self, project: &Entity<Project>, cx: &App) -> impl IntoElement {
-        let project_name = project
-            .read(cx)
-            .visible_worktrees(cx)
-            .next()
-            .map(|worktree| worktree.read(cx).root_name_str().to_string())
-            .filter(|name| !name.is_empty());
-        let focus_handle = self.focus_handle(cx);
-        let features = cx
-            .try_global::<crate::welcome::WelcomeFeatures>()
-            .copied()
-            .unwrap_or_default();
-
-        let action_row = |id: &'static str,
-                          label: SharedString,
-                          icon: IconName,
-                          action: Box<dyn Action>,
-                          tab_index: isize| {
-            let focus_handle = focus_handle.clone();
-            let key_binding = ui::KeyBinding::for_action_in(&*action, &focus_handle, cx)
-                .size(rems_from_px(12_f32));
-            ui::ButtonLike::new(id)
-                .tab_index(tab_index)
-                .full_width()
-                .size(ui::ButtonSize::Medium)
-                .style(ui::ButtonStyle::Subtle)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .gap_4()
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .gap_2()
-                                .child(
-                                    ui::Icon::new(icon)
-                                        .size(IconSize::Small)
-                                        .color(Color::Muted),
-                                )
-                                .child(Label::new(label).size(LabelSize::Small)),
-                        )
-                        .child(key_binding),
+    /// Empty state #3 ("Nothing lit yet"): keyboard hints only, no buttons.
+    fn render_empty_project_state(cx: &App) -> impl IntoElement {
+        let shortcut = |action: &dyn Action| {
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            keymap.bindings_for_action(action).last().map(|binding| {
+                SharedString::from(
+                    binding
+                        .keystrokes()
+                        .iter()
+                        .map(|keystroke| keystroke.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" "),
                 )
-                .on_click(move |_, window, cx| {
-                    focus_handle.dispatch_action(&*action, window, cx);
-                })
-        };
-
-        let toggle_chat_action = features
-            .agents
-            .then(|| {
-                cx.build_action("agent_chat::ToggleChatPanel", None)
-                    .log_err()
             })
-            .flatten();
-
-        v_flex()
-            .w(px(300.))
-            .max_w_full()
-            .px_4()
-            .items_center()
-            .gap_3()
-            .child(
-                div()
-                    .opacity(0.6)
-                    .child(ui::MoonMark::small().size(px(32.))),
-            )
-            .child(
-                v_flex()
-                    .items_center()
-                    .gap_0p5()
-                    .when_some(project_name, |this, name| {
-                        this.child(
-                            Label::new(name)
-                                .size(LabelSize::Default)
-                                .weight(gpui::FontWeight::MEDIUM),
-                        )
-                    })
-                    .child(
-                        Label::new(ui_text::text!("No file open"))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(action_row(
-                        "empty-pane-go-to-file",
-                        ui_text::text!("Go to File"),
-                        IconName::MagnifyingGlass,
-                        crate::ToggleFileFinder::default().boxed_clone(),
-                        0,
-                    ))
-                    .child(action_row(
-                        "empty-pane-search-project",
-                        ui_text::text!("Search Project"),
-                        IconName::FolderSearch,
-                        moon_actions::text_finder::Toggle.boxed_clone(),
-                        1,
-                    ))
-                    .child(action_row(
-                        "empty-pane-new-file",
-                        ui_text::text!("New File"),
-                        IconName::Plus,
-                        NewFile.boxed_clone(),
-                        2,
-                    ))
-                    .when_some(toggle_chat_action, |this, action| {
-                        this.child(action_row(
-                            "empty-pane-toggle-agent-chat",
-                            ui_text::text!("Toggle Agent Chat"),
-                            IconName::AgentChatRoundLine,
-                            action,
-                            3,
-                        ))
-                    }),
-            )
+        };
+        let open_file_keys = shortcut(&moon_actions::moon_bar::Toggle {
+            mode: Some(moon_actions::moon_bar::MoonBarMode::Files),
+        })
+        .or_else(|| shortcut(&crate::ToggleFileFinder::default()));
+        let ask_agent_keys = shortcut(&moon_actions::agent::InlineAsk);
+        ui::editor_empty_body(open_file_keys, ask_agent_keys)
     }
 }
 
@@ -5346,6 +5318,35 @@ fn tab_icon_slot(icon: AnyElement, is_active: bool) -> impl IntoElement {
         .child(icon)
 }
 
+fn tab_indicator(
+    item: &dyn ItemHandle,
+    agent_file_markers: &[crate::markers::FileMarker],
+    cx: &App,
+) -> Option<TabIndicator> {
+    let mut state = TabFileState {
+        file_conflict: item.has_conflict(cx),
+        modified: item.is_dirty(cx),
+        ..TabFileState::default()
+    };
+    for marker in agent_file_markers {
+        match marker {
+            crate::markers::FileMarker::AgentUnreviewed { .. } => state.agent_pending_review = true,
+            crate::markers::FileMarker::AgentConflicted => state.agent_conflicted = true,
+        }
+    }
+    TabIndicator::resolve(state)
+}
+
+/// The parent directories an item shows to tell same-named tabs apart: the item's text at
+/// `detail` without the file name, e.g. "http" for "http/mod.rs".
+fn tab_detail_text(text_with_detail: &str, name: &str) -> Option<SharedString> {
+    let parent = text_with_detail
+        .strip_suffix(name)?
+        .trim_end_matches(['/', '\\'])
+        .trim();
+    (!parent.is_empty()).then(|| SharedString::from(parent.to_string()))
+}
+
 pub fn render_item_indicator(item: Box<dyn ItemHandle>, cx: &App) -> Option<Indicator> {
     maybe!({
         let indicator_color = match (item.has_conflict(cx), item.is_dirty(cx)) {
@@ -5383,6 +5384,25 @@ impl Render for DraggedTab {
             .child(label)
             .render(window, cx)
             .font(ui_font)
+    }
+}
+
+#[cfg(test)]
+mod tab_rendering_tests {
+    use super::tab_detail_text;
+
+    #[test]
+    fn tab_detail_is_the_parent_part_of_the_detailed_text() {
+        assert_eq!(
+            tab_detail_text("http/mod.rs", "mod.rs").as_deref(),
+            Some("http")
+        );
+        assert_eq!(
+            tab_detail_text("src/http/mod.rs", "mod.rs").as_deref(),
+            Some("src/http")
+        );
+        assert_eq!(tab_detail_text("mod.rs", "mod.rs"), None);
+        assert_eq!(tab_detail_text("other.rs", "mod.rs"), None);
     }
 }
 

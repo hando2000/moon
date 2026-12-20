@@ -394,7 +394,47 @@ static VISUAL_CARDS: &[VisualCard] = &[
             },
         ],
     },
+    VisualCard {
+        name: "Chrome",
+        full_bleed: false,
+        reduce_motion: true,
+        cells: &[
+            VisualCell {
+                id: "title-bar",
+                width: CHROME_WIDE_CELL_WIDTH,
+                height: 220.0,
+                render: render_chrome_title_bar,
+            },
+            VisualCell {
+                id: "editor-tab",
+                width: CHROME_WIDE_CELL_WIDTH,
+                height: 150.0,
+                render: render_chrome_editor_tab,
+            },
+            VisualCell {
+                id: "status-bar",
+                width: 880.0,
+                height: 200.0,
+                render: render_chrome_status_bar,
+            },
+            VisualCell {
+                id: "activity-bar",
+                width: 520.0,
+                height: 300.0,
+                render: render_chrome_activity_bar,
+            },
+            VisualCell {
+                id: "editor-empty",
+                width: CHROME_WIDE_CELL_WIDTH,
+                height: 300.0,
+                render: render_chrome_editor_empty,
+            },
+        ],
+    },
 ];
+
+/// The wide rows of the Chrome card (title bar, editor tab, editor area).
+const CHROME_WIDE_CELL_WIDTH: f32 = 1392.0;
 
 /// The Home card frame (1200×620).
 const HOME_CELL_WIDTH: f32 = 1200.0;
@@ -3010,4 +3050,123 @@ fn run_vietnamese_visual_test(
     cx.update_window(window.into(), |_, window, _cx| window.remove_window())
         .log_err();
     result
+}
+
+fn chrome_caption(text: &'static str, cx: &gpui::App) -> gpui::AnyElement {
+    use ui::prelude::*;
+    div()
+        .text_size(px(11.0))
+        .line_height(px(16.0))
+        .text_color(cx.theme().colors().text_muted)
+        .child(text)
+        .into_any_element()
+}
+
+fn render_chrome_title_bar(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    use ui::prelude::*;
+    let colors = cx.theme().colors();
+    let (border, background) = (colors.border_variant, colors.title_bar_background);
+    v_flex()
+        .size_full()
+        .gap(px(10.0))
+        .children(
+            title_bar::title_bar_scene::TitleBarScene::card_rows()
+                .into_iter()
+                .map(|(_, scene)| {
+                    div()
+                        .w_full()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(border)
+                        .bg(background)
+                        .overflow_hidden()
+                        .child(scene)
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_chrome_editor_tab(window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    use ui::prelude::*;
+    let cells: Vec<gpui::AnyElement> = ui::EditorTabPreviewState::ALL
+        .into_iter()
+        .map(|state| {
+            v_flex()
+                .w(px(268.0))
+                .gap(px(6.0))
+                .child(ui::editor_tab_preview(state, window, cx))
+                .child(chrome_caption(state.caption(), cx))
+                .into_any_element()
+        })
+        .collect();
+    let mut rows = Vec::new();
+    let mut cells = cells.into_iter().peekable();
+    while cells.peek().is_some() {
+        rows.push(h_flex().gap(px(13.0)).children(cells.by_ref().take(5)));
+    }
+    v_flex()
+        .size_full()
+        .gap(px(14.0))
+        .children(rows)
+        .into_any_element()
+}
+
+fn render_chrome_status_bar(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    use ui::prelude::*;
+    v_flex()
+        .size_full()
+        .gap(px(10.0))
+        .children(
+            workspace::status_bar::StatusBarScene::card_rows()
+                .into_iter()
+                .map(|(name, scene)| {
+                    h_flex()
+                        .gap(px(12.0))
+                        .child(div().w(px(110.0)).child(chrome_caption(name, cx)))
+                        .child(div().flex_1().child(scene))
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_chrome_activity_bar(window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    use ui::prelude::*;
+    use workspace::activity_bar::{ActivityBarPreviewState, activity_bar_preview};
+    let cells: Vec<gpui::AnyElement> = ActivityBarPreviewState::ALL
+        .into_iter()
+        .map(|state| {
+            v_flex()
+                .w(px(160.0))
+                .gap(px(6.0))
+                .child(activity_bar_preview(state, window, cx))
+                .child(chrome_caption(state.caption(), cx))
+                .into_any_element()
+        })
+        .collect();
+    let mut rows = Vec::new();
+    let mut cells = cells.into_iter().peekable();
+    while cells.peek().is_some() {
+        rows.push(h_flex().gap(px(16.0)).children(cells.by_ref().take(3)));
+    }
+    v_flex()
+        .size_full()
+        .gap(px(14.0))
+        .children(rows)
+        .into_any_element()
+}
+
+fn render_chrome_editor_empty(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    use ui::prelude::*;
+    div()
+        .size_full()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(cx.theme().colors().border_variant)
+        .overflow_hidden()
+        .child(ui::editor_empty_preview(
+            Some("⌘P".into()),
+            Some("⌘I".into()),
+            cx,
+        ))
+        .into_any_element()
 }

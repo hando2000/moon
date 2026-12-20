@@ -1,8 +1,8 @@
 use gpui::{AnyElement, ScrollHandle};
 use smallvec::SmallVec;
 
-use crate::Tab;
 use crate::prelude::*;
+use crate::{SlideTrack, Tab, TerminatorUnderline, TerminatorVariant};
 
 #[derive(IntoElement, RegisterComponent)]
 pub struct TabBar {
@@ -11,6 +11,7 @@ pub struct TabBar {
     children: SmallVec<[AnyElement; 2]>,
     end_children: SmallVec<[AnyElement; 2]>,
     scroll_handle: Option<ScrollHandle>,
+    terminator: Option<(SlideTrack, TerminatorVariant)>,
 }
 
 impl TabBar {
@@ -21,7 +22,15 @@ impl TabBar {
             children: SmallVec::new(),
             end_children: SmallVec::new(),
             scroll_handle: None,
+            terminator: None,
         }
+    }
+
+    /// Draws the single terminator underline of this bar under the tab marked with
+    /// [`Tab::underline_anchor`] on the same track. It slides when the active tab changes.
+    pub fn terminator(mut self, track: SlideTrack, variant: TerminatorVariant) -> Self {
+        self.terminator = Some((track, variant));
+        self
     }
 
     pub fn track_scroll(mut self, scroll_handle: &ScrollHandle) -> Self {
@@ -125,7 +134,10 @@ impl RenderOnce for TabBar {
                                 cx.track_scroll(&scroll_handle)
                             })
                             .children(self.children),
-                    ),
+                    )
+                    .when_some(self.terminator, |this, (track, variant)| {
+                        this.child(TerminatorUnderline::new(track, variant))
+                    }),
             )
             .when(!self.end_children.is_empty(), |this| {
                 this.child(

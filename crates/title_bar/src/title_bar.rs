@@ -1,5 +1,6 @@
 mod application_menu;
 mod onboarding_banner;
+pub mod title_bar_scene;
 mod title_bar_settings;
 mod update_version;
 
@@ -32,6 +33,10 @@ use settings::Settings as _;
 
 use std::path::Path;
 use theme::ActiveTheme;
+use title_bar_scene::{
+    AgentStatus, agent_status_aria_label, agent_status_from_sessions, agent_status_pill,
+    branch_label, moon_bar_trigger, no_project_label, project_name_label,
+};
 use title_bar_settings::TitleBarSettings;
 use ui::{
     ButtonLike, IconWithIndicator, Indicator, PopoverMenu, TintColor, Tooltip, prelude::*,
@@ -193,13 +198,9 @@ fn render_project_tab(
                 .when_some(activity, |this, activity| match activity {
                     AgentActivity::Working
                     | AgentActivity::ToReview(_)
-                    | AgentActivity::NeedsInput => this.child(
-                        div()
-                            .size(px(6.0))
-                            .rounded_full()
-                            .bg(harvest)
-                            .flex_none(),
-                    ),
+                    | AgentActivity::NeedsInput => {
+                        this.child(div().size(px(6.0)).rounded_full().bg(harvest).flex_none())
+                    }
                     AgentActivity::SignIn => this.child(
                         Icon::new(IconName::Warning)
                             .size(IconSize::XSmall)
@@ -322,6 +323,8 @@ impl Render for TitleBar {
         let is_git_enabled = ProjectSettings::get_global(cx).git.enabled.status;
 
         let show_menus = show_menus(cx);
+        let has_project =
+            self.worktree_count(cx) > 0 || self.project.read(cx).is_via_remote_server();
 
         let mut children = <ArrayVec<_, 5>>::new();
 
@@ -428,16 +431,15 @@ impl Render for TitleBar {
                                     },
                                 )
                                 .children(self.render_restricted_mode(cx))
-                                .when(render_project_items, |title_bar| {
+                                .when(!has_project, |title_bar| {
+                                    title_bar.child(no_project_label(cx))
+                                })
+                                .when(render_project_items && has_project, |title_bar| {
                                     title_bar
                                         .when(title_bar_settings.show_project_items, |title_bar| {
-                                            title_bar
-                                                .children(self.render_project_host(cx))
-                                                .child(self.render_project_tabs(
-                                                    project_name,
-                                                    window,
-                                                    cx,
-                                                ))
+                                            title_bar.children(self.render_project_host(cx)).child(
+                                                self.render_project_tabs(project_name, window, cx),
+                                            )
                                         })
                                         .when_some(
                                             repository.filter(|_| is_git_enabled),
@@ -458,21 +460,24 @@ impl Render for TitleBar {
 
         let moon_bar_width =
             workspace::moon_frame::moon_bar_trigger_width(window.viewport_size().width);
-        let moon_bar_trigger = self.render_moon_bar_trigger(moon_bar_width, window, cx);
-        children.push(
-            h_flex()
-                .flex_none()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .px_2()
-                .child(
-                    div()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(moon_bar_trigger),
-                )
-                .into_any_element(),
-        );
+        if has_project {
+            let moon_bar_trigger = self.render_moon_bar_trigger(moon_bar_width, window, cx);
+            children.push(
+                h_flex()
+                    .flex_none()
+                    .h_full()
+                    .items_center()
+                    .justify_center()
+                    .px_2()
+                    .child(
+                        div()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(moon_bar_trigger),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let agent_status = self.render_agent_status(cx);
 
         let banner = title_bar_settings
             .show_onboarding_banner
@@ -493,7 +498,8 @@ impl Render for TitleBar {
                         .gap_1()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .when_some(banner, |this, banner| this.child(banner))
-                        .child(self.update_version.clone()),
+                        .child(self.update_version.clone())
+                        .children(agent_status),
                 )
                 .into_any_element(),
         );
@@ -612,6 +618,16 @@ impl TitleBar {
             cx.notify();
         }));
 
+        if let Some(directory) = agent_spi::session_directory(cx) {
+            subscriptions.push(cx.subscribe(&directory, |_, _, _, cx| cx.notify()));
+        }
+        if let Some(changes) = agent_spi::provider_status_changes(cx) {
+            subscriptions.push(cx.observe(&changes, |_, _, cx| cx.notify()));
+        }
+        if let Some(changes) = agent_spi::agent_registry_changes(cx) {
+            subscriptions.push(cx.observe(&changes, |_, _, cx| cx.notify()));
+        }
+
         let banner = None;
 
         let mut this = Self {
@@ -666,10 +682,7 @@ impl TitleBar {
         }
         self.moon_bar_trigger_view = None;
 
-        let theme = cx.theme().clone();
-        let colors = theme.colors();
-        let moon = theme.moon();
-        let border_width = theme.moon_tokens().border_width.max(px(1.0));
+        let colors = cx.theme().colors();
         let focus_ring = BoxShadow {
             color: colors.border_focused,
             offset: point(px(0.), px(0.)),
@@ -677,50 +690,22 @@ impl TitleBar {
             spread_radius: px(2.),
             inset: false,
         };
-        let show_shortcut_hint = pill_width >= px(300.0);
+        let hover_border = colors.border;
         let shortcut_hint = if cfg!(target_os = "macos") {
             "⌘P"
         } else {
             "Ctrl+P"
         };
+        let shortcut = (pill_width >= px(300.0)).then(|| SharedString::new_static(shortcut_hint));
 
-        h_flex()
+        moon_bar_trigger(pill_width, shortcut, cx)
             .id("title-bar-search-pill")
             .role(Role::Button)
-            .aria_label(ui_text::text!("Search files and commands"))
+            .aria_label(ui_text::text!("Search files, commands, symbols…"))
             .tab_index(0isize)
             .cursor_pointer()
-            .w(pill_width)
-            .h(workspace::moon_frame::MOON_BAR_TRIGGER_HEIGHT)
-            .px_2p5()
-            .gap_1p5()
-            .items_center()
-            .rounded_md()
-            .border(border_width)
-            .border_color(colors.border_variant)
-            .bg(moon.surface_panel)
-            .hover(|style| style.border_color(colors.border).bg(colors.element_hover))
+            .hover(move |style| style.border_color(hover_border))
             .focus_visible(move |style| style.shadow(vec![focus_ring]))
-            .child(
-                Icon::new(IconName::MagnifyingGlass)
-                    .size(IconSize::Small)
-                    .color(Color::Muted),
-            )
-            .child(
-                div().flex_1().min_w_0().child(
-                    Label::new(ui_text::text!("Search files and commands"))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .truncate(),
-                ),
-            )
-            .when(show_shortcut_hint, |this| {
-                this.child(
-                    Label::new(shortcut_hint)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                )
-            })
             .tooltip(Tooltip::text(ui_text::text!(
                 "Search files (⌘P) · Commands (⇧⌘P)"
             )))
@@ -736,6 +721,51 @@ impl TitleBar {
                 }
             }))
             .into_any_element()
+    }
+
+    fn agent_status(&self, cx: &App) -> Option<AgentStatus> {
+        let registry = agent_spi::agent_registry(cx);
+        let sessions = agent_spi::session_directory(cx)
+            .map(|directory| directory.read(cx).0.sessions(cx))
+            .unwrap_or_default();
+        let provider_status = agent_spi::provider_status(cx);
+        let idle_provider = registry
+            .profile_ids()
+            .into_iter()
+            .find(|id| {
+                provider_status
+                    .as_ref()
+                    .is_none_or(|status| status.status(id).is_ready())
+            })
+            .map(|id| (registry.display_name(&id), registry.icon(&id)));
+        agent_status_from_sessions(&sessions, |id| registry.display_name(id), idle_provider)
+    }
+
+    fn render_agent_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let status = self.agent_status(cx)?;
+        let orbit_shortcut = cfg!(target_os = "macos").then(|| SharedString::new_static("⌥⌘0"));
+        let aria_label = agent_status_aria_label(&status);
+        Some(
+            agent_status_pill(&status, orbit_shortcut, None, cx)
+                .id("title-bar-agent-status")
+                .role(Role::Button)
+                .aria_label(aria_label)
+                .tab_index(0isize)
+                .cursor_pointer()
+                .tooltip(Tooltip::text(ui_text::text!("Open Orbit")))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let action = moon_actions::agent::ToggleOrbit;
+                    if let Some(workspace) = this.workspace.upgrade() {
+                        workspace
+                            .read(cx)
+                            .focus_handle(cx)
+                            .dispatch_action(&action, window, cx);
+                    } else {
+                        window.dispatch_action(action.boxed_clone(), cx);
+                    }
+                }))
+                .into_any_element(),
+        )
     }
 
     fn worktree_count(&self, cx: &App) -> usize {
@@ -1083,18 +1113,27 @@ impl TitleBar {
                 ))
             })
             .trigger_with_tooltip(
-                Button::new("project_name_trigger", display_name)
-                    .label_size(LabelSize::Small)
+                ButtonLike::new("project_name_trigger")
                     .tab_index(0isize)
-                    .when(self.worktree_count(cx) > 1, |this| {
-                        this.end_icon(
-                            Icon::new(IconName::ChevronDown)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                    })
+                    .aria_label(display_name.clone())
                     .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .when(!is_project_selected, |s| s.color(Color::Muted)),
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                project_name_label(display_name, cx)
+                                    .when(!is_project_selected, |label| {
+                                        label.text_color(cx.theme().colors().text_muted)
+                                    }),
+                            )
+                            .when(self.worktree_count(cx) > 1, |this| {
+                                this.child(
+                                    Icon::new(IconName::ChevronDown)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Muted),
+                                )
+                            }),
+                    ),
                 move |_window, cx| {
                     Tooltip::for_action(
                         ui_text::text!("Recent Projects"),
@@ -1115,7 +1154,7 @@ impl TitleBar {
     ) -> Option<AnyElement> {
         let workspace = self.workspace.upgrade()?;
 
-        let (branch_name, icon_info, is_detached_head) = {
+        let (branch_name, is_dirty, is_detached_head) = {
             let repo = repository.read(cx);
 
             let is_detached_head = repo.branch.is_none();
@@ -1137,24 +1176,19 @@ impl TitleBar {
 
             let status = repo.status_summary();
             let tracked = status.index + status.worktree;
-            let icon_info = if status.conflict > 0 {
-                (IconName::Warning, Color::VersionControlConflict)
-            } else if tracked.modified > 0 {
-                (IconName::SquareDot, Color::VersionControlModified)
-            } else if tracked.added > 0 || status.untracked > 0 {
-                (IconName::SquarePlus, Color::VersionControlAdded)
-            } else if tracked.deleted > 0 {
-                (IconName::SquareMinus, Color::VersionControlDeleted)
-            } else {
-                (IconName::GitBranch, Color::Muted)
-            };
+            let is_dirty = status.conflict > 0
+                || status.untracked > 0
+                || tracked.modified > 0
+                || tracked.added > 0
+                || tracked.deleted > 0;
 
-            (branch_name, icon_info, is_detached_head)
+            (branch_name, is_dirty, is_detached_head)
         };
 
         let settings = TitleBarSettings::get_global(cx);
         let effective_repository = Some(repository);
 
+        let is_linked_worktree = linked_worktree_name.is_some();
         let worktree_label =
             linked_worktree_name.unwrap_or_else(|| ui_text::text!("Primary worktree"));
 
@@ -1178,7 +1212,9 @@ impl TitleBar {
             worktree_label.clone()
         };
 
-        let worktree_button = settings.show_worktree_name.then(|| {
+        // The primary worktree is implied: the card shows only "moon-core ⎇ main".
+        let show_worktree = settings.show_worktree_name && (is_linked_worktree || is_creating);
+        let worktree_button = show_worktree.then(|| {
             let project = self.project.clone();
             let workspace_handle = workspace.downgrade();
             PopoverMenu::new("worktree-picker-menu")
@@ -1220,22 +1256,13 @@ impl TitleBar {
         let branch_picker = branch_name.and_then(|branch_name| {
             settings.show_branch_name.then(|| {
                 let branch_tooltip_label = branch_name.clone();
-                let (branch_icon, branch_icon_color) = if settings.show_branch_status_icon {
-                    icon_info
-                } else {
-                    (IconName::GitBranch, Color::Muted)
-                };
+                let show_dirty = settings.show_branch_status_icon && is_dirty;
 
-                let trigger = Button::new("project_branch_trigger", branch_name)
+                let trigger = ButtonLike::new("project_branch_trigger")
                     .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .label_size(LabelSize::Small)
-                    .color(Color::Muted)
                     .tab_index(0isize)
-                    .start_icon(
-                        Icon::new(branch_icon)
-                            .size(IconSize::XSmall)
-                            .color(branch_icon_color),
-                    );
+                    .aria_label(branch_name.clone())
+                    .child(branch_label(branch_name, show_dirty, cx));
 
                 PopoverMenu::new("branch-menu")
                     .menu(move |window, cx| {
@@ -1434,7 +1461,11 @@ mod tests {
 
         struct CustomMoonBarTrigger;
         impl Render for CustomMoonBarTrigger {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 div().id("custom-moon-bar-trigger").size_full()
             }
         }

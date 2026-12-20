@@ -107,6 +107,16 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn hide_button_setting(&self, _: &App) -> Option<HideStatusItem> {
         None
     }
+    /// The text tab naming this panel in the bottom dock header ("Terminal"). Panels that return
+    /// `None` draw their own chrome and get no dock header.
+    fn dock_tab_label(&self) -> Option<&'static str> {
+        None
+    }
+    /// Right-aligned detail in the bottom dock header while this panel is shown, such as
+    /// "zsh · moon-core".
+    fn dock_header_detail(&self, _window: &Window, _cx: &App) -> Option<SharedString> {
+        None
+    }
 }
 
 pub trait PanelHandle: Send + Sync {
@@ -141,6 +151,8 @@ pub trait PanelHandle: Send + Sync {
     fn enabled(&self, cx: &App) -> bool;
     fn is_agent_panel(&self, cx: &App) -> bool;
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem>;
+    fn dock_tab_label(&self, cx: &App) -> Option<&'static str>;
+    fn dock_header_detail(&self, window: &Window, cx: &App) -> Option<SharedString>;
     fn move_to_next_position(&self, window: &mut Window, cx: &mut App) {
         let current_position = self.position(window, cx);
         let next_position = [
@@ -256,6 +268,14 @@ where
 
     fn to_any(&self) -> AnyView {
         self.clone().into()
+    }
+
+    fn dock_tab_label(&self, cx: &App) -> Option<&'static str> {
+        self.read(cx).dock_tab_label()
+    }
+
+    fn dock_header_detail(&self, window: &Window, cx: &App) -> Option<SharedString> {
+        self.read(cx).dock_header_detail(window, cx)
     }
 
     fn panel_focus_handle(&self, cx: &App) -> FocusHandle {
@@ -1388,9 +1408,197 @@ impl Dock {
     }
 }
 
+/// Where a bottom dock header tab leads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockTabTarget {
+    /// A panel of the bottom dock, by index.
+    Panel(usize),
+    /// Project diagnostics.
+    Problems,
+    /// The log / output view.
+    Output,
+}
+
+/// One text tab in the bottom dock header ("Terminal", "Problems", "Output").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DockTab {
+    pub label: SharedString,
+    pub target: DockTabTarget,
+    pub active: bool,
+}
+
+/// The bottom dock header tabs: every panel that names a dock tab, in dock order, then Problems
+/// and Output when their views exist. The shown panel's tab is the active one.
+pub fn bottom_dock_tabs(
+    panels: &[(usize, &'static str)],
+    visible_panel: Option<usize>,
+    problems_available: bool,
+    output_available: bool,
+) -> Vec<DockTab> {
+    let mut tabs: Vec<DockTab> = panels
+        .iter()
+        .map(|(index, label)| DockTab {
+            label: SharedString::new_static(label),
+            target: DockTabTarget::Panel(*index),
+            active: visible_panel == Some(*index),
+        })
+        .collect();
+    if problems_available {
+        tabs.push(DockTab {
+            label: SharedString::new_static("Problems"),
+            target: DockTabTarget::Problems,
+            active: false,
+        });
+    }
+    if output_available {
+        tabs.push(DockTab {
+            label: SharedString::new_static("Output"),
+            target: DockTabTarget::Output,
+            active: false,
+        });
+    }
+    tabs
+}
+
+/// Called when a bottom dock header tab is clicked.
+pub type DockTabHandler = std::rc::Rc<dyn Fn(DockTabTarget, &mut Window, &mut App)>;
+
+/// Height of the bottom dock header row (Workspace card: `grid-template-rows: 30px 1fr`).
+pub const DOCK_HEADER_HEIGHT: Pixels = px(30.);
+
+/// The bottom dock header: 12px text tabs 16 apart (active `text-primary` 500, others
+/// `text-tertiary`) and a right-aligned detail such as "zsh · moon-core".
+pub fn render_dock_header(
+    tabs: Vec<DockTab>,
+    detail: Option<SharedString>,
+    on_select: Option<DockTabHandler>,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let colors = cx.theme().colors();
+    h_flex()
+        .id("dock-header")
+        .flex_none()
+        .h(DOCK_HEADER_HEIGHT)
+        .w_full()
+        .px(px(12.))
+        .gap(px(16.))
+        .items_center()
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .children(tabs.into_iter().enumerate().map(|(index, tab)| {
+            let target = tab.target;
+            let on_select = on_select.clone();
+            div()
+                .id(("dock-tab", index))
+                .cursor_pointer()
+                .when(tab.active, |this| {
+                    this.text_color(colors.text)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                })
+                .when(!tab.active, |this| {
+                    this.text_color(colors.text_placeholder)
+                        .hover(|style| style.text_color(colors.text_muted))
+                })
+                .child(tab.label)
+                .when_some(on_select, |this, on_select| {
+                    this.on_click(move |_, window, cx| on_select(target, window, cx))
+                })
+        }))
+        .child(div().flex_1())
+        .when_some(detail, |this, detail| {
+            this.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(colors.text_placeholder)
+                    .child(detail),
+            )
+        })
+}
+
+/// The `surface-sunken` well that holds a bottom dock panel under its header.
+pub fn render_dock_well(content: impl IntoElement, cx: &App) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_h_0()
+        .mx(px(8.))
+        .mb(px(8.))
+        .rounded(px(6.))
+        .overflow_hidden()
+        .bg(cx.theme().moon().surface_sunken)
+        .child(content)
+}
+
+/// Workspace card dock: header over the sunken well, drawn from plain data for visual tests. The
+/// live bottom dock renders the same header and well around its panel.
+pub fn dock_preview(
+    tabs: Vec<DockTab>,
+    detail: Option<SharedString>,
+    well_content: impl IntoElement,
+    cx: &App,
+) -> gpui::Div {
+    v_flex()
+        .size_full()
+        .bg(cx.theme().moon().surface_panel)
+        .border_t_1()
+        .border_color(cx.theme().colors().border_variant)
+        .child(render_dock_header(tabs, detail, None, cx))
+        .child(render_dock_well(well_content, cx))
+}
+
+impl Dock {
+    fn header_tabs(&self, cx: &App) -> Option<(Vec<DockTab>, usize)> {
+        if self.position != DockPosition::Bottom {
+            return None;
+        }
+        let visible_index = self.active_panel_index?;
+        let visible = self.panel_entries.get(visible_index)?;
+        visible.panel.dock_tab_label(cx)?;
+        let panels: Vec<(usize, &'static str)> = self
+            .panel_entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| entry.panel.dock_tab_label(cx).map(|label| (index, label)))
+            .collect();
+        let problems_available = cx.build_action("diagnostics::Deploy", None).is_ok();
+        Some((
+            bottom_dock_tabs(&panels, Some(visible_index), problems_available, true),
+            visible_index,
+        ))
+    }
+
+    fn dock_tab_handler(&self, cx: &mut Context<Self>) -> DockTabHandler {
+        let dock = cx.weak_entity();
+        std::rc::Rc::new(move |target, window, cx| match target {
+            DockTabTarget::Panel(index) => {
+                if let Err(error) = dock.update(cx, |dock, cx| {
+                    dock.activate_panel(index, window, cx);
+                    if let Some(panel) = dock.panel_entries.get(index) {
+                        window.focus(&panel.panel.activation_focus_handle(cx), cx);
+                    }
+                }) {
+                    log::error!("dock closed before its tab was activated: {error}");
+                }
+            }
+            DockTabTarget::Problems => match cx.build_action("diagnostics::Deploy", None) {
+                Ok(action) => window.dispatch_action(action, cx),
+                Err(error) => log::error!("problems view is unavailable: {error}"),
+            },
+            DockTabTarget::Output => window.dispatch_action(Box::new(crate::OpenLog), cx),
+        })
+    }
+}
+
 impl Render for Dock {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dispatch_context = Self::dispatch_context();
+        let header = self.header_tabs(cx).map(|(tabs, visible_index)| {
+            let detail = self
+                .panel_entries
+                .get(visible_index)
+                .and_then(|entry| entry.panel.dock_header_detail(window, cx));
+            render_dock_header(tabs, detail, Some(self.dock_tab_handler(cx)), cx)
+        });
         if let Some(entry) = self.visible_entry() {
             let position = self.position;
             let create_resize_handle = || {
@@ -1478,19 +1686,29 @@ impl Render for Dock {
                     DockPosition::Right => this.border_l_1(),
                     DockPosition::Bottom => this.border_t_1(),
                 })
-                .child(
-                    div()
-                        .map(|this| match self.position().axis() {
-                            Axis::Horizontal => this.w_full().h_full(),
-                            Axis::Vertical => this.h_full().w_full(),
-                        })
-                        .child(
-                            entry
-                                .panel
-                                .to_any()
-                                .cached(StyleRefinement::default().v_flex().size_full()),
+                .map(|this| {
+                    let panel = entry
+                        .panel
+                        .to_any()
+                        .cached(StyleRefinement::default().v_flex().size_full());
+                    match header {
+                        Some(header) => this.child(
+                            v_flex()
+                                .size_full()
+                                .bg(cx.theme().moon().surface_panel)
+                                .child(header)
+                                .child(render_dock_well(panel, cx)),
                         ),
-                )
+                        None => this.child(
+                            div()
+                                .map(|this| match self.position().axis() {
+                                    Axis::Horizontal => this.w_full().h_full(),
+                                    Axis::Vertical => this.h_full().w_full(),
+                                })
+                                .child(panel),
+                        ),
+                    }
+                })
                 .when(self.resizable(cx), |this| {
                     this.child(create_resize_handle())
                 })
@@ -1901,5 +2119,33 @@ pub mod test {
         fn focus_handle(&self, _cx: &App) -> FocusHandle {
             self.focus_handle.clone()
         }
+    }
+}
+
+#[cfg(test)]
+mod dock_header_tests {
+    use super::*;
+
+    #[test]
+    fn bottom_dock_tabs_follow_the_card() {
+        let tabs = bottom_dock_tabs(&[(0, "Terminal")], Some(0), true, true);
+        let labels: Vec<&str> = tabs.iter().map(|tab| tab.label.as_ref()).collect();
+        assert_eq!(labels, vec!["Terminal", "Problems", "Output"]);
+        assert_eq!(
+            tabs.iter().map(|tab| tab.active).collect::<Vec<_>>(),
+            vec![true, false, false]
+        );
+        assert_eq!(tabs[1].target, DockTabTarget::Problems);
+        assert_eq!(tabs[2].target, DockTabTarget::Output);
+    }
+
+    #[test]
+    fn bottom_dock_tabs_skip_missing_views() {
+        let tabs = bottom_dock_tabs(&[(0, "Terminal"), (2, "Debug")], Some(2), false, true);
+        let labels: Vec<&str> = tabs.iter().map(|tab| tab.label.as_ref()).collect();
+        assert_eq!(labels, vec!["Terminal", "Debug", "Output"]);
+        assert_eq!(tabs[1].target, DockTabTarget::Panel(2));
+        assert!(tabs[1].active);
+        assert!(!tabs[0].active);
     }
 }

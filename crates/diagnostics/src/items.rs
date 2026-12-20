@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use editor::{Editor, MultiBufferOffset};
+use gpui::StatefulInteractiveElement as _;
 use gpui::{
     App, Context, Entity, EventEmitter, IntoElement, ParentElement, Render, Styled, Subscription,
     Task, WeakEntity, Window,
@@ -8,7 +9,7 @@ use gpui::{
 use language::Diagnostic;
 use project::project_settings::{GoToDiagnosticSeverityFilter, ProjectSettings};
 use settings::Settings;
-use ui::{Button, ButtonLike, Color, Icon, IconName, Label, Tooltip, h_flex, prelude::*};
+use ui::{Button, Tooltip, h_flex, prelude::*};
 use util::ResultExt;
 use workspace::{HideStatusItem, StatusItemView, ToolbarItemEvent, Workspace, item::ItemHandle};
 
@@ -27,47 +28,17 @@ pub struct DiagnosticIndicator {
 }
 
 impl Render for DiagnosticIndicator {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let indicator = h_flex().gap_2().min_w_0().overflow_x_hidden();
         if !ProjectSettings::get_global(cx).diagnostics.button {
             return indicator.hidden();
         }
 
-        let show_no_problems_label = window.viewport_size().width >= px(960.);
-        let diagnostic_indicator = match (self.summary.error_count, self.summary.warning_count) {
-            (0, 0) => h_flex()
-                .gap_1()
-                .child(
-                    Icon::new(IconName::Check)
-                        .size(IconSize::Small)
-                        .color(Color::Success),
-                )
-                .when(show_no_problems_label, |this| {
-                    this.child(
-                        Label::new(ui_text::text!("No problems"))
-                            .size(LabelSize::Small)
-                            .color(Color::Success),
-                    )
-                }),
-            (error_count, warning_count) => h_flex()
-                .gap_1()
-                .when(error_count > 0, |this| {
-                    this.child(
-                        Icon::new(IconName::XCircle)
-                            .size(IconSize::Small)
-                            .color(Color::Error),
-                    )
-                    .child(Label::new(error_count.to_string()).size(LabelSize::Small))
-                })
-                .when(warning_count > 0, |this| {
-                    this.child(
-                        Icon::new(IconName::Warning)
-                            .size(IconSize::Small)
-                            .color(Color::Warning),
-                    )
-                    .child(Label::new(warning_count.to_string()).size(LabelSize::Small))
-                }),
-        };
+        let diagnostic_indicator = workspace::status_bar::diagnostics_content(
+            self.summary.error_count,
+            self.summary.warning_count,
+            cx,
+        );
 
         let status = if let Some(diagnostic) = &self.current_diagnostic {
             let message = diagnostic
@@ -120,30 +91,32 @@ impl Render for DiagnosticIndicator {
 
         indicator
             .child(
-                ButtonLike::new("diagnostic-indicator")
-                    .child(diagnostic_indicator)
-                    .tab_index(0isize)
-                    .aria_label(diagnostics_label)
-                    .tooltip(move |_window, cx| {
-                        Tooltip::for_action(ui_text::text!("Project Diagnostics"), &Deploy, cx)
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(workspace) = this.workspace.upgrade() {
-                            if this.summary.error_count == 0 && this.summary.warning_count > 0 {
-                                cx.update_default_global(
-                                    |show_warnings: &mut IncludeWarnings, _| show_warnings.0 = true,
-                                );
-                            }
-                            workspace.update(cx, |workspace, cx| {
-                                ProjectDiagnosticsEditor::deploy(
-                                    workspace,
-                                    &Default::default(),
-                                    window,
-                                    cx,
-                                )
-                            })
+                workspace::status_bar::status_item_button(
+                    "diagnostic-indicator",
+                    diagnostics_label,
+                    cx,
+                )
+                .child(diagnostic_indicator)
+                .tooltip(move |_window, cx| {
+                    Tooltip::for_action(ui_text::text!("Project Diagnostics"), &Deploy, cx)
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(workspace) = this.workspace.upgrade() {
+                        if this.summary.error_count == 0 && this.summary.warning_count > 0 {
+                            cx.update_default_global(|show_warnings: &mut IncludeWarnings, _| {
+                                show_warnings.0 = true
+                            });
                         }
-                    })),
+                        workspace.update(cx, |workspace, cx| {
+                            ProjectDiagnosticsEditor::deploy(
+                                workspace,
+                                &Default::default(),
+                                window,
+                                cx,
+                            )
+                        })
+                    }
+                })),
             )
             .children(status)
     }

@@ -85,6 +85,8 @@ pub struct TerminalPanel {
     _restoration: Task<()>,
     deferred_tasks: HashMap<TaskId, Task<()>>,
     active: bool,
+    /// One pane holding at most one terminal, as of the last render.
+    lone_terminal: bool,
 }
 
 impl TerminalPanel {
@@ -104,6 +106,7 @@ impl TerminalPanel {
             _restoration: Task::ready(()),
             deferred_tasks: HashMap::default(),
             active: false,
+            lone_terminal: true,
         };
         terminal_panel.apply_tab_bar_buttons(&terminal_panel.active_pane, cx);
         terminal_panel
@@ -149,40 +152,7 @@ impl TerminalPanel {
                 let is_focused = pane.has_focus(window, cx)
                     || pane.context_menu_focused(window, cx)
                     || has_focused_rename_editor;
-                let focus_handle = pane.focus_handle(cx);
-                let problems_button =
-                    Button::new("terminal-pane-problems", ui_text::text!("Problems"))
-                        .style(ButtonStyle::Subtle)
-                        .label_size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .start_icon(
-                            Icon::new(IconName::Warning)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                        .tooltip(move |window, cx| {
-                            if let Ok(action) = cx.build_action("diagnostics::Deploy", None) {
-                                Tooltip::for_action_in(
-                                    ui_text::text!("Open Problems"),
-                                    &*action,
-                                    &focus_handle,
-                                    cx,
-                                )
-                            } else {
-                                Tooltip::text(ui_text::text!("Open Problems"))(window, cx)
-                            }
-                        })
-                        .on_click(cx.listener(|pane, _, window, cx| {
-                            if let Some(action) =
-                                cx.build_action("diagnostics::Deploy", None).log_err()
-                            {
-                                pane.focus_handle(cx).dispatch_action(&*action, window, cx);
-                            }
-                        }));
-
-                let mut right_children = h_flex()
-                    .gap(DynamicSpacing::Base02.rems(cx))
-                    .child(problems_button);
+                let mut right_children = h_flex().gap(DynamicSpacing::Base02.rems(cx));
                 if is_focused {
                     right_children = right_children
                         .child(
@@ -1342,7 +1312,21 @@ pub fn new_terminal_pane(
         pane.set_zoomed(zoomed, cx);
         pane.set_can_navigate(false, cx);
         pane.display_nav_history_buttons(None);
-        pane.set_should_display_tab_bar(|_, _| true);
+        let tab_bar_terminal_panel = terminal_panel.downgrade();
+        pane.set_should_display_tab_bar(move |_, cx| {
+            // In the bottom dock a lone terminal is named by the dock header ("Terminal" and
+            // "zsh · moon-core"), so its own tab bar only appears once there is a choice to make.
+            // The pane is mid-render here, so the count comes from the panel, which measured it
+            // in its own render just before.
+            let in_bottom_dock = matches!(
+                TerminalSettings::get_global(cx).dock,
+                TerminalDockPosition::Bottom
+            );
+            let lone_terminal = tab_bar_terminal_panel
+                .read_with(cx, |terminal_panel, _| terminal_panel.lone_terminal)
+                .unwrap_or(false);
+            !in_bottom_dock || !lone_terminal
+        });
         pane.set_zoom_out_on_close(false);
 
         let split_closure_terminal_panel = terminal_panel.downgrade();
@@ -1499,6 +1483,11 @@ impl Render for TerminalPanel {
             .panes()
             .into_iter()
             .all(|pane| pane.read(cx).items_len() == 0);
+        let panes = self.center.panes();
+        self.lone_terminal = panes.len() == 1
+            && panes
+                .first()
+                .is_some_and(|pane| pane.read(cx).items_len() <= 1);
         let waiting_for_terminals = self.restoring || self.pending_terminals_to_add > 0;
         let restoring_placeholder = (waiting_for_terminals && no_items_in_panes).then(|| {
             let label = if self.restoring {
@@ -1826,6 +1815,45 @@ impl Panel for TerminalPanel {
             settings.terminal.get_or_insert_default().button = Some(false);
         }))
     }
+
+    fn dock_tab_label(&self) -> Option<&'static str> {
+        Some("Terminal")
+    }
+
+    fn dock_header_detail(&self, _window: &Window, cx: &App) -> Option<SharedString> {
+        let terminal_view = self
+            .active_pane
+            .read(cx)
+            .active_item()?
+            .downcast::<TerminalView>()?;
+        let terminal = terminal_view.read(cx).terminal().read(cx);
+        let directory = terminal.working_directory().and_then(|directory| {
+            directory
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        });
+        terminal_dock_detail(
+            terminal.foreground_process_command_name().as_deref(),
+            directory.as_deref(),
+        )
+    }
+}
+
+/// The bottom dock header detail for a terminal: "zsh · moon-core" (process, then the folder it
+/// runs in), or whichever half is known.
+pub fn terminal_dock_detail(
+    command: Option<&str>,
+    directory: Option<&str>,
+) -> Option<SharedString> {
+    let command = command.map(str::trim).filter(|command| !command.is_empty());
+    let directory = directory
+        .map(str::trim)
+        .filter(|directory| !directory.is_empty());
+    match (command, directory) {
+        (Some(command), Some(directory)) => Some(format!("{command} · {directory}").into()),
+        (Some(part), None) | (None, Some(part)) => Some(SharedString::from(part.to_string())),
+        (None, None) => None,
+    }
 }
 
 struct TerminalProvider(Entity<TerminalPanel>);
@@ -1870,6 +1898,19 @@ mod tests {
     use project::FakeFs;
     use settings::SettingsStore;
     use workspace::{MultiWorkspace, WorkspaceId};
+
+    #[test]
+    fn test_terminal_dock_detail() {
+        assert_eq!(
+            terminal_dock_detail(Some("zsh"), Some("moon-core")).as_deref(),
+            Some("zsh · moon-core")
+        );
+        assert_eq!(
+            terminal_dock_detail(Some("zsh"), None).as_deref(),
+            Some("zsh")
+        );
+        assert_eq!(terminal_dock_detail(Some(" "), None), None);
+    }
 
     #[test]
     fn test_prepare_empty_task() {

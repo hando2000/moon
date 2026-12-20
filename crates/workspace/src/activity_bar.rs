@@ -1,15 +1,16 @@
 use crate::dock::{Dock, PanelHandle, activate_panel_button, panel_button_context_menu};
 use crate::{ActivityBarSettings, AgentActivity, Workspace};
 use gpui::{
-    Action, Anchor, App, BoxShadow, Context, Entity, FocusHandle, Focusable as _, IntoElement,
-    ParentElement, Pixels, Render, SharedString, Styled, Subscription, Task, WeakEntity, Window,
-    point, px,
+    Action, Anchor, AnyElement, App, Axis, Bounds, BoxShadow, Context, Corners, ElementId, Entity,
+    FocusHandle, Focusable as _, FontWeight, IntoElement, ParentElement, Pixels, Render,
+    SharedString, Styled, Subscription, Task, WeakEntity, Window, canvas, fill, point, px, size,
 };
 use settings::{ActivityBarPosition, Settings as _, SettingsStore};
+use std::time::Instant;
 use std::{path::PathBuf, sync::Arc};
 use ui::{
-    ButtonSize, ContextMenu, CountBadge, Icon, IconButton, IconName, IconSize, PopoverMenu,
-    Tooltip, prelude::*, right_click_menu,
+    ButtonSize, ContextMenu, Icon, IconButton, IconName, IconSize, PopoverMenu, SlideMotion,
+    SlideTrack, StatusGlyph, StatusGlyphKind, Tooltip, prelude::*, right_click_menu,
 };
 use util::ResultExt as _;
 
@@ -270,6 +271,8 @@ impl ActivityBar {
     fn render_entry(
         &self,
         entry: ActivityBarEntry,
+        selection_track: &SlideTrack,
+        selection_focused: &mut bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -285,42 +288,45 @@ impl ActivityBar {
                 .icon_label(window, cx)
                 .and_then(|label| label.parse::<usize>().ok()),
         };
+        let panel_focused = match &entry {
+            ActivityBarEntry::Panel { panel, .. } => {
+                is_active && panel.panel_focus_handle(cx).contains_focused(window, cx)
+            }
+        };
+        if is_active {
+            *selection_focused = panel_focused;
+        }
+        let slot_state = ActivityButtonState {
+            selected: is_active,
+            count: badge_count,
+            ..ActivityButtonState::default()
+        };
+        let selection_track = selection_track.clone();
 
         let icon_rems = icon_rems(window, cx);
         let button_height = button_height(window, cx);
-        let bar_on_right = on_right(cx);
-        let theme = cx.theme().clone();
-        let active_indicator_color = theme.moon().accent_human;
-        let focus_glow = theme.moon().focus_glow;
-        let focus_glow_blur = theme.moon_tokens().focus_glow_blur;
         let button = move |is_menu_open: bool| {
             let action = action.boxed_clone();
             let focus_handle = focus_handle.clone();
             let tooltip = tooltip.clone();
             // Include active state in element ID to invalidate the cached
             // tooltip when panel state changes (e.g., via keyboard shortcut)
-            IconButton::new((key, is_active as u64), icon)
-                .size(ButtonSize::Large)
-                .width(button_height)
-                .height(button_height.into())
-                .icon_size(IconSize::Custom(icon_rems))
-                .icon_color(if is_active {
-                    Color::Default
-                } else {
-                    Color::Muted
-                })
-                .toggle_state(is_active)
-                .tab_index(0isize)
-                .aria_label(ui_text::SharedString::new_static(icon_tooltip))
-                .on_click({
-                    let action = action.boxed_clone();
-                    move |_, window, cx| activate_panel_button(&focus_handle, &*action, window, cx)
-                })
-                .when(!is_menu_open, |this| {
-                    this.tooltip(move |_window, cx| {
-                        Tooltip::for_action(tooltip.clone(), &*action, cx)
-                    })
-                })
+            activity_icon_button(
+                (key, is_active as u64),
+                icon,
+                is_active,
+                button_height,
+                icon_rems,
+            )
+            .tab_index(0isize)
+            .aria_label(ui_text::SharedString::new_static(icon_tooltip))
+            .on_click({
+                let action = action.boxed_clone();
+                move |_, window, cx| activate_panel_button(&focus_handle, &*action, window, cx)
+            })
+            .when(!is_menu_open, |this| {
+                this.tooltip(move |_window, cx| Tooltip::for_action(tooltip.clone(), &*action, cx))
+            })
         };
 
         match entry {
@@ -351,9 +357,6 @@ impl ActivityBar {
                     .anchor(menu_anchor)
                     .attach(menu_attach)
                     .trigger(move |is_menu_open, _window, _cx| {
-                        let indicator_height = px(20.0).min(button_height);
-                        let indicator_top =
-                            ((button_height - indicator_height) * 0.5).max(Pixels::ZERO);
                         h_flex()
                             .id(SharedString::from(format!("activity-bar-entry-{key}")))
                             .relative()
@@ -375,33 +378,14 @@ impl ActivityBar {
                                 }
                             })
                             .on_drop(on_drop)
-                            .when(is_active, |this| {
-                                let mut indicator = div()
-                                    .absolute()
-                                    .top(indicator_top)
-                                    .w(px(2.0))
-                                    .h(indicator_height)
-                                    .bg(active_indicator_color);
-                                indicator = if bar_on_right {
-                                    indicator.right_0().rounded_l_full()
-                                } else {
-                                    indicator.left_0().rounded_r_full()
-                                };
-                                if focus_glow_blur > Pixels::ZERO {
-                                    indicator = indicator.shadow(vec![BoxShadow {
-                                        color: focus_glow,
-                                        offset: point(px(0.0), px(0.0)),
-                                        blur_radius: focus_glow_blur,
-                                        spread_radius: px(0.0),
-                                        inset: false,
-                                    }]);
-                                }
-                                this.child(indicator)
-                            })
-                            .child(button(is_menu_open))
-                            .when_some(badge_count, |this, count| {
-                                this.child(CountBadge::new(count))
-                            })
+                            .child(
+                                ActivitySlot::new(
+                                    SharedString::from(format!("activity-bar-slot-{key}")),
+                                    button(is_menu_open),
+                                    slot_state,
+                                )
+                                .selection_track(selection_track.clone()),
+                            )
                     })
                     .into_any_element()
             }
@@ -431,9 +415,17 @@ impl Render for ActivityBar {
                 }
             })
             .border_color(colors.border);
+        let selection_track = SlideTrack::keyed("activity-bar-selection", window, cx);
+        let mut selection_focused = false;
         let mut buttons = Vec::new();
         for entry in self.entries(window, cx) {
-            buttons.push(self.render_entry(entry, window, cx));
+            buttons.push(self.render_entry(
+                entry,
+                &selection_track,
+                &mut selection_focused,
+                window,
+                cx,
+            ));
         }
         let show_extensions = cx
             .try_global::<crate::welcome::WelcomeFeatures>()
@@ -445,6 +437,11 @@ impl Render for ActivityBar {
             })
             .child(self.render_accounts_and_agents_button(window, cx))
             .child(self.render_settings_menu(window, cx))
+            .child(ActivitySelectionBar::new(
+                selection_track,
+                selection_focused,
+                on_right(cx),
+            ))
     }
 }
 
@@ -511,48 +508,37 @@ impl ActivityBar {
             ui_text::text!("Accounts & Agents")
         };
 
-        div()
-            .id("activity-bar-accounts-agents-slot")
-            .relative()
-            .child(
-                IconButton::new("activity-bar-accounts-agents", IconName::Person)
-                    .size(ButtonSize::Large)
-                    .width(slot_size)
-                    .height(slot_size.into())
-                    .icon_size(IconSize::Custom(icon_rems(window, cx)))
-                    .icon_color(Color::Muted)
-                    .tab_index(0isize)
-                    .aria_label(tooltip_label.clone())
-                    .tooltip(Tooltip::text(tooltip_label))
-                    .on_click(move |_, window, cx| {
-                        let action = moon_actions::OpenSettingsPage {
-                            page: "Agent Chat".into(),
-                            target: Some(moon_actions::OpenSettingsAtTarget::User),
-                        };
-                        if let Some(workspace) = workspace.upgrade() {
-                            workspace
-                                .read(cx)
-                                .focus_handle(cx)
-                                .dispatch_action(&action, window, cx);
-                        } else {
-                            window.dispatch_action(action.boxed_clone(), cx);
-                        }
-                    }),
+        ActivitySlot::new(
+            "activity-bar-accounts-agents-slot",
+            activity_icon_button(
+                "activity-bar-accounts-agents",
+                IconName::Person,
+                false,
+                slot_size,
+                icon_rems(window, cx),
             )
-            .when(needs_sign_in, |this| {
-                this.child(
-                    div()
-                        .id("activity-bar-accounts-sign-in-badge")
-                        .absolute()
-                        .top(px(2.0))
-                        .right(px(2.0))
-                        .child(
-                            Icon::new(IconName::Warning)
-                                .size(IconSize::XSmall)
-                                .color(Color::Warning),
-                        ),
-                )
-            })
+            .tab_index(0isize)
+            .aria_label(tooltip_label.clone())
+            .tooltip(Tooltip::text(tooltip_label))
+            .on_click(move |_, window, cx| {
+                let action = moon_actions::OpenSettingsPage {
+                    page: "Agent Chat".into(),
+                    target: Some(moon_actions::OpenSettingsAtTarget::User),
+                };
+                if let Some(workspace) = workspace.upgrade() {
+                    workspace
+                        .read(cx)
+                        .focus_handle(cx)
+                        .dispatch_action(&action, window, cx);
+                } else {
+                    window.dispatch_action(action.boxed_clone(), cx);
+                }
+            }),
+            ActivityButtonState {
+                needs_sign_in,
+                ..ActivityButtonState::default()
+            },
+        )
     }
 
     fn render_settings_menu(&self, window: &Window, cx: &App) -> impl IntoElement {
@@ -596,6 +582,341 @@ impl ActivityBar {
     }
 }
 
+/// Height of the selection bar at the bar's edge (07 §17.2).
+const SELECTION_BAR_HEIGHT: Pixels = px(20.0);
+const SELECTION_BAR_WIDTH: Pixels = px(2.0);
+const COUNT_BADGE_HEIGHT: Pixels = px(14.0);
+const SIGN_IN_TRIANGLE_SIZE: Pixels = px(8.0);
+
+/// The text of an activity bar count badge: none for zero, "99+" past 99.
+pub fn activity_count_label(count: usize) -> Option<SharedString> {
+    match count {
+        0 => None,
+        1..=99 => Some(SharedString::from(count.to_string())),
+        _ => Some(SharedString::new_static("99+")),
+    }
+}
+
+/// The 32×32 activity bar button with a 20px icon, before its click handler and tooltip.
+/// Selected buttons are marked by the icon color and the selection bar, not by a fill.
+pub fn activity_icon_button(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    selected: bool,
+    slot_size: Pixels,
+    icon_rems: Rems,
+) -> IconButton {
+    IconButton::new(id, icon)
+        .size(ButtonSize::Large)
+        .width(slot_size)
+        .height(slot_size.into())
+        .icon_size(IconSize::Custom(icon_rems))
+        .icon_color(if selected {
+            Color::Default
+        } else {
+            Color::Muted
+        })
+}
+
+/// What an activity bar slot shows around its button.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ActivityButtonState {
+    pub selected: bool,
+    /// Neutral count badge; red is reserved for errors (07 §17.2).
+    pub count: Option<usize>,
+    /// ▲ in `status.warning`: a provider needs sign-in.
+    pub needs_sign_in: bool,
+    /// Draws the hover state without a pointer, for previews and visual tests.
+    pub force_hover: bool,
+    /// Draws the keyboard focus ring without focus, for previews and visual tests.
+    pub force_focus_visible: bool,
+}
+
+/// One row of the activity bar: the button centered in the 44px bar, with its count badge
+/// or sign-in triangle. The selected row anchors the bar's [`ActivitySelectionBar`].
+#[derive(IntoElement)]
+pub struct ActivitySlot {
+    id: ElementId,
+    button: AnyElement,
+    state: ActivityButtonState,
+    selection_track: Option<SlideTrack>,
+}
+
+impl ActivitySlot {
+    pub fn new(
+        id: impl Into<ElementId>,
+        button: impl IntoElement,
+        state: ActivityButtonState,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            button: button.into_any_element(),
+            state,
+            selection_track: None,
+        }
+    }
+
+    pub fn selection_track(mut self, track: SlideTrack) -> Self {
+        self.selection_track = Some(track);
+        self
+    }
+}
+
+impl RenderOnce for ActivitySlot {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        let colors = theme.colors();
+        let state = self.state;
+        let count_badge = state.count.and_then(activity_count_label).map(|label| {
+            h_flex()
+                .absolute()
+                .top(px(-2.0))
+                .right(px(-3.0))
+                .h(COUNT_BADGE_HEIGHT)
+                .min_w(COUNT_BADGE_HEIGHT)
+                .px(px(3.0))
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(colors.border_selected)
+                .bg(theme.moon().surface_elevated)
+                .text_color(colors.text)
+                .text_size(px(9.0))
+                .line_height(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label)
+        });
+        let focus_ring = BoxShadow {
+            color: colors.border_focused,
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(2.0),
+            inset: true,
+        };
+
+        h_flex()
+            .id(self.id.clone())
+            .relative()
+            .w_full()
+            .justify_center()
+            .child(
+                div()
+                    .relative()
+                    .rounded(px(6.0))
+                    .when(state.force_hover, |slot| {
+                        slot.bg(colors.ghost_element_hover)
+                    })
+                    .child(self.button)
+                    .when(state.force_focus_visible, |slot| {
+                        slot.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(6.0))
+                                .shadow(vec![focus_ring]),
+                        )
+                    })
+                    .children(count_badge)
+                    .when(state.needs_sign_in, |slot| {
+                        slot.child(
+                            div()
+                                .id("activity-bar-accounts-sign-in-badge")
+                                .absolute()
+                                .top(px(1.0))
+                                .right(px(1.0))
+                                .child(
+                                    StatusGlyph::new(StatusGlyphKind::WarningTriangle)
+                                        .size(SIGN_IN_TRIANGLE_SIZE),
+                                ),
+                        )
+                    }),
+            )
+            .when(state.selected, |this| {
+                this.when_some(self.selection_track, |this, track| {
+                    this.child(track.anchor(self.id))
+                })
+            })
+    }
+}
+
+/// The 2×20 selection bar at the activity bar's edge. One bar per activity bar slides
+/// between rows in 240ms; it is Selene with a 6px glow while the panel has focus and grey
+/// without glow otherwise (CHR-06).
+#[derive(IntoElement)]
+pub struct ActivitySelectionBar {
+    track: SlideTrack,
+    panel_focused: bool,
+    on_right: bool,
+}
+
+impl ActivitySelectionBar {
+    pub fn new(track: SlideTrack, panel_focused: bool, on_right: bool) -> Self {
+        Self {
+            track,
+            panel_focused,
+            on_right,
+        }
+    }
+}
+
+impl RenderOnce for ActivitySelectionBar {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let moon = cx.theme().moon();
+        let (color, glow) = if self.panel_focused {
+            (moon.accent_human, Some(moon.accent_human.opacity(0.25)))
+        } else {
+            (cx.theme().colors().text_muted, None)
+        };
+        let motion = SlideMotion::selection_bar(cx.reduce_motion());
+        let track = self.track;
+        let on_right = self.on_right;
+        canvas(
+            |_, _, _| {},
+            move |container, _, window, _| {
+                let Some(slide) = track.resolve(Axis::Vertical, container, motion, Instant::now())
+                else {
+                    return;
+                };
+                if slide.animating {
+                    window.request_animation_frame();
+                }
+                let center = (slide.start + slide.end) / 2.0;
+                let left = if on_right {
+                    container.right() - SELECTION_BAR_WIDTH
+                } else {
+                    container.left()
+                };
+                let bounds = Bounds::new(
+                    point(left, center - SELECTION_BAR_HEIGHT / 2.0),
+                    size(SELECTION_BAR_WIDTH, SELECTION_BAR_HEIGHT),
+                );
+                let radius = Corners::all(SELECTION_BAR_WIDTH / 2.0);
+                if let Some(glow) = glow {
+                    window.paint_drop_shadows(
+                        bounds,
+                        radius,
+                        &[BoxShadow {
+                            color: glow.opacity(glow.a * slide.opacity),
+                            offset: point(px(0.0), px(0.0)),
+                            blur_radius: px(6.0),
+                            spread_radius: px(0.0),
+                            inset: false,
+                        }],
+                    );
+                }
+                window.paint_quad(
+                    fill(bounds, color.opacity(color.a * slide.opacity)).corner_radii(radius),
+                );
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
+/// The cells of the "Activity bar" row of the Chrome card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityBarPreviewState {
+    Default,
+    Hover,
+    Selected,
+    SelectedUnfocused,
+    Count,
+    CountOverflow,
+    NeedsSignIn,
+    FocusVisible,
+}
+
+impl ActivityBarPreviewState {
+    pub const ALL: [Self; 8] = [
+        Self::Default,
+        Self::Hover,
+        Self::Selected,
+        Self::SelectedUnfocused,
+        Self::Count,
+        Self::CountOverflow,
+        Self::NeedsSignIn,
+        Self::FocusVisible,
+    ];
+
+    /// The card cell's caption.
+    pub fn caption(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Hover => "hover",
+            Self::Selected => "selected",
+            Self::SelectedUnfocused => "selected, panel unfocused",
+            Self::Count => "count (neutral)",
+            Self::CountOverflow => "count overflow",
+            Self::NeedsSignIn => "needs sign-in",
+            Self::FocusVisible => "focus-visible",
+        }
+    }
+
+    fn button_state(self) -> ActivityButtonState {
+        ActivityButtonState {
+            selected: matches!(self, Self::Selected | Self::SelectedUnfocused),
+            count: match self {
+                Self::Count => Some(12),
+                Self::CountOverflow => Some(150),
+                _ => None,
+            },
+            needs_sign_in: self == Self::NeedsSignIn,
+            force_hover: self == Self::Hover,
+            force_focus_visible: self == Self::FocusVisible,
+        }
+    }
+}
+
+/// Chrome card, "Activity bar" row: one 44px-wide cell drawn from plain data with the same
+/// [`ActivitySlot`], button and [`ActivitySelectionBar`] as the live activity bar.
+pub fn activity_bar_preview(
+    state: ActivityBarPreviewState,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    let id = ElementId::from(("activity-bar-preview", state as usize));
+    let button_state = state.button_state();
+    let track = SlideTrack::keyed(id.clone(), window, cx);
+    let icon = if state == ActivityBarPreviewState::NeedsSignIn {
+        IconName::Person
+    } else {
+        IconName::ActivityExplorer
+    };
+    let icon_rems =
+        rems(f32::from(crate::moon_frame::ACTIVITY_BAR_ICON_SIZE) / f32::from(window.rem_size()));
+    let colors = cx.theme().colors();
+    v_flex()
+        .id(id.clone())
+        .relative()
+        .w(crate::moon_frame::ACTIVITY_BAR_WIDTH)
+        .h(px(52.0))
+        .justify_center()
+        .bg(colors.status_bar_background)
+        .border_1()
+        .border_color(colors.border)
+        .rounded(px(6.0))
+        .child(
+            ActivitySlot::new(
+                (id, "slot"),
+                activity_icon_button(
+                    "activity-bar-preview-button",
+                    icon,
+                    button_state.selected || button_state.force_hover,
+                    crate::moon_frame::ACTIVITY_BAR_SLOT_SIZE,
+                    icon_rems,
+                ),
+                button_state,
+            )
+            .selection_track(track.clone()),
+        )
+        .child(ActivitySelectionBar::new(
+            track,
+            state != ActivityBarPreviewState::SelectedUnfocused,
+            false,
+        ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,6 +924,34 @@ mod tests {
     use crate::tests::init_test;
     use gpui::{EventEmitter, Focusable, TestAppContext, actions, div};
     use project::{FakeFs, Project};
+
+    #[test]
+    fn count_badge_label_caps_at_99() {
+        assert_eq!(activity_count_label(0), None);
+        assert_eq!(activity_count_label(12).as_deref(), Some("12"));
+        assert_eq!(activity_count_label(99).as_deref(), Some("99"));
+        assert_eq!(activity_count_label(100).as_deref(), Some("99+"));
+    }
+
+    #[test]
+    fn preview_states_cover_the_card_row() {
+        assert_eq!(ActivityBarPreviewState::ALL.len(), 8);
+        let overflow = ActivityBarPreviewState::CountOverflow.button_state();
+        assert_eq!(
+            overflow.count.and_then(activity_count_label).as_deref(),
+            Some("99+")
+        );
+        assert!(
+            ActivityBarPreviewState::SelectedUnfocused
+                .button_state()
+                .selected
+        );
+        assert!(
+            ActivityBarPreviewState::NeedsSignIn
+                .button_state()
+                .needs_sign_in
+        );
+    }
 
     actions!(activity_bar_test, [ToggleFirstPanel, ToggleSecondPanel]);
 

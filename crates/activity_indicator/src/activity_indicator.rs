@@ -1,3 +1,4 @@
+use agent_spi::{SessionHandle, SessionPhase};
 use auto_update::DismissMessage;
 use editor::Editor;
 use extension_host::{ExtensionOperation, ExtensionStore};
@@ -9,6 +10,7 @@ use gpui::{
 use language::{
     BinaryStatus, LanguageServerId, LanguageServerName, LanguageServerStatusUpdate, ServerHealth,
 };
+use lsp::LanguageServerSelector;
 use project::{
     LanguageServerProgress, LspStoreEvent, ProgressToken, Project, ProjectEnvironmentEvent,
     git_store::{GitStoreEvent, Repository},
@@ -17,14 +19,18 @@ use project_debugger::ProjectDebuggerExt as _;
 use smallvec::SmallVec;
 use std::{
     cmp::Reverse,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt::Write,
     sync::Arc,
     time::{Duration, Instant},
 };
-use ui::{ContextMenu, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*};
+use ui::{ButtonLike, ContextMenu, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*};
 use util::truncate_and_trailoff;
-use workspace::{StatusItemView, Workspace, item::ItemHandle};
+use workspace::{
+    StatusItemView, Workspace,
+    item::ItemHandle,
+    status_bar::{self, StatusProgress},
+};
 
 const GIT_OPERATION_DELAY: Duration = Duration::from_millis(0);
 pub const DEFERRED_SCAN_MESSAGE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -84,6 +90,8 @@ enum ActivityIcon {
 struct Content {
     icon: ActivityIcon,
     message: String,
+    /// Language servers that stopped, drawn as "⊗ rust-analyzer crashed · Restart".
+    failed_servers: Option<SharedString>,
     on_click:
         Option<Arc<dyn Fn(&mut ActivityIndicator, &mut Window, &mut Context<ActivityIndicator>)>>,
     tooltip_message: Option<String>,
@@ -350,6 +358,21 @@ impl ActivityIndicator {
             })
     }
 
+    fn restart_failed_servers(&mut self, servers: &[LanguageServerName], cx: &mut Context<Self>) {
+        self.statuses
+            .retain(|status| !servers.contains(&status.name));
+        self.project.update(cx, |project, cx| {
+            let buffers = project.buffer_store().read(cx).buffers().collect();
+            let selectors = servers
+                .iter()
+                .cloned()
+                .map(LanguageServerSelector::Name)
+                .collect();
+            project.restart_language_servers_for_buffers(buffers, selectors, true, cx);
+        });
+        cx.notify();
+    }
+
     fn pending_environment_error<'a>(&'a self, cx: &'a App) -> Option<&'a String> {
         self.project.read(cx).peek_environment_error(cx)
     }
@@ -396,6 +419,7 @@ impl ActivityIndicator {
         // Show if any direnv calls failed
         if let Some(message) = self.pending_environment_error(cx) {
             return Some(Content {
+                failed_servers: None,
                 icon: ActivityIcon::Icon(IconName::Warning),
                 message: message.clone(),
                 on_click: Some(Arc::new(move |this, window, cx| {
@@ -438,6 +462,7 @@ impl ActivityIndicator {
                 }
 
                 return Some(Content {
+                    failed_servers: None,
                     icon: ActivityIcon::Phase,
                     message,
                     on_click: None,
@@ -453,6 +478,7 @@ impl ActivityIndicator {
                 .find(|session| !session.read(cx).is_started())
         {
             return Some(Content {
+                failed_servers: None,
                 icon: ActivityIcon::Phase,
                 message: ui_text::text!("Debug: {adapter}", adapter = session.read(cx).adapter())
                     .to_string(),
@@ -472,6 +498,7 @@ impl ActivityIndicator {
             && Instant::now() - job_info.start >= GIT_OPERATION_DELAY
         {
             return Some(Content {
+                failed_servers: None,
                 icon: ActivityIcon::Phase,
                 message: job_info.message.into(),
                 on_click: None,
@@ -483,6 +510,7 @@ impl ActivityIndicator {
         for fs_job in &self.fs_jobs {
             if Instant::now().duration_since(fs_job.start) >= GIT_OPERATION_DELAY {
                 return Some(Content {
+                    failed_servers: None,
                     icon: ActivityIcon::Phase,
                     message: fs_job.message.clone().into(),
                     on_click: None,
@@ -536,6 +564,7 @@ impl ActivityIndicator {
 
         if !downloading.is_empty() {
             return Some(Content {
+                failed_servers: None,
                 icon: ActivityIcon::Icon(IconName::Download),
                 message: ui_text::text!(
                     "Downloading {servers}...",
@@ -562,6 +591,7 @@ impl ActivityIndicator {
 
         if !checking_for_update.is_empty() {
             return Some(Content {
+                failed_servers: None,
                 icon: ActivityIcon::Icon(IconName::Download),
                 message: ui_text::text!(
                     "Checking for updates to {servers}...",
@@ -587,32 +617,32 @@ impl ActivityIndicator {
         }
 
         if !failed.is_empty() {
+            let servers = failed
+                .iter()
+                .map(|name| name.as_ref())
+                .collect::<Vec<_>>()
+                .join(", ");
             return Some(Content {
-                icon: ActivityIcon::Icon(IconName::Warning),
-                message: ui_text::text!(
-                    "Failed to run {servers}. Click to show error.",
-                    servers = failed.iter().map(|name| name.as_ref()).fold(
-                        String::new(),
-                        |mut acc, s| {
-                            if !acc.is_empty() {
-                                acc.push_str(", ");
-                            }
-                            acc.push_str(s);
-                            acc
-                        }
-                    ),
-                )
-                .to_string(),
-                on_click: Some(Arc::new(|this, window, cx| {
-                    this.show_error_message(&ShowErrorMessage, window, cx)
+                failed_servers: Some(SharedString::from(servers.clone())),
+                icon: ActivityIcon::Icon(IconName::XCircle),
+                message: workspace::status_bar::language_server_error_text(&servers),
+                on_click: Some(Arc::new(move |this, _window, cx| {
+                    this.restart_failed_servers(&failed, cx)
                 })),
-                tooltip_message: None,
+                tooltip_message: Some(
+                    ui_text::text!(
+                        "Failed to run {servers}. Click to restart.",
+                        servers = servers
+                    )
+                    .to_string(),
+                ),
             });
         }
 
         // Show any formatting failure
         if let Some(failure) = self.project.read(cx).last_formatting_failure(cx) {
             return Some(Content {
+                failed_servers: None,
                 icon: ActivityIcon::Icon(IconName::Warning),
                 message: ui_text::text!(
                     "Formatting failed: {failure}. Click to see logs.",
@@ -669,6 +699,7 @@ impl ActivityIndicator {
             };
 
             return Some(Content {
+                failed_servers: None,
                 icon: ActivityIcon::Icon(IconName::Warning),
                 message: final_message,
                 tooltip_message,
@@ -719,6 +750,7 @@ impl ActivityIndicator {
             };
 
             return Some(Content {
+                failed_servers: None,
                 icon,
                 message,
                 on_click: Some(Arc::new(|this, window, cx| {
@@ -753,6 +785,7 @@ impl ActivityIndicator {
             };
         }
         Some(Content {
+            failed_servers: None,
             icon: ActivityIcon::Icon(IconName::Info),
             message: ui_text::text!("Partial file index").to_string(),
             tooltip_message: Some(ui_text::text!("Directories outside of git repositories and deeper than the `file_scan_depth` setting will be indexed on demand.").to_string()),
@@ -782,41 +815,52 @@ impl Render for ActivityIndicator {
         let activity_indicator = cx.entity().downgrade();
         let truncate_content = content.message.len() > MAX_MESSAGE_LEN;
         let has_click_handler = content.on_click.is_some();
+        let message = if truncate_content {
+            truncate_and_trailoff(&content.message, MAX_MESSAGE_LEN)
+        } else {
+            content.message.clone()
+        };
+        let item = match (&content.failed_servers, &content.icon) {
+            (Some(servers), _) => status_bar::language_server_error_content(servers, cx),
+            (None, ActivityIcon::Phase) => {
+                status_bar::progress_content("activity-indicator-phase", message.clone(), None)
+            }
+            (None, ActivityIcon::Icon(icon_name)) => h_flex()
+                .gap(status_bar::STATUS_ITEM_GAP)
+                .child(
+                    Icon::new(*icon_name)
+                        .size(IconSize::Custom(rems_from_px(status_bar::STATUS_ICON_SIZE)))
+                        .color(Color::Muted),
+                )
+                .child(message.clone())
+                .into_any_element(),
+        };
 
         result.child(
             PopoverMenu::new("activity-indicator-popover")
                 .trigger(
-                    Button::new("activity-indicator-trigger", {
-                        if truncate_content {
-                            truncate_and_trailoff(&content.message, MAX_MESSAGE_LEN)
-                        } else {
-                            content.message.clone()
-                        }
-                    })
-                    .label_size(LabelSize::Small)
-                    .tab_index(0isize)
-                    .map(|this| match content.icon {
-                        ActivityIcon::Phase => this.loading(true),
-                        ActivityIcon::Icon(icon_name) => this.start_icon(
-                            Icon::new(icon_name)
-                                .size(IconSize::Small)
-                                .color(Color::Muted),
-                        ),
-                    })
-                    .map(|button| {
-                        if truncate_content {
-                            button.tooltip(Tooltip::text(content.message))
-                        } else {
-                            button.when_some(content.tooltip_message, |this, tooltip_message| {
-                                this.tooltip(Tooltip::text(tooltip_message))
-                            })
-                        }
-                    })
-                    .when_some(content.on_click, |this, handler| {
-                        this.on_click(cx.listener(move |this, _, window, cx| {
-                            handler(this, window, cx);
-                        }))
-                    }),
+                    ButtonLike::new("activity-indicator-trigger")
+                        .size(ButtonSize::None)
+                        .aria_label(message)
+                        .tab_index(0isize)
+                        .child(status_bar::status_item(cx).child(item))
+                        .map(|button| {
+                            if truncate_content {
+                                button.tooltip(Tooltip::text(content.message))
+                            } else {
+                                button.when_some(
+                                    content.tooltip_message,
+                                    |this, tooltip_message| {
+                                        this.tooltip(Tooltip::text(tooltip_message))
+                                    },
+                                )
+                            }
+                        })
+                        .when_some(content.on_click, |this, handler| {
+                            this.on_click(cx.listener(move |this, _, window, cx| {
+                                handler(this, window, cx);
+                            }))
+                        }),
                 )
                 .anchor(gpui::Anchor::BottomLeft)
                 .when(!has_click_handler, |this| {
@@ -901,6 +945,18 @@ impl StatusItemView for ActivityIndicator {
         // Activity indicator auto-hides when there's no work to display.
         None
     }
+
+    fn progress(&self, cx: &App) -> Option<StatusProgress> {
+        let work = self.pending_language_server_work(cx).next()?;
+        Some(progress_for_percentage(work.progress.percentage))
+    }
+}
+
+fn progress_for_percentage(percentage: Option<usize>) -> StatusProgress {
+    match percentage {
+        Some(percentage) => StatusProgress::Determinate(percentage as f32 / 100.0),
+        None => StatusProgress::Indeterminate,
+    }
 }
 
 pub fn init(cx: &mut App) {
@@ -914,7 +970,142 @@ pub fn init(cx: &mut App) {
                 workspace_spi::StatusSide::Left,
                 ActivityIndicator::new,
             );
+            workspace_spi::register_status_item(
+                effects,
+                cx,
+                -10,
+                workspace_spi::StatusSide::Left,
+                |_, _, cx| cx.new(AgentRunIndicator::new),
+            );
         },
         cx,
     );
+}
+
+const AGENT_RUN_REFRESH: Duration = Duration::from_secs(30);
+
+/// "Claude · running 2m" in Harvest at the left of the status bar while an agent works.
+pub struct AgentRunIndicator {
+    started_at: HashMap<SessionHandle, Instant>,
+    _subscriptions: Vec<gpui::Subscription>,
+    _refresh: Task<()>,
+}
+
+impl AgentRunIndicator {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let mut subscriptions = Vec::new();
+        if let Some(directory) = agent_spi::session_directory(cx) {
+            subscriptions.push(cx.subscribe(&directory, |_, _, _, cx| cx.notify()));
+        }
+        let refresh = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(AGENT_RUN_REFRESH).await;
+                let still_open = this.update(cx, |this, cx| {
+                    if !this.started_at.is_empty() {
+                        cx.notify();
+                    }
+                });
+                if still_open.is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            started_at: HashMap::default(),
+            _subscriptions: subscriptions,
+            _refresh: refresh,
+        }
+    }
+
+    fn running_label(&mut self, cx: &App) -> Option<String> {
+        let sessions = agent_spi::session_directory(cx)
+            .map(|directory| directory.read(cx).0.sessions(cx))
+            .unwrap_or_default();
+        let working: Vec<_> = sessions
+            .into_iter()
+            .filter(|session| {
+                matches!(
+                    session.phase,
+                    SessionPhase::Working | SessionPhase::WarmingUp
+                )
+            })
+            .collect();
+        self.started_at
+            .retain(|handle, _| working.iter().any(|session| &session.handle == handle));
+        let now = Instant::now();
+        for session in &working {
+            self.started_at.entry(session.handle.clone()).or_insert(now);
+        }
+        let longest = working
+            .iter()
+            .filter_map(|session| Some((session, *self.started_at.get(&session.handle)?)))
+            .min_by_key(|(_, started_at)| *started_at)?;
+        let registry = agent_spi::agent_registry(cx);
+        let provider = registry.display_name(&longest.0.provider);
+        Some(status_bar::agent_running_text(
+            short_provider_name(&provider),
+            now.saturating_duration_since(longest.1),
+        ))
+    }
+}
+
+/// The status bar names the provider by its first word: "Claude Code" becomes "Claude".
+fn short_provider_name(provider: &str) -> &str {
+    provider.split_whitespace().next().unwrap_or(provider)
+}
+
+impl Render for AgentRunIndicator {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(label) = self.running_label(cx) else {
+            return div().id("agent-run-indicator").into_any_element();
+        };
+        status_bar::status_item_button("agent-run-indicator", label.clone(), cx)
+            .child(status_bar::agent_running_content(
+                "agent-run-indicator-phase",
+                label,
+                None,
+                cx,
+            ))
+            .tooltip(Tooltip::text(ui_text::text!("Open Orbit")))
+            .on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(moon_actions::agent::ToggleOrbit), cx)
+            })
+            .into_any_element()
+    }
+}
+
+impl StatusItemView for AgentRunIndicator {
+    fn set_active_pane_item(
+        &mut self,
+        _: Option<&dyn ItemHandle>,
+        _window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    fn hide_setting(&self, _: &App) -> Option<workspace::HideStatusItem> {
+        // Shown only while an agent works.
+        None
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn provider_short_names() {
+        assert_eq!(short_provider_name("Claude Code"), "Claude");
+        assert_eq!(short_provider_name("Codex"), "Codex");
+        assert_eq!(short_provider_name(""), "");
+    }
+
+    #[test]
+    fn progress_follows_the_server_percentage() {
+        assert_eq!(progress_for_percentage(None), StatusProgress::Indeterminate);
+        assert_eq!(
+            progress_for_percentage(Some(40)),
+            StatusProgress::Determinate(0.4)
+        );
+    }
 }
