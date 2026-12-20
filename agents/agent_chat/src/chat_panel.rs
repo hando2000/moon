@@ -929,10 +929,13 @@ impl Panel for ChatPanel {
         px(crate::orbit::PANEL_WIDTH_PX)
     }
 
-    fn responsive_default_width(&self, available_width: Pixels) -> Option<Pixels> {
-        Some(px(crate::orbit::panel_default_width(f32::from(
-            available_width,
-        ))))
+    fn responsive_default_width(&self, _available_width: Pixels) -> Option<Pixels> {
+        Some(px(crate::orbit::PANEL_WIDTH_PX))
+    }
+
+    /// Orbit floats over the editor instead of squeezing it under 560 (Orbit card).
+    fn overlay_when_center_below(&self) -> Option<Pixels> {
+        Some(px(crate::orbit::EDITOR_MIN_PX))
     }
 
     fn min_size(&self, window: &Window, _: &App) -> Option<Pixels> {

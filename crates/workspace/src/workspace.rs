@@ -7588,9 +7588,41 @@ impl Workspace {
             ))
         };
         let left = side(&self.left_dock);
-        let right = side(&self.right_dock);
+        let mut right = side(&self.right_dock);
         let ui_scale = (window.rem_size() / px(16.)).max(1.);
 
+        // A panel that floats over the editor below a minimum editor width takes no room from
+        // it, so it is left out of the fitting and keeps its own width.
+        let right_overlay = right.as_ref().and_then(|(_, request)| {
+            let threshold = self
+                .right_dock
+                .read(cx)
+                .visible_panel()?
+                .overlay_when_center_below(cx)?;
+            let left_width = left
+                .as_ref()
+                .map_or(Pixels::ZERO, |(_, left)| left.preferred);
+            (available_width - left_width - request.preferred < threshold * ui_scale)
+                .then_some(request.preferred)
+        });
+        if right_overlay.is_some() {
+            right = None;
+        }
+        let mut layout = self.fit_side_dock_layout(available_width, ui_scale, left, right);
+        if let Some(width) = right_overlay {
+            layout.right = SideDockWidth::Fixed(width);
+            layout.right_overlay = true;
+        }
+        layout
+    }
+
+    fn fit_side_dock_layout(
+        &self,
+        available_width: Pixels,
+        ui_scale: f32,
+        left: Option<(bool, SideDockRequest)>,
+        right: Option<(bool, SideDockRequest)>,
+    ) -> SideDockLayout {
         if let Some((true, left)) = left {
             let (left, right) = fit_side_docks(
                 available_width,
@@ -7598,11 +7630,19 @@ impl Workspace {
                 left,
                 right.map(|(_, right)| right),
             );
-            SideDockLayout { left, right }
+            SideDockLayout {
+                left,
+                right,
+                right_overlay: false,
+            }
         } else if let Some((true, right)) = right {
             let (right, left) =
                 fit_side_docks(available_width, ui_scale, right, left.map(|(_, left)| left));
-            SideDockLayout { left, right }
+            SideDockLayout {
+                left,
+                right,
+                right_overlay: false,
+            }
         } else {
             SideDockLayout::default()
         }
@@ -7616,6 +7656,19 @@ impl Workspace {
     ) -> bool {
         position.axis() == Axis::Horizontal
             && self.side_dock_layout(window, cx).width(position) == SideDockWidth::Collapsed
+    }
+
+    fn render_dock_in_flow(
+        &self,
+        position: DockPosition,
+        side_docks: &SideDockLayout,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Stateful<Div>> {
+        if position == DockPosition::Right && side_docks.right_overlay {
+            return None;
+        }
+        self.render_dock(position, side_docks.width(position), window, cx)
     }
 
     fn render_dock(
@@ -8334,6 +8387,8 @@ enum SideDockWidth {
 struct SideDockLayout {
     left: SideDockWidth,
     right: SideDockWidth,
+    /// The right dock floats over the editor instead of sitting beside it.
+    right_overlay: bool,
 }
 
 impl SideDockLayout {
@@ -8630,6 +8685,10 @@ impl Render for Workspace {
         let zoomed_paddings = render_centered_paddings(pad_zoomed_pane);
         let ui_font = theme_settings::setup_ui_font(window, cx);
         let side_docks = self.side_dock_layout(window, cx);
+        let right_overlay_dock = side_docks
+            .right_overlay
+            .then(|| self.render_dock(DockPosition::Right, side_docks.right, window, cx))
+            .flatten();
         let left_collapsed = side_docks.left == SideDockWidth::Collapsed;
         let right_collapsed = side_docks.right == SideDockWidth::Collapsed;
         if self.left_dock.read(cx).is_collapsed() != left_collapsed
@@ -8933,9 +8992,9 @@ impl Render for Workspace {
                                                                 ),
                                                         ),
                                                 )
-                                                .children(self.render_dock(
-                                                    DockPosition::Right,
-                                                    side_docks.width(DockPosition::Right),
+                                                .children(self.render_dock_in_flow(
+ DockPosition::Right,
+ &side_docks,
                                                     window,
                                                     cx,
                                                 )),
@@ -9008,9 +9067,9 @@ impl Render for Workspace {
                                                     cx,
                                                 ))),
                                         )
-                                        .children(self.render_dock(
-                                            DockPosition::Right,
-                                            side_docks.width(DockPosition::Right),
+                                        .children(self.render_dock_in_flow(
+ DockPosition::Right,
+ &side_docks,
                                             window,
                                             cx,
                                         )),
@@ -9067,9 +9126,9 @@ impl Render for Workspace {
                                                                         ),
                                                                 ),
                                                         )
-                                                        .children(self.render_dock(
-                                                            DockPosition::Right,
-                                                            side_docks.width(DockPosition::Right),
+                                                        .children(self.render_dock_in_flow(
+ DockPosition::Right,
+ &side_docks,
                                                             window,
                                                             cx,
                                                         )),
@@ -9121,9 +9180,9 @@ impl Render for Workspace {
                                                     cx,
                                                 )),
                                         )
-                                        .children(self.render_dock(
-                                            DockPosition::Right,
-                                            side_docks.width(DockPosition::Right),
+                                        .children(self.render_dock_in_flow(
+ DockPosition::Right,
+ &side_docks,
                                             window,
                                             cx,
                                         )),
@@ -9131,6 +9190,19 @@ impl Render for Workspace {
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
+                                .relative()
+                                .when_some(right_overlay_dock, |this, dock| {
+                                    this.child(
+                                        dock.occlude()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .right_0()
+                                            .border_l_1()
+                                            .border_color(cx.theme().colors().border)
+                                            .shadow_lg(),
+                                    )
+                                })
                                     })
                                     .when(
                                         self.activity_bar_side(cx)
@@ -15115,6 +15187,70 @@ mod tests {
         assert_eq!(
             fit_side_docks(px(540.), 1., chat(320.), files(208., false)),
             (Collapsed, Collapsed)
+        );
+    }
+
+    /// Orbit card: under a 560 editor the agent panel floats over the editor at its own 400
+    /// instead of pushing the editor or collapsing the sidebar.
+    #[gpui::test]
+    async fn test_right_panel_overlays_editor_when_it_would_drop_below_minimum(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let files = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            let chat = cx.new(|cx| {
+                let mut panel = TestPanel::new(DockPosition::Right, 101, cx);
+                panel.responsive = true;
+                panel.overlay_below = Some(px(560.));
+                panel
+            });
+            workspace.add_panel(files, window, cx);
+            workspace.add_panel(chat, window, cx);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            workspace.toggle_dock(DockPosition::Right, window, cx);
+            for (dock, width) in [
+                (workspace.left_dock(), 320.),
+                (workspace.right_dock(), 400.),
+            ] {
+                dock.update(cx, |dock, cx| {
+                    dock.resize_panel_sizes(Some(px(width)), None, window, cx);
+                });
+            }
+            window.focus(&workspace.active_pane().focus_handle(cx), cx);
+        });
+
+        let resize = |cx: &mut gpui::VisualTestContext, width| {
+            cx.simulate_resize(size(px(width), px(900.)));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+
+        resize(cx, 1440.);
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(!workspace.side_dock_layout(window, cx).right_overlay);
+        });
+
+        resize(cx, 1100.);
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.side_dock_layout(window, cx).right_overlay);
+        });
+        let left = cx.debug_bounds("left-dock").expect("file dock");
+        let right = cx.debug_bounds("right-dock").expect("overlaid chat dock");
+        assert_eq!(left.size.width, px(320.), "the sidebar keeps its width");
+        assert_eq!(
+            right.size.width,
+            px(400.),
+            "the overlay keeps the panel at 400"
+        );
+        assert!(
+            right.origin.x < left.origin.x + left.size.width + px(560.),
+            "the panel covers the editor instead of narrowing it"
         );
     }
 

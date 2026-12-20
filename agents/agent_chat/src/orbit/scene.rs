@@ -125,15 +125,6 @@ pub fn panel_placement(
     }
 }
 
-/// The width the panel asks the dock for before the user resizes it. The dock cannot float a
-/// panel, so where the design overlays, the panel takes its minimum to squeeze the editor least.
-pub fn panel_default_width(available_width: f32) -> f32 {
-    match panel_placement(available_width, 0.0, PANEL_WIDTH_PX) {
-        PanelPlacement::Docked => PANEL_WIDTH_PX,
-        PanelPlacement::Overlay => PANEL_MIN_PX,
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsageTone {
     Calm,
@@ -1108,13 +1099,6 @@ mod tests {
         );
         assert_eq!(panel_placement(960.0, 0.0, 400.0), PanelPlacement::Docked);
         assert_eq!(panel_placement(959.0, 0.0, 400.0), PanelPlacement::Overlay);
-    }
-
-    #[test]
-    fn panel_defaults_to_400_and_narrows_only_where_it_would_overlay() {
-        assert_eq!(panel_default_width(1440.0), 400.0);
-        assert_eq!(panel_default_width(960.0), 400.0);
-        assert_eq!(panel_default_width(900.0), 320.0);
     }
 
     #[test]

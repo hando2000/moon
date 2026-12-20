@@ -54,6 +54,11 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn responsive_default_width(&self, _available_width: Pixels) -> Option<Pixels> {
         None
     }
+    /// A right-side panel that floats over the editor instead of narrowing it when the editor
+    /// would be left with less than this width.
+    fn overlay_when_center_below(&self) -> Option<Pixels> {
+        None
+    }
     fn min_size(&self, _window: &Window, _cx: &App) -> Option<Pixels> {
         None
     }
@@ -133,6 +138,7 @@ pub trait PanelHandle: Send + Sync {
     fn pane(&self, cx: &App) -> Option<Entity<Pane>>;
     fn default_size(&self, window: &Window, cx: &App) -> Pixels;
     fn responsive_default_width(&self, available_width: Pixels, cx: &App) -> Option<Pixels>;
+    fn overlay_when_center_below(&self, cx: &App) -> Option<Pixels>;
     fn min_size(&self, window: &Window, cx: &App) -> Option<Pixels>;
     fn initial_size_state(&self, window: &Window, cx: &App) -> PanelSizeState;
     fn size_state_changed(&self, window: &mut Window, cx: &mut App);
@@ -224,6 +230,10 @@ where
 
     fn responsive_default_width(&self, available_width: Pixels, cx: &App) -> Option<Pixels> {
         self.read(cx).responsive_default_width(available_width)
+    }
+
+    fn overlay_when_center_below(&self, cx: &App) -> Option<Pixels> {
+        self.read(cx).overlay_when_center_below()
     }
 
     fn min_size(&self, window: &Window, cx: &App) -> Option<Pixels> {
@@ -1982,6 +1992,7 @@ pub mod test {
         pub default_size: Pixels,
         pub flexible: bool,
         pub responsive: bool,
+        pub overlay_below: Option<Pixels>,
         pub activation_priority: u32,
         pub enabled: bool,
     }
@@ -2000,6 +2011,7 @@ pub mod test {
                 default_size: px(300.),
                 flexible: false,
                 responsive: false,
+                overlay_below: None,
                 activation_priority,
                 enabled: true,
             }
@@ -2073,6 +2085,10 @@ pub mod test {
 
         fn responsive_default_width(&self, _: Pixels) -> Option<Pixels> {
             self.responsive.then_some(px(320.))
+        }
+
+        fn overlay_when_center_below(&self) -> Option<Pixels> {
+            self.overlay_below
         }
 
         fn min_size(&self, _: &Window, _: &App) -> Option<Pixels> {

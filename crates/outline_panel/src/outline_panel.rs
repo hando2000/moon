@@ -5368,8 +5368,11 @@ impl OutlinePanel {
                 ui::EmptyState::new(ui_text::text!("No matches for {query}", query = query))
                     .subtitle(ui_text::text!("Clear the filter to see all symbols."))
             } else {
-                ui::EmptyState::new(ui_text::text!("No stars to connect."))
-                    .subtitle(ui_text::text!("Open a file with symbols using ⌘P."))
+                ui::EmptyState::new(ui_text::text!(
+                    id = "empty.outline.title",
+                    "No stars to connect."
+                ))
+                .subtitle(ui_text::text!("Open a file with symbols using ⌘P."))
             };
             v_flex()
                 .id("empty-outline-state")

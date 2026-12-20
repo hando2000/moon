@@ -11,9 +11,9 @@ use agent_changes::{
 use agent_spi::{SessionHandle, session_directory};
 use editor::Editor;
 use gpui::{
-    Action, AnyWindowHandle, App, AppContext as _, AsyncWindowContext, Context, Entity,
-    EventEmitter, FocusHandle, Focusable, IntoElement, PromptButton, Render, SharedString, Styled,
-    Subscription, Task, WeakEntity, Window, px,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    IntoElement, PromptButton, Render, SharedString, Styled, Subscription, Task, WeakEntity,
+    Window, px,
 };
 use moon_actions::agent_review::{
     AcceptAll, AcceptHunk, CommentHunk, EditHunk, NextFile, NextHunk, OpenReview, PrevFile,
@@ -29,32 +29,59 @@ use crate::review_scene::{
     SceneHandler, accept_fade_duration, diff_lines, reject_collapse_duration, review_tab,
     transition_progress,
 };
-use workspace::{
-    Workspace,
-    dock::{DockPosition, Panel, PanelEvent},
-};
+use workspace::{Workspace, item::Item};
 
 pub(crate) fn register(effects: &mut moon_kernel::EffectScope, cx: &mut App) {
-    workspace_spi::register_panel(effects, cx, ReviewPanel::load);
-    workspace_spi::retain_workspace_panel::<ReviewPanel>(effects);
     let workspaces = cx.observe_new::<Workspace>(|workspace, _, _| {
         workspace.register_action(|workspace, action: &OpenReview, window, cx| {
-            let panel = workspace.panel::<ReviewPanel>(cx);
-            if let Some(panel) = panel {
-                panel.update(cx, |panel, cx| {
-                    panel.session_filter = action.session_id.clone();
-                    let hunks = panel.hunks(cx);
-                    panel.epochs.clear();
-                    panel.ensure_epochs(&hunks, cx);
-                    panel.select_first_pending(cx);
-                    panel.note_interaction();
-                    panel.had_pending = hunks.iter().any(|hunk| is_actionable(&hunk.status));
-                });
-            }
-            workspace.open_panel::<ReviewPanel>(window, cx);
+            open_review_tab(workspace, action.session_id.clone(), window, cx);
         });
     });
     effects.retain_subscription(workspaces);
+}
+
+/// Review is an editor-area tab (ReviewTab card): ⌘R focuses the open one or adds it to the
+/// active pane.
+fn open_review_tab(
+    workspace: &mut Workspace,
+    session_id: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Entity<ReviewPanel> {
+    let tab = match workspace.item_of_type::<ReviewPanel>(cx) {
+        Some(tab) => tab,
+        None => {
+            let tab = ReviewPanel::create(cx.weak_entity(), window, cx);
+            workspace.add_item_to_active_pane(Box::new(tab.clone()), None, true, window, cx);
+            tab
+        }
+    };
+    tab.update(cx, |tab, cx| {
+        tab.session_filter = session_id;
+        let hunks = tab.hunks(cx);
+        tab.epochs.clear();
+        tab.ensure_epochs(&hunks, cx);
+        tab.select_first_pending(cx);
+        tab.note_interaction();
+        tab.had_pending = hunks.iter().any(|hunk| is_actionable(&hunk.status));
+    });
+    workspace.activate_item(&tab, true, true, window, cx);
+    tab
+}
+
+fn close_review_tab(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    let Some(tab) = workspace.item_of_type::<ReviewPanel>(cx) else {
+        return;
+    };
+    let id = tab.entity_id();
+    for pane in workspace.panes().to_vec() {
+        pane.update(cx, |pane, cx| {
+            if pane.index_for_item(&tab).is_some() {
+                pane.close_item_by_id(id, workspace::SaveIntent::Skip, window, cx)
+                    .detach_and_log_err(cx);
+            }
+        });
+    }
 }
 
 #[derive(Default)]
@@ -233,35 +260,34 @@ impl ReviewPanel {
         }
     }
 
-    async fn load(
+    fn create(
         workspace: WeakEntity<Workspace>,
-        mut cx: AsyncWindowContext,
-    ) -> anyhow::Result<Entity<Self>> {
-        workspace.update_in(&mut cx, |_, window, cx| {
-            let feedback_editor = cx.new(|cx| {
-                let mut editor = Editor::single_line(window, cx);
-                editor.set_placeholder_text("Comment on this change", window, cx);
-                editor.set_show_gutter(false, cx);
-                editor
-            });
-            let panel = cx.new(|cx| Self::new(workspace.clone(), feedback_editor, cx));
-            if let Some(tracker) = agent_changes(cx) {
-                let weak_panel = panel.downgrade();
-                let subscription =
-                    cx.subscribe(&tracker, move |_, _, _: &agent_changes::ChangeEvent, cx| {
-                        weak_panel
-                            .update(cx, |panel, cx| {
-                                panel.check_completion(cx);
-                                cx.notify();
-                            })
-                            .log_err();
-                    });
-                panel.update(cx, |panel, _| {
-                    panel.tracker_subscription = Some(subscription)
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Entity<Self> {
+        let feedback_editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Comment on this change", window, cx);
+            editor.set_show_gutter(false, cx);
+            editor
+        });
+        let panel = cx.new(|cx| Self::new(workspace, feedback_editor, cx));
+        if let Some(tracker) = agent_changes(cx) {
+            let weak_panel = panel.downgrade();
+            let subscription =
+                cx.subscribe(&tracker, move |_, _, _: &agent_changes::ChangeEvent, cx| {
+                    weak_panel
+                        .update(cx, |panel, cx| {
+                            panel.check_completion(cx);
+                            cx.notify();
+                        })
+                        .log_err();
                 });
-            }
-            Ok(panel)
-        })?
+            panel.update(cx, |panel, _| {
+                panel.tracker_subscription = Some(subscription)
+            });
+        }
+        panel
     }
 
     /// Any key or pointer input in the tab keeps it open.
@@ -323,9 +349,7 @@ impl ReviewPanel {
             };
             cx.update_window(window_handle, |_, window, cx| {
                 workspace
-                    .update(cx, |workspace, cx| {
-                        workspace.close_panel::<ReviewPanel>(window, cx);
-                    })
+                    .update(cx, |workspace, cx| close_review_tab(workspace, window, cx))
                     .log_err();
             })
             .log_err();
@@ -759,7 +783,7 @@ impl ReviewPanel {
     }
 }
 
-impl EventEmitter<PanelEvent> for ReviewPanel {}
+impl EventEmitter<()> for ReviewPanel {}
 
 impl Focusable for ReviewPanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -1034,9 +1058,7 @@ impl Render for ReviewPanel {
             })),
             close: Some(Rc::new(move |window, cx| {
                 workspace
-                    .update(cx, |workspace, cx| {
-                        workspace.close_panel::<ReviewPanel>(window, cx);
-                    })
+                    .update(cx, |workspace, cx| close_review_tab(workspace, window, cx))
                     .log_err();
             })),
         };
@@ -1134,37 +1156,15 @@ impl Render for ReviewPanel {
     }
 }
 
-impl Panel for ReviewPanel {
-    fn persistent_name() -> &'static str {
-        "Agent Review"
+impl Item for ReviewPanel {
+    type Event = ();
+
+    fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
+        "Review".into()
     }
-    fn panel_key() -> &'static str {
-        "AgentReviewPanel"
-    }
-    fn position(&self, _: &Window, _: &App) -> DockPosition {
-        DockPosition::Right
-    }
-    fn position_is_valid(&self, position: DockPosition) -> bool {
-        matches!(position, DockPosition::Left | DockPosition::Right)
-    }
-    fn set_position(&mut self, _: DockPosition, _: &mut Window, _: &mut Context<Self>) {}
-    fn default_size(&self, _: &Window, _: &App) -> gpui::Pixels {
-        px(960.)
-    }
-    fn min_size(&self, _: &Window, _: &App) -> Option<gpui::Pixels> {
-        Some(px(640.))
-    }
-    fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
-        None
-    }
-    fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
-        Some("Review")
-    }
-    fn toggle_action(&self) -> Box<dyn Action> {
-        Box::new(OpenReview { session_id: None })
-    }
-    fn activation_priority(&self) -> u32 {
-        12
+
+    fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
+        Some(Icon::new(IconName::Diff))
     }
 }
 
@@ -1658,13 +1658,8 @@ mod tests {
         let (multi_workspace, cx) = cx
             .add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
         let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
-        let async_cx = cx.update(|window, cx| window.to_async(cx));
-        let panel = ReviewPanel::load(workspace.downgrade(), async_cx)
-            .await
-            .expect("load the review panel");
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.add_panel(panel.clone(), window, cx);
-            assert!(!workspace.right_dock().read(cx).is_open());
+            assert!(workspace.item_of_type::<ReviewPanel>(cx).is_none());
             let focus_handle = workspace.focus_handle(cx);
             window.focus(&focus_handle, cx);
         });
@@ -1674,11 +1669,16 @@ mod tests {
             session_id: Some("flow".into()),
         });
         cx.run_until_parked();
-        workspace.read_with(cx, |workspace, cx| {
+        let panel = workspace.read_with(cx, |workspace, cx| {
             assert!(
-                workspace.right_dock().read(cx).is_open(),
-                "Review opens for the session"
+                !workspace.right_dock().read(cx).is_open(),
+                "Review is a tab in the editor area, not a dock panel"
             );
+            let panel = workspace
+                .active_item_as::<ReviewPanel>(cx)
+                .expect("Review opens as the active tab for the session");
+            assert_eq!(panel.read(cx).session_filter.as_deref(), Some("flow"));
+            panel
         });
         panel.update(cx, |panel, cx| {
             let hunks = panel.hunks(cx);
@@ -1712,14 +1712,14 @@ mod tests {
             .advance_clock(AUTO_CLOSE_DELAY - Duration::from_millis(100));
         cx.run_until_parked();
         workspace.read_with(cx, |workspace, cx| {
-            assert!(workspace.right_dock().read(cx).is_open());
+            assert!(workspace.item_of_type::<ReviewPanel>(cx).is_some());
         });
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| assert!(panel.close_requested));
         workspace.read_with(cx, |workspace, cx| {
             assert!(
-                !workspace.right_dock().read(cx).is_open(),
+                workspace.item_of_type::<ReviewPanel>(cx).is_none(),
                 "Review closes two seconds after the last decision"
             );
         });
