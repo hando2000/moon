@@ -432,18 +432,14 @@ static VISUAL_CARDS: &[VisualCard] = &[
         full_bleed: false,
         reduce_motion: true,
         cells: &[
-            VisualCell {
-                id: "search-idle",
-                width: EMPTY_STATE_CELL_WIDTH,
-                height: EMPTY_STATE_CELL_HEIGHT,
-                render: render_empty_state_search_idle,
-            },
-            VisualCell {
-                id: "git-clean",
-                width: EMPTY_STATE_CELL_WIDTH,
-                height: EMPTY_STATE_CELL_HEIGHT,
-                render: render_empty_state_git_clean,
-            },
+            scene_cell!(ui::empty_state_cell, "search-idle", 420.0, 260.0),
+            scene_cell!(ui::empty_state_cell, "git-clean", 420.0, 260.0),
+            scene_cell!(ui::empty_state_cell, "search-no-results", 420.0, 260.0),
+            scene_cell!(ui::empty_state_cell, "problems-clean", 420.0, 260.0),
+            scene_cell!(ui::empty_state_cell, "orbit-empty", 420.0, 260.0),
+            scene_cell!(ui::empty_state_cell, "no-project", 420.0, 260.0),
+            scene_cell!(ui::empty_state_cell, "editor-empty", 420.0, 260.0),
+            scene_cell!(ui::empty_state_cell, "compact", 280.0, 190.0),
         ],
     },
     VisualCard {
@@ -747,10 +743,6 @@ const CHROME_WIDE_CELL_WIDTH: f32 = 1392.0;
 /// The Home card frame (1200×620).
 const HOME_CELL_WIDTH: f32 = 1200.0;
 const HOME_CELL_HEIGHT: f32 = 620.0;
-
-/// One EmptyState card block (420×260) plus the 16px card padding on each side.
-const EMPTY_STATE_CELL_WIDTH: f32 = 452.0;
-const EMPTY_STATE_CELL_HEIGHT: f32 = 292.0;
 
 /// The splash window size from `moon_splash`.
 const SPLASH_CELL_WIDTH: f32 = 560.0;
@@ -1138,63 +1130,6 @@ fn render_home_default(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui:
 fn render_home_empty(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
     use gpui::IntoElement as _;
     home_scene(Vec::new()).into_any_element()
-}
-
-fn empty_state_block(state: ui::EmptyState, cx: &gpui::App) -> gpui::AnyElement {
-    use ui::prelude::*;
-    div()
-        .w(px(420.0))
-        .h(px(260.0))
-        .rounded(px(10.0))
-        .bg(cx.theme().moon().surface_panel)
-        .child(state)
-        .into_any_element()
-}
-
-fn render_empty_state_search_idle(
-    _window: &mut gpui::Window,
-    cx: &mut gpui::App,
-) -> gpui::AnyElement {
-    use ui::{EmptyState, EmptyStateIllustration, Kbd, prelude::*};
-    empty_state_block(
-        EmptyState::new("A clear sky.")
-            .illustration(EmptyStateIllustration::Horizon)
-            .subtitle_element(
-                h_flex()
-                    .gap(px(4.0))
-                    .items_center()
-                    .child("Type to search 1,204 files ·")
-                    .child(Kbd::new("⌘⇧F")),
-            ),
-        cx,
-    )
-}
-
-fn render_empty_state_git_clean(
-    _window: &mut gpui::Window,
-    cx: &mut gpui::App,
-) -> gpui::AnyElement {
-    use ui::{EmptyState, EmptyStateIllustration, prelude::*};
-    empty_state_block(
-        EmptyState::new("Still waters.")
-            .illustration(EmptyStateIllustration::Waves)
-            .subtitle_element(
-                h_flex()
-                    .child("No changes since last commit on ")
-                    .child(
-                        div()
-                            .font_family(SharedString::new_static("Geist Mono"))
-                            .child("main"),
-                    )
-                    .child("."),
-            )
-            .action(
-                Button::new("empty_state_view_history", "View history")
-                    .style(ButtonStyle::Subtle)
-                    .color(Color::Muted),
-            ),
-        cx,
-    )
 }
 
 fn render_splash_settled(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
@@ -2309,6 +2244,7 @@ mod tests {
     #[test]
     fn scene_cards_match_their_crates() {
         let expectations: &[(&str, &[(&str, f32, f32)])] = &[
+            ("EmptyState", ui::EMPTY_STATE_CELLS),
             ("ContextMenu", ui::context_menu_scene::CONTEXT_MENU_CELLS),
             ("SearchPanel", search::SEARCH_PANEL_CELLS),
             ("WorkspaceControls", git_ui::git_panel_scene::GIT_PANEL_CELLS),

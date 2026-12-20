@@ -19,6 +19,7 @@ impl MoonDuration {
     pub const PHASE_STEP: Duration = Duration::from_millis(150);
     /// The moon rising 12px on the splash (07 §17.1).
     pub const MOONRISE: Duration = Duration::from_millis(480);
+    pub const EMPTY_STATE_BREATH: Duration = Duration::from_secs(4);
     pub const ORBIT: Duration = Duration::from_millis(2400);
     pub const REDUCED_CROSSFADE: Duration = Duration::from_millis(120);
     pub const REDUCED: Duration = Self::REDUCED_CROSSFADE;

@@ -1464,39 +1464,25 @@ impl ExtensionsPage {
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_search = self.search_query(cx).is_some();
-
-        let message = if self.is_fetching_extensions {
-            ui_text::text!("Loading extensions…")
-        } else if self.fetch_failed {
+        if self.is_fetching_extensions {
+            return h_flex()
+                .py_4()
+                .gap_1p5()
+                .child(Label::new(ui_text::text!("Loading extensions…")));
+        }
+        if self.fetch_failed {
             return h_flex();
+        }
+        let instruction = if self.search_query(cx).is_some() {
+            ui_text::text!("Clear the search or change filters in Extensions (⌘⇧X).")
         } else {
-            match self.filter {
-                ExtensionFilter::All => {
-                    if has_search {
-                        ui_text::text!("No extensions that match your search.")
-                    } else {
-                        ui_text::text!("No extensions.")
-                    }
-                }
-                ExtensionFilter::Installed => {
-                    if has_search {
-                        ui_text::text!("No installed extensions that match your search.")
-                    } else {
-                        ui_text::text!("No installed extensions.")
-                    }
-                }
-                ExtensionFilter::NotInstalled => {
-                    if has_search {
-                        ui_text::text!("No not installed extensions that match your search.")
-                    } else {
-                        ui_text::text!("No not installed extensions.")
-                    }
-                }
-            }
+            ui_text::text!("Open Extensions with ⌘⇧X and select All to browse.")
         };
-
-        h_flex().py_4().gap_1p5().child(Label::new(message))
+        h_flex().size_full().child(
+            ui::EmptyState::new(ui_text::text!("An uncharted sky."))
+                .illustration(ui::EmptyStateIllustration::Constellation)
+                .subtitle(instruction),
+        )
     }
 
     fn retry_failed_load(id: Arc<str>, cx: &mut App) {

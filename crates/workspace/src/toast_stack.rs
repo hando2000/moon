@@ -1434,6 +1434,28 @@ impl NotificationCenter {
         cx.notify();
     }
 
+    /// A small ghost text action in the header rows: 12px `text-secondary`, 22 tall, brightening
+    /// to `text-primary` on hover.
+    fn render_header_action(
+        id: &'static str,
+        label: SharedString,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let colors = cx.theme().colors();
+        let (hover_bg, hover_text) = (colors.ghost_element_hover, colors.text);
+        h_flex()
+            .id(id)
+            .h(px(22.0))
+            .px(px(6.0))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .text_color(colors.text_muted)
+            .hover(move |style| style.bg(hover_bg).text_color(hover_text))
+            .child(label)
+    }
+
     fn render_filter_tab(
         &self,
         filter: NoticeFilter,
@@ -1739,13 +1761,15 @@ impl Render for NotificationCenter {
                     )
                     .when(has_history, |header| {
                         header.child(
-                            Button::new("notification-mark-read", ui_text::text!("Mark all read"))
-                                .style(ButtonStyle::Subtle)
-                                .size(ButtonSize::Compact)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.hub.update(cx, |hub, cx| hub.mark_all_read(cx));
-                                    cx.stop_propagation();
-                                })),
+                            Self::render_header_action(
+                                "notification-mark-read",
+                                ui_text::text!("Mark all read"),
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.hub.update(cx, |hub, cx| hub.mark_all_read(cx));
+                                cx.stop_propagation();
+                            })),
                         )
                     }),
             )
@@ -1771,13 +1795,15 @@ impl Render for NotificationCenter {
                             ))
                             .child(div().flex_1())
                             .child(
-                                Button::new("notification-clear-all", ui_text::text!("Clear all"))
-                                    .style(ButtonStyle::Subtle)
-                                    .size(ButtonSize::Compact)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clear_all(cx);
-                                        cx.stop_propagation();
-                                    })),
+                                Self::render_header_action(
+                                    "notification-clear-all",
+                                    ui_text::text!("Clear all"),
+                                    cx,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_all(cx);
+                                    cx.stop_propagation();
+                                })),
                             ),
                     )
                     .child(

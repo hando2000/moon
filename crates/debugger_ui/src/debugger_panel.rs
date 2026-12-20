@@ -1812,68 +1812,28 @@ impl Render for DebugPanel {
                             |this| this.w_2_3().h_full().pr_8(),
                             |this| this.w_full().h_1_3(),
                         )
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
                         .child(
-                            Button::new(
-                                "spawn-new-session-empty-state",
-                                ui_text::text!("New Session"),
-                            )
-                            .start_icon(
-                                Icon::new(IconName::Plus)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(crate::Start.boxed_clone(), cx);
-                            }),
-                        )
-                        .child(
-                            Button::new("edit-debug-settings", ui_text::text!("Edit debug.json"))
-                                .start_icon(
-                                    Icon::new(IconName::Code)
-                                        .size(IconSize::Small)
-                                        .color(Color::Muted),
+                            ui::EmptyState::new(ui_text::text!("All systems at rest."))
+                                .compact()
+                                .illustration(ui::EmptyStateIllustration::Orbit)
+                                .subtitle_element(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(ui_text::text!("Start a debug session."))
+                                        .child(ui::KeyBinding::for_action(&crate::Start, cx)),
                                 )
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(
-                                        moon_actions::OpenProjectDebugTasks.boxed_clone(),
-                                        cx,
-                                    );
-                                }),
-                        )
-                        .child(
-                            Button::new("open-debugger-docs", ui_text::text!("Debugger Docs"))
-                                .start_icon(
-                                    Icon::new(IconName::Book)
-                                        .size(IconSize::Small)
-                                        .color(Color::Muted),
-                                )
-                                .on_click(|_, _, cx| cx.open_url("https://github.com/handonn2000/moon")),
-                        )
-                        .child(
-                            Button::new(
-                                "spawn-new-session-install-extensions",
-                                ui_text::text!("Debugger Extensions"),
-                            )
-                            .start_icon(
-                                Icon::new(IconName::Blocks)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(
-                                    moon_actions::Extensions {
-                                        category_filter: Some(
-                                            moon_actions::ExtensionCategoryFilter::DebugAdapters,
-                                        ),
-                                        id: None,
-                                    }
-                                    .boxed_clone(),
-                                    cx,
-                                );
-                            }),
+                                .action(
+                                    Button::new(
+                                        "spawn-new-session-empty-state",
+                                        ui_text::text!("New Session"),
+                                    )
+                                    .style(ui::ButtonStyle::Secondary)
+                                    .on_click(
+                                        |_, window, cx| {
+                                            window.dispatch_action(crate::Start.boxed_clone(), cx);
+                                        },
+                                    ),
+                                ),
                         );
 
                     let has_breakpoints = self
