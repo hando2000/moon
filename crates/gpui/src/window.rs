@@ -1271,6 +1271,7 @@ pub struct Window {
     next_hitbox_id: HitboxId,
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
+    last_tooltip_control: Option<(Bounds<Pixels>, Instant)>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
@@ -1977,6 +1978,7 @@ impl Window {
             next_hitbox_id: HitboxId(0),
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
+            last_tooltip_control: None,
             dirty_views: FxHashSet::default(),
             focus_listeners: SubscriberSet::new(),
             focus_lost_listeners: SubscriberSet::new(),
@@ -3457,6 +3459,7 @@ impl Window {
             let mut element = tooltip_request.tooltip.view.clone().into_any_element();
             let mouse_position = tooltip_request.tooltip.mouse_position;
             let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
+            let source = tooltip_request.tooltip.source_bounds;
 
             let mut tooltip_bounds =
                 Bounds::new(mouse_position + point(px(1.), px(1.)), tooltip_size);
@@ -3464,6 +3467,10 @@ impl Window {
                 origin: Point::default(),
                 size: self.viewport_size(),
             };
+
+            if let Some(bounds) = source {
+                tooltip_bounds.origin = bounds.bottom_left() + point(px(0.), px(6.));
+            }
 
             if tooltip_bounds.right() > window_bounds.right() {
                 let new_x = mouse_position.x - tooltip_bounds.size.width - px(1.);
@@ -3478,7 +3485,9 @@ impl Window {
             }
 
             if tooltip_bounds.bottom() > window_bounds.bottom() {
-                let new_y = mouse_position.y - tooltip_bounds.size.height - px(1.);
+                let new_y = source
+                    .map_or(mouse_position.y - px(1.), |bounds| bounds.top() - px(6.))
+                    - tooltip_bounds.size.height;
                 if new_y >= Pixels::ZERO {
                     tooltip_bounds.origin.y = new_y;
                 } else {
@@ -3502,6 +3511,7 @@ impl Window {
                 element.prepaint(window, cx)
             });
 
+            self.last_tooltip_control = source.map(|bounds| (bounds, Instant::now()));
             self.tooltip_bounds = Some(TooltipBounds {
                 id: tooltip_request.id,
                 bounds: tooltip_bounds,
@@ -3786,6 +3796,14 @@ impl Window {
         self.next_frame.cursor_styles.push(CursorStyleRequest {
             hitbox_id: None,
             style,
+        })
+    }
+
+    pub(crate) fn is_adjacent_tooltip(&self, bounds: Bounds<Pixels>) -> bool {
+        self.last_tooltip_control.is_some_and(|(previous, shown)| {
+            previous != bounds
+                && (self.tooltip_bounds.is_some() || shown.elapsed().as_millis() < 120)
+                && previous.dilate(px(8.)).intersects(&bounds)
         })
     }
 

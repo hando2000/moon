@@ -8131,9 +8131,8 @@ impl Workspace {
     }
 
     pub fn toggle_notification_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.notification_center.take().is_some() {
-            self._notification_center_subscription = None;
-            cx.notify();
+        if let Some(center) = &self.notification_center {
+            center.update(cx, |center, cx| center.dismiss(cx));
             return;
         }
         let hub = toast_stack::notification_hub(cx);

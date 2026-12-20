@@ -227,6 +227,115 @@ pub struct MoonPromptDialog {
 }
 
 impl MoonPromptDialog {
+    fn build_dialog(&self, cx: &Context<Self>) -> MoonDialog {
+        if self.plan.variant == ModalVariant::EclipseConfirm
+            && self.plan.cancel_action_index == Some(1)
+            && let [confirm, cancel] = self.actions.as_slice()
+            && cancel == &ui_text::text!("Cancel")
+        {
+            let on_cancel = cx.listener(|_, _, _, cx| cx.emit(PromptResponse(1)));
+            let on_confirm = cx.listener(|_, _, _, cx| cx.emit(PromptResponse(0)));
+            let mut dialog = if self.active_action_index == 1 {
+                MoonDialog::eclipse_confirm(
+                    "moon-prompt-dialog",
+                    self.title.clone(),
+                    confirm.clone(),
+                    on_cancel,
+                    on_confirm,
+                )
+            } else {
+                MoonDialog::eclipse_actions(
+                    "moon-prompt-dialog",
+                    self.title.clone(),
+                    confirm.clone(),
+                    false,
+                    true,
+                    on_cancel,
+                    on_confirm,
+                )
+            };
+            if let Some(detail) = &self.detail {
+                let mut parts = detail.split("\n• ");
+                if let Some(body) = parts.next() {
+                    dialog = dialog.body(body.to_owned());
+                }
+                dialog = dialog.affected_items(parts.map(str::to_owned));
+            }
+            return dialog;
+        }
+
+        let mut dialog = MoonDialog::new("moon-prompt-dialog", self.title.clone())
+            .variant(self.plan.variant)
+            .size(self.plan.size)
+            .show_dismiss(
+                self.plan.cancel_action_index.is_some()
+                    && self.plan.variant != ModalVariant::EclipseConfirm,
+            );
+
+        if let Some(detail) = &self.detail {
+            dialog = dialog.body(detail.clone());
+        }
+
+        // Render left slot (e.g. "Don't save" danger ghost in unsaved confirm).
+        if let Some(left_ix) = self.plan.left_slot_index
+            && let Some(label) = self.actions.get(left_ix)
+        {
+            let style = self
+                .plan
+                .button_styles
+                .get(left_ix)
+                .copied()
+                .unwrap_or(ButtonStyle::Danger);
+            let focused = left_ix == self.active_action_index;
+            dialog = dialog.footer_start(
+                Button::new(("prompt-action", left_ix), label.clone())
+                    .style(style)
+                    .size(ButtonSize::Medium)
+                    .toggle_state(focused)
+                    .tab_index(left_ix as isize)
+                    .on_click(cx.listener(move |_, _, _window, cx| {
+                        cx.emit(PromptResponse(left_ix));
+                    })),
+            );
+        }
+
+        // Order right-side actions with Cancel before the primary/destructive confirm button.
+        let mut right_indices: Vec<usize> = (0..self.actions.len())
+            .filter(|ix| Some(*ix) != self.plan.left_slot_index)
+            .collect();
+        if let Some(cancel_ix) = self.plan.cancel_action_index
+            && let Some(pos) = right_indices.iter().position(|&ix| ix == cancel_ix)
+        {
+            right_indices.remove(pos);
+            right_indices.insert(0, cancel_ix);
+        }
+
+        for ix in right_indices {
+            let Some(label) = self.actions.get(ix) else {
+                continue;
+            };
+            let style = self
+                .plan
+                .button_styles
+                .get(ix)
+                .copied()
+                .unwrap_or(ButtonStyle::Secondary);
+            let focused = ix == self.active_action_index;
+            dialog = dialog.footer_action(
+                Button::new(("prompt-action", ix), label.clone())
+                    .style(style)
+                    .size(ButtonSize::Medium)
+                    .toggle_state(focused)
+                    .tab_index(ix as isize)
+                    .on_click(cx.listener(move |_, _, _window, cx| {
+                        cx.emit(PromptResponse(ix));
+                    })),
+            );
+        }
+
+        dialog
+    }
+
     pub fn new(
         level: PromptLevel,
         message: &str,
@@ -344,75 +453,12 @@ impl Render for MoonPromptDialog {
             None => 1.0,
         };
 
-        let mut dialog = MoonDialog::new("moon-prompt-dialog", self.title.clone())
-            .variant(self.plan.variant)
-            .size(self.plan.size)
-            .show_dismiss(
-                self.plan.cancel_action_index.is_some()
-                    && self.plan.variant != ModalVariant::EclipseConfirm,
-            );
-
-        if let Some(detail) = &self.detail {
-            dialog = dialog.body(detail.clone());
-        }
-
-        // Render left slot (e.g. "Don't save" danger ghost in unsaved confirm).
-        if let Some(left_ix) = self.plan.left_slot_index
-            && let Some(label) = self.actions.get(left_ix)
-        {
-            let style = self
-                .plan
-                .button_styles
-                .get(left_ix)
-                .copied()
-                .unwrap_or(ButtonStyle::Danger);
-            let focused = left_ix == self.active_action_index;
-            dialog = dialog.footer_start(
-                Button::new(("prompt-action", left_ix), label.clone())
-                    .style(style)
-                    .size(ButtonSize::Medium)
-                    .toggle_state(focused)
-                    .tab_index(left_ix as isize)
-                    .on_click(cx.listener(move |_, _, _window, cx| {
-                        cx.emit(PromptResponse(left_ix));
-                    })),
-            );
-        }
-
-        // Order right-side actions with Cancel before the primary/destructive confirm button.
-        let mut right_indices: Vec<usize> = (0..self.actions.len())
-            .filter(|ix| Some(*ix) != self.plan.left_slot_index)
-            .collect();
-        if let Some(cancel_ix) = self.plan.cancel_action_index
-            && let Some(pos) = right_indices.iter().position(|&ix| ix == cancel_ix)
-        {
-            right_indices.remove(pos);
-            right_indices.insert(0, cancel_ix);
-        }
-
-        for ix in right_indices {
-            let Some(label) = self.actions.get(ix) else {
-                continue;
-            };
-            let style = self
-                .plan
-                .button_styles
-                .get(ix)
-                .copied()
-                .unwrap_or(ButtonStyle::Secondary);
-            let focused = ix == self.active_action_index;
-            dialog = dialog.footer_action(
-                Button::new(("prompt-action", ix), label.clone())
-                    .style(style)
-                    .size(ButtonSize::Medium)
-                    .toggle_state(focused)
-                    .tab_index(ix as isize)
-                    .on_click(cx.listener(move |_, _, _window, cx| {
-                        cx.emit(PromptResponse(ix));
-                    })),
-            );
-        }
-
+        let dialog = self.build_dialog(cx);
+        let dialog = if self.plan.variant == ModalVariant::EclipseConfirm {
+            dialog.entrance(now.saturating_duration_since(self.opened_at), window, cx)
+        } else {
+            div().opacity(scrim_factor).child(dialog)
+        };
         let decorations = window.window_decorations();
         let inset = window.client_inset().unwrap_or(Pixels::ZERO);
         let scrim = self.plan.variant.scrim_color(cx).opacity(scrim_factor);
@@ -433,6 +479,11 @@ impl Render for MoonPromptDialog {
                 .on_action(cx.listener(Self::select_previous))
                 .on_key_down(
                     cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
+                        if event.keystroke.key == "tab" && event.keystroke.modifiers.shift {
+                            this.select_previous(&menu::SelectPrevious, _window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
                         if event.keystroke.modifiers.modified() {
                             return;
                         }
@@ -461,7 +512,7 @@ impl Render for MoonPromptDialog {
                 .items_center()
                 .justify_center()
                 .p(px(24.0))
-                .child(div().opacity(scrim_factor).child(dialog)),
+                .child(dialog),
         )
     }
 }
@@ -764,7 +815,6 @@ pub struct EclipseDialog {
     affected_items: Vec<SharedString>,
     size: ModalSize,
     confirm_label: SharedString,
-    cancel_label: SharedString,
     required_confirmation_text: Option<SharedString>,
     confirmation_input: Option<Entity<InputField>>,
     focused_action: DialogFocus,
@@ -787,7 +837,6 @@ impl EclipseDialog {
             affected_items: Vec::new(),
             size: ModalSize::Small,
             confirm_label: confirm_label.into(),
-            cancel_label: ui_text::text!("Cancel"),
             required_confirmation_text: None,
             confirmation_input: None,
             focused_action: DialogFocus::Cancel,
@@ -908,10 +957,16 @@ impl Render for EclipseDialog {
         };
         let can_confirm = self.can_confirm(cx);
 
-        let mut dialog = MoonDialog::new("moon-eclipse-dialog", self.title.clone())
-            .variant(ModalVariant::EclipseConfirm)
-            .size(self.size)
-            .show_dismiss(false);
+        let mut dialog = MoonDialog::eclipse_actions(
+            "moon-eclipse-dialog",
+            self.title.clone(),
+            self.confirm_label.clone(),
+            self.focused_action == DialogFocus::Cancel,
+            can_confirm,
+            cx.listener(|this, _, window, cx| this.trigger_cancel(window, cx)),
+            cx.listener(|this, _, window, cx| this.trigger_confirm(window, cx)),
+        )
+        .size(self.size);
 
         if let Some(body) = &self.body {
             dialog = dialog.body(body.clone());
@@ -935,29 +990,7 @@ impl Render for EclipseDialog {
             );
         }
 
-        dialog = dialog
-            .footer_action(
-                Button::new("eclipse-dialog-cancel", self.cancel_label.clone())
-                    .style(ButtonStyle::Secondary)
-                    .size(ButtonSize::Medium)
-                    .toggle_state(self.focused_action == DialogFocus::Cancel)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.trigger_cancel(window, cx);
-                        cx.stop_propagation();
-                    })),
-            )
-            .footer_action(
-                Button::new("eclipse-dialog-confirm", self.confirm_label.clone())
-                    .style(ButtonStyle::DangerSolid)
-                    .size(ButtonSize::Medium)
-                    .disabled(!can_confirm)
-                    .toggle_state(self.focused_action == DialogFocus::Primary && can_confirm)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.trigger_confirm(window, cx);
-                        cx.stop_propagation();
-                    })),
-            );
-
+        let dialog = dialog.entrance(now.saturating_duration_since(self.opened_at), window, cx);
         let scrim = ModalVariant::EclipseConfirm
             .scrim_color(cx)
             .opacity(scrim_factor);
@@ -990,6 +1023,16 @@ impl Render for EclipseDialog {
             }))
             .on_key_down(
                 cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
+                    if event.keystroke.key == "tab" && event.keystroke.modifiers.shift {
+                        this.focused_action = if this.focused_action == DialogFocus::Cancel {
+                            DialogFocus::Primary
+                        } else {
+                            DialogFocus::Cancel
+                        };
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
                     if event.keystroke.modifiers.modified() {
                         return;
                     }
@@ -1009,7 +1052,6 @@ impl Render for EclipseDialog {
             )
             .child(
                 div()
-                    .opacity(scrim_factor)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(dialog),
             )

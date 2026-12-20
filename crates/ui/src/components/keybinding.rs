@@ -156,6 +156,24 @@ impl KeyBinding {
         (!keystrokes.is_empty()).then_some(keystrokes)
     }
 
+    pub(crate) fn compact_shortcut(&self, window: &Window, cx: &App) -> Option<SharedString> {
+        if !cfg!(target_os = "macos") {
+            return self.keyboard_shortcut_text(window, cx);
+        }
+        let text = self
+            .resolve_keystrokes(window, cx)?
+            .iter()
+            .map(|stroke| {
+                stroke
+                    .to_string()
+                    .replace("⌘⇧", "⇧⌘")
+                    .replace("enter", "↵")
+                    .to_uppercase()
+            })
+            .join(" ");
+        Some(text.into())
+    }
+
     /// Resolves this keybinding to a human-readable shortcut string in the same
     /// platform format shown to sighted users (e.g. `"Ctrl-S"`, `"Command-S"`,
     /// or `"Ctrl-K Ctrl-S"` for a chord), matching the visible accelerator. This

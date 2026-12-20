@@ -54,29 +54,85 @@ macro_rules! concat_sections {
 }
 
 pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
-    let mut pages = vec![general_page(cx), editor_page()];
-    if SettingsRuntimeProfile::includes("agents", cx) {
-        pages.extend([agent_chat_page(), sound_page()]);
+    fn fold(page: &mut SettingsPage, other: SettingsPage) {
+        let mut items = Vec::from(std::mem::take(&mut page.items));
+        let mut section = other.items.into_vec();
+        if let Some(SettingsPageItem::SectionHeader(title)) = section.first_mut() {
+            if *title != other.title {
+                *title = other.title;
+            }
+        } else {
+            items.push(SettingsPageItem::SectionHeader(other.title));
+        }
+        items.extend(section);
+        page.items = items.into();
     }
-    pages.extend([
-        keymap_page(),
-        appearance_page(),
-        accessibility_page(),
-        languages_and_tools_page(cx),
-        search_and_files_page(),
+
+    let mut appearance = appearance_page();
+    for page in [
+        general_page(cx),
         window_and_layout_page(),
         panels_page(),
-    ]);
-    for (feature, build) in [
-        ("debugger", debugger_page as fn() -> SettingsPage),
-        ("terminal", terminal_page),
-        ("git", version_control_page),
+        accessibility_page(),
     ] {
-        if SettingsRuntimeProfile::includes(feature, cx) {
-            pages.push(build());
+        fold(&mut appearance, page);
+    }
+    let mut editor = editor_page();
+    for page in [
+        languages_and_tools_page(cx),
+        search_and_files_page(),
+        debugger_page(),
+        developer_page(),
+    ] {
+        if page.title != "Debugger" || SettingsRuntimeProfile::includes("debugger", cx) {
+            fold(&mut editor, page);
         }
     }
-    pages.extend([network_page(), developer_page()]);
+    let mut agents = agent_chat_page();
+    if SettingsRuntimeProfile::includes("agents", cx) {
+        fold(&mut agents, sound_page());
+    } else {
+        agents.items = Box::default();
+    }
+    let mut accounts = network_page();
+    accounts.title = "Accounts";
+    accounts.items = concat_sections!(accounts.items, auto_update_section());
+    let extensions = SettingsPage {
+        title: "Extensions",
+        items: if SettingsRuntimeProfile::includes("extensions", cx) {
+            concat_sections!(
+                extensions_section(),
+                [SettingsPageItem::ActionLink(ActionLink {
+                    title: "Manage Extensions",
+                    description: Some("Install or remove extensions in Moon."),
+                    button_text: "Open Extensions",
+                    on_click: Arc::new(|settings, _, cx| crate::open_extensions_in_workspace(
+                        settings, cx
+                    )),
+                    files: USER,
+                })]
+            )
+        } else {
+            Box::default()
+        },
+    };
+    let mut pages = vec![
+        appearance,
+        editor,
+        keymap_page(),
+        agents,
+        terminal_page(),
+        version_control_page(),
+        extensions,
+        accounts,
+    ];
+    for (feature, title) in [("terminal", "Terminal"), ("git", "Git")] {
+        if !SettingsRuntimeProfile::includes(feature, cx)
+            && let Some(page) = pages.iter_mut().find(|page| page.title == title)
+        {
+            page.items = Box::default();
+        }
+    }
     if cx.try_global::<SettingsRuntimeProfile>().is_some() {
         for page in &mut pages {
             page.items = filter_inactive_items(std::mem::take(&mut page.items), cx);
@@ -138,8 +194,8 @@ fn developer_page() -> SettingsPage {
 
     items.push(SettingsPageItem::SectionHeader("Instrumentation"));
     items.push(SettingsPageItem::SettingItem(SettingItem {
-        title: "Performance Profiler",
-        description: "Collect timing data for foreground and background executor tasks so they can be inspected via `moon: open performance profiler`. May lead to increased memory usage.",
+        title: "Performance Timing",
+        description: "Collect timing data for foreground and background executor tasks. May lead to increased memory usage.",
         field: Box::new(SettingField {
             json_path: Some("instrumentation.performance_profiler.enabled"),
             pick: |settings_content| {
@@ -371,79 +427,50 @@ fn general_page(cx: &App) -> SettingsPage {
         ]
     }
 
-    fn scoped_settings_section() -> [SettingsPageItem; 2] {
-        [
-            SettingsPageItem::SectionHeader("Scoped Settings"),
-            SettingsPageItem::SettingItem(SettingItem {
-                files: USER,
-                title: "Settings Profiles",
-                description: "Any number of settings profiles that are temporarily applied on top of your existing user settings.",
-                field: Box::new(
-                    SettingField {
-                        json_path: Some("settings_profiles"),
-                        pick: |settings_content| Some(settings_content),
-                        write: |_settings_content, _value, _| {},
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
-            }),
-        ]
-    }
-
-    fn auto_update_section() -> [SettingsPageItem; 2] {
-        [
-            SettingsPageItem::SectionHeader("Auto Update"),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Auto Update",
-                description: "Whether or not to automatically check for updates.",
-                field: Box::new(SettingField {
-                    json_path: Some("auto_update"),
-                    pick: |settings_content| settings_content.auto_update.as_ref(),
-                    write: |settings_content, value, _| {
-                        settings_content.auto_update = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-        ]
-    }
-
-    fn extensions_section() -> [SettingsPageItem; 2] {
-        [
-            SettingsPageItem::SectionHeader("Extensions"),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Suggest Extensions",
-                description: "Whether to suggest installing extensions based on the files you open.",
-                field: Box::new(SettingField {
-                    json_path: Some("suggest_extensions"),
-                    pick: |settings_content| Some(&settings_content.extension.suggest_extensions),
-                    write: |settings_content, value, _| {
-                        settings_content.extension.suggest_extensions = value.unwrap_or(true);
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-        ]
-    }
-
     SettingsPage {
         title: "General",
-        items: concat_sections!(
-            @vec,
-            cx.try_global::<SettingsRuntimeProfile>()
-                .map(|_| SettingsPageItem::RuntimeInfo(RuntimeInfo::Profile))
-                .into_iter(),
-            general_settings_section(cx),
-            workspace_restoration_section(),
-            scoped_settings_section(),
-            auto_update_section(),
-            extensions_section(),
-        )
-        .into(),
+        items:
+            concat_sections!(@vec, general_settings_section(cx), workspace_restoration_section())
+                .into(),
     }
+}
+
+fn auto_update_section() -> [SettingsPageItem; 2] {
+    [
+        SettingsPageItem::SectionHeader("Auto Update"),
+        SettingsPageItem::SettingItem(SettingItem {
+            title: "Auto Update",
+            description: "Whether or not to automatically check for updates.",
+            field: Box::new(SettingField {
+                json_path: Some("auto_update"),
+                pick: |settings_content| settings_content.auto_update.as_ref(),
+                write: |settings_content, value, _| {
+                    settings_content.auto_update = value;
+                },
+            }),
+            metadata: None,
+            files: USER,
+        }),
+    ]
+}
+
+fn extensions_section() -> [SettingsPageItem; 2] {
+    [
+        SettingsPageItem::SectionHeader("Extensions"),
+        SettingsPageItem::SettingItem(SettingItem {
+            title: "Suggest Extensions",
+            description: "Whether to suggest installing extensions based on the files you open.",
+            field: Box::new(SettingField {
+                json_path: Some("suggest_extensions"),
+                pick: |settings_content| Some(&settings_content.extension.suggest_extensions),
+                write: |settings_content, value, _| {
+                    settings_content.extension.suggest_extensions = value.unwrap_or(true);
+                },
+            }),
+            metadata: None,
+            files: USER,
+        }),
+    ]
 }
 
 fn appearance_page() -> SettingsPage {
@@ -7586,7 +7613,7 @@ fn version_control_page() -> SettingsPage {
     }
 
     SettingsPage {
-        title: "Version Control",
+        title: "Git",
         items: concat_sections![
             git_integration_section(),
             git_gutter_section(),
@@ -7829,29 +7856,9 @@ fn agent_chat_page() -> SettingsPage {
         ]
     }
 
-    fn chat_section() -> [SettingsPageItem; 8] {
+    fn chat_section() -> [SettingsPageItem; 7] {
         [
             SettingsPageItem::SectionHeader("Chat"),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Send With",
-                description: "Which key sends a message from the chat box.",
-                field: Box::new(SettingField {
-                    json_path: Some("agent_chat.send_with"),
-                    pick: |settings_content| {
-                        settings_content
-                            .namespace::<AgentChatSettingsContent>()?
-                            .send_with
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .namespace_mut::<AgentChatSettingsContent>()
-                            .send_with = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "While Working",
                 description: "What a message sent while the agent is working does. Queue sends it when the agent finishes; Steer sends it right away.",
@@ -8150,6 +8157,60 @@ fn agent_chat_page() -> SettingsPage {
     SettingsPage {
         title: AGENT_CHAT_PAGE,
         items: concat_sections![
+            [
+                SettingsPageItem::SettingItem(SettingItem {
+                    title: "Default agent",
+                    description: "Used by ⌘I and the Moon Bar / prefix.",
+                    field: Box::new(SettingField {
+                        json_path: Some("agent_chat.default_agent"),
+                        pick: |settings| settings
+                            .namespace::<AgentChatSettingsContent>()?
+                            .default_agent
+                            .as_ref(),
+                        write: |settings, value, _| settings
+                            .namespace_mut::<AgentChatSettingsContent>()
+                            .default_agent = value,
+                    }),
+                    metadata: None,
+                    files: USER,
+                }),
+                SettingsPageItem::SettingItem(SettingItem {
+                    title: "Send on Enter",
+                    description: "↵ sends, ⇧↵ adds a line. Turn off to send with ⌘↵.",
+                    field: Box::new(SettingField {
+                        json_path: Some("agent_chat.send_with"),
+                        pick: |settings_content| {
+                            settings_content
+                                .namespace::<AgentChatSettingsContent>()?
+                                .send_with
+                                .as_ref()
+                        },
+                        write: |settings_content, value, _| {
+                            settings_content
+                                .namespace_mut::<AgentChatSettingsContent>()
+                                .send_with = value;
+                        },
+                    }),
+                    metadata: None,
+                    files: USER,
+                }),
+                SettingsPageItem::SettingItem(SettingItem {
+                    title: "Sounds",
+                    description: "Plays only when Moon is in the background or a run takes over 20s.",
+                    field: Box::new(SettingField {
+                        json_path: Some("sound.policy"),
+                        pick: |settings| settings
+                            .namespace::<settings::SoundSettingsContent>()?
+                            .policy
+                            .as_ref(),
+                        write: |settings, value, _| settings
+                            .namespace_mut::<settings::SoundSettingsContent>()
+                            .policy = value,
+                    }),
+                    metadata: None,
+                    files: USER,
+                }),
+            ],
             general_section(),
             agents_section(),
             chat_section(),
@@ -8173,7 +8234,7 @@ pub(crate) fn pages_with_feature_off(settings: &SettingsContent) -> Vec<&'static
     }
 }
 
-const AGENT_CHAT_PAGE: &str = "Agent Chat";
+const AGENT_CHAT_PAGE: &str = "Agents";
 
 fn ask_to_allow_notifications(cx: &App) {
     let permission = cx.request_system_notification_permission();

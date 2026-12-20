@@ -2,7 +2,7 @@ use std::borrow::Borrow;
 use std::rc::Rc;
 
 use crate::prelude::*;
-use crate::{Color, KeyBinding, Label, LabelSize, StyledExt, h_flex, v_flex};
+use crate::{Color, KeyBinding, Label, LabelSize, h_flex, v_flex};
 use gpui::{Action, AnyElement, AnyView, AppContext, FocusHandle, IntoElement, Render};
 
 #[derive(RegisterComponent)]
@@ -192,23 +192,23 @@ impl Tooltip {
 }
 
 impl Render for Tooltip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        tooltip_container(cx, |el, _| {
-            el.child(
-                h_flex()
-                    .gap_4()
-                    .child(div().max_w_72().child(self.title.clone()))
-                    .when_some(self.key_binding.clone(), |this, key_binding| {
-                        this.justify_between().child(key_binding)
-                    }),
-            )
-            .when_some(self.meta.clone(), |this, meta| {
-                this.child(
-                    div()
-                        .max_w_72()
-                        .child(Label::new(meta).size(LabelSize::Small).color(Color::Muted)),
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shortcut = self
+            .key_binding
+            .as_ref()
+            .and_then(|binding| binding.compact_shortcut(window, cx));
+        tooltip_container(cx, |el, cx| {
+            el.max_w(px(260.))
+                .gap(px(2.))
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .child(div().min_w_0().truncate().child(self.title.clone()))
+                        .children(shortcut.map(crate::Kbd::new)),
                 )
-            })
+                .when_some(self.meta.clone(), |el, meta| {
+                    el.child(div().text_color(cx.theme().colors().text_muted).child(meta))
+                })
         })
     }
 }
@@ -218,19 +218,24 @@ where
     C: AppContext + Borrow<App>,
 {
     let app = (*cx).borrow();
-    let ui_font = theme::theme_settings(app).ui_font(app).clone();
-
-    // padding to avoid tooltip appearing right below the mouse cursor
-    div().pl_2().pt_2p5().child(
-        v_flex()
-            .elevation_2(app)
-            .font(ui_font)
-            .text_ui(app)
-            .text_color(app.theme().colors().text)
-            .py_1()
-            .px_2()
-            .map(|el| f(el, cx)),
-    )
+    let surface = v_flex()
+        .font(theme::theme_settings(app).ui_font(app).clone())
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_color(app.theme().colors().text)
+        .py(px(5.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .bg(app.theme().moon().surface_elevated)
+        .shadow(crate::moon_elevated_shadows(
+            crate::MoonElevationLevel::E3,
+            app,
+        ))
+        .when(app.theme().moon_tokens().high_contrast, |el| {
+            el.border(px(1.5))
+                .border_color(app.theme().moon().border_control)
+        });
+    f(surface, cx).id("tooltip").role(gpui::Role::Tooltip)
 }
 
 pub struct LinkPreview {

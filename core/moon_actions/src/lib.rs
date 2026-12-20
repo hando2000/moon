@@ -818,6 +818,26 @@ pub mod agent_review {
 
 pub mod agent {
     pub use agent_spi::AgentMode;
+
+    pub struct MenuAvailability(pub fn(&gpui::App) -> bool);
+    impl gpui::Global for MenuAvailability {}
+
+    pub fn menu_available(cx: &gpui::App) -> bool {
+        cx.try_global::<MenuAvailability>()
+            .is_some_and(|check| (check.0)(cx))
+    }
+
+    #[derive(Clone, Debug, PartialEq, gpui::Action)]
+    #[action(no_json, no_register)]
+    pub enum AskFromMenu {
+        Explain,
+        Fix,
+        File {
+            display_path: String,
+            path: std::path::PathBuf,
+        },
+    }
+
     use gpui::{Action, actions};
     use schemars::JsonSchema;
     use serde::Deserialize;

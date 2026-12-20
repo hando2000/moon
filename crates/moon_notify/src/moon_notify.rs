@@ -1120,6 +1120,14 @@ mod tests {
             );
         });
 
+        hub.update(cx, |hub, cx| {
+            hub.mark_read(agent_id, cx);
+            hub.mark_read(agent_id, cx);
+            assert!(hub.is_read(agent_id));
+            assert!(!hub.is_read(system_id));
+            assert_eq!(hub.unread_count(), 1);
+        });
+
         // Mark read and advance beyond Now window -> Earlier once dismissed.
         hub.update(cx, |hub, cx| {
             hub.mark_all_read(cx);

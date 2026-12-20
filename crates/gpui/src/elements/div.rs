@@ -3155,7 +3155,7 @@ impl Interactivity {
                     build_tooltip,
                     check_is_hovered,
                     check_is_hovered_during_prepaint,
-                    self.tooltip_show_delay,
+                    Some((hitbox.bounds, self.tooltip_show_delay)),
                     window,
                 );
             }
@@ -3644,11 +3644,10 @@ pub(crate) fn register_tooltip_mouse_handlers(
     build_tooltip: Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
     check_is_hovered: Rc<dyn Fn(&Window) -> bool>,
     check_is_hovered_during_prepaint: Rc<dyn Fn(&Window) -> bool>,
-    show_delay: Option<Duration>,
+    control: Option<(Bounds<Pixels>, Option<Duration>)>,
     window: &mut Window,
 ) {
     let current_view = window.current_view();
-    let show_delay = show_delay.unwrap_or(DEFAULT_TOOLTIP_SHOW_DELAY);
 
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
@@ -3663,7 +3662,7 @@ pub(crate) fn register_tooltip_mouse_handlers(
                 tooltip_id,
                 current_view,
                 phase,
-                show_delay,
+                control,
                 window,
                 cx,
             )
@@ -3708,7 +3707,7 @@ fn handle_tooltip_mouse_move(
     tooltip_id: Option<TooltipId>,
     current_view: EntityId,
     phase: DispatchPhase,
-    show_delay: Duration,
+    control: Option<(Bounds<Pixels>, Option<Duration>)>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -3768,6 +3767,13 @@ fn handle_tooltip_mouse_move(
             active_tooltip.borrow_mut().take();
         }
         Action::ScheduleShow => {
+            let show_delay = control.and_then(|(_, delay)| delay).unwrap_or_else(|| {
+                if control.is_some_and(|(bounds, _)| window.is_adjacent_tooltip(bounds)) {
+                    Duration::ZERO
+                } else {
+                    DEFAULT_TOOLTIP_SHOW_DELAY
+                }
+            });
             let delayed_show_task = window.spawn(cx, {
                 let weak_active_tooltip = Rc::downgrade(active_tooltip);
                 let build_tooltip = build_tooltip.clone();
@@ -3784,6 +3790,9 @@ fn handle_tooltip_mouse_move(
                                 ActiveTooltip::Visible {
                                     tooltip: AnyTooltip {
                                         view,
+                                        source_bounds: control
+                                            .filter(|_| !tooltip_is_hoverable)
+                                            .map(|(bounds, _)| bounds),
                                         mouse_position: window.mouse_position(),
                                         check_visible_and_update: Rc::new(
                                             move |tooltip_bounds, window, cx| {

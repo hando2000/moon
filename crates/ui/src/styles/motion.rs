@@ -8,6 +8,9 @@ use std::{
 
 pub struct MoonDuration;
 impl MoonDuration {
+    pub const MENU_OPEN: Duration = Duration::from_millis(120);
+    pub const MENU_CLOSE: Duration = Duration::from_millis(80);
+    pub const SUBMENU_DELAY: Duration = Duration::from_millis(200);
     pub const QUICK: Duration = Duration::from_millis(90);
     pub const SWIFT: Duration = Duration::from_millis(160);
     pub const SMOOTH: Duration = Duration::from_millis(240);

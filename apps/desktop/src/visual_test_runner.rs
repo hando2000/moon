@@ -245,14 +245,24 @@ static VISUAL_CARDS: &[VisualCard] = &[
         ],
     },
     VisualCard {
+        name: "ContextMenu",
+        full_bleed: false,
+        reduce_motion: false,
+        cells: &[
+            scene_cell!(ui::context_menu_scene::cell, "editor", 300.0, 360.0),
+            scene_cell!(ui::context_menu_scene::cell, "project-panel", 480.0, 300.0),
+            scene_cell!(ui::context_menu_scene::cell, "tooltips", 320.0, 200.0),
+        ],
+    },
+    VisualCard {
         name: "Dialog",
         full_bleed: false,
         reduce_motion: false,
         cells: &[
             VisualCell {
                 id: "eclipse-confirm",
-                width: 480.0,
-                height: 320.0,
+                width: 672.0,
+                height: 322.0,
                 render: render_dialog_eclipse_confirm,
             },
             VisualCell {
@@ -474,6 +484,16 @@ static VISUAL_CARDS: &[VisualCard] = &[
         ],
     },
     VisualCard {
+        name: "Settings",
+        full_bleed: true,
+        reduce_motion: true,
+        cells: &[
+            scene_cell!(settings_ui::settings_scene::cell, "agents", 1200.0, 580.0),
+            scene_cell!(settings_ui::settings_scene::cell, "search-no-match", 1200.0, 580.0),
+            scene_cell!(settings_ui::settings_scene::cell, "restart-banner", 1200.0, 580.0),
+        ],
+    },
+    VisualCard {
         name: "ProjectPanel",
         full_bleed: false,
         reduce_motion: true,
@@ -550,6 +570,8 @@ static VISUAL_CARDS: &[VisualCard] = &[
         full_bleed: false,
         reduce_motion: true,
         cells: &[
+            scene_cell!(workspace::toast_stack::notification_center_cell, "notification-center-empty", 300.0, 200.0),
+            scene_cell!(workspace::toast_stack::notification_center_cell, "notification-center-list", 300.0, 320.0),
             scene_cell!(title_bar::title_controls::title_controls_cell, "project-button", 420.0, 52.0),
             scene_cell!(title_bar::title_controls::title_controls_cell, "project-switcher", 324.0, 360.0),
             scene_cell!(title_bar::title_controls::title_controls_cell, "project-switcher-loading", 324.0, 170.0),
@@ -839,23 +861,27 @@ fn render_button_disabled(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gp
 
 fn render_dialog_eclipse_confirm(
     _window: &mut gpui::Window,
-    _cx: &mut gpui::App,
+    cx: &mut gpui::App,
 ) -> gpui::AnyElement {
     use ui::{MoonDialog, prelude::*};
-    MoonDialog::eclipse_confirm(
+    let dialog = MoonDialog::eclipse_confirm(
         "eclipse_dialog",
-        "Discard all changes in 3 files?",
-        "Discard 3 files",
+        ui_text::text!("Discard all changes in 4 files?"),
+        ui_text::text!("Discard 4 files"),
         |_, _, _| {},
         |_, _, _| {},
     )
-    .body("This can't be undone.")
-    .affected_items([
-        "crates/ui/src/components/modal.rs",
-        "crates/ui/src/components/button/button.rs",
-        "crates/ui/src/components/progress/phase_loader.rs",
-    ])
-    .into_any_element()
+    .body(ui_text::text!("This can't be undone."))
+    .affected_items(["crates/client/client.rs", "crates/client/retry.rs", "Cargo.toml", "Cargo.lock"]);
+
+    div().relative().w(px(640.)).h(px(290.)).rounded(px(12.)).overflow_hidden()
+        .bg(cx.theme().colors().editor_background)
+        .child(div().p(px(16.)).font_buffer(cx).text_size(px(13.)).line_height(px(21.))
+            .text_color(cx.theme().colors().text_muted)
+            .child("fn main() {\n    println!(\"xin chào\");\n}"))
+        .child(v_flex().absolute().inset_0().pt(px(48.)).items_center()
+            .bg(cx.theme().moon().scrim_eclipse).child(dialog))
+        .into_any_element()
 }
 
 fn render_dialog_unsaved_confirm(
@@ -2282,13 +2308,15 @@ mod tests {
     /// Scene cells live in their crates; the runner's copy must list every one at the same size.
     #[test]
     fn scene_cards_match_their_crates() {
-        let expectations: [(&str, &[(&str, f32, f32)]); 10] = [
+        let expectations: &[(&str, &[(&str, f32, f32)])] = &[
+            ("ContextMenu", ui::context_menu_scene::CONTEXT_MENU_CELLS),
             ("SearchPanel", search::SEARCH_PANEL_CELLS),
             ("WorkspaceControls", git_ui::git_panel_scene::GIT_PANEL_CELLS),
             ("WorkspaceControls", outline_panel::outline_scene::OUTLINE_PANEL_CELLS),
             ("WorkspaceControls", workspace::pane::TAB_BAR_CELLS),
             ("WorkspaceControls", terminal_view::dock_scene::DOCK_TERMINAL_CELLS),
             ("WorkspaceControls", diagnostics::problems_scene::DOCK_PROBLEMS_CELLS),
+            ("Settings", settings_ui::settings_scene::SETTINGS_CELLS),
             ("ProjectPanel", project_panel::project_panel_scene::PROJECT_PANEL_CELLS),
             (
                 "ProjectPanelStates",
@@ -2296,8 +2324,9 @@ mod tests {
             ),
             ("MoonBar", plugin_moon_bar::MOON_BAR_CELLS),
             ("WorkspaceControls", title_bar::title_controls::TITLE_CONTROLS_CELLS),
+            ("WorkspaceControls", workspace::toast_stack::NOTIFICATION_CENTER_CELLS),
         ];
-        for (card_name, cells) in expectations {
+        for &(card_name, cells) in expectations {
             let card = VISUAL_CARDS
                 .iter()
                 .find(|card| card.name == card_name)

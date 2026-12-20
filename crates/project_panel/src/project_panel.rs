@@ -1367,7 +1367,17 @@ impl ProjectPanel {
             };
 
             let has_pasteable_content = self.has_pasteable_content(cx);
+            let ask = (!is_dir && moon_actions::agent::menu_available(cx)).then(|| {
+                moon_actions::agent::AskFromMenu::File {
+                    display_path: entry.path.as_std_path().display().to_string(),
+                    path: worktree.abs_path().join(entry.path.as_std_path()),
+                }
+            });
             let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
+                let menu = menu.when_some(ask, |menu, action| {
+                    menu.agent_action(ui_text::text!("Ask agent about this file"), Box::new(action))
+                        .separator()
+                });
                 menu.context(self.focus_handle.clone()).map(|menu| {
                     if is_read_only {
                         menu.when(is_markdown, |menu| {
@@ -1509,12 +1519,6 @@ impl ProjectPanel {
                                 menu.separator()
                                     .action(ui_text::text!("Rename"), Box::new(Rename))
                             })
-                            .when(!is_root, |menu| {
-                                menu.action(
-                                    ui_text::text!("Delete"),
-                                    Box::new(Trash { skip_prompt: false }),
-                                )
-                            })
                             .when(is_root, |menu| {
                                 menu.separator()
                                     .action(
@@ -1547,6 +1551,12 @@ impl ProjectPanel {
                                         ui_text::text!("Collapse All"),
                                         Box::new(CollapseAllEntries),
                                     )
+                            })
+                            .when(!is_root, |menu| {
+                                menu.separator().destructive_action(
+                                    move_to_trash_label(),
+                                    Box::new(Trash { skip_prompt: false }),
+                                )
                             })
                     }
                 })
@@ -3105,8 +3115,12 @@ impl ProjectPanel {
         let (confirmation_label, detail) = match kind {
             RemovalKind::Trash => (move_to_trash_label(), restore_from_trash_detail()),
             RemovalKind::Delete => (
-                ui_text::text!("Delete"),
-                ui_text::text!("This cannot be undone."),
+                if names.len() == 1 {
+                    ui_text::text!("Delete 1 item")
+                } else {
+                    ui_text::text!("Delete {count} items", count = names.len())
+                },
+                ui::eclipse_detail(names).into(),
             ),
         };
 
@@ -3117,10 +3131,7 @@ impl ProjectPanel {
                     RemovalKind::Trash => {
                         ui_text::text!("Are you sure you want to delete {name}?", name = name)
                     }
-                    RemovalKind::Delete => ui_text::text!(
-                        "Are you sure you want to permanently delete {name}?",
-                        name = name
-                    ),
+                    RemovalKind::Delete => ui_text::text!("Permanently delete 1 item?"),
                 }
             }
             _ => {
@@ -3146,11 +3157,9 @@ impl ProjectPanel {
                         count = names.len(),
                         files = files
                     ),
-                    RemovalKind::Delete => ui_text::text!(
-                        "Are you sure you want to permanently delete the following {count} files?\n{files}",
-                        count = names.len(),
-                        files = files
-                    ),
+                    RemovalKind::Delete => {
+                        ui_text::text!("Permanently delete {count} items?", count = names.len())
+                    }
                 }
             }
         }
@@ -3232,7 +3241,11 @@ impl ProjectPanel {
                 let prompt = Self::build_removal_prompt(removal_kind, &names, dirty_buffers);
 
                 Some(window.prompt(
-                    PromptLevel::Info,
+                    if trash {
+                        PromptLevel::Info
+                    } else {
+                        PromptLevel::Critical
+                    },
                     &prompt.message,
                     Some(&prompt.detail),
                     &[
