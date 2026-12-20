@@ -41038,6 +41038,38 @@ fn test_duplicate_line_up_on_last_line_without_newline(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn test_duplicate_line_up_keeps_the_cursor_inside_a_shorter_line(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let editor = cx.add_window(|window, cx| {
+        let buffer = MultiBuffer::build_simple("ab\nabcdef", cx);
+        build_editor(buffer, window, cx)
+    });
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+                s.select_display_ranges([
+                    DisplayPoint::new(DisplayRow(1), 5)..DisplayPoint::new(DisplayRow(1), 5)
+                ])
+            });
+
+            // Moving the cursor up one row used to keep column 5 on the two-column row above
+            // and panic.
+            editor.duplicate_line_up(&DuplicateLineUp, window, cx);
+
+            assert_eq!(editor.display_text(cx), "ab\nabcdef\nabcdef");
+            assert_eq!(
+                editor
+                    .selections
+                    .display_ranges(&editor.display_snapshot(cx)),
+                vec![DisplayPoint::new(DisplayRow(0), 2)..DisplayPoint::new(DisplayRow(0), 2)],
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
 async fn test_copy_line_without_trailing_newline(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
