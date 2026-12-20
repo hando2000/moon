@@ -623,9 +623,16 @@ impl FoldedAncestors {
     }
 }
 
-/// WorkspaceFlows #3: moving to Trash asks nothing; a toast says what moved and offers Undo
-/// (8s, the toast stack's time for a notice with an action).
-fn offer_undo_trash(title: SharedString, cx: &mut App) {
+/// 11 §2.4: with more roots than this, roots start collapsed.
+const MAX_ROOTS_EXPANDED_BY_DEFAULT: usize = 6;
+
+/// WorkspaceFlows #4: holding a drag over a closed folder opens it after 600ms.
+const DRAG_HOVER_EXPAND_DELAY: Duration = Duration::from_millis(600);
+
+/// WorkspaceFlows #3 and #4: moving to Trash or dragging to another folder asks nothing; a
+/// toast says what moved and offers Undo (8s, the toast stack's time for a notice with an
+/// action).
+fn offer_undo_toast(title: SharedString, dedupe_key: &'static str, cx: &mut App) {
     let mut actions = smallvec::SmallVec::new();
     actions.push(workspace_spi::NoticeAction {
         label: ui_text::text!("Undo"),
@@ -641,7 +648,7 @@ fn offer_undo_trash(title: SharedString, cx: &mut App) {
             title,
             body: None,
             actions,
-            dedupe_key: Some("project_panel.trash".into()),
+            dedupe_key: Some(dedupe_key.into()),
             target: None,
             created_at: std::time::Instant::now(),
         },
@@ -3337,7 +3344,7 @@ impl ProjectPanel {
                 panel.update_in(cx, |panel, window, cx| {
                     if trash && !changes.is_empty() {
                         panel.undo_manager.record(changes).log_err();
-                        offer_undo_trash(trashed_title, cx);
+                        offer_undo_toast(trashed_title, "project_panel.trash", cx);
                     }
 
                     if failed_count > 0 {
@@ -5108,6 +5115,8 @@ impl ProjectPanel {
                 .any(|snapshot| snapshot.id() == *worktree_id)
         });
 
+        // 11 §2.4: past six roots, roots start collapsed so the tree grows by narrowing.
+        let collapse_new_roots = visible_worktrees.len() > MAX_ROOTS_EXPANDED_BY_DEFAULT;
         let visible_entries_task = cx.spawn_in(window, async move |this, cx| {
             let new_state = cx
                 .background_spawn(async move {
@@ -5333,8 +5342,11 @@ impl ProjectPanel {
                                     hash_map::Entry::Occupied(e) => e.into_mut(),
                                     hash_map::Entry::Vacant(e) => {
                                         // The first time a worktree's root entry becomes available,
-                                        // mark that root entry as expanded.
-                                        if let Some(entry) = worktree_snapshot.root_entry() {
+                                        // mark that root entry as expanded, unless there are
+                                        // already more roots than fit.
+                                        if collapse_new_roots && !hide_root {
+                                            e.insert(Vec::new()).as_slice()
+                                        } else if let Some(entry) = worktree_snapshot.root_entry() {
                                             e.insert(vec![entry.id]).as_slice()
                                         } else {
                                             &[]
@@ -5827,6 +5839,36 @@ impl ProjectPanel {
             if move_tasks.is_empty() {
                 return;
             }
+            let moved_title = {
+                let project = self.project.read(cx);
+                let target_dir = project
+                    .path_for_entry(target_entry_id, cx)
+                    .and_then(|path| {
+                        if is_file {
+                            path.path.parent().map(|parent| parent.as_unix_str().to_string())
+                        } else {
+                            Some(path.path.as_unix_str().to_string())
+                        }
+                    })
+                    .unwrap_or_default();
+                let target_dir = if target_dir.is_empty() {
+                    ui_text::text!("the project root")
+                } else {
+                    format!("{target_dir}/").into()
+                };
+                match old_paths.values().collect::<Vec<_>>().as_slice() {
+                    [path] => ui_text::text!(
+                        "Moved {name} to {target}",
+                        name = path.path.file_name().unwrap_or_default(),
+                        target = target_dir
+                    ),
+                    paths => ui_text::text!(
+                        "Moved {count} items to {target}",
+                        count = paths.len(),
+                        target = target_dir
+                    ),
+                }
+            };
 
             let workspace = self.workspace.clone();
             if folded_selection_info.is_empty() {
@@ -5847,9 +5889,13 @@ impl ProjectPanel {
                             }
                         }
                     }
+                    let moved = !changes.is_empty();
                     project_panel
-                        .update(cx, |this, _| {
+                        .update(cx, |this, cx| {
                             this.undo_manager.record(changes).log_err();
+                            if moved {
+                                offer_undo_toast(moved_title, "project_panel.move", cx);
+                            }
                         })
                         .ok();
                 })
@@ -5881,8 +5927,9 @@ impl ProjectPanel {
                     }
 
                     project_panel
-                        .update(cx, |this, _| {
+                        .update(cx, |this, cx| {
                             this.undo_manager.record(operations).log_err();
+                            offer_undo_toast(moved_title, "project_panel.move", cx);
                         })
                         .ok();
 
@@ -7002,7 +7049,7 @@ impl ProjectPanel {
                             this.hover_expand_task =
                                 Some(cx.spawn_in(window, async move |this, cx| {
                                     cx.background_executor()
-                                        .timer(Duration::from_millis(500))
+                                        .timer(DRAG_HOVER_EXPAND_DELAY)
                                         .await;
                                     this.update_in(cx, |this, window, cx| {
                                         this.hover_expand_task.take();
