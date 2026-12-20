@@ -543,6 +543,30 @@ async fn trash_undo_redo(cx: &mut gpui::TestAppContext) {
     cx.assert_fs_state_is(&[]);
 }
 
+/// WorkspaceFlows #3: ⌘⌫ asks nothing, a toast names what moved and its Undo, dispatched from
+/// the workspace as the toast does, brings the file back.
+#[gpui::test]
+async fn trash_offers_undo_on_a_toast(cx: &mut gpui::TestAppContext) {
+    let mut cx = TestContext::new(cx).await;
+
+    cx.trash(&["a.txt"]).await;
+    assert!(!cx.cx.cx.has_pending_prompt(), "trashing asks nothing");
+    cx.assert_fs_state_is(&["b.txt"]);
+    let titles = cx.cx.update(|_, cx| {
+        workspace_spi::with_notices(cx, |notices| {
+            notices
+                .values()
+                .map(|notice| (notice.title.to_string(), notice.actions.len()))
+                .collect::<Vec<_>>()
+        })
+    });
+    assert_eq!(titles, Some(vec![("Moved a.txt to Trash".to_string(), 1)]));
+
+    cx.cx.dispatch_action(Undo);
+    cx.cx.run_until_parked();
+    cx.assert_fs_state_is(&["a.txt", "b.txt"]);
+}
+
 #[gpui::test]
 async fn trash_directory_undo_redo(cx: &mut gpui::TestAppContext) {
     let mut cx = TestContext::new_with_tree(

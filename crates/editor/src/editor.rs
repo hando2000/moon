@@ -7364,6 +7364,11 @@ impl Editor {
                                 selection.end.row.saturating_sub(row_count),
                                 selection.end.column,
                             );
+                            // The row above can be shorter than the cursor's column (e.g. the
+                            // leading newline added on a last line without one).
+                            let buffer = display_map.buffer_snapshot();
+                            let new_start = buffer.clip_point(new_start, Bias::Left);
+                            let new_end = buffer.clip_point(new_end, Bias::Left);
 
                             new_ranges.push(new_start..new_end);
                         }

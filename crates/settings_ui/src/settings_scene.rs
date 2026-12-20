@@ -242,13 +242,6 @@ pub fn cell(id: &str, _window: &mut Window, cx: &mut App) -> Option<AnyElement> 
                         false,
                     ))
                     .child(row(
-                        ui_text::text!("Ask before running commands"),
-                        ui_text::text!("Agents show the command and wait for Allow."),
-                        Switch::new("ask", ToggleState::Selected).into_any_element(),
-                        false,
-                        false,
-                    ))
-                    .child(row(
                         ui_text::text!("Send on Enter"),
                         ui_text::text!("↵ sends, ⇧↵ adds a line. Turn off to send with ⌘↵."),
                         Switch::new("send", ToggleState::Selected).into_any_element(),
@@ -265,13 +258,6 @@ pub fn cell(id: &str, _window: &mut Window, cx: &mut App) -> Option<AnyElement> 
                         true,
                     )),
             )
-            .child(row(
-                ui_text::text!("Ghost text suggestions"),
-                ui_text::text!("Inline completions in Harvest with a dotted underline."),
-                Switch::new("ghost", ToggleState::Unselected).into_any_element(),
-                true,
-                true,
-            ))
             .child(json_link(cx))
     };
     Some(

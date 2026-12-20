@@ -50,6 +50,8 @@ use workspace::{
 };
 
 const DEBUG_PANEL_KEY: &str = "DebugPanel";
+/// Where "Learn about debug configs" goes; the same page the old Debugger Docs button opened.
+const DEBUG_CONFIGS_DOCS_URL: &str = "https://github.com/handonn2000/moon";
 
 pub struct DebugPanel {
     active_session: Option<Entity<DebugSession>>,
@@ -1813,27 +1815,44 @@ impl Render for DebugPanel {
                             |this| this.w_full().h_1_3(),
                         )
                         .child(
-                            ui::EmptyState::new(ui_text::text!("All systems at rest."))
-                                .compact()
-                                .illustration(ui::EmptyStateIllustration::Orbit)
-                                .subtitle_element(
-                                    h_flex()
-                                        .gap_1()
-                                        .child(ui_text::text!("Start a debug session."))
-                                        .child(ui::KeyBinding::for_action(&crate::Start, cx)),
-                                )
-                                .action(
-                                    Button::new(
-                                        "spawn-new-session-empty-state",
-                                        ui_text::text!("New Session"),
+                            ui::EmptyState::new(ui_text::text!(
+                                id = "empty.debugger.title",
+                                "All systems at rest."
+                            ))
+                            .compact()
+                            .illustration(ui::EmptyStateIllustration::Orbit)
+                            // EmptyState card: one next step, so the docs are an inline link.
+                            .subtitle_element(
+                                v_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(ui_text::text!("Start a debug session."))
+                                            .child(ui::KeyBinding::for_action(&crate::Start, cx)),
                                     )
-                                    .style(ui::ButtonStyle::Secondary)
-                                    .on_click(
-                                        |_, window, cx| {
-                                            window.dispatch_action(crate::Start.boxed_clone(), cx);
-                                        },
+                                    .child(
+                                        ui::ButtonLink::new(
+                                            ui_text::text!("Learn about debug configs"),
+                                            DEBUG_CONFIGS_DOCS_URL,
+                                        )
+                                        .label_size(LabelSize::Small),
                                     ),
-                                ),
+                            )
+                            .action(
+                                Button::new(
+                                    "edit-debug-settings",
+                                    ui_text::text!("Create debug.json"),
+                                )
+                                .style(ui::ButtonStyle::Secondary)
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(
+                                        moon_actions::OpenProjectDebugTasks.boxed_clone(),
+                                        cx,
+                                    );
+                                }),
+                            ),
                         );
 
                     let has_breakpoints = self

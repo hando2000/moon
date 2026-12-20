@@ -22,7 +22,7 @@ use editor_hunks::{
     decide_all, decide_one, hunk_at_cursor, install_editor, pending_in_active_buffer,
     select_adjacent, with_focused_editor,
 };
-use gpui::{App, AppContext as _, Entity, Global, Subscription, Task, WeakEntity};
+use gpui::{App, AppContext as _, Entity, Subscription, Task, WeakEntity};
 use moon_actions::agent_review::{
     AcceptAll, AcceptHunk, NextHunk, OpenReview, PrevHunk, RejectAll, RejectHunk, UndoDecision,
 };
@@ -60,9 +60,6 @@ struct LastReject {
     notice: workspace_spi::NoticeId,
 }
 
-struct ReviewActions;
-impl Global for ReviewActions {}
-
 #[derive(Clone, Copy)]
 pub(crate) struct Fade {
     pub started: Instant,
@@ -88,6 +85,7 @@ pub(crate) struct ReviewState {
 }
 
 thread_local! {
+    static ACTIONS_INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REVIEW: RefCell<Option<Rc<RefCell<ReviewState>>>> = const { RefCell::new(None) };
 }
 
@@ -517,10 +515,11 @@ fn open_tracker(
 }
 
 fn install_actions(cx: &mut App) {
-    if cx.has_global::<ReviewActions>() {
+    // App-level action handlers cannot be unregistered, so they are installed once per thread
+    // and do nothing while the plugin is inactive (`agent_changes` is gone then).
+    if ACTIONS_INSTALLED.with(|installed| installed.replace(true)) {
         return;
     }
-    cx.set_global(ReviewActions);
     cx.on_action(|_: &AcceptHunk, cx| act_one(true, cx));
     cx.on_action(|_: &RejectHunk, cx| act_one(false, cx));
     cx.on_action(|_: &AcceptAll, cx| act_all(true, cx));

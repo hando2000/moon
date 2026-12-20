@@ -18,6 +18,9 @@ empty.orbit.sessions.title,04 C.14 #13 · 05 A-36 · Orbit chưa có session,No 
 empty.orbit.sessions.sub,04 C.14 #13,Start a session to have an agent work alongside you. ⌥⌘N,Bắt đầu một phiên để agent làm việc cùng bạn. ⌥⌘N
 empty.review.title,04 C.14 #9 · Review trống,Nothing to review,Không có gì cần duyệt
 empty.notifications.title,04 C.14 #10 · Notification center,All quiet,Mọi thứ yên tĩnh
+empty.debugger.title,04 C.14 · EmptyState · Debugger chưa chạy,All systems at rest.,Mọi thứ đang nghỉ.
+empty.extensions.title,04 C.14 · EmptyState · Extensions trống,An uncharted sky.,Một vùng trời chưa vẽ.
+empty.outline.title,04 C.14 · EmptyState · Outline không có symbol,No stars to connect.,Chưa có ngôi sao nào để nối.
 status.diagnostics.ok,04 C.5.7 · Status bar (luôn literal),✓ No problems,✓ Không có lỗi
 status.agent.working,02 §2.4 #5 · Status agent,Claude is working · reading 12 files…,Claude đang làm việc · đang đọc 12 file…
 toast.agent.done.title,02 §2.4 #6 · Toast agent xong,Claude finished.,Claude đã xong.

@@ -1479,9 +1479,12 @@ impl ExtensionsPage {
             ui_text::text!("Open Extensions with ⌘⇧X and select All to browse.")
         };
         h_flex().size_full().child(
-            ui::EmptyState::new(ui_text::text!("An uncharted sky."))
-                .illustration(ui::EmptyStateIllustration::Constellation)
-                .subtitle(instruction),
+            ui::EmptyState::new(ui_text::text!(
+                id = "empty.extensions.title",
+                "An uncharted sky."
+            ))
+            .illustration(ui::EmptyStateIllustration::Constellation)
+            .subtitle(instruction),
         )
     }
 

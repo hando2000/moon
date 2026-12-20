@@ -54,6 +54,11 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn responsive_default_width(&self, _available_width: Pixels) -> Option<Pixels> {
         None
     }
+    /// A right-side panel that floats over the editor instead of narrowing it when the editor
+    /// would be left with less than this width.
+    fn overlay_when_center_below(&self) -> Option<Pixels> {
+        None
+    }
     fn min_size(&self, _window: &Window, _cx: &App) -> Option<Pixels> {
         None
     }
@@ -133,6 +138,7 @@ pub trait PanelHandle: Send + Sync {
     fn pane(&self, cx: &App) -> Option<Entity<Pane>>;
     fn default_size(&self, window: &Window, cx: &App) -> Pixels;
     fn responsive_default_width(&self, available_width: Pixels, cx: &App) -> Option<Pixels>;
+    fn overlay_when_center_below(&self, cx: &App) -> Option<Pixels>;
     fn min_size(&self, window: &Window, cx: &App) -> Option<Pixels>;
     fn initial_size_state(&self, window: &Window, cx: &App) -> PanelSizeState;
     fn size_state_changed(&self, window: &mut Window, cx: &mut App);
@@ -226,6 +232,10 @@ where
         self.read(cx).responsive_default_width(available_width)
     }
 
+    fn overlay_when_center_below(&self, cx: &App) -> Option<Pixels> {
+        self.read(cx).overlay_when_center_below()
+    }
+
     fn min_size(&self, window: &Window, cx: &App) -> Option<Pixels> {
         self.read(cx).min_size(window, cx)
     }
@@ -316,6 +326,10 @@ pub struct Dock {
     panel_entries: Vec<PanelEntry>,
     workspace: WeakEntity<Workspace>,
     is_open: bool,
+    /// When the person last opened a side dock, for its 0 → width slide (WorkspaceFlows #1).
+    opened_at: Option<std::time::Instant>,
+    /// When the person last closed a side dock, for its width → 0 slide.
+    closed_at: Option<std::time::Instant>,
     is_collapsed: bool,
     active_panel_index: Option<usize>,
     focus_handle: FocusHandle,
@@ -501,6 +515,8 @@ impl Dock {
                 panel_entries: Default::default(),
                 active_panel_index: None,
                 is_open: false,
+                opened_at: None,
+                closed_at: None,
                 is_collapsed: false,
                 focus_handle: focus_handle.clone(),
                 focus_follows_mouse: WorkspaceSettings::get_global(cx).focus_follows_mouse,
@@ -639,6 +655,49 @@ impl Dock {
             self.restoration.discard_pending();
         }
         self.set_open_internal(open, window, cx);
+    }
+
+    /// [`Self::set_open`] for a toggle the person made: a side dock slides in or out over
+    /// 240ms (WorkspaceFlows #1). Docks opened while building a workspace just appear.
+    pub fn set_open_sliding(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if open != self.is_open {
+            let slides = self.position.axis() == Axis::Horizontal;
+            self.opened_at = (open && slides).then(std::time::Instant::now);
+            self.closed_at = (!open && slides && self.active_panel_entry().is_some())
+                .then(std::time::Instant::now);
+        }
+        self.set_open(open, window, cx);
+    }
+
+    /// The share of its width a side dock the person just closed still shows while it slides
+    /// out over 240ms. Its panel keeps drawing until then; focus has already left it.
+    pub(crate) fn close_progress(&self, cx: &App) -> Option<f32> {
+        let closed_at = self.closed_at?;
+        if self.is_open || ui::reduced(cx) {
+            return None;
+        }
+        let elapsed = closed_at.elapsed();
+        (elapsed < ui::MoonDuration::SMOOTH)
+            .then(|| 1. - ui::moon_ease_progress(elapsed, ui::MoonDuration::SMOOTH))
+    }
+
+    /// The panel a closing side dock still draws while it slides out.
+    pub(crate) fn closing_panel(&self, cx: &App) -> Option<&Arc<dyn PanelHandle>> {
+        self.close_progress(cx)?;
+        Some(&self.active_panel_entry()?.panel)
+    }
+
+    /// How far a side dock the person just opened has slid in: the sidebar grows from 0 to its
+    /// width over 240ms `moon-ease` and the editor reflows in the same frame. `None` once it
+    /// is done, and always under Reduce Motion (no width animation there).
+    pub(crate) fn open_progress(&self, cx: &App) -> Option<f32> {
+        let opened_at = self.opened_at?;
+        if !self.is_open || ui::reduced(cx) {
+            return None;
+        }
+        let elapsed = opened_at.elapsed();
+        (elapsed < ui::MoonDuration::SMOOTH)
+            .then(|| ui::moon_ease_progress(elapsed, ui::MoonDuration::SMOOTH))
     }
 
     fn set_open_internal(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1599,7 +1658,10 @@ impl Render for Dock {
                 .and_then(|entry| entry.panel.dock_header_detail(window, cx));
             render_dock_header(tabs, detail, Some(self.dock_tab_handler(cx)), cx)
         });
-        if let Some(entry) = self.visible_entry() {
+        let closing = self
+            .close_progress(cx)
+            .and_then(|_| self.active_panel_entry());
+        if let Some(entry) = self.visible_entry().or(closing) {
             let position = self.position;
             let create_resize_handle = || {
                 let sidebar_resize_handle_size = px(4.);
@@ -1982,6 +2044,7 @@ pub mod test {
         pub default_size: Pixels,
         pub flexible: bool,
         pub responsive: bool,
+        pub overlay_below: Option<Pixels>,
         pub activation_priority: u32,
         pub enabled: bool,
     }
@@ -2000,6 +2063,7 @@ pub mod test {
                 default_size: px(300.),
                 flexible: false,
                 responsive: false,
+                overlay_below: None,
                 activation_priority,
                 enabled: true,
             }
@@ -2073,6 +2137,10 @@ pub mod test {
 
         fn responsive_default_width(&self, _: Pixels) -> Option<Pixels> {
             self.responsive.then_some(px(320.))
+        }
+
+        fn overlay_when_center_below(&self) -> Option<Pixels> {
+            self.overlay_below
         }
 
         fn min_size(&self, _: &Window, _: &App) -> Option<Pixels> {

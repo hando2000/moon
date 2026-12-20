@@ -16,7 +16,7 @@ use crate::{AgentChatSettings, session::AgentSession};
 pub(crate) use header::{panel_header, session_strip};
 pub(crate) use model::provider_logo;
 use rail::OrbitRail;
-pub(crate) use scene::{PANEL_MIN_PX, PANEL_WIDTH_PX, panel_default_width};
+pub(crate) use scene::{EDITOR_MIN_PX, PANEL_MIN_PX, PANEL_WIDTH_PX};
 
 pub(crate) fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {

@@ -13258,3 +13258,94 @@ fn entry_row_bounds(panel: &ProjectPanel, entry_id: ProjectEntryId) -> Bounds<Pi
         size(viewport.size.width, row_height),
     )
 }
+
+/// WorkspaceFlows #4: a drag that moves a file says where it went and offers Undo on a toast.
+#[gpui::test]
+async fn test_drag_move_offers_undo_on_a_toast(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/root",
+        json!({
+            "src": { "retry.rs": "" },
+            "tests": {}
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), ["/root".as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, ProjectPanel::new);
+    cx.run_until_parked();
+
+    toggle_expand_dir(&panel, "root/src", cx);
+    select_path(&panel, "root/src/retry.rs", cx);
+    panel.update_in(cx, |panel, window, cx| {
+        let drag = DraggedSelection {
+            active_selection: *panel.selection.as_ref().unwrap(),
+            marked_selections: Arc::new([*panel.selection.as_ref().unwrap()]),
+        };
+        let target_entry = panel
+            .project
+            .read(cx)
+            .visible_worktrees(cx)
+            .next()
+            .unwrap()
+            .read(cx)
+            .entry_for_path(rel_path("tests"))
+            .unwrap();
+        panel.drag_onto(&drag, target_entry.id, false, window, cx);
+    });
+    cx.executor().run_until_parked();
+
+    assert!(fs.is_file(Path::new("/root/tests/retry.rs")).await);
+    let toasts = cx.update(|_, cx| {
+        workspace_spi::with_notices(cx, |notices| {
+            notices
+                .values()
+                .map(|notice| (notice.title.to_string(), notice.actions.len()))
+                .collect::<Vec<_>>()
+        })
+    });
+    assert_eq!(
+        toasts,
+        Some(vec![("Moved retry.rs to tests/".to_string(), 1)])
+    );
+}
+
+/// WorkspaceFlows #5 / 11 §2.4: past six roots, roots start collapsed.
+#[gpui::test]
+async fn test_roots_start_collapsed_past_six(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    let names = ["r1", "r2", "r3", "r4", "r5", "r6", "r7"];
+    for name in names {
+        fs.insert_tree(format!("/{name}"), json!({ "a.rs": "" }))
+            .await;
+    }
+    let roots = names.map(|name| format!("/{name}"));
+    let project = Project::test(
+        fs.clone(),
+        roots.iter().map(|root| Path::new(root.as_str())),
+        cx,
+    )
+    .await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, ProjectPanel::new);
+    cx.run_until_parked();
+
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, cx),
+        &["> r1", "> r2", "> r3", "> r4", "> r5", "> r6", "> r7"]
+    );
+}

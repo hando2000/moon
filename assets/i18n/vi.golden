@@ -17,6 +17,9 @@ empty.orbit.sessions.title	Chưa có vệ tinh nào.
 empty.orbit.sessions.sub	Bắt đầu một phiên để agent làm việc cùng bạn. ⌥⌘N
 empty.review.title	Không có gì cần duyệt
 empty.notifications.title	Mọi thứ yên tĩnh
+empty.debugger.title	Mọi thứ đang nghỉ.
+empty.extensions.title	Một vùng trời chưa vẽ.
+empty.outline.title	Chưa có ngôi sao nào để nối.
 status.diagnostics.ok	✓ Không có lỗi
 status.agent.working	Claude đang làm việc · đang đọc 12 file…
 toast.agent.done.title	Claude đã xong.

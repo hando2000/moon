@@ -453,7 +453,7 @@
   "project_panel": {
     "button": true,
     "hide_gitignore": false,
-    "default_width": 240.0,
+    "default_width": 320.0,
     "dock": "left",
     "title_tooltip_delay": "default",
     "entry_spacing": "standard",
