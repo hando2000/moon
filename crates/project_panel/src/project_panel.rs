@@ -623,6 +623,31 @@ impl FoldedAncestors {
     }
 }
 
+/// WorkspaceFlows #3: moving to Trash asks nothing; a toast says what moved and offers Undo
+/// (8s, the toast stack's time for a notice with an action).
+fn offer_undo_trash(title: SharedString, cx: &mut App) {
+    let mut actions = smallvec::SmallVec::new();
+    actions.push(workspace_spi::NoticeAction {
+        label: ui_text::text!("Undo"),
+        action: Box::new(Undo),
+        style: workspace_spi::NoticeActionStyle::PrimaryHuman,
+        keybinding_context: None,
+    });
+    workspace_spi::post_notice(
+        cx,
+        workspace_spi::Notice {
+            source: workspace_spi::NoticeSource::Moon,
+            kind: workspace_spi::NoticeKind::Info,
+            title,
+            body: None,
+            actions,
+            dedupe_key: Some("project_panel.trash".into()),
+            target: None,
+            created_at: std::time::Instant::now(),
+        },
+    );
+}
+
 pub fn init(cx: &mut App) {
     workspace_spi::activate_contributions(
         "moon.project_panel.panels",
@@ -638,6 +663,13 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, _: &Toggle, window, cx| {
             if !workspace.toggle_panel_focus::<ProjectPanel>(window, cx) {
                 workspace.close_panel::<ProjectPanel>(window, cx);
+            }
+        });
+
+        // The Undo on a "Moved … to Trash" toast reaches the panel wherever focus is.
+        workspace.register_action(|workspace, action: &Undo, window, cx| {
+            if let Some(panel) = workspace.panel::<ProjectPanel>(cx) {
+                panel.update(cx, |panel, cx| panel.undo(action, window, cx));
             }
         });
 
@@ -3257,6 +3289,10 @@ impl ProjectPanel {
             } else {
                 None
             };
+            let trashed_title = match file_paths.as_slice() {
+                [(_, _, name)] => ui_text::text!("Moved {name} to Trash", name = name),
+                paths => ui_text::text!("Moved {count} items to Trash", count = paths.len()),
+            };
             let next_selection = self.find_next_selection_after_deletion(items_to_delete, cx);
             cx.spawn_in(window, async move |panel, cx| {
                 if let Some(answer) = answer
@@ -3299,8 +3335,9 @@ impl ProjectPanel {
                 }
 
                 panel.update_in(cx, |panel, window, cx| {
-                    if trash {
+                    if trash && !changes.is_empty() {
                         panel.undo_manager.record(changes).log_err();
+                        offer_undo_trash(trashed_title, cx);
                     }
 
                     if failed_count > 0 {

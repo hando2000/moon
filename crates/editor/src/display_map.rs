@@ -184,6 +184,8 @@ pub enum HighlightKey {
     ProjectSearchView,
     Rename,
     SearchPanelMatches,
+    /// The one-time Selene flash on the match the Search panel just opened.
+    SearchPanelFlash,
     SearchWithinRange,
     SelectedTextHighlight,
     SyntaxTreeView(usize),

@@ -36,9 +36,8 @@ use text::{Bias, ToPoint as _, TransactionId};
 use ui::{IconName, prelude::*};
 use util::paths::{PathMatcher, PathStyle};
 use workspace::{
-    DeploySearch, HideStatusItem, Toast, Workspace,
+    DeploySearch, HideStatusItem, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
-    notifications::NotificationId,
     searchable::{SearchToken, SearchableItem as _},
 };
 
@@ -115,6 +114,12 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, _: &PreviousMatch, window, cx| {
             step_through_matches(workspace, Direction::Previous, window, cx);
         });
+        // The replace-all toast's Undo reaches the panel wherever focus is.
+        workspace.register_action(|workspace, action: &UndoReplace, window, cx| {
+            if let Some(panel) = workspace.panel::<SearchPanel>(cx) {
+                panel.update(cx, |panel, cx| panel.undo_replace(action, window, cx));
+            }
+        });
     })
     .detach();
 }
@@ -147,7 +152,6 @@ fn step_through_matches(
     });
 }
 
-struct ReplaceAllToast;
 
 /// One replacement, undoable per buffer even after the results were searched again. The
 /// buffers are held strongly: once the results are refreshed nothing else may keep them open.
@@ -707,8 +711,9 @@ impl SearchPanel {
         if self.focus_handle.is_focused(window) {
             match self.selected_entry {
                 Some(Entry::File(file)) => self.toggle_file(file, cx),
+                // SearchPanel card: ↵ opens a preview tab at the line and focus stays here.
                 Some(Entry::Match { file, index }) => {
-                    self.open_match(file, index, true, false, window, cx)
+                    self.open_match(file, index, false, true, window, cx)
                 }
                 None => cx.propagate(),
             }
@@ -1068,25 +1073,25 @@ impl SearchPanel {
         if !self.replace_matches(match_ranges, AfterReplace::SearchAgain, window, cx) {
             return;
         }
-        let Some(workspace) = self.workspace.upgrade() else {
-            return;
+        // WorkspaceFlows #2: the toast offers Undo for 8s, the toast stack's time for a notice
+        // with an action.
+        let mut notice = workspace_spi::Notice {
+            source: workspace_spi::NoticeSource::Moon,
+            kind: workspace_spi::NoticeKind::Info,
+            title: search_panel_scene::replaced_toast_text(size.matches, size.files).into(),
+            body: None,
+            actions: Default::default(),
+            dedupe_key: Some("search_panel.replace_all".into()),
+            target: None,
+            created_at: std::time::Instant::now(),
         };
-        let panel = cx.entity().downgrade();
-        workspace.update(cx, |workspace, cx| {
-            workspace.show_toast(
-                Toast::new(
-                    NotificationId::unique::<ReplaceAllToast>(),
-                    search_panel_scene::replaced_toast_text(size.matches, size.files),
-                )
-                .on_click(ui_text::text!("Undo").to_string(), move |window, cx| {
-                    panel
-                        .update(cx, |panel, cx| panel.undo_replace(&UndoReplace, window, cx))
-                        .ok();
-                })
-                .autohide(),
-                cx,
-            );
+        notice.actions.push(workspace_spi::NoticeAction {
+            label: ui_text::text!("Undo"),
+            action: Box::new(UndoReplace),
+            style: workspace_spi::NoticeActionStyle::PrimaryHuman,
+            keybinding_context: None,
         });
+        workspace_spi::post_notice(cx, notice);
         cx.notify();
     }
 
@@ -1351,6 +1356,13 @@ impl SearchPanel {
                             cx,
                         );
                     }
+                    // SearchPanel card: the opened match flashes Selene once, for 400ms.
+                    editor.highlight_background(
+                        HighlightKey::SearchPanelFlash,
+                        std::slice::from_ref(&active_range),
+                        |_, theme| theme.moon().accent_human.opacity(0.45),
+                        cx,
+                    );
                     editor.unfold_ranges(std::slice::from_ref(&active_range), false, true, cx);
                     let selection_range = editor.range_for_match(&active_range);
                     editor.change_selections(
@@ -1373,6 +1385,12 @@ impl SearchPanel {
                         this.highlighted_editors.push(editor.downgrade());
                     }
                 })?;
+            }
+            if let Some(editor) = cx.update(|_, cx| item.act_as::<Editor>(cx))? {
+                cx.background_executor().timer(ui::MoonDuration::SLOW).await;
+                editor.update(cx, |editor, cx| {
+                    editor.clear_background_highlights(HighlightKey::SearchPanelFlash, cx);
+                });
             }
             anyhow::Ok(())
         })
@@ -2059,7 +2077,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_confirming_a_match_opens_it_in_the_editor(cx: &mut TestAppContext) {
+    async fn test_confirming_a_match_previews_it_and_keeps_focus_in_the_results(cx: &mut TestAppContext) {
         let (_, workspace, panel, mut cx) = setup(cx).await;
 
         panel.update_in(&mut cx, |panel, window, cx| {
@@ -2078,6 +2096,9 @@ mod tests {
                 .position(|file| file.file_name.as_ref() == "three.rs")
                 .expect("three.rs should have a match");
             (file_index, 0)
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.focus_panel::<SearchPanel>(window, cx);
         });
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.selected_entry = Some(Entry::Match {
@@ -2099,8 +2120,33 @@ mod tests {
                     .selections
                     .newest::<Point>(&editor.display_snapshot(cx));
                 assert_eq!(selection.range(), Point::new(0, 37)..Point::new(0, 40));
-                assert!(editor.focus_handle(cx).is_focused(window));
+                assert!(editor.has_background_highlights(HighlightKey::SearchPanelFlash));
             });
+            assert!(
+                workspace.active_pane().read(cx).preview_item_id().is_some(),
+                "↵ opens a preview tab"
+            );
+        });
+        panel.update_in(&mut cx, |panel, window, _| {
+            assert!(
+                panel.focus_handle.is_focused(window),
+                "focus stays in the results"
+            );
+        });
+
+        cx.executor().advance_clock(ui::MoonDuration::SLOW);
+        cx.run_until_parked();
+        workspace.update_in(&mut cx, |workspace, _, cx| {
+            let editor = workspace
+                .active_item(cx)
+                .and_then(|item| item.act_as::<Editor>(cx))
+                .expect("an editor should be open");
+            assert!(
+                !editor
+                    .read(cx)
+                    .has_background_highlights(HighlightKey::SearchPanelFlash),
+                "the match flashes once, for 400ms"
+            );
         });
     }
 
@@ -2596,9 +2642,34 @@ mod tests {
             "const UNO: usize = 1;"
         );
 
-        panel.update_in(&mut cx, |panel, window, cx| {
-            panel.undo_replace(&UndoReplace, window, cx);
+        let toast = cx.update(|_, cx| {
+            workspace_spi::with_notices(cx, |notices| {
+                notices
+                    .values()
+                    .map(|notice| {
+                        (
+                            notice.title.to_string(),
+                            notice
+                                .actions
+                                .iter()
+                                .map(|action| action.action.name())
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
         });
+        assert_eq!(
+            toast,
+            Some(vec![(
+                search_panel_scene::replaced_toast_text(4, 3).to_string(),
+                vec!["search_panel::UndoReplace"]
+            )]),
+            "the toast offers Undo"
+        );
+
+        // The toast's Undo is dispatched from wherever focus is, here the workspace.
+        cx.dispatch_action(UndoReplace);
         cx.run_until_parked();
         assert_eq!(
             fs.load(path!("/dir/one.rs").as_ref()).await.unwrap(),
