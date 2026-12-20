@@ -163,7 +163,13 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_CONNECTION_TIMEOUT: Duration =
     Duration::from_secs(if cfg!(debug_assertions) { 5 } else { 60 });
 
-pub const MAX_RECONNECT_ATTEMPTS: usize = 3;
+/// WorkspaceFlows #6: five tries, then stop retrying and leave it to the person.
+pub const MAX_RECONNECT_ATTEMPTS: usize = 5;
+
+/// The wait before the next try after `failed_attempts` failed ones: 2·4·8·16s.
+fn reconnect_delay(failed_attempts: usize) -> Duration {
+    Duration::from_secs(1 << failed_attempts.clamp(1, 4))
+}
 
 enum State {
     Connecting,
@@ -753,8 +759,18 @@ impl RemoteClient {
                     cx.emit(RemoteClientEvent::Reconnected);
                 }
 
-                if this.state_is(State::is_reconnect_failed) {
-                    this.reconnect(cx)
+                if let Some(State::ReconnectFailed { attempts, .. }) = this.state.as_ref() {
+                    let delay = reconnect_delay(*attempts);
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(delay).await;
+                        this.update(cx, |this, cx| {
+                            if this.state_is(State::is_reconnect_failed) {
+                                this.reconnect(cx).log_err();
+                            }
+                        })
+                    })
+                    .detach_and_log_err(cx);
+                    anyhow::Ok(())
                 } else if this.state_is(State::is_reconnect_exhausted) {
                     Ok(())
                 } else {
@@ -2099,5 +2115,19 @@ impl ProtoClient for ChannelClient {
 
     fn has_wsl_interop(&self) -> bool {
         self.has_wsl_interop
+    }
+}
+
+#[cfg(test)]
+mod reconnect_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn retries_five_times_backing_off_2_4_8_16_seconds() {
+        assert_eq!(MAX_RECONNECT_ATTEMPTS, 5);
+        let delays = (1..MAX_RECONNECT_ATTEMPTS)
+            .map(|failed| reconnect_delay(failed).as_secs())
+            .collect::<Vec<_>>();
+        assert_eq!(delays, [2, 4, 8, 16]);
     }
 }
