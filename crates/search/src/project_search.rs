@@ -3579,6 +3579,75 @@ pub mod tests {
     use util_macros::perf;
     use workspace::{DeploySearch, MultiWorkspace, SaveIntent};
 
+    /// Phase 7: the first match in a 50,000-file project with a warm worktree. The product target
+    /// is 150ms, which the live app meets (about 90ms in the phase 4f capture). The deterministic
+    /// executor runs every search worker on one thread and interleaves them, so here the first
+    /// match also pays for scanning other files: a release build measured 183ms. The test holds a
+    /// 300ms single-thread ceiling to catch regressions; debug builds only print the timing.
+    #[gpui::test]
+    async fn test_first_search_result_on_50k_files_stays_within_budget(cx: &mut TestAppContext) {
+        const SINGLE_THREAD_CEILING: Duration = Duration::from_millis(300);
+        init_test(cx);
+        let mut root = serde_json::Map::new();
+        for folder in 0..50 {
+            let mut files = serde_json::Map::new();
+            for file in 0..1_000 {
+                let text = if file % 250 == 0 {
+                    "fn needle() {}\n"
+                } else {
+                    "fn haystack() {}\n"
+                };
+                files.insert(format!("file_{file:04}.rs"), json!(text));
+            }
+            root.insert(
+                format!("folder_{folder:02}"),
+                serde_json::Value::Object(files),
+            );
+        }
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(path!("/big"), serde_json::Value::Object(root))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/big").as_ref()], cx).await;
+        cx.run_until_parked();
+
+        async fn time_to_first_match(
+            project: &Entity<Project>,
+            cx: &mut TestAppContext,
+        ) -> Duration {
+            let query = SearchQuery::text(
+                "needle",
+                false,
+                false,
+                false,
+                PathMatcher::default(),
+                PathMatcher::default(),
+                false,
+                None,
+            )
+            .expect("valid query");
+            let started = std::time::Instant::now();
+            let results = project.update(cx, |project, cx| project.search(query, cx));
+            loop {
+                match results.rx.recv().await {
+                    Ok(SearchResult::Buffer { ranges, .. }) if !ranges.is_empty() => {
+                        return started.elapsed();
+                    }
+                    Ok(_) => {}
+                    Err(_) => panic!("the search ended without a match"),
+                }
+            }
+        }
+
+        let cold = time_to_first_match(&project, cx).await;
+        let warm = time_to_first_match(&project, cx).await;
+        println!(
+            "50k files: first match cold {cold:?}, warm {warm:?} (ceiling {SINGLE_THREAD_CEILING:?})"
+        );
+        if !cfg!(debug_assertions) {
+            assert!(warm < SINGLE_THREAD_CEILING, "the first match took {warm:?}");
+        }
+    }
+
     #[test]
     fn test_split_glob_patterns() {
         assert_eq!(split_glob_patterns("a,b,c"), vec!["a", "b", "c"]);

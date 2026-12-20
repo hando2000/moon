@@ -26,10 +26,10 @@ use gpui::{
     ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement, KeyContext, ListHorizontalSizingBehavior, ListSizingBehavior, Modifiers,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, ParentElement,
-    PathPromptOptions, Pixels, Point, PromptButton, PromptLevel, Render, ScrollStrategy, Stateful,
-    Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, anchored,
-    deferred, div, hsla, linear_color_stop, linear_gradient, point, px, size, transparent_white,
-    uniform_list,
+    PathPromptOptions, Pixels, Point, PromptButton, PromptLevel, Render, Role, ScrollStrategy,
+    Stateful, Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions,
+    anchored, deferred, div, hsla, linear_color_stop, linear_gradient, point, px, size,
+    transparent_white, uniform_list,
 };
 use language::DiagnosticSeverity;
 use markdown_preview::markdown_preview_view::MarkdownPreviewView;
@@ -917,6 +917,9 @@ impl ProjectPanel {
         let project_panel = cx.new(|cx| {
             let focus_handle = cx.focus_handle();
             cx.on_focus(&focus_handle, window, Self::focus_in).detach();
+
+            let marker_changes = workspace::markers::ensure_file_marker_changes(cx);
+            cx.observe(&marker_changes, |_, _, cx| cx.notify()).detach();
 
             cx.subscribe_in(
                 &git_store,
@@ -6834,14 +6837,33 @@ impl ProjectPanel {
         };
         let is_root_row = details.path.is_empty() && kind.is_dir();
         let filter_query = self.filter_query(cx);
-        let (shown_decorations, _) =
-            project_panel_chrome::pick_decorations(project_panel_chrome::row_decorations(
-                details.git_status,
-                kind.is_dir(),
-                details.is_expanded,
-                diagnostic_count.map_or(0, |count| count.error_count),
-                diagnostic_count.map_or(0, |count| count.warning_count),
-            ));
+        let agent_markers = if kind.is_file() {
+            workspace::markers::file_markers(
+                &ProjectPath {
+                    worktree_id,
+                    path: path.clone(),
+                },
+                cx,
+            )
+        } else {
+            Default::default()
+        };
+        let mut decorations = project_panel_chrome::row_decorations(
+            details.git_status,
+            kind.is_dir(),
+            details.is_expanded,
+            diagnostic_count.map_or(0, |count| count.error_count),
+            diagnostic_count.map_or(0, |count| count.warning_count),
+        );
+        if !agent_markers.is_empty() {
+            decorations.push(project_panel_chrome::RowDecoration::AgentUnreviewed);
+        }
+        let row_label = project_panel_chrome::row_accessibility_label(
+            &details.filename,
+            &decorations,
+            workspace::markers::markers_agent(&agent_markers).as_deref(),
+        );
+        let (shown_decorations, _) = project_panel_chrome::pick_decorations(decorations);
         let root_summary = if is_root_row {
             self.root_summary(worktree_id, details.git_status, cx)
         } else {
@@ -6851,6 +6873,11 @@ impl ProjectPanel {
             self.root_branch(worktree_id, cx)
         } else {
             None
+        };
+        let accessibility_label = if is_root_row {
+            format!("{}, {}", details.filename, root_summary.spoken())
+        } else {
+            row_label
         };
         let is_deleted =
             details.git_status.worktree.deleted > 0 || details.git_status.index.deleted > 0;
@@ -6876,6 +6903,14 @@ impl ProjectPanel {
 
         div()
             .id(id.clone())
+            .role(Role::TreeItem)
+            .aria_label(accessibility_label)
+            .aria_level(depth + 1)
+            .aria_selected(is_active || is_marked)
+            .when(kind.is_dir(), |this| {
+                this.aria_expanded(details.is_expanded)
+            })
+            .when(is_active, |this| this.aria_active_descendant())
             .relative()
             .group(GROUP_NAME)
             .when_some(
@@ -8379,6 +8414,9 @@ impl Render for ProjectPanel {
                         })
                         .child(
                             v_flex()
+                        .id("project-panel-tree")
+                        .role(Role::Tree)
+                        .aria_label(ui_text::text!("Files"))
                         .child(
                             uniform_list("entries", item_count, {
                                 cx.processor(|this, range: Range<usize>, window, cx| {

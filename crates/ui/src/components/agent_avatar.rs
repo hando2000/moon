@@ -80,12 +80,12 @@ pub enum AgentAvatarState {
 
 impl AgentAvatarState {
     /// Human-readable status text used in accessible labels.
+    /// The state as VoiceOver reads it after the agent's name (AgentAvatar card README).
     pub fn a11y_state_label(self) -> &'static str {
         match self {
             Self::Idle => "idle",
-            Self::Running => "running",
-            Self::Thinking => "thinking",
-            Self::NeedsYou => "needs you",
+            Self::Running | Self::Thinking => "working",
+            Self::NeedsYou => "needs your decision",
             Self::Done => "done",
             Self::Error => "error",
             Self::Paused => "paused",
@@ -512,8 +512,7 @@ impl RenderOnce for AgentAvatar {
         let show_glow = !high_contrast && !is_needs_you;
         let corner_glyph = self.state.corner_glyph();
         let badge_bg = colors.surface_background;
-        let aria_label: SharedString =
-            format!("{} agent, {}", self.name, self.state.a11y_state_label()).into();
+        let aria_label = avatar_accessibility_label(&self.name, self.state);
 
         let disc = h_flex()
             .size(disc_size)
@@ -659,9 +658,26 @@ impl Component for AgentAvatar {
     }
 }
 
+/// "Claude Code, working" / "Codex, needs your decision" (AgentAvatar card README).
+pub fn avatar_accessibility_label(name: &str, state: AgentAvatarState) -> SharedString {
+    format!("{name}, {}", state.a11y_state_label()).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avatar_labels_read_like_the_card() {
+        assert_eq!(
+            avatar_accessibility_label("Claude Code", AgentAvatarState::Running),
+            "Claude Code, working"
+        );
+        assert_eq!(
+            avatar_accessibility_label("Codex", AgentAvatarState::NeedsYou),
+            "Codex, needs your decision"
+        );
+    }
 
     #[test]
     fn agent_avatar_sizes_and_states_follow_spec() {

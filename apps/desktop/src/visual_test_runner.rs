@@ -2243,6 +2243,37 @@ mod tests {
         ));
     }
 
+    /// Every runner card answers to an artifact card, and every artifact card with a golden has one.
+    #[test]
+    fn runner_cards_cover_the_design_artifact() {
+        let golden_cards: Vec<&str> = visual_cards::ARTIFACT_CARDS
+            .iter()
+            .filter_map(|(_, coverage)| match coverage {
+                visual_cards::CardCoverage::Golden(card) => Some(*card),
+                visual_cards::CardCoverage::Elsewhere(_) => None,
+            })
+            .chain(visual_cards::CARDS_WITHOUT_ARTIFACT_CARD.iter().copied())
+            .collect();
+        for card in &golden_cards {
+            assert!(
+                VISUAL_CARDS
+                    .iter()
+                    .any(|visual_card| visual_card.name == *card),
+                "{card} has no runner card"
+            );
+        }
+        for visual_card in VISUAL_CARDS {
+            assert!(
+                golden_cards.contains(&visual_card.name),
+                "{} is not listed in visual_cards::ARTIFACT_CARDS",
+                visual_card.name
+            );
+        }
+        let mut slugs: Vec<&str> = CARD_THEMES.iter().map(|(slug, _)| *slug).collect();
+        slugs.sort();
+        assert_eq!(slugs, visual_cards::CARD_THEME_SLUGS);
+    }
+
     /// Scene cells live in their crates; the runner's copy must list every one at the same size.
     #[test]
     fn scene_cards_match_their_crates() {

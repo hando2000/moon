@@ -2976,11 +2976,12 @@ impl Pane {
         )
         .then(|| crate::markers::render_tab_file_markers(item.item_id(), &agent_file_markers, cx))
         .flatten();
+        let marker_agent = crate::markers::markers_agent(&agent_file_markers);
         let accessibility_label = TabAccessibility {
             name: &tab_name,
             detail: tab_detail.as_deref(),
             indicator,
-            agent_name: None,
+            agent_name: marker_agent.as_deref(),
             preview: is_preview,
             has_errors,
         }
@@ -5403,7 +5404,7 @@ fn tab_indicator(
     for marker in agent_file_markers {
         match marker {
             crate::markers::FileMarker::AgentUnreviewed { .. } => state.agent_pending_review = true,
-            crate::markers::FileMarker::AgentConflicted => state.agent_conflicted = true,
+            crate::markers::FileMarker::AgentConflicted { .. } => state.agent_conflicted = true,
         }
     }
     TabIndicator::resolve(state)
@@ -9807,6 +9808,49 @@ mod tests {
             assert_eq!(item.save_count, 0);
             assert_eq!(item.save_as_count, 0);
         });
+    }
+
+    /// Phase 7: switching tabs slides the terminator underline without dropping a frame at 120Hz.
+    /// The deterministic executor runs every frame on one thread, so this times the pane's own
+    /// layout and paint. Debug builds are several times slower, so the budget holds only with
+    /// optimizations on (`cargo perf-test` or `--release`).
+    #[gpui::test]
+    async fn test_tab_underline_slide_stays_within_a_120hz_frame(cx: &mut TestAppContext) {
+        const FRAME_BUDGET: Duration = Duration::from_micros(8_333);
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        for index in 0..20 {
+            add_labeled_item(&pane, &format!("file_{index}.rs"), index % 3 == 0, cx);
+        }
+        cx.run_until_parked();
+
+        let mut slowest = Duration::ZERO;
+        for target in [0, 19, 7, 12] {
+            pane.update_in(cx, |pane, window, cx| {
+                pane.activate_item(target, true, true, window, cx)
+            });
+            for _ in 0..30 {
+                let started = std::time::Instant::now();
+                cx.update(|window, cx| {
+                    window.refresh();
+                    window.simulate_next_frame(cx);
+                });
+                cx.run_until_parked();
+                slowest = slowest.max(started.elapsed());
+                cx.executor().advance_clock(Duration::from_millis(8));
+            }
+        }
+        println!("tab underline slide: slowest frame {slowest:?} (budget {FRAME_BUDGET:?})");
+        if !cfg!(debug_assertions) {
+            assert!(
+                slowest < FRAME_BUDGET,
+                "a tab switch frame took {slowest:?}, over the {FRAME_BUDGET:?} budget"
+            );
+        }
     }
 
     fn init_test(cx: &mut TestAppContext) {

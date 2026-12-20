@@ -7,8 +7,29 @@ use ui::{StatusGlyph, StatusGlyphKind, Tooltip, h_flex, prelude::*};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileMarker {
-    AgentUnreviewed { count: u32 },
-    AgentConflicted,
+    /// `agent` is the display name of the agent behind the edits, when one agent made them all.
+    AgentUnreviewed {
+        count: u32,
+        agent: Option<SharedString>,
+    },
+    AgentConflicted {
+        agent: Option<SharedString>,
+    },
+}
+
+impl FileMarker {
+    pub fn agent(&self) -> Option<&SharedString> {
+        match self {
+            Self::AgentUnreviewed { agent, .. } | Self::AgentConflicted { agent } => agent.as_ref(),
+        }
+    }
+}
+
+/// The one agent behind every marker, so labels can say "edited by Claude Code" instead of "an agent".
+pub fn markers_agent(markers: &[FileMarker]) -> Option<SharedString> {
+    let mut agents = markers.iter().map(FileMarker::agent);
+    let first = agents.next()??.clone();
+    agents.all(|agent| agent == Some(&first)).then_some(first)
 }
 
 pub struct FileMarkerChanges(pub Vec<ProjectPath>);
@@ -103,10 +124,10 @@ pub(crate) fn render_tab_file_markers(
     let mut has_conflict = false;
     for marker in markers {
         match marker {
-            FileMarker::AgentUnreviewed { count } => {
+            FileMarker::AgentUnreviewed { count, .. } => {
                 unreviewed_count = unreviewed_count.saturating_add(*count);
             }
-            FileMarker::AgentConflicted => {
+            FileMarker::AgentConflicted { .. } => {
                 has_conflict = true;
             }
         }
@@ -159,18 +180,26 @@ mod tests {
             assert!(file_markers(&path, cx).is_empty());
 
             let first = register_file_marker_provider(cx, |_, _| {
-                Some(FileMarker::AgentUnreviewed { count: 2 })
+                Some(FileMarker::AgentUnreviewed {
+                    count: 2,
+                    agent: Some("Claude Code".into()),
+                })
             });
-            let second =
-                register_file_marker_provider(cx, |_, _| Some(FileMarker::AgentConflicted));
+            let second = register_file_marker_provider(cx, |_, _| {
+                Some(FileMarker::AgentConflicted { agent: None })
+            });
 
             assert_eq!(
                 file_markers(&path, cx).as_slice(),
                 &[
-                    FileMarker::AgentUnreviewed { count: 2 },
-                    FileMarker::AgentConflicted
+                    FileMarker::AgentUnreviewed {
+                        count: 2,
+                        agent: Some("Claude Code".into())
+                    },
+                    FileMarker::AgentConflicted { agent: None }
                 ]
             );
+            assert_eq!(markers_agent(&file_markers(&path, cx)), None);
 
             notify_file_markers_changed(vec![path.clone()], cx);
             assert_eq!(
@@ -181,7 +210,14 @@ mod tests {
             drop(second);
             assert_eq!(
                 file_markers(&path, cx).as_slice(),
-                &[FileMarker::AgentUnreviewed { count: 2 }]
+                &[FileMarker::AgentUnreviewed {
+                    count: 2,
+                    agent: Some("Claude Code".into())
+                }]
+            );
+            assert_eq!(
+                markers_agent(&file_markers(&path, cx)),
+                Some("Claude Code".into())
             );
 
             drop(first);
