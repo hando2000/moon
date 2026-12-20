@@ -2937,27 +2937,28 @@ impl GitPanel {
                 let file_name = MarkdownInlineCode(
                     entry.repo_path.file_name().unwrap_or(display_path.as_ref()),
                 );
-                let (message, confirm_text) = if entry.status.is_deleted() {
+                let (level, message, confirm_text, detail) = if entry.status.is_deleted() {
                     (
+                        PromptLevel::Warning,
                         ui_text::text!(
                             "Are you sure you want to restore {file}?",
                             file = file_name
                         ),
                         ui_text::text!("Restore File"),
+                        None,
                     )
                 } else {
                     (
-                        ui_text::text!(
-                            "Are you sure you want to discard changes to {file}?",
-                            file = file_name
-                        ),
-                        ui_text::text!("Discard Changes"),
+                        PromptLevel::Critical,
+                        ui_text::text!("Discard changes in 1 file?"),
+                        ui_text::text!("Discard 1 file"),
+                        Some(ui::eclipse_detail([display_path])),
                     )
                 };
                 let prompt = window.prompt(
-                    PromptLevel::Warning,
+                    level,
                     &message,
-                    None,
+                    detail.as_deref(),
                     &[
                         PromptButton::new(confirm_text),
                         PromptButton::cancel(ui_text::text!("Cancel")),
@@ -3000,33 +3001,38 @@ impl GitPanel {
         let prompt = if skip_prompt {
             Task::ready(Ok(0))
         } else {
-            let mut details = entries
-                .iter()
-                .filter_map(|entry| entry.repo_path.as_ref().file_name())
-                .map(|filename| filename.to_string())
-                .take(5)
-                .join("\n");
-            if entries.len() > 5 {
-                details.push('\n');
-                details.push_str(&ui_text::text!(
-                    "and {count} more…",
-                    count = entries.len() - 5
-                ));
-            }
+            let count = entries.len();
             let all_created = entries.iter().all(|entry| entry.status.is_created());
-            let (message, confirm_label) = if all_created {
+            let (message, confirm_label, details) = if all_created {
                 (
                     ui_text::text!("Trash these files?"),
                     ui_text::text!("Trash"),
+                    entries
+                        .iter()
+                        .map(|entry| {
+                            entry
+                                .repo_path
+                                .display(self.project.read(cx).path_style(cx))
+                        })
+                        .join("\n"),
                 )
             } else {
                 (
-                    ui_text::text!("Discard changes to these files?"),
-                    ui_text::text!("Discard Changes"),
+                    ui_text::text!("Discard changes in {count} files?", count = count),
+                    ui_text::text!("Discard {count} files", count = count),
+                    ui::eclipse_detail(entries.iter().map(|entry| {
+                        entry
+                            .repo_path
+                            .display(self.project.read(cx).path_style(cx))
+                    })),
                 )
             };
             let prompt = window.prompt(
-                PromptLevel::Warning,
+                if all_created {
+                    PromptLevel::Warning
+                } else {
+                    PromptLevel::Critical
+                },
                 &message,
                 Some(&details),
                 &[
@@ -3311,48 +3317,44 @@ impl GitPanel {
             .map(Self::staged_tracked_entries)
             .unwrap_or_else(|| Self::staged_tracked_entries(self.change_entries_by_path()));
 
-        match entries.len() {
-            0 => return,
-            1 => return self.revert_entry(&entries[0], window, cx),
-            _ => {}
+        let count = entries.len();
+        if count == 0 {
+            return;
         }
-        let mut details = entries
-            .iter()
-            .filter_map(|entry| entry.repo_path.as_ref().file_name())
-            .map(|filename| filename.to_string())
-            .take(5)
-            .join("\n");
-        if entries.len() > 5 {
-            details.push('\n');
-            details.push_str(&ui_text::text!(
-                "and {count} more…",
-                count = entries.len() - 5
-            ));
-        }
-
-        #[derive(strum::EnumIter)]
-        enum RestoreCancel {
-            RestoreTrackedFiles,
-            Cancel,
-        }
-        impl PromptChoice for RestoreCancel {
-            fn buttons() -> Vec<PromptButton> {
-                vec![
-                    PromptButton::new(ui_text::text!("Restore Tracked Files")),
-                    PromptButton::cancel(ui_text::text!("Cancel")),
-                ]
-            }
-        }
-        let prompt = prompt(
-            &ui_text::text!("Discard changes to these files?"),
+        let (title, confirm) = if count == 1 {
+            (
+                ui_text::text!("Discard all changes in 1 file?"),
+                ui_text::text!("Discard 1 file"),
+            )
+        } else {
+            (
+                ui_text::text!("Discard all changes in {count} files?", count = count),
+                ui_text::text!("Discard {count} files", count = count),
+            )
+        };
+        let details = ui::eclipse_detail(entries.iter().map(|entry| {
+            entry
+                .repo_path
+                .display(self.project.read(cx).path_style(cx))
+        }));
+        let prompt = window.prompt(
+            PromptLevel::Critical,
+            &title,
             Some(&details),
-            window,
+            &[
+                PromptButton::new(confirm),
+                PromptButton::cancel(ui_text::text!("Cancel")),
+            ],
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(RestoreCancel::RestoreTrackedFiles) = prompt.await {
+            if prompt.await == Ok(0) {
                 this.update_in(cx, |this, window, cx| {
-                    this.perform_checkout(entries, window, cx);
+                    if let [entry] = entries.as_slice() {
+                        this.revert_entry(entry, window, cx);
+                    } else {
+                        this.perform_checkout(entries, window, cx);
+                    }
                 })
                 .ok();
             }
@@ -12442,14 +12444,11 @@ mod tests {
             panel.revert_selected(&git::RestoreFile::default(), window, cx);
         });
 
-        let (message, _detail) = cx
+        let (message, detail) = cx
             .pending_prompt()
             .expect("discard should show a confirmation prompt");
-
-        assert_eq!(
-            message,
-            "Are you sure you want to discard changes to `__somefile__`?"
-        );
+        assert_eq!(message, "Discard changes in 1 file?");
+        assert_eq!(detail, "This can't be undone.\n• __somefile__");
     }
 
     #[gpui::test]
@@ -15905,7 +15904,7 @@ mod tests {
         let (message, detail) = cx
             .pending_prompt()
             .expect("discard tracked should show a confirmation prompt");
-        assert_eq!(message, "Discard changes to these files?");
+        assert_eq!(message, "Discard all changes in 2 files?");
         assert!(
             detail.contains("staged_a.rs"),
             "prompt should list staged_a.rs, got: {detail}"

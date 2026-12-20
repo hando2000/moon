@@ -5027,15 +5027,13 @@ impl Pane {
     /// A center pane in a window without a project. New windows open Home instead,
     /// so this only shows when every folder was removed from a workspace.
     fn render_no_project_state() -> impl IntoElement {
-        ui::EmptyState::new("An empty sky")
-            .subtitle("Open a folder to place your first star. ⌘O")
-            .action(
-                ui::Button::new("pane-no-project-open-folder", "Open folder")
-                    .style(ui::ButtonStyle::Secondary)
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(crate::Open::default().boxed_clone(), cx);
-                    }),
-            )
+        ui::EmptyState::no_project().action(
+            ui::Button::new("pane-no-project-open-folder", ui_text::text!("Open folder"))
+                .style(ui::ButtonStyle::Secondary)
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(crate::Open::default().boxed_clone(), cx);
+                }),
+        )
     }
 
     /// Empty state #3 ("Nothing lit yet"): keyboard hints only, no buttons.

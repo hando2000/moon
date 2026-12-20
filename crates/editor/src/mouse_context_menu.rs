@@ -237,9 +237,27 @@ pub fn deploy_context_menu(
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
             });
 
+        let show_agent = moon_actions::agent::menu_available(cx);
         ui::ContextMenu::build(window, cx, |menu, _window, _cx| {
             let builder = menu
                 .on_blur_subscription(Subscription::new(|| {}))
+                .when(show_agent, |menu| {
+                    use moon_actions::agent::{AskFromMenu, InlineAsk};
+                    menu.header(ui_text::text!("Agent"))
+                        .agent_action(
+                            ui_text::text!("Ask agent about selection"),
+                            Box::new(InlineAsk),
+                        )
+                        .agent_action(
+                            ui_text::text!("Explain this code"),
+                            Box::new(AskFromMenu::Explain),
+                        )
+                        .agent_action(
+                            ui_text::text!("Fix problems in selection"),
+                            Box::new(AskFromMenu::Fix),
+                        )
+                        .separator()
+                })
                 .when(run_to_cursor, |builder| {
                     builder.action(ui_text::text!("Run to Cursor"), Box::new(RunToCursor))
                 })

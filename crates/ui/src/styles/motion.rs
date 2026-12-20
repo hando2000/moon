@@ -8,6 +8,9 @@ use std::{
 
 pub struct MoonDuration;
 impl MoonDuration {
+    pub const MENU_OPEN: Duration = Duration::from_millis(120);
+    pub const MENU_CLOSE: Duration = Duration::from_millis(80);
+    pub const SUBMENU_DELAY: Duration = Duration::from_millis(200);
     pub const QUICK: Duration = Duration::from_millis(90);
     pub const SWIFT: Duration = Duration::from_millis(160);
     pub const SMOOTH: Duration = Duration::from_millis(240);
@@ -16,6 +19,7 @@ impl MoonDuration {
     pub const PHASE_STEP: Duration = Duration::from_millis(150);
     /// The moon rising 12px on the splash (07 §17.1).
     pub const MOONRISE: Duration = Duration::from_millis(480);
+    pub const EMPTY_STATE_BREATH: Duration = Duration::from_secs(4);
     pub const ORBIT: Duration = Duration::from_millis(2400);
     pub const REDUCED_CROSSFADE: Duration = Duration::from_millis(120);
     pub const REDUCED: Duration = Self::REDUCED_CROSSFADE;

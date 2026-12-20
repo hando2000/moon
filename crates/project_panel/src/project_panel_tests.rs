@@ -12677,14 +12677,11 @@ async fn test_delete_prompt_escapes_markdown_in_file_name(cx: &mut gpui::TestApp
     panel.update_in(cx, |panel, window, cx| {
         panel.delete(&Delete { skip_prompt: false }, window, cx)
     });
-    let (message, _detail) = cx
+    let (message, detail) = cx
         .pending_prompt()
         .expect("delete should show a confirmation prompt");
-
-    assert_eq!(
-        message,
-        "Are you sure you want to permanently delete `__somefile__`?"
-    );
+    assert_eq!(message, "Permanently delete 1 item?");
+    assert_eq!(detail, "This can't be undone.\n• __somefile__");
 }
 
 #[gpui::test]

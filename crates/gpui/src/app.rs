@@ -3077,6 +3077,9 @@ pub struct AnyTooltip {
     /// The view used to display the tooltip
     pub view: AnyView,
 
+    /// The control to anchor to, when the tooltip belongs to a non-interactive button hint.
+    pub(crate) source_bounds: Option<Bounds<Pixels>>,
+
     /// The absolute position of the mouse when the tooltip was deployed.
     pub mouse_position: Point<Pixels>,
 

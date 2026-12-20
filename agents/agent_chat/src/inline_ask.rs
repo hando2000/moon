@@ -17,7 +17,7 @@ use gpui::{
 };
 use moon_actions::{
     OpenSettingsPage,
-    agent::{InlineAsk, SendToOrbit},
+    agent::{AskFromMenu, InlineAsk, MenuAvailability, SendToOrbit},
 };
 use settings::Settings;
 use ui::prelude::*;
@@ -27,12 +27,41 @@ use workspace_spi::{ConfirmKind, MoonBarItem, MoonBarMode, MoonBarProvider, Moon
 const ASK_SETUP_ID: &str = "inline-ask.setup";
 
 pub(crate) fn init(cx: &mut App) {
+    cx.set_global(MenuAvailability(|cx| {
+        agent_chat_enabled(cx) && provider(cx).is_some()
+    }));
     cx.bind_keys([
         gpui::KeyBinding::new("enter", menu::Confirm, Some("InlineAsk > Editor")),
         gpui::KeyBinding::new("escape", menu::Cancel, Some("InlineAsk > Editor")),
         gpui::KeyBinding::new("tab", menu::SelectNext, Some("InlineAsk > Editor")),
     ]);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
+        workspace.register_action(|workspace, action: &AskFromMenu, window, cx| match action {
+            AskFromMenu::Explain => open(
+                workspace,
+                ui_text::text!("Explain this code").to_string(),
+                window,
+                cx,
+            ),
+            AskFromMenu::Fix => open(
+                workspace,
+                ui_text::text!("Fix problems in selection").to_string(),
+                window,
+                cx,
+            ),
+            AskFromMenu::File { display_path, path } => {
+                if agent_chat_enabled(cx) && ensure_agent_trusted(workspace, window, cx) {
+                    let snippet = EditorContextSnippet {
+                        display_path: display_path.clone().into(),
+                        full_path: Some(path.clone()),
+                        start_line: 0,
+                        end_line: 0,
+                        selected_text: None,
+                    };
+                    stage(workspace, String::new(), Some(snippet), window, cx);
+                }
+            }
+        });
         workspace.register_action(|workspace, _: &InlineAsk, window, cx| {
             open(workspace, String::new(), window, cx);
         });

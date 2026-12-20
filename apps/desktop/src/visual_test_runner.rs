@@ -245,14 +245,24 @@ static VISUAL_CARDS: &[VisualCard] = &[
         ],
     },
     VisualCard {
+        name: "ContextMenu",
+        full_bleed: false,
+        reduce_motion: false,
+        cells: &[
+            scene_cell!(ui::context_menu_scene::cell, "editor", 300.0, 360.0),
+            scene_cell!(ui::context_menu_scene::cell, "project-panel", 480.0, 300.0),
+            scene_cell!(ui::context_menu_scene::cell, "tooltips", 320.0, 200.0),
+        ],
+    },
+    VisualCard {
         name: "Dialog",
         full_bleed: false,
         reduce_motion: false,
         cells: &[
             VisualCell {
                 id: "eclipse-confirm",
-                width: 480.0,
-                height: 320.0,
+                width: 672.0,
+                height: 322.0,
                 render: render_dialog_eclipse_confirm,
             },
             VisualCell {
@@ -422,18 +432,14 @@ static VISUAL_CARDS: &[VisualCard] = &[
         full_bleed: false,
         reduce_motion: true,
         cells: &[
-            VisualCell {
-                id: "search-idle",
-                width: EMPTY_STATE_CELL_WIDTH,
-                height: EMPTY_STATE_CELL_HEIGHT,
-                render: render_empty_state_search_idle,
-            },
-            VisualCell {
-                id: "git-clean",
-                width: EMPTY_STATE_CELL_WIDTH,
-                height: EMPTY_STATE_CELL_HEIGHT,
-                render: render_empty_state_git_clean,
-            },
+            scene_cell!(ui::empty_state_cell, "search-idle", 420.0, 260.0),
+            scene_cell!(ui::empty_state_cell, "git-clean", 420.0, 260.0),
+            scene_cell!(ui::empty_state_cell, "search-no-results", 420.0, 260.0),
+            scene_cell!(ui::empty_state_cell, "problems-clean", 420.0, 260.0),
+            scene_cell!(ui::empty_state_cell, "orbit-empty", 420.0, 260.0),
+            scene_cell!(ui::empty_state_cell, "no-project", 420.0, 260.0),
+            scene_cell!(ui::empty_state_cell, "editor-empty", 420.0, 260.0),
+            scene_cell!(ui::empty_state_cell, "compact", 280.0, 190.0),
         ],
     },
     VisualCard {
@@ -471,6 +477,16 @@ static VISUAL_CARDS: &[VisualCard] = &[
                 height: 300.0,
                 render: render_chrome_editor_empty,
             },
+        ],
+    },
+    VisualCard {
+        name: "Settings",
+        full_bleed: true,
+        reduce_motion: true,
+        cells: &[
+            scene_cell!(settings_ui::settings_scene::cell, "agents", 1200.0, 580.0),
+            scene_cell!(settings_ui::settings_scene::cell, "search-no-match", 1200.0, 580.0),
+            scene_cell!(settings_ui::settings_scene::cell, "restart-banner", 1200.0, 580.0),
         ],
     },
     VisualCard {
@@ -550,6 +566,8 @@ static VISUAL_CARDS: &[VisualCard] = &[
         full_bleed: false,
         reduce_motion: true,
         cells: &[
+            scene_cell!(workspace::toast_stack::notification_center_cell, "notification-center-empty", 300.0, 200.0),
+            scene_cell!(workspace::toast_stack::notification_center_cell, "notification-center-list", 300.0, 320.0),
             scene_cell!(title_bar::title_controls::title_controls_cell, "project-button", 420.0, 52.0),
             scene_cell!(title_bar::title_controls::title_controls_cell, "project-switcher", 324.0, 360.0),
             scene_cell!(title_bar::title_controls::title_controls_cell, "project-switcher-loading", 324.0, 170.0),
@@ -726,10 +744,6 @@ const CHROME_WIDE_CELL_WIDTH: f32 = 1392.0;
 const HOME_CELL_WIDTH: f32 = 1200.0;
 const HOME_CELL_HEIGHT: f32 = 620.0;
 
-/// One EmptyState card block (420×260) plus the 16px card padding on each side.
-const EMPTY_STATE_CELL_WIDTH: f32 = 452.0;
-const EMPTY_STATE_CELL_HEIGHT: f32 = 292.0;
-
 /// The splash window size from `moon_splash`.
 const SPLASH_CELL_WIDTH: f32 = 560.0;
 const SPLASH_CELL_HEIGHT: f32 = 360.0;
@@ -839,23 +853,27 @@ fn render_button_disabled(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gp
 
 fn render_dialog_eclipse_confirm(
     _window: &mut gpui::Window,
-    _cx: &mut gpui::App,
+    cx: &mut gpui::App,
 ) -> gpui::AnyElement {
     use ui::{MoonDialog, prelude::*};
-    MoonDialog::eclipse_confirm(
+    let dialog = MoonDialog::eclipse_confirm(
         "eclipse_dialog",
-        "Discard all changes in 3 files?",
-        "Discard 3 files",
+        ui_text::text!("Discard all changes in 4 files?"),
+        ui_text::text!("Discard 4 files"),
         |_, _, _| {},
         |_, _, _| {},
     )
-    .body("This can't be undone.")
-    .affected_items([
-        "crates/ui/src/components/modal.rs",
-        "crates/ui/src/components/button/button.rs",
-        "crates/ui/src/components/progress/phase_loader.rs",
-    ])
-    .into_any_element()
+    .body(ui_text::text!("This can't be undone."))
+    .affected_items(["crates/client/client.rs", "crates/client/retry.rs", "Cargo.toml", "Cargo.lock"]);
+
+    div().relative().w(px(640.)).h(px(290.)).rounded(px(12.)).overflow_hidden()
+        .bg(cx.theme().colors().editor_background)
+        .child(div().p(px(16.)).font_buffer(cx).text_size(px(13.)).line_height(px(21.))
+            .text_color(cx.theme().colors().text_muted)
+            .child("fn main() {\n    println!(\"xin chào\");\n}"))
+        .child(v_flex().absolute().inset_0().pt(px(48.)).items_center()
+            .bg(cx.theme().moon().scrim_eclipse).child(dialog))
+        .into_any_element()
 }
 
 fn render_dialog_unsaved_confirm(
@@ -1112,63 +1130,6 @@ fn render_home_default(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui:
 fn render_home_empty(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
     use gpui::IntoElement as _;
     home_scene(Vec::new()).into_any_element()
-}
-
-fn empty_state_block(state: ui::EmptyState, cx: &gpui::App) -> gpui::AnyElement {
-    use ui::prelude::*;
-    div()
-        .w(px(420.0))
-        .h(px(260.0))
-        .rounded(px(10.0))
-        .bg(cx.theme().moon().surface_panel)
-        .child(state)
-        .into_any_element()
-}
-
-fn render_empty_state_search_idle(
-    _window: &mut gpui::Window,
-    cx: &mut gpui::App,
-) -> gpui::AnyElement {
-    use ui::{EmptyState, EmptyStateIllustration, Kbd, prelude::*};
-    empty_state_block(
-        EmptyState::new("A clear sky.")
-            .illustration(EmptyStateIllustration::Horizon)
-            .subtitle_element(
-                h_flex()
-                    .gap(px(4.0))
-                    .items_center()
-                    .child("Type to search 1,204 files ·")
-                    .child(Kbd::new("⌘⇧F")),
-            ),
-        cx,
-    )
-}
-
-fn render_empty_state_git_clean(
-    _window: &mut gpui::Window,
-    cx: &mut gpui::App,
-) -> gpui::AnyElement {
-    use ui::{EmptyState, EmptyStateIllustration, prelude::*};
-    empty_state_block(
-        EmptyState::new("Still waters.")
-            .illustration(EmptyStateIllustration::Waves)
-            .subtitle_element(
-                h_flex()
-                    .child("No changes since last commit on ")
-                    .child(
-                        div()
-                            .font_family(SharedString::new_static("Geist Mono"))
-                            .child("main"),
-                    )
-                    .child("."),
-            )
-            .action(
-                Button::new("empty_state_view_history", "View history")
-                    .style(ButtonStyle::Subtle)
-                    .color(Color::Muted),
-            ),
-        cx,
-    )
 }
 
 fn render_splash_settled(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
@@ -2282,13 +2243,16 @@ mod tests {
     /// Scene cells live in their crates; the runner's copy must list every one at the same size.
     #[test]
     fn scene_cards_match_their_crates() {
-        let expectations: [(&str, &[(&str, f32, f32)]); 10] = [
+        let expectations: &[(&str, &[(&str, f32, f32)])] = &[
+            ("EmptyState", ui::EMPTY_STATE_CELLS),
+            ("ContextMenu", ui::context_menu_scene::CONTEXT_MENU_CELLS),
             ("SearchPanel", search::SEARCH_PANEL_CELLS),
             ("WorkspaceControls", git_ui::git_panel_scene::GIT_PANEL_CELLS),
             ("WorkspaceControls", outline_panel::outline_scene::OUTLINE_PANEL_CELLS),
             ("WorkspaceControls", workspace::pane::TAB_BAR_CELLS),
             ("WorkspaceControls", terminal_view::dock_scene::DOCK_TERMINAL_CELLS),
             ("WorkspaceControls", diagnostics::problems_scene::DOCK_PROBLEMS_CELLS),
+            ("Settings", settings_ui::settings_scene::SETTINGS_CELLS),
             ("ProjectPanel", project_panel::project_panel_scene::PROJECT_PANEL_CELLS),
             (
                 "ProjectPanelStates",
@@ -2296,8 +2260,9 @@ mod tests {
             ),
             ("MoonBar", plugin_moon_bar::MOON_BAR_CELLS),
             ("WorkspaceControls", title_bar::title_controls::TITLE_CONTROLS_CELLS),
+            ("WorkspaceControls", workspace::toast_stack::NOTIFICATION_CENTER_CELLS),
         ];
-        for (card_name, cells) in expectations {
+        for &(card_name, cells) in expectations {
             let card = VISUAL_CARDS
                 .iter()
                 .find(|card| card.name == card_name)

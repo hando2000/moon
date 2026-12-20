@@ -3,19 +3,12 @@ use std::time::{Duration, Instant};
 
 use gpui::{AnyElement, Hsla, PathBuilder, Pixels, Point, canvas, point};
 
-use crate::{DisplaySize, DisplayText, LoopBudget, LoopKind, LoopLease, MoonEasing, prelude::*};
+use crate::{DisplaySize, DisplayText, MoonDuration, MoonEasing, prelude::*};
 
-const EMPTY_STATE_BREATH_CYCLE: Duration = Duration::from_secs(4);
+const EMPTY_STATE_BREATH_CYCLE: Duration = MoonDuration::EMPTY_STATE_BREATH;
 
-struct EmptyStateBreathState {
-    started_at: Instant,
-    lease: Option<LoopLease>,
-}
-
-/// Opacity for the empty-state illustration: 1 → 0.7 over 4s with tide easing.
 pub fn empty_state_breath_opacity(elapsed: Duration) -> f32 {
-    let cycle = EMPTY_STATE_BREATH_CYCLE.as_secs_f32().max(0.1);
-    let t = (elapsed.as_secs_f32() / cycle) % 1.0;
+    let t = (elapsed.as_secs_f32() / EMPTY_STATE_BREATH_CYCLE.as_secs_f32()).min(1.);
     let phase = if t <= 0.5 { t * 2.0 } else { (1.0 - t) * 2.0 };
     let eased = (MoonEasing::Tide.curve())(phase);
     1.0 - 0.3 * eased
@@ -30,6 +23,9 @@ pub enum EmptyStateIllustration {
     Horizon,
     /// A moon over two wave lines. Clean working trees.
     Waves,
+    Orbit,
+    Crescent,
+    Constellation,
 }
 
 /// Moon empty region: 96×56 illustration, italic display-md title, body ≤300px, at most one
@@ -52,6 +48,41 @@ impl EmptyState {
             action: None,
             compact: false,
         }
+    }
+
+    pub fn orbit() -> Self {
+        Self::new(ui_text::text!(
+            id = "empty.orbit.sessions.title",
+            "No satellites yet."
+        ))
+        .illustration(EmptyStateIllustration::Orbit)
+        .subtitle(ui_text::text!(
+            id = "empty.orbit.sessions.sub",
+            "Start a session to have an agent work alongside you. ⌥⌘N"
+        ))
+    }
+
+    pub fn no_project() -> Self {
+        Self::new(ui_text::text!(
+            id = "empty.files.no_folder.title",
+            "No sky to map"
+        ))
+        .subtitle(ui_text::text!(
+            id = "empty.files.no_folder.sub",
+            "Open a folder to see its files here. ⌘O"
+        ))
+    }
+
+    pub fn notifications() -> Self {
+        Self::new(ui_text::text!(
+            id = "empty.notifications.title",
+            "All quiet"
+        ))
+        .compact()
+        .illustration(EmptyStateIllustration::Constellation)
+        .subtitle(ui_text::text!(
+            "Notifications from Moon and your agents will appear here."
+        ))
     }
 
     /// The sidebar size (Files, Search, Git, Outline, dock): a 14px UI title instead of the
@@ -176,6 +207,38 @@ fn illustration(kind: EmptyStateIllustration, opacity: f32, cx: &App) -> impl In
                     paint_dot(window, at(78., 14.), 1.2, ink);
                     paint_dot(window, at(66., 4.), 0.8, ink);
                 }
+                EmptyStateIllustration::Orbit => {
+                    paint_circle_outline(window, at(48., 28.), 21., None, line);
+                    paint_circle_outline(window, at(48., 28.), 12., Some(&[px(2.), px(3.)]), ink);
+                    paint_dot(window, at(65., 16.), 3., ink);
+                    paint_dot(window, at(20., 10.), 1., ink);
+                    paint_dot(window, at(78., 42.), 1., ink);
+                }
+                EmptyStateIllustration::Crescent => {
+                    let mut horizon = PathBuilder::stroke(px(1.));
+                    horizon.move_to(at(4., 46.));
+                    horizon.curve_to(at(92., 46.), at(48., 40.));
+                    if let Ok(path) = horizon.build() {
+                        window.paint_path(path, line);
+                    }
+                    paint_crescent(window, origin, ink);
+                    paint_dot(window, at(66., 12.), 1.2, ink);
+                    paint_dot(window, at(18., 20.), 1., ink);
+                }
+                EmptyStateIllustration::Constellation => {
+                    let mut path = PathBuilder::stroke(px(1.));
+                    path.move_to(at(14., 36.));
+                    paint_dot(window, at(14., 36.), 2., ink);
+                    for star in [at(34., 16.), at(56., 32.), at(80., 12.)] {
+                        path.line_to(star);
+                        paint_dot(window, star, 2., ink);
+                    }
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, line);
+                    }
+                    paint_dot(window, at(68., 46.), 1., ink);
+                    paint_dot(window, at(20., 8.), 1., ink);
+                }
                 EmptyStateIllustration::Waves => {
                     paint_wave(window, origin, 40., ink);
                     paint_wave(window, origin, 48., line);
@@ -189,34 +252,22 @@ fn illustration(kind: EmptyStateIllustration, opacity: f32, cx: &App) -> impl In
     .h(px(56.0))
 }
 
-/// The current breathing opacity for an illustration, or 1 under Reduce Motion or when the loop
-/// budget is spent.
-fn breath_opacity(window: &mut Window, cx: &mut App) -> f32 {
+fn breath_opacity(title: &str, window: &mut Window, cx: &mut App) -> f32 {
     if cx.reduce_motion() {
-        return 1.0;
+        return 1.;
     }
-    let state = window.use_keyed_state("empty_state_breath", cx, |window, cx| {
-        EmptyStateBreathState {
-            started_at: Instant::now(),
-            lease: LoopBudget::acquire(window, cx, LoopKind::EmptyStateBreath),
-        }
-    });
-    state.update(cx, |state, cx| {
-        if state.lease.is_none() {
-            state.lease = LoopBudget::acquire(window, cx, LoopKind::EmptyStateBreath);
-        }
-        if let Some(lease) = &state.lease {
-            lease.request_frame_if_due(window);
-            empty_state_breath_opacity(state.started_at.elapsed())
-        } else {
-            1.0
-        }
-    })
+    let key = SharedString::from(format!("empty-state-breath-{title}"));
+    let started = window.use_keyed_state(key, cx, |_, _| Instant::now());
+    let elapsed = started.read(cx).elapsed();
+    if elapsed < EMPTY_STATE_BREATH_CYCLE {
+        window.request_animation_frame();
+    }
+    empty_state_breath_opacity(elapsed)
 }
 
 impl RenderOnce for EmptyState {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let breath_opacity = breath_opacity(window, cx);
+        let breath_opacity = breath_opacity(&self.title, window, cx);
         let compact = self.compact;
         let title = if compact {
             div()
@@ -267,7 +318,7 @@ impl RenderOnce for EmptyState {
 /// hugs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditorEmptyHintPart {
-    Words(&'static str),
+    Words(SharedString),
     Key {
         keys: SharedString,
         trailing: &'static str,
@@ -282,51 +333,38 @@ pub fn editor_empty_hint(
     let mut parts = Vec::new();
     match open_file_keys {
         Some(keys) => {
-            parts.push(EditorEmptyHintPart::Words("Open a file with"));
+            parts.push(EditorEmptyHintPart::Words(ui_text::text!(
+                "Open a file with"
+            )));
             parts.push(EditorEmptyHintPart::Key {
                 keys,
                 trailing: ",",
             });
         }
-        None => parts.push(EditorEmptyHintPart::Words("Open a file,")),
+        None => parts.push(EditorEmptyHintPart::Words(ui_text::text!("Open a file,"))),
     }
     match ask_agent_keys {
         Some(keys) => {
-            parts.push(EditorEmptyHintPart::Words("or ask an agent with"));
+            parts.push(EditorEmptyHintPart::Words(ui_text::text!(
+                "or ask an agent with"
+            )));
             parts.push(EditorEmptyHintPart::Key {
                 keys,
                 trailing: ".",
             });
         }
-        None => parts.push(EditorEmptyHintPart::Words("or ask an agent.")),
+        None => parts.push(EditorEmptyHintPart::Words(ui_text::text!(
+            "or ask an agent."
+        ))),
     }
     parts
 }
 
-/// Empty state #3, the editor area with no file open: a 120×70 horizon with a small crescent,
-/// "Nothing *lit* yet" and keyboard hints only. No buttons.
-#[derive(IntoElement)]
-pub struct EditorEmptyState {
-    open_file_keys: Option<SharedString>,
-    ask_agent_keys: Option<SharedString>,
-}
-
-impl EditorEmptyState {
-    pub fn new(open_file_keys: Option<SharedString>, ask_agent_keys: Option<SharedString>) -> Self {
-        Self {
-            open_file_keys,
-            ask_agent_keys,
-        }
-    }
-}
-
-/// The card's `translate(46 18) scale(.028)` crescent, from `M472 212C300 200 110 340 110 540
-/// s170 330 330 330c120 0 220-60 274-147-160 40-370-80-370-273 0-120 60-210 128-238z`.
 fn paint_crescent(window: &mut Window, origin: Point<Pixels>, color: Hsla) {
     let at = |x: f32, y: f32| {
         point(
-            origin.x + px(46. + x * 0.028),
-            origin.y + px(18. + y * 0.028),
+            origin.x + px(34. + x * 0.028),
+            origin.y + px(8. + y * 0.028),
         )
     };
     let mut builder = PathBuilder::fill();
@@ -342,91 +380,37 @@ fn paint_crescent(window: &mut Window, origin: Point<Pixels>, color: Hsla) {
     }
 }
 
-fn editor_empty_illustration(opacity: f32, cx: &App) -> impl IntoElement {
-    let colors = cx.theme().colors();
-    let horizon = colors.border_selected.opacity(opacity);
-    let crescent = colors.text_muted.opacity(0.85 * opacity);
-    let star = cx.theme().moon().accent_human_hover.opacity(opacity);
-    let crater = colors.text_placeholder.opacity(opacity);
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let origin = bounds.origin;
-            let at = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
-            let mut line = PathBuilder::stroke(px(1.));
-            line.move_to(at(4., 56.));
-            line.curve_to(at(116., 56.), at(60., 50.));
-            if let Ok(path) = line.build() {
-                window.paint_path(path, horizon);
-            }
-            paint_crescent(window, origin, crescent);
-            paint_dot(window, at(78., 22.), 1.2, star);
-            paint_dot(window, at(30., 30.), 1., crater);
-        },
-    )
-    .flex_none()
-    .w(px(120.))
-    .h(px(70.))
-}
-
-fn editor_empty_title(cx: &App) -> impl IntoElement {
-    h_flex()
-        .justify_center()
-        .font_family(SharedString::new_static("Instrument Serif"))
-        .text_size(px(28.))
-        .line_height(px(34.))
-        .text_color(cx.theme().colors().text)
-        .child("Nothing\u{a0}")
-        .child(
-            div()
-                .italic()
-                .text_color(cx.theme().moon().accent_human_hover)
-                .child("lit"),
+fn editor_empty_state(
+    open_file_keys: Option<SharedString>,
+    ask_agent_keys: Option<SharedString>,
+) -> EmptyState {
+    let hint = editor_empty_hint(open_file_keys, ask_agent_keys);
+    EmptyState::new(ui_text::text!(id = "empty.editor.title", "Nothing lit yet"))
+        .illustration(EmptyStateIllustration::Crescent)
+        .subtitle_element(
+            h_flex()
+                .flex_wrap()
+                .justify_center()
+                .items_center()
+                .gap_x(px(3.))
+                .children(hint.into_iter().flat_map(|part| {
+                    match part {
+                        EditorEmptyHintPart::Words(words) => words
+                            .split_whitespace()
+                            .map(|word| div().child(word.to_owned()).into_any_element())
+                            .collect::<Vec<_>>(),
+                        EditorEmptyHintPart::Key { keys, trailing } => vec![
+                            h_flex()
+                                .items_center()
+                                .child(crate::Kbd::new(keys))
+                                .child(trailing)
+                                .into_any_element(),
+                        ],
+                    }
+                })),
         )
-        .child("\u{a0}yet")
 }
 
-impl RenderOnce for EditorEmptyState {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let breath_opacity = breath_opacity(window, cx);
-        let hint = editor_empty_hint(self.open_file_keys, self.ask_agent_keys);
-        v_flex()
-            .max_w(px(420.))
-            .items_center()
-            .text_center()
-            .child(editor_empty_illustration(breath_opacity, cx))
-            .child(div().mt(px(8.)).child(editor_empty_title(cx)))
-            .child(
-                h_flex()
-                    .mt(px(6.))
-                    .flex_wrap()
-                    .justify_center()
-                    .items_center()
-                    .gap_x(px(3.))
-                    .text_size(px(13.))
-                    .line_height(px(20.))
-                    .text_color(cx.theme().colors().text_muted)
-                    .children(hint.into_iter().flat_map(|part| {
-                        match part {
-                            EditorEmptyHintPart::Words(words) => words
-                                .split_whitespace()
-                                .map(|word| div().child(word).into_any_element())
-                                .collect::<Vec<_>>(),
-                            EditorEmptyHintPart::Key { keys, trailing } => vec![
-                                h_flex()
-                                    .items_center()
-                                    .child(crate::Kbd::new(keys))
-                                    .child(trailing)
-                                    .into_any_element(),
-                            ],
-                        }
-                    })),
-            )
-    }
-}
-
-/// The body of an editor pane with no file open, on `surface-editor`, centred a little above the
-/// middle the way the card's `padding-bottom: 8%` places it.
 pub fn editor_empty_body(
     open_file_keys: Option<SharedString>,
     ask_agent_keys: Option<SharedString>,
@@ -434,17 +418,12 @@ pub fn editor_empty_body(
     div()
         .id("editor-empty")
         .size_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .pb(relative(0.08))
-        .child(EditorEmptyState::new(open_file_keys, ask_agent_keys))
+        .child(editor_empty_state(open_file_keys, ask_agent_keys))
 }
 
 /// Chrome card cell "Editor area · no file open": an empty 34px tab strip over the empty-state
 /// body, drawn from plain data for visual tests. The live pane renders the same
-/// [`EditorEmptyState`] under its real tab bar.
+/// [`EmptyState`] under its real tab bar.
 pub fn editor_empty_preview(
     open_file_keys: Option<SharedString>,
     ask_agent_keys: Option<SharedString>,
@@ -475,6 +454,68 @@ pub fn editor_empty_preview(
         )
 }
 
+pub const EMPTY_STATE_CELLS: &[(&str, f32, f32)] = &[
+    ("search-idle", 420., 260.),
+    ("git-clean", 420., 260.),
+    ("search-no-results", 420., 260.),
+    ("problems-clean", 420., 260.),
+    ("orbit-empty", 420., 260.),
+    ("no-project", 420., 260.),
+    ("editor-empty", 420., 260.),
+    ("compact", 280., 190.),
+];
+
+pub fn empty_state_cell(id: &str, _window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    let &(_, width, height) = EMPTY_STATE_CELLS.iter().find(|cell| cell.0 == id)?;
+    let state = match id {
+        "search-idle" => EmptyState::new(ui_text::text!("A clear sky.")).subtitle_element(
+            h_flex()
+                .gap(px(4.))
+                .items_center()
+                .child(ui_text::text!("Type to search 1,204 files ·"))
+                .child(crate::Kbd::new("⌘⇧F")),
+        ),
+        "git-clean" => EmptyState::new(ui_text::text!("Still waters."))
+            .illustration(EmptyStateIllustration::Waves)
+            .subtitle_element(
+                h_flex()
+                    .child(ui_text::text!("No changes since last commit on "))
+                    .child(
+                        div()
+                            .font_family(SharedString::new_static("Geist Mono"))
+                            .child("main"),
+                    )
+                    .child("."),
+            )
+            .action(
+                Button::new("empty_state_view_history", ui_text::text!("View history"))
+                    .style(ButtonStyle::Subtle)
+                    .color(Color::Muted),
+            ),
+        "search-no-results" => EmptyState::new(ui_text::text!("Nothing in this part of the sky."))
+            .illustration(EmptyStateIllustration::Constellation)
+            .subtitle(ui_text::text!(
+                "No matches for `useTide`. Check include/exclude filters or try regex ⌥⌘R"
+            )),
+        "problems-clean" => EmptyState::new(ui_text::text!("Clear sky."))
+            .subtitle(ui_text::text!("No problems in open files.")),
+        "orbit-empty" => EmptyState::orbit(),
+        "no-project" => EmptyState::no_project(),
+        "editor-empty" => editor_empty_state(Some("⌘P".into()), Some("⌘I".into())),
+        "compact" => EmptyState::notifications(),
+        _ => return None,
+    };
+    Some(
+        div()
+            .w(px(width))
+            .h(px(height))
+            .rounded(px(10.))
+            .bg(cx.theme().moon().surface_panel)
+            .child(state)
+            .into_any_element(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,6 +523,7 @@ mod tests {
     #[test]
     fn breath_opacity_starts_at_one_and_dips_mid_cycle() {
         assert!((empty_state_breath_opacity(Duration::ZERO) - 1.0).abs() < 0.01);
+        assert_eq!(empty_state_breath_opacity(Duration::from_secs(6)), 1.);
         let mid = empty_state_breath_opacity(EMPTY_STATE_BREATH_CYCLE / 2);
         assert!(
             (mid - 0.7).abs() < 0.05,
@@ -496,12 +538,12 @@ mod tests {
         assert_eq!(
             parts,
             vec![
-                EditorEmptyHintPart::Words("Open a file with"),
+                EditorEmptyHintPart::Words(ui_text::text!("Open a file with")),
                 EditorEmptyHintPart::Key {
                     keys: "⌘P".into(),
                     trailing: ",",
                 },
-                EditorEmptyHintPart::Words("or ask an agent with"),
+                EditorEmptyHintPart::Words(ui_text::text!("or ask an agent with")),
                 EditorEmptyHintPart::Key {
                     keys: "⌘I".into(),
                     trailing: ".",
@@ -515,8 +557,8 @@ mod tests {
         assert_eq!(
             editor_empty_hint(None, None),
             vec![
-                EditorEmptyHintPart::Words("Open a file,"),
-                EditorEmptyHintPart::Words("or ask an agent."),
+                EditorEmptyHintPart::Words(ui_text::text!("Open a file,")),
+                EditorEmptyHintPart::Words(ui_text::text!("or ask an agent.")),
             ]
         );
     }

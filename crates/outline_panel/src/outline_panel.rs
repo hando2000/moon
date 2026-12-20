@@ -50,8 +50,7 @@ use theme::{GlobalTheme, SyntaxTheme};
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, FluentBuilder, HighlightedLabel, IconButton, IconButtonShape, IndentGuideColors,
-    IndentGuideLayout, KeyBinding, ListItem, ScrollAxes, Scrollbars, Tab, Tooltip, WithScrollbar,
-    prelude::*,
+    IndentGuideLayout, ListItem, ScrollAxes, Scrollbars, Tab, Tooltip, WithScrollbar, prelude::*,
 };
 use util::{RangeExt, ResultExt, TryFutureExt, debug_panic, rel_path::RelPath};
 use workspace::{
@@ -5365,51 +5364,21 @@ impl OutlinePanel {
                 .size_full()
                 .child(special_state)
         } else if self.cached_entries.is_empty() {
-            let header = if query.is_some() {
-                ui_text::text!("No matches for query")
+            let state = if let Some(query) = query {
+                ui::EmptyState::new(ui_text::text!("No matches for {query}", query = query))
+                    .subtitle(ui_text::text!("Clear the filter to see all symbols."))
             } else {
-                ui_text::text!("No outlines available")
+                ui::EmptyState::new(ui_text::text!("No stars to connect."))
+                    .subtitle(ui_text::text!("Open a file with symbols using ⌘P."))
             };
-
             v_flex()
                 .id("empty-outline-state")
-                .gap_0p5()
                 .flex_1()
-                .justify_center()
                 .size_full()
-                .child(h_flex().justify_center().child(Label::new(header)))
-                .when_some(query, |panel, query| {
-                    panel.child(
-                        h_flex()
-                            .px_0p5()
-                            .justify_center()
-                            .bg(cx.theme().colors().element_selected.opacity(0.2))
-                            .child(Label::new(query)),
-                    )
-                })
                 .child(
-                    h_flex()
-                        .gap_1()
-                        .justify_center()
-                        .child(Label::new(ui_text::text!("Toggle Panel With")).color(Color::Muted))
-                        .child({
-                            let key_binding = match self.position(window, cx) {
-                                DockPosition::Left => {
-                                    KeyBinding::for_action(&workspace::ToggleLeftDock, cx)
-                                        .into_any_element()
-                                }
-                                DockPosition::Bottom => {
-                                    KeyBinding::for_action(&workspace::ToggleBottomDock, cx)
-                                        .into_any_element()
-                                }
-                                DockPosition::Right => {
-                                    KeyBinding::for_action(&workspace::ToggleRightDock, cx)
-                                        .into_any_element()
-                                }
-                            };
-
-                            key_binding
-                        }),
+                    state
+                        .compact()
+                        .illustration(ui::EmptyStateIllustration::Constellation),
                 )
         } else {
             let list_contents = {

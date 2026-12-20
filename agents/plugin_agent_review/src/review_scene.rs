@@ -903,11 +903,12 @@ pub fn review_tab(
         }
         ReviewBody::Empty => {
             list = list.child(
-                div()
-                    .pt(px(16.0))
-                    .text_size(px(13.0))
-                    .text_color(colors.text_muted)
-                    .child(ui_text::text!("Nothing to review")),
+                ui::EmptyState::new(ui_text::text!(
+                    id = "empty.review.title",
+                    "Nothing to review"
+                ))
+                .illustration(ui::EmptyStateIllustration::Crescent)
+                .subtitle(ui_text::text!("Agent changes will appear here.")),
             );
         }
         ReviewBody::Complete => {

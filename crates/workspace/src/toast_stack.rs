@@ -20,8 +20,8 @@ use moon_actions::{
 };
 pub use moon_notify;
 use moon_notify::{
-    HubEvent, Notice, NoticeActionStyle, NoticeFilter, NoticeGroup, NoticeId, NoticeKind,
-    NoticeSource, NoticeTarget, NotificationHub, RouteContext,
+    HubEvent, Notice, NoticeActionStyle, NoticeFilter, NoticeId, NoticeKind, NoticeSource,
+    NoticeTarget, NotificationHub, RouteContext,
 };
 use theme::ActiveTheme;
 use ui::{
@@ -47,7 +47,7 @@ pub const TOAST_ENTER_OFFSET: Pixels = px(12.0);
 /// Exit translation distance in pixels (`0 -> +8px`, 07 §7).
 pub const TOAST_EXIT_OFFSET: Pixels = px(8.0);
 /// Notification center popover width (04 C.12.2).
-pub const NOTIFICATION_CENTER_WIDTH: Pixels = px(400.0);
+pub const NOTIFICATION_CENTER_WIDTH: Pixels = px(300.0);
 /// Notification center maximum height (04 C.12.2).
 pub const NOTIFICATION_CENTER_MAX_HEIGHT: Pixels = px(560.0);
 /// Minimum height of a Notification center list row (04 C.12.2).
@@ -1295,6 +1295,8 @@ pub struct NotificationCenter {
     hub: Entity<NotificationHub>,
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
+    opened_at: Option<Instant>,
+    closing_at: Option<Instant>,
     filter: NoticeFilter,
     selected_index: Option<usize>,
     _subscriptions: Vec<Subscription>,
@@ -1319,6 +1321,8 @@ impl NotificationCenter {
             hub,
             focus_handle,
             scroll_handle: ScrollHandle::new(),
+            opened_at: Some(cx.background_executor().now()),
+            closing_at: None,
             filter: NoticeFilter::All,
             selected_index: None,
             _subscriptions: vec![observe_sub],
@@ -1385,6 +1389,7 @@ impl NotificationCenter {
         let Some(&id) = ids.get(index) else {
             return;
         };
+        self.hub.update(cx, |hub, cx| hub.mark_read(id, cx));
         let (action, target) = match self.hub.read(cx).notice(id) {
             Some(stored) => (
                 stored
@@ -1398,10 +1403,10 @@ impl NotificationCenter {
         };
         if let Some(action) = action {
             window.dispatch_action(action, cx);
-            cx.emit(DismissEvent);
+            self.dismiss(cx);
         } else if let Some(target) = target {
             dispatch_notice_target(&target, window, cx);
-            cx.emit(DismissEvent);
+            self.dismiss(cx);
         }
     }
 
@@ -1412,7 +1417,43 @@ impl NotificationCenter {
     }
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
-        cx.emit(DismissEvent);
+        if self.closing_at.is_some() {
+            return;
+        }
+        self.closing_at = Some(cx.background_executor().now());
+        let timer = cx
+            .background_executor()
+            .timer(MoonDuration::REDUCED_CROSSFADE);
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            if let Some(center) = this.upgrade() {
+                center.update(cx, |_, cx| cx.emit(DismissEvent));
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// A small ghost text action in the header rows: 12px `text-secondary`, 22 tall, brightening
+    /// to `text-primary` on hover.
+    fn render_header_action(
+        id: &'static str,
+        label: SharedString,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let colors = cx.theme().colors();
+        let (hover_bg, hover_text) = (colors.ghost_element_hover, colors.text);
+        h_flex()
+            .id(id)
+            .h(px(22.0))
+            .px(px(6.0))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .text_color(colors.text_muted)
+            .hover(move |style| style.bg(hover_bg).text_color(hover_text))
+            .child(label)
     }
 
     fn render_filter_tab(
@@ -1422,22 +1463,15 @@ impl NotificationCenter {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let active = self.filter == filter;
-        let colors = cx.theme().colors().clone();
-        let moon = cx.theme().moon().clone();
+        let hover = cx.theme().colors().ghost_element_hover;
         h_flex()
             .id(("notification-filter", filter as usize))
-            .px(px(10.0))
-            .py(px(4.0))
+            .px(px(6.0))
+            .h(px(26.0))
             .rounded(px(6.0))
             .cursor_pointer()
-            .when(active, |this| {
-                this.bg(moon.accent_human.opacity(0.16))
-                    .border_1()
-                    .border_color(moon.accent_human.opacity(0.4))
-            })
-            .when(!active, |this| {
-                this.hover(|style| style.bg(colors.element_hover))
-            })
+            .when(active, |this| this.bg(hover))
+            .hover(move |style| style.bg(hover))
             .on_click(cx.listener(move |this, _, _window, cx| {
                 this.set_filter(filter, cx);
                 cx.stop_propagation();
@@ -1460,17 +1494,17 @@ impl NotificationCenter {
         row_index: usize,
         id: NoticeId,
         now: Instant,
+        scale: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let colors = cx.theme().colors().clone();
-        let moon = cx.theme().moon().clone();
-        let (title, body, age, source_label, is_agent, target, icon_el, raw_actions) = {
+        let accent = cx.theme().moon().accent_human;
+        let (title, body, age, unread, target, icon_el, raw_actions) = {
             let hub = self.hub.read(cx);
             let stored = hub.notice(id)?;
             let notice = &stored.notice;
             let posted_at = hub.posted_at(id).unwrap_or(notice.created_at);
             let age = format_relative_age(now.saturating_duration_since(posted_at));
-            let source_label = notice_source_label(&notice.source);
             let raw_actions: Vec<_> = notice
                 .actions
                 .iter()
@@ -1479,10 +1513,12 @@ impl NotificationCenter {
                 .collect();
             (
                 notice.title.clone(),
-                notice.body.clone(),
+                notice
+                    .body
+                    .clone()
+                    .unwrap_or_else(|| notice_source_label(&notice.source)),
                 age,
-                source_label,
-                notice.is_agent_notice(),
+                !hub.is_read(id),
                 notice.target.clone(),
                 render_notice_icon(id, notice.kind, &notice.source, cx),
                 raw_actions,
@@ -1499,6 +1535,7 @@ impl NotificationCenter {
                     .style(button_style)
                     .size(ButtonSize::Compact)
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.hub.update(cx, |hub, cx| hub.mark_read(id, cx));
                         window.dispatch_action(action_box.boxed_clone(), cx);
                         this.dismiss(cx);
                         cx.stop_propagation();
@@ -1510,22 +1547,18 @@ impl NotificationCenter {
         Some(
             h_flex()
                 .id(("notification-row", id.0))
+                .debug_selector(|| format!("notification-row-{row_index}"))
                 .w_full()
-                .min_h(NOTIFICATION_ROW_MIN_HEIGHT)
-                .items_start()
-                .gap(px(10.0))
-                .px(px(14.0))
-                .py(px(10.0))
-                .border_b_1()
-                .border_color(colors.border_variant)
-                .when(is_agent, |this| {
-                    this.border_l(px(2.0)).border_color(moon.accent_agent)
-                })
+                .flex_none()
+                .min_h(NOTIFICATION_ROW_MIN_HEIGHT * scale)
+                .gap(px(8.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
                 .when(selected, |this| this.bg(colors.element_selected))
-                .when(!selected, |this| {
-                    this.hover(|style| style.bg(colors.element_hover))
-                })
+                .hover(move |style| style.bg(colors.ghost_element_hover))
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    this.hub.update(cx, |hub, cx| hub.mark_read(id, cx));
                     this.selected_index = Some(row_index);
                     if let Some(target) = &target {
                         dispatch_notice_target(target, window, cx);
@@ -1534,77 +1567,100 @@ impl NotificationCenter {
                     cx.notify();
                     cx.stop_propagation();
                 }))
-                .child(div().pt(px(2.0)).child(icon_el))
+                .child(icon_el)
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(3.0))
                         .child(
                             h_flex()
-                                .w_full()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    Label::new(title)
-                                        .size(LabelSize::Custom(rems_from_px(13.0_f32)))
-                                        .weight(FontWeight::SEMIBOLD),
-                                )
-                                .child(Label::new(age).size(LabelSize::XSmall).color(Color::Muted)),
-                        )
-                        .when_some(body, |this, body| {
-                            this.child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(colors.text_muted)
-                                    .line_clamp(2)
-                                    .child(body),
-                            )
-                        })
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
                                 .gap(px(6.0))
                                 .child(
-                                    Label::new(source_label)
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .line_height(px(18.0))
+                                        .text_color(colors.text)
+                                        .child(title),
                                 )
-                                .when(!actions.is_empty(), |this| {
-                                    this.child(h_flex().gap(px(6.0)).children(actions))
-                                }),
-                        ),
-                )
-                .child(
-                    IconButton::new(("notification-remove", id.0), IconName::Close)
-                        .icon_size(IconSize::XSmall)
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.hub.update(cx, |hub, cx| hub.retract(id, cx));
-                            cx.stop_propagation();
-                        })),
+                                .when(unread, |row| {
+                                    row.child(div().size(px(6.0)).rounded_full().bg(accent))
+                                })
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.0))
+                                        .text_color(colors.text_placeholder)
+                                        .child(age),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .line_height(px(18.0))
+                                .text_color(colors.text_muted)
+                                .child(body),
+                        )
+                        .when(!actions.is_empty(), |column| {
+                            column.child(h_flex().gap(px(4.0)).mt(px(4.0)).children(actions))
+                        }),
                 )
                 .into_any_element(),
         )
     }
+}
 
-    fn render_section_header(label: SharedString, cx: &App) -> AnyElement {
-        div()
-            .w_full()
-            .px(px(14.0))
-            .py(px(6.0))
-            .bg(cx.theme().moon().surface_sunken)
-            .border_b_1()
-            .border_color(cx.theme().colors().border_variant)
-            .child(
-                Label::new(label)
-                    .size(LabelSize::XSmall)
-                    .weight(FontWeight::SEMIBOLD)
-                    .color(Color::Muted),
-            )
-            .into_any_element()
+fn notification_empty(scale: f32, cx: &App) -> Div {
+    let colors = cx.theme().colors();
+    let mut illustration = div()
+        .relative()
+        .w(px(64.0 * scale))
+        .h(px(40.0 * scale))
+        .mb(px(10.0 * scale));
+    for (x, y, radius, color) in [
+        (32.0, 18.0, 1.6, 0xb9b6ad),
+        (14.0, 10.0, 0.8, 0x6b6a68),
+        (50.0, 28.0, 0.8, 0x6b6a68),
+    ] {
+        illustration = illustration.child(
+            div()
+                .absolute()
+                .left(px((x - radius) * scale))
+                .top(px((y - radius) * scale))
+                .size(px((radius * 2.0) * scale))
+                .rounded_full()
+                .bg(gpui::rgb(color)),
+        );
     }
+    v_flex()
+        .w_full()
+        .items_center()
+        .text_center()
+        .py(px(28.0 * scale))
+        .px(px(18.0 * scale))
+        .child(illustration)
+        .child(
+            div()
+                .text_size(px(14.0 * scale))
+                .line_height(px(20.0 * scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors.text)
+                .mb(px(4.0 * scale))
+                .child(ui_text::text!("All quiet")),
+        )
+        .child(
+            div()
+                .w_full()
+                .text_size(px(12.0 * scale))
+                .line_height(px(18.0 * scale))
+                .text_color(colors.text_muted)
+                .child(ui_text::text!(
+                    "Notifications from Moon and your agents will appear here."
+                )),
+        )
 }
 
 impl EventEmitter<DismissEvent> for NotificationCenter {}
@@ -1618,42 +1674,52 @@ impl Focusable for NotificationCenter {
 impl Render for NotificationCenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = cx.background_executor().now();
-        let theme = cx.theme().clone();
-        let moon = theme.moon().clone();
-        let moon_tokens = theme.moon_tokens().clone();
-        let colors = theme.colors().clone();
-        let border_color = if moon_tokens.high_contrast {
-            moon.border_control
-        } else {
-            colors.border
-        };
-        let shadows = elevated_card_shadows(cx);
-
-        let filtered_ids = self.filtered_ids(self.hub.read(cx));
-        let total_history = self.hub.read(cx).history().len();
-        let mut now_rows = Vec::new();
-        let mut earlier_rows = Vec::new();
-        for (row_index, id) in filtered_ids.iter().copied().enumerate() {
-            let group = self.hub.read(cx).group_for(id, now);
-            if let Some(row) = self.render_row(row_index, id, now, cx) {
-                match group {
-                    NoticeGroup::Now => now_rows.push(row),
-                    NoticeGroup::Earlier => earlier_rows.push(row),
-                }
+        let colors = cx.theme().colors().clone();
+        let reduced = cx.reduce_motion();
+        let progress = |start, duration: Duration, easing: MoonEasing| {
+            let elapsed = now.saturating_duration_since(start);
+            if elapsed >= duration {
+                return 1.0;
             }
-        }
-        let is_empty = now_rows.is_empty() && earlier_rows.is_empty();
+            window.request_animation_frame();
+            easing.curve()(elapsed.as_secs_f32() / duration.as_secs_f32())
+        };
+        let entered = self.opened_at.map_or(1.0, |start| {
+            progress(
+                start,
+                if reduced {
+                    MoonDuration::REDUCED_CROSSFADE
+                } else {
+                    MoonDuration::SWIFT
+                },
+                MoonEasing::MoonEase,
+            )
+        });
+        let opacity = self.closing_at.map_or(entered, |start| {
+            entered * (1.0 - progress(start, MoonDuration::REDUCED_CROSSFADE, MoonEasing::Moonset))
+        });
+        let scale = if reduced { 1.0 } else { 0.98 + 0.02 * entered };
+        let rows = self
+            .filtered_ids(self.hub.read(cx))
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, id)| self.render_row(index, id, now, scale, cx))
+            .collect::<Vec<_>>();
+        let has_history = !self.hub.read(cx).history().is_empty();
+        let heading = ui_text::text!("Notifications").to_uppercase();
 
         v_flex()
             .id("moon-notification-center")
             .occlude()
-            .w(NOTIFICATION_CENTER_WIDTH)
+            .w(NOTIFICATION_CENTER_WIDTH * scale)
+            .opacity(opacity)
             .max_h(NOTIFICATION_CENTER_MAX_HEIGHT)
-            .rounded(TOAST_RADIUS)
-            .bg(moon.surface_elevated)
-            .border(moon_tokens.border_width)
-            .border_color(border_color)
-            .when(!shadows.is_empty(), |this| this.shadow(shadows))
+            .p(px(4.0))
+            .elevation_3(cx)
+            .shadow(elevated_card_shadows(cx))
+            .rounded(px(10.0))
+            .bg(cx.theme().moon().surface_elevated)
+            .font_ui(cx)
             .overflow_hidden()
             .role(Role::Dialog)
             .aria_label(ui_text::text!("Notifications"))
@@ -1674,110 +1740,85 @@ impl Render for NotificationCenter {
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            // Header
             .child(
                 h_flex()
-                    .w_full()
-                    .px(px(14.0))
-                    .py(px(10.0))
                     .justify_between()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(colors.border_variant)
+                    .px(px(8.0))
+                    .pt(px(6.0))
+                    .pb(px(2.0))
                     .child(
                         h_flex()
-                            .gap(px(6.0))
-                            .items_center()
-                            .child(
-                                Icon::new(IconName::Bell)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .child(
-                                Label::new(ui_text::text!("Notifications"))
-                                    .size(LabelSize::Custom(rems_from_px(14.0_f32)))
-                                    .weight(FontWeight::SEMIBOLD),
+                            .gap(px(0.7))
+                            .text_size(px(10.0))
+                            .line_height(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.text_placeholder)
+                            .children(
+                                heading
+                                    .chars()
+                                    .map(|letter| SharedString::from(letter.to_string())),
                             ),
                     )
+                    .when(has_history, |header| {
+                        header.child(
+                            Self::render_header_action(
+                                "notification-mark-read",
+                                ui_text::text!("Mark all read"),
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.hub.update(cx, |hub, cx| hub.mark_all_read(cx));
+                                cx.stop_propagation();
+                            })),
+                        )
+                    }),
+            )
+            .when(has_history, |panel| {
+                panel
                     .child(
                         h_flex()
-                            .gap(px(4.0))
-                            .items_center()
+                            .px(px(2.0))
+                            .child(self.render_filter_tab(
+                                NoticeFilter::All,
+                                ui_text::text!("All"),
+                                cx,
+                            ))
+                            .child(self.render_filter_tab(
+                                NoticeFilter::Agents,
+                                ui_text::text!("Agents"),
+                                cx,
+                            ))
+                            .child(self.render_filter_tab(
+                                NoticeFilter::System,
+                                ui_text::text!("System"),
+                                cx,
+                            ))
+                            .child(div().flex_1())
                             .child(
-                                Button::new("notification-clear-all", ui_text::text!("Clear all"))
-                                    .style(ButtonStyle::Subtle)
-                                    .size(ButtonSize::Compact)
-                                    .disabled(total_history == 0)
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.clear_all(cx);
-                                        cx.stop_propagation();
-                                    })),
-                            )
-                            .child(
-                                IconButton::new("notification-center-close", IconName::Close)
-                                    .icon_size(IconSize::Small)
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.dismiss(cx);
-                                        cx.stop_propagation();
-                                    })),
+                                Self::render_header_action(
+                                    "notification-clear-all",
+                                    ui_text::text!("Clear all"),
+                                    cx,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_all(cx);
+                                    cx.stop_propagation();
+                                })),
                             ),
-                    ),
-            )
-            // Filter tabs (All · Agents · System)
-            .child(
-                h_flex()
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .gap(px(4.0))
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(self.render_filter_tab(NoticeFilter::All, ui_text::text!("All"), cx))
-                    .child(self.render_filter_tab(
-                        NoticeFilter::Agents,
-                        ui_text::text!("Agents"),
-                        cx,
-                    ))
-                    .child(self.render_filter_tab(
-                        NoticeFilter::System,
-                        ui_text::text!("System"),
-                        cx,
-                    )),
-            )
-            // Body
-            .child(if is_empty {
-                v_flex()
-                    .id("notification-center-empty")
-                    .w_full()
-                    .px(px(24.0))
-                    .py(px(40.0))
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.0))
-                    .child(
-                        Icon::new(IconName::Bell)
-                            .size(IconSize::Medium)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(ui_text::text!("All quiet"))
-                            .size(LabelSize::Custom(rems_from_px(14.0_f32)))
-                            .weight(FontWeight::SEMIBOLD),
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
-                            .text_color(colors.text_muted)
-                            .text_center()
-                            .child(ui_text::text!(
-                                "Notifications from Moon and your agents will appear here."
-                            )),
+                            .h(px(1.0))
+                            .my(px(4.0))
+                            .mx(px(6.0))
+                            .bg(colors.border_variant),
                     )
-                    .into_any_element()
+            })
+            .child(if rows.is_empty() {
+                notification_empty(scale, cx).into_any_element()
             } else {
                 div()
                     .w_full()
-                    .flex_1()
                     .min_h_0()
                     .vertical_scrollbar_for(&self.scroll_handle, window, cx)
                     .child(
@@ -1787,22 +1828,64 @@ impl Render for NotificationCenter {
                             .max_h(px(440.0))
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll_handle)
-                            .when(!now_rows.is_empty(), |this| {
-                                this.child(Self::render_section_header(ui_text::text!("Now"), cx))
-                                    .children(now_rows)
-                            })
-                            .when(!earlier_rows.is_empty(), |this| {
-                                this.child(Self::render_section_header(
-                                    ui_text::text!("Earlier"),
-                                    cx,
-                                ))
-                                .children(earlier_rows)
-                            }),
+                            .children(rows),
                     )
                     .into_any_element()
             })
             .into_any_element()
     }
+}
+
+pub const NOTIFICATION_CENTER_CELLS: &[(&str, f32, f32)] = &[
+    ("notification-center-empty", 300.0, 200.0),
+    ("notification-center-list", 300.0, 320.0),
+];
+
+pub fn notification_center_cell(id: &str, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    if !NOTIFICATION_CENTER_CELLS.iter().any(|cell| cell.0 == id) {
+        return None;
+    }
+    let hub = cx.new(|_| NotificationHub::new(Box::new(moon_notify::DefaultChannelRouter)));
+    let center = cx.new(|cx| {
+        let mut center = NotificationCenter::new(hub.clone(), window, cx);
+        center.opened_at = None;
+        center
+    });
+    if id == "notification-center-list" {
+        hub.update(cx, |hub, cx| {
+            let update = ToastScene {
+                id: 4,
+                kind: NoticeKind::Info,
+                source: NoticeSource::Update,
+                title: "Moon 0.42 is ready.".into(),
+                body: Some("Restart to update.".into()),
+                actions: Vec::new(),
+                timer_progress: None,
+            };
+            for scene in [
+                update,
+                ToastScene::agent_error(),
+                ToastScene::agent_done(),
+                ToastScene::agent_needs_you(),
+            ] {
+                let notice = Notice {
+                    source: scene.source,
+                    kind: scene.kind,
+                    title: scene.title,
+                    body: scene.body,
+                    actions: Default::default(),
+                    dedupe_key: None,
+                    target: None,
+                    created_at: cx.background_executor().now(),
+                };
+                let notice_id = hub.post(notice, RouteContext::default(), cx);
+                if scene.id >= 3 {
+                    hub.mark_read(notice_id, cx);
+                }
+            }
+        });
+    }
+    Some(center.into_any_element())
 }
 
 /// Renders the anchored Notification center overlay in the bottom-right workspace corner.
@@ -1928,7 +2011,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        Workspace,
+        MultiWorkspace,
         moon_frame::{compute_toast_placement, register_toast_anchor, resolve_toast_anchor},
         tests::init_test,
     };
@@ -2379,8 +2462,9 @@ mod tests {
         fs.insert_tree(path!("/root"), json!({ "main.rs": "fn main() {}\n" }))
             .await;
         let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
-        let (workspace, window_cx) =
-            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let (multi_workspace, window_cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(window_cx, |root, _| root.workspace().clone());
 
         let hub = window_cx.update(|_, cx| notification_hub(cx));
         hub.update(window_cx, |hub, cx| {
@@ -2419,10 +2503,11 @@ mod tests {
         });
 
         // Toggle Notification center open via canonical workspace action.
-        workspace.update_in(window_cx, |workspace, window, cx| {
-            workspace.toggle_notification_center(window, cx);
-            assert!(workspace.is_notification_center_open());
-        });
+        window_cx.dispatch_action(ToggleNotificationCenter);
+        window_cx.run_until_parked();
+        assert!(workspace.read_with(window_cx, |workspace, _| {
+            workspace.is_notification_center_open()
+        }));
 
         // Opening Notification center marks items read and clears overflow count.
         assert_eq!(hub.read_with(window_cx, |hub, _| hub.unread_count()), 0);
@@ -2432,12 +2517,29 @@ mod tests {
                 .notification_center()
                 .expect("notification center open")
         });
+        let incoming = hub.update(window_cx, |hub, cx| {
+            hub.post(
+                make_notice(NoticeKind::Info, "Build finished"),
+                RouteContext::default(),
+                cx,
+            )
+        });
+        window_cx.executor().advance_clock(MoonDuration::SWIFT);
+        window_cx.run_until_parked();
+        assert!(!hub.read_with(window_cx, |hub, _| hub.is_read(incoming)));
+        let row = window_cx
+            .debug_bounds("notification-row-0")
+            .expect("newest notification");
+        window_cx.simulate_click(row.center(), gpui::Modifiers::default());
+        window_cx.run_until_parked();
+        assert!(hub.read_with(window_cx, |hub, _| hub.is_read(incoming)));
+
         center.update(window_cx, |center, cx| {
-            assert_eq!(center.filtered_ids(hub.read(cx)).len(), 2);
+            assert_eq!(center.filtered_ids(hub.read(cx)).len(), 3);
             center.set_filter(NoticeFilter::Agents, cx);
             assert_eq!(center.filtered_ids(hub.read(cx)).len(), 1);
             center.set_filter(NoticeFilter::System, cx);
-            assert_eq!(center.filtered_ids(hub.read(cx)).len(), 1);
+            assert_eq!(center.filtered_ids(hub.read(cx)).len(), 2);
             center.set_filter(NoticeFilter::All, cx);
             center.select_next(cx);
             assert_eq!(center.selected_index(), Some(0));
@@ -2445,10 +2547,15 @@ mod tests {
             assert!(center.filtered_ids(hub.read(cx)).is_empty());
         });
 
-        workspace.update_in(window_cx, |workspace, window, cx| {
-            workspace.toggle_notification_center(window, cx);
-            assert!(!workspace.is_notification_center_open());
-        });
+        window_cx.dispatch_action(ToggleNotificationCenter);
+        window_cx.run_until_parked();
+        window_cx
+            .executor()
+            .advance_clock(MoonDuration::REDUCED_CROSSFADE);
+        window_cx.run_until_parked();
+        assert!(!workspace.read_with(window_cx, |workspace, _| {
+            workspace.is_notification_center_open()
+        }));
     }
 
     #[gpui::test]

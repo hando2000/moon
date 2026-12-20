@@ -1,12 +1,13 @@
 use crate::{
-    ButtonCommon, ButtonStyle, IconButtonShape, KeyBinding, List, ListItem, ListSeparator,
-    ListSubHeader, Tooltip, prelude::*, utils::WithRemSize,
+    ButtonCommon, ButtonStyle, IconButtonShape, KeyBinding, ListItem, MoonDuration, Tooltip,
+    prelude::*, utils::WithRemSize,
 };
 use gpui::{
     Action, Anchor, AnyElement, App, Bounds, DismissEvent, Entity, EventEmitter, FocusHandle,
     Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role,
     Size, Subscription, TaskExt, anchored, canvas, prelude::*, px, relative,
 };
+use gpui_util::ResultExt as _;
 use menu::{SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious};
 use std::{
     cell::{Cell, RefCell},
@@ -80,7 +81,16 @@ impl ContextMenuItem {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum EntryKind {
+    #[default]
+    Normal,
+    Agent,
+    Destructive,
+}
+
 pub struct ContextMenuEntry {
+    kind: EntryKind,
     toggle: Option<(IconPosition, bool)>,
     label: SharedString,
     icon: Option<IconName>,
@@ -103,6 +113,7 @@ pub struct ContextMenuEntry {
 impl ContextMenuEntry {
     pub fn new(label: impl Into<SharedString>) -> Self {
         ContextMenuEntry {
+            kind: EntryKind::Normal,
             toggle: None,
             label: label.into(),
             icon: None,
@@ -214,6 +225,9 @@ pub struct ContextMenu {
     items: Vec<ContextMenuItem>,
     focus_handle: FocusHandle,
     action_context: Option<FocusHandle>,
+    opened_at: Option<Instant>,
+    closing_at: Option<Instant>,
+    submenu_timer: Option<gpui::Task<()>>,
     selected_index: Option<usize>,
     delayed: bool,
     clicked: bool,
@@ -325,6 +339,9 @@ impl ContextMenu {
                 items: Default::default(),
                 focus_handle,
                 action_context: None,
+                opened_at: None,
+                closing_at: None,
+                submenu_timer: None,
                 selected_index: None,
                 delayed: false,
                 clicked: false,
@@ -415,6 +432,9 @@ impl ContextMenu {
                     items: Default::default(),
                     focus_handle,
                     action_context: None,
+                    opened_at: None,
+                    closing_at: None,
+                    submenu_timer: None,
                     selected_index: None,
                     delayed: false,
                     clicked: false,
@@ -461,6 +481,9 @@ impl ContextMenu {
                 items: Default::default(),
                 focus_handle: focus_handle.clone(),
                 action_context: None,
+                opened_at: None,
+                closing_at: None,
+                submenu_timer: None,
                 selected_index: None,
                 delayed: false,
                 clicked: false,
@@ -564,6 +587,7 @@ impl ContextMenu {
         handler: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
         self.items.push(ContextMenuItem::Entry(ContextMenuEntry {
+            kind: EntryKind::Normal,
             toggle: None,
             label: label.into(),
             handler: Rc::new(move |_, window, cx| handler(window, cx)),
@@ -595,6 +619,7 @@ impl ContextMenu {
         end_slot_handler: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
         self.items.push(ContextMenuItem::Entry(ContextMenuEntry {
+            kind: EntryKind::Normal,
             toggle: None,
             label: label.into(),
             handler: Rc::new(move |_, window, cx| handler(window, cx)),
@@ -626,6 +651,7 @@ impl ContextMenu {
         end_slot_handler: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
         self.items.push(ContextMenuItem::Entry(ContextMenuEntry {
+            kind: EntryKind::Normal,
             toggle: None,
             label: label.into(),
             handler: Rc::new(move |_, window, cx| handler(window, cx)),
@@ -670,6 +696,7 @@ impl ContextMenu {
         handler: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
         self.items.push(ContextMenuItem::Entry(ContextMenuEntry {
+            kind: EntryKind::Normal,
             toggle: Some((position, toggled)),
             label: label.into(),
             handler: Rc::new(move |_, window, cx| handler(window, cx)),
@@ -749,6 +776,31 @@ impl ContextMenu {
         self
     }
 
+    pub fn agent_action(self, label: impl Into<SharedString>, action: Box<dyn Action>) -> Self {
+        self.marked_action(label, action, EntryKind::Agent)
+    }
+
+    pub fn destructive_action(
+        self,
+        label: impl Into<SharedString>,
+        action: Box<dyn Action>,
+    ) -> Self {
+        self.marked_action(label, action, EntryKind::Destructive)
+    }
+
+    fn marked_action(
+        mut self,
+        label: impl Into<SharedString>,
+        action: Box<dyn Action>,
+        kind: EntryKind,
+    ) -> Self {
+        self = self.action(label, action);
+        if let Some(ContextMenuItem::Entry(entry)) = self.items.last_mut() {
+            entry.kind = kind;
+        }
+        self
+    }
+
     pub fn action(self, label: impl Into<SharedString>, action: Box<dyn Action>) -> Self {
         self.action_checked(label, action, false)
     }
@@ -770,6 +822,7 @@ impl ContextMenu {
         disabled: bool,
     ) -> Self {
         self.items.push(ContextMenuItem::Entry(ContextMenuEntry {
+            kind: EntryKind::Normal,
             toggle: if checked {
                 Some((IconPosition::Start, true))
             } else {
@@ -807,6 +860,7 @@ impl ContextMenu {
         action: Box<dyn Action>,
     ) -> Self {
         self.items.push(ContextMenuItem::Entry(ContextMenuEntry {
+            kind: EntryKind::Normal,
             toggle: None,
             label: label.into(),
             action: Some(action.boxed_clone()),
@@ -844,6 +898,7 @@ impl ContextMenu {
         handler: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
         self.items.push(ContextMenuItem::Entry(ContextMenuEntry {
+            kind: EntryKind::Normal,
             toggle: None,
             label: label.into(),
             action: Some(action.boxed_clone()),
@@ -951,8 +1006,11 @@ impl ContextMenu {
     }
 
     pub fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing_at.is_some() {
+            return;
+        }
         let Some(ix) = self.selected_index else {
-            return cx.emit(DismissEvent);
+            return self.dismiss(cx);
         };
 
         if let Some(ContextMenuItem::Submenu { builder, .. }) = self.items.get(ix) {
@@ -997,7 +1055,7 @@ impl ContextMenu {
         if self.keep_open_on_confirm {
             self.rebuild(window, cx);
         } else {
-            cx.emit(DismissEvent);
+            self.dismiss(cx);
         }
     }
 
@@ -1007,6 +1065,9 @@ impl ContextMenu {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.closing_at.is_some() {
+            return;
+        }
         let Some(ix) = self.selected_index else {
             return;
         };
@@ -1057,13 +1118,33 @@ impl ContextMenu {
         if self.keep_open_on_confirm {
             self.rebuild(window, cx);
         } else {
-            cx.emit(DismissEvent);
+            self.dismiss(cx);
         }
+    }
+
+    fn dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.opened_at.is_none() {
+            return cx.emit(DismissEvent);
+        }
+        if self.closing_at.is_some() {
+            return;
+        }
+        self.submenu_timer = None;
+        self.closing_at = Some(cx.background_executor().now());
+        let duration = crate::motion_duration(MoonDuration::MENU_CLOSE, cx);
+        cx.notify();
+        cx.spawn(async move |menu, cx| {
+            cx.background_executor().timer(duration).await;
+            if let Some(menu) = menu.upgrade() {
+                menu.update(cx, |_, cx| cx.emit(DismissEvent));
+            }
+        })
+        .detach();
     }
 
     pub fn cancel(&mut self, _: &menu::Cancel, window: &mut Window, cx: &mut Context<Self>) {
         if self.main_menu.is_some() {
-            cx.emit(DismissEvent);
+            self.dismiss(cx);
 
             // Restore keyboard focus to the parent menu so arrow keys / Escape / Enter work again.
             if let Some(parent) = &self.main_menu {
@@ -1079,7 +1160,7 @@ impl ContextMenu {
             return;
         }
 
-        cx.emit(DismissEvent);
+        self.dismiss(cx);
     }
 
     pub fn end_slot(&mut self, _: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
@@ -1146,6 +1227,40 @@ impl ContextMenu {
     fn handle_select_last(&mut self, _: &SelectLast, window: &mut Window, cx: &mut Context<Self>) {
         if self.select_last(window, cx).is_some() {
             cx.notify();
+        }
+    }
+
+    fn select_by_initial(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = &event.keystroke.key;
+        if event.keystroke.modifiers.modified() || key.chars().count() != 1 {
+            return;
+        }
+        let initial = key.to_lowercase();
+        let start = self.selected_index.map_or(0, |index| index + 1);
+        let next = self
+            .items
+            .iter()
+            .enumerate()
+            .cycle()
+            .skip(start)
+            .take(self.items.len())
+            .find_map(|(index, item)| {
+                let label = match item {
+                    ContextMenuItem::Entry(entry) if !entry.disabled => &entry.label,
+                    ContextMenuItem::Submenu { label, .. } => label,
+                    _ => return None,
+                };
+                label.to_lowercase().starts_with(&initial).then_some(index)
+            });
+        if let Some(index) = next {
+            self.select_index(index, window, cx);
+            cx.notify();
+            cx.stop_propagation();
         }
     }
 
@@ -1322,6 +1437,9 @@ impl ContextMenu {
                 items: Default::default(),
                 focus_handle,
                 action_context: None,
+                opened_at: None,
+                closing_at: None,
+                submenu_timer: None,
                 selected_index: None,
                 delayed: false,
                 clicked: false,
@@ -1370,6 +1488,10 @@ impl ContextMenu {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.submenu_timer = None;
+        if self.closing_at.is_some() {
+            return;
+        }
         // If the submenu is already open for this item, don't recreate it.
         if matches!(
             &self.submenu_state,
@@ -1420,7 +1542,7 @@ impl ContextMenu {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.clicked {
+        if self.clicked || self.closing_at.is_some() {
             cx.propagate();
             return;
         }
@@ -1463,6 +1585,21 @@ impl ContextMenu {
         self
     }
 
+    fn row_scale(&self, cx: &App) -> f32 {
+        if cx.reduce_motion() || self.closing_at.is_some() {
+            return 1.;
+        }
+        self.opened_at.map_or(1., |start| {
+            0.98 + 0.02
+                * crate::moon_ease_progress(
+                    cx.background_executor()
+                        .now()
+                        .saturating_duration_since(start),
+                    MoonDuration::MENU_OPEN,
+                )
+        })
+    }
+
     fn render_menu_item(
         &self,
         ix: usize,
@@ -1476,16 +1613,15 @@ impl ContextMenu {
         // focus, so we mark the selected item unconditionally here.
         let is_active_descendant = |selectable: bool| selectable && Some(ix) == self.selected_index;
         match item {
-            ContextMenuItem::Separator => ListSeparator.into_any_element(),
-            ContextMenuItem::Header(header) => ListSubHeader::new(header.clone())
-                .inset(true)
-                .into_any_element(),
+            ContextMenuItem::Separator => menu_separator(cx).into_any_element(),
+            ContextMenuItem::Header(header) => menu_header(header, cx).into_any_element(),
             ContextMenuItem::HeaderWithLink(header, label, url) => {
                 let url = url.clone();
                 let link_id = ElementId::Name(format!("link-{}", url).into());
-                ListSubHeader::new(header.clone())
-                    .inset(true)
-                    .end_slot(
+                h_flex()
+                    .justify_between()
+                    .child(menu_header(header, cx))
+                    .child(
                         Button::new(link_id, label.clone())
                             .color(Color::Muted)
                             .label_size(LabelSize::Small)
@@ -1500,7 +1636,7 @@ impl ContextMenu {
                     .into_any_element()
             }
             ContextMenuItem::Label(label) => ListItem::new(ix)
-                .inset(true)
+                .height(px(26.))
                 .disabled(true)
                 .child(Label::new(label.clone()))
                 .into_any_element(),
@@ -1552,12 +1688,13 @@ impl ContextMenu {
                     })
                     .child(
                         ListItem::new(ix)
-                            .inset(true)
+                            .height(px(26. * self.row_scale(cx)))
                             .when(selectable, |item| item.aria_role(Role::MenuItem))
                             .when(is_active_descendant(selectable), |item| {
                                 item.aria_active_descendant()
                             })
                             .toggle_state(Some(ix) == self.selected_index)
+                            .disabled(self.closing_at.is_some())
                             .selectable(selectable)
                             .when(selectable, |item| {
                                 item.on_click({
@@ -1571,7 +1708,7 @@ impl ContextMenu {
                                             if keep_open_on_confirm {
                                                 menu.rebuild(window, cx);
                                             } else {
-                                                cx.emit(DismissEvent);
+                                                menu.dismiss(cx);
                                             }
                                         })
                                         .ok();
@@ -1639,7 +1776,7 @@ impl ContextMenu {
             }))
             .child(
                 ListItem::new(ix)
-                    .inset(true)
+                    .height(px(26. * self.row_scale(cx)))
                     .aria_role(Role::MenuItem)
                     .when(is_active_descendant, |item| item.aria_active_descendant())
                     .aria_label(label.clone())
@@ -1674,17 +1811,30 @@ impl ContextMenu {
                             if let Some(ContextMenuItem::Submenu { builder, .. }) =
                                 this.items.get(ix)
                             {
-                                this.open_submenu(
-                                    ix,
-                                    builder.clone(),
-                                    SubmenuOpenTrigger::Pointer,
-                                    window,
-                                    cx,
-                                );
+                                let builder = builder.clone();
+                                this.submenu_timer =
+                                    Some(cx.spawn_in(window, async move |this, cx| {
+                                        cx.background_executor()
+                                            .timer(MoonDuration::SUBMENU_DELAY)
+                                            .await;
+                                        if let Some(menu) = this.upgrade() {
+                                            menu.update_in(cx, |menu, window, cx| {
+                                                menu.open_submenu(
+                                                    ix,
+                                                    builder,
+                                                    SubmenuOpenTrigger::Pointer,
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                            .log_err();
+                                        }
+                                    }));
                             }
 
                             cx.notify();
                         } else {
+                            this.submenu_timer = None;
                             if this.submenu_trigger_mouse_down {
                                 return;
                             }
@@ -1743,12 +1893,12 @@ impl ContextMenu {
                                                 .color(icon_color.unwrap_or(Color::Muted)),
                                         )
                                     })
-                                    .child(Label::new(label).color(Color::Default)),
+                                    .child(div().text_size(px(13.)).child(label)),
                             )
                             .child(
-                                Icon::new(IconName::ChevronRight)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
+                                div()
+                                    .text_color(cx.theme().colors().text_placeholder)
+                                    .child("›"),
                             ),
                     ),
             )
@@ -1793,9 +1943,9 @@ impl ContextMenu {
         div()
             .id(("submenu-container", ix))
             .absolute()
-            .top(offset)
-            .when(flip_left, |this| this.right_full().mr_neg_0p5())
-            .when(!flip_left, |this| this.left_full().ml_neg_0p5())
+            .top(offset - px(4.))
+            .when(flip_left, |this| this.right_full().mr(px(-4.)))
+            .when(!flip_left, |this| this.left_full().ml(px(-4.)))
             .on_hover(cx.listener(|this, hovered, _, _| {
                 if *hovered {
                     this.hover_target = HoverTarget::Submenu;
@@ -1828,6 +1978,7 @@ impl ContextMenu {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let ContextMenuEntry {
+            kind,
             toggle,
             label,
             handler,
@@ -1850,14 +2001,16 @@ impl ContextMenu {
         // Report the item's keyboard shortcut to assistive technology, resolving
         // the action's binding the same way the visible accelerator (rendered
         // below) is.
-        let keyboard_shortcut = action.as_ref().and_then(|action| {
-            let binding = self
-                .action_context
+        let binding = action.as_ref().map(|action| {
+            self.action_context
                 .as_ref()
                 .map(|focus| KeyBinding::for_action_in(&**action, focus, cx))
-                .unwrap_or_else(|| KeyBinding::for_action(&**action, cx));
-            binding.keyboard_shortcut_text(window, cx)
+                .unwrap_or_else(|| KeyBinding::for_action(&**action, cx))
         });
+        let keyboard_shortcut = binding
+            .as_ref()
+            .and_then(|binding| binding.keyboard_shortcut_text(window, cx));
+        let accelerator = binding.and_then(|binding| binding.compact_shortcut(window, cx));
 
         let handler = handler.clone();
         let menu = cx.entity().downgrade();
@@ -1872,6 +2025,8 @@ impl ContextMenu {
 
         let label_color = if *disabled {
             Color::Disabled
+        } else if *kind == EntryKind::Destructive {
+            Color::Error
         } else {
             Color::Default
         };
@@ -1889,7 +2044,13 @@ impl ContextMenu {
                         )
                     },
                 )
-                .child(Label::new(label.clone()).color(label_color).truncate())
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(label_color.color(cx))
+                        .truncate()
+                        .child(label.clone()),
+                )
                 .when(*icon_position == IconPosition::End, |flex| {
                     flex.child(
                         Icon::from_path(custom_path.clone())
@@ -1911,7 +2072,13 @@ impl ContextMenu {
                         )
                     },
                 )
-                .child(Label::new(label.clone()).color(label_color).truncate())
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(label_color.color(cx))
+                        .truncate()
+                        .child(label.clone()),
+                )
                 .when(*icon_position == IconPosition::End, |flex| {
                     flex.child(
                         Icon::from_external_svg(custom_icon_svg.clone())
@@ -1927,15 +2094,27 @@ impl ContextMenu {
                     *icon_position == IconPosition::Start && toggle.is_none(),
                     |flex| flex.child(Icon::new(*icon_name).size(*icon_size).color(icon_color)),
                 )
-                .child(Label::new(label.clone()).color(label_color).truncate())
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(label_color.color(cx))
+                        .truncate()
+                        .child(label.clone()),
+                )
                 .when(*icon_position == IconPosition::End, |flex| {
                     flex.child(Icon::new(*icon_name).size(*icon_size).color(icon_color))
                 })
                 .into_any_element()
         } else {
-            Label::new(label.clone())
-                .color(label_color)
-                .truncate()
+            h_flex()
+                .gap(px(6.))
+                .min_w_0()
+                .text_size(px(13.))
+                .text_color(label_color.color(cx))
+                .when(*kind == EntryKind::Agent, |row| {
+                    row.child(agent_glyph(*disabled, cx))
+                })
+                .child(div().min_w_0().truncate().child(label.clone()))
                 .into_any_element()
         };
 
@@ -1974,8 +2153,8 @@ impl ContextMenu {
             .child(
                 ListItem::new(ix)
                     .group_name("label_container")
-                    .inset(true)
-                    .disabled(*disabled)
+                    .height(px(26. * self.row_scale(cx)))
+                    .disabled(*disabled || self.closing_at.is_some())
                     .aria_role(if toggle.is_some() {
                         Role::MenuItemCheckBox
                     } else {
@@ -1988,22 +2167,25 @@ impl ContextMenu {
                         item.aria_keyshortcuts(keyboard_shortcut)
                     })
                     .toggle_state(Some(ix) == self.selected_index)
-                    .when(self.main_menu.is_none() && !*disabled, |item| {
-                        item.on_hover(cx.listener(move |this, hovered, window, cx| {
-                            if *hovered {
-                                this.clear_selected();
-                                this.suppress_focus_selection = true;
-                                window.focus(&this.focus_handle.clone(), cx);
+                    .when(
+                        self.main_menu.is_none() && !*disabled && self.closing_at.is_none(),
+                        |item| {
+                            item.on_hover(cx.listener(move |this, hovered, window, cx| {
+                                if *hovered {
+                                    this.clear_selected();
+                                    this.suppress_focus_selection = true;
+                                    window.focus(&this.focus_handle.clone(), cx);
 
-                                if let SubmenuState::Open(open_submenu) = &this.submenu_state {
-                                    if open_submenu.item_index != ix {
-                                        this.close_submenu(false, cx);
-                                        cx.notify();
+                                    if let SubmenuState::Open(open_submenu) = &this.submenu_state {
+                                        if open_submenu.item_index != ix {
+                                            this.close_submenu(false, cx);
+                                            cx.notify();
+                                        }
                                     }
                                 }
-                            }
-                        }))
-                    })
+                            }))
+                        },
+                    )
                     .when(self.main_menu.is_some(), |item| {
                         item.on_click(cx.listener(move |this, _, window, cx| {
                             if matches!(
@@ -2085,19 +2267,17 @@ impl ContextMenu {
                             .justify_between()
                             .child(label_element)
                             .debug_selector(|| format!("MENU_ITEM-{}", label))
-                            .children(action.as_ref().map(|action| {
-                                let binding = self
-                                    .action_context
-                                    .as_ref()
-                                    .map(|focus| KeyBinding::for_action_in(&**action, focus, cx))
-                                    .unwrap_or_else(|| KeyBinding::for_action(&**action, cx));
-
+                            .children(accelerator.map(|key| {
                                 div()
-                                    .ml_4()
-                                    .child(binding.disabled(*disabled))
-                                    .when(*disabled && documentation_aside.is_some(), |parent| {
-                                        parent.invisible()
+                                    .ml(px(6.))
+                                    .flex_none()
+                                    .text_size(px(11.))
+                                    .text_color(if *disabled {
+                                        cx.theme().colors().text_disabled
+                                    } else {
+                                        cx.theme().colors().text_placeholder
                                     })
+                                    .child(key)
                             }))
                             .when(*disabled && documentation_aside.is_some(), |parent| {
                                 parent.child(
@@ -2171,7 +2351,7 @@ impl ContextMenu {
                                 if keep_open_on_confirm {
                                     menu.rebuild(window, cx);
                                 } else {
-                                    cx.emit(DismissEvent);
+                                    menu.dismiss(cx);
                                 }
                             })
                             .ok();
@@ -2196,8 +2376,90 @@ impl ContextMenuItem {
     }
 }
 
+fn menu_surface<T: Styled + FluentBuilder>(surface: T, cx: &App) -> T {
+    surface
+        .rounded(px(10.))
+        .bg(cx.theme().moon().surface_elevated)
+        .when(cx.theme().moon_tokens().high_contrast, |el| {
+            el.border(px(1.5))
+                .border_color(cx.theme().moon().border_control)
+        })
+        .when(!cx.theme().moon_tokens().high_contrast, |el| {
+            el.shadow(crate::moon_elevated_shadows(
+                crate::MoonElevationLevel::E3,
+                cx,
+            ))
+        })
+}
+
+fn menu_header(header: &str, cx: &App) -> Div {
+    h_flex()
+        .gap(px(0.7))
+        .px(px(8.))
+        .pt(px(6.))
+        .pb(px(2.))
+        .text_size(px(10.))
+        .line_height(px(14.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(cx.theme().colors().text_placeholder)
+        .children(
+            header
+                .to_uppercase()
+                .chars()
+                .map(|letter| SharedString::from(letter.to_string())),
+        )
+}
+
+fn menu_separator(cx: &App) -> Div {
+    div()
+        .flex_none()
+        .h(px(1.))
+        .my(px(4.))
+        .mx(px(6.))
+        .bg(cx.theme().colors().border_variant)
+}
+
+fn agent_glyph(disabled: bool, cx: &App) -> Div {
+    div()
+        .text_color(if disabled {
+            cx.theme().colors().text_disabled
+        } else {
+            cx.theme().moon().accent_agent
+        })
+        .child("⊚")
+}
+
 impl Render for ContextMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = cx.background_executor().now();
+        let opened = *self.opened_at.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(self.closing_at.unwrap_or(opened));
+        let duration = crate::motion_duration(
+            if self.closing_at.is_some() {
+                MoonDuration::MENU_CLOSE
+            } else {
+                MoonDuration::MENU_OPEN
+            },
+            cx,
+        );
+        let progress = (elapsed.as_secs_f32() / duration.as_secs_f32()).min(1.);
+        if progress < 1. {
+            window.request_animation_frame();
+        }
+        let opacity = if let Some(closed) = self.closing_at {
+            let entered = closed.saturating_duration_since(opened);
+            let from = if cx.reduce_motion() {
+                (entered.as_secs_f32() / MoonDuration::REDUCED.as_secs_f32()).min(1.)
+            } else {
+                crate::moon_ease_progress(entered, MoonDuration::MENU_OPEN)
+            };
+            from * (1. - progress)
+        } else if cx.reduce_motion() {
+            progress
+        } else {
+            crate::MoonEasing::MoonEase.curve()(progress)
+        };
+        let scale = self.row_scale(cx);
         let theme_settings = theme::theme_settings(cx);
         let ui_font_size = theme_settings.ui_font_size(cx);
         let ui_font_family = theme_settings.ui_font(cx).family.clone();
@@ -2283,8 +2545,11 @@ impl Render for ContextMenu {
             WithRemSize::new(ui_font_size)
                 .occlude()
                 .font_family(ui_font_family.clone())
-                .line_height(line_height)
-                .elevation_2(cx)
+                .line_height(px(18.))
+                .text_size(px(13.))
+                .text_color(cx.theme().colors().text)
+                .opacity(opacity)
+                .map(|surface| menu_surface(surface, cx))
                 .flex()
                 .flex_row()
                 .flex_shrink_0()
@@ -2292,18 +2557,20 @@ impl Render for ContextMenu {
                     v_flex()
                         .id("context-menu")
                         .role(Role::Menu)
+                        .p(px(4.) * scale)
+                        .min_w(px(220.) * scale)
+                        .max_w(px(320.) * scale)
                         .max_h(vh(0.75, window))
                         .flex_shrink_0()
                         .child(menu_bounds_measure)
                         .when_some(self.fixed_width, |this, width| {
                             this.w(width).overflow_x_hidden()
                         })
-                        .when(self.fixed_width.is_none(), |this| {
-                            this.min_w(px(200.)).flex_1()
-                        })
+                        .when(self.fixed_width.is_none(), |this| this.flex_1())
                         .overflow_y_scroll()
                         .track_focus(&self.focus_handle(cx))
                         .key_context(self.key_context.as_ref())
+                        .on_key_down(cx.listener(ContextMenu::select_by_initial))
                         .on_action(cx.listener(ContextMenu::select_first))
                         .on_action(cx.listener(ContextMenu::handle_select_last))
                         .on_action(cx.listener(ContextMenu::select_next))
@@ -2367,7 +2634,7 @@ impl Render for ContextMenu {
                             el
                         })
                         .child(
-                            List::new().children(
+                            v_flex().children(
                                 self.items
                                     .iter()
                                     .enumerate()
@@ -2444,11 +2711,240 @@ impl Render for ContextMenu {
     }
 }
 
+pub mod context_menu_scene {
+    use super::*;
+    use ui_text::text;
+
+    pub const CONTEXT_MENU_CELLS: &[(&str, f32, f32)] = &[
+        ("editor", 300., 360.),
+        ("project-panel", 480., 300.),
+        ("tooltips", 320., 200.),
+    ];
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        Normal,
+        Hover,
+        Focus,
+        Danger,
+        Disabled,
+        Agent,
+        AgentHover,
+    }
+
+    pub fn cell(id: &str, _: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        use State::*;
+        let colors = cx.theme().colors().clone();
+        let surface = |width| {
+            menu_surface(v_flex(), cx)
+                .w(px(width))
+                .p(px(4.))
+                .text_color(colors.text)
+                .text_size(px(13.))
+                .line_height(px(18.))
+        };
+        let row = |label: SharedString, key: &'static str, state| {
+            h_flex()
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .gap(px(6.))
+                .when(matches!(state, Hover | Focus | AgentHover), |row| {
+                    row.bg(colors.ghost_element_hover)
+                })
+                .when(state == Focus, |row| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(colors.border_focused),
+                    )
+                })
+                .when(matches!(state, Agent | AgentHover), |row| {
+                    row.child(agent_glyph(false, cx))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(match state {
+                            Danger => cx.theme().status().error,
+                            Disabled => colors.text_disabled,
+                            _ => colors.text,
+                        })
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(if key == "›" { 13. } else { 11. }))
+                        .text_color(if state == Disabled {
+                            colors.text_disabled
+                        } else {
+                            colors.text_placeholder
+                        })
+                        .child(key),
+                )
+        };
+        Some(match id {
+            "editor" => div()
+                .size_full()
+                .p(px(20.))
+                .child(
+                    surface(260.)
+                        .child(menu_header(&text!("Agent"), cx))
+                        .child(row(text!("Ask Claude about selection"), "⌘I", AgentHover))
+                        .child(row(text!("Explain this code"), "", Agent))
+                        .child(row(text!("Fix problems in selection"), "", Agent))
+                        .child(menu_separator(cx))
+                        .child(row(text!("Go to Definition"), "F12", Normal))
+                        .child(row(text!("Find All References"), "⇧F12", Normal))
+                        .child(row(text!("Rename Symbol"), "F2", Normal))
+                        .child(menu_separator(cx))
+                        .child(row(text!("Cut"), "⌘X", Normal))
+                        .child(row(text!("Copy"), "⌘C", Normal))
+                        .child(row(text!("Paste"), "⌘V", Disabled)),
+                )
+                .into_any_element(),
+            "project-panel" => h_flex()
+                .size_full()
+                .p(px(22.))
+                .items_start()
+                .child(
+                    surface(240.)
+                        .child(row(text!("Ask agent about this file"), "", Agent))
+                        .child(menu_separator(cx))
+                        .child(row(text!("New File…"), "%", Normal))
+                        .child(row(text!("New Folder…"), "", Normal))
+                        .child(row(text!("Reveal in Finder"), "⌥⌘R", Focus))
+                        .child(row(text!("Copy Path"), "›", Hover))
+                        .child(row(text!("Rename"), "↵", Normal))
+                        .child(menu_separator(cx))
+                        .child(row(text!("Move to Trash"), "⌘⌫", Danger)),
+                )
+                .child(
+                    surface(200.)
+                        .ml(px(-4.))
+                        .mt(px(118.))
+                        .child(row(text!("Relative Path"), "⌥⇧⌘C", Hover))
+                        .child(row(text!("Absolute Path"), "⌥⌘C", Normal))
+                        .child(row(text!("File Name"), "", Normal)),
+                )
+                .into_any_element(),
+            "tooltips" => {
+                let mut examples = v_flex().size_full().items_start().pl(px(16.)).gap(px(2.));
+                for (icon, title, key, meta) in [
+                    ("⊟", text!("Split right"), Some("⌘\\"), None),
+                    ("⌕", text!("Search"), None, None),
+                    (
+                        "◐",
+                        text!("Review changes"),
+                        Some("⌘R"),
+                        Some(text!("Claude changed 4 files. Accept or reject each hunk.")),
+                    ),
+                ] {
+                    examples = examples.child(
+                        v_flex()
+                            .items_start()
+                            .gap(px(6.))
+                            .child(
+                                h_flex()
+                                    .size(px(24.))
+                                    .justify_center()
+                                    .rounded(px(6.))
+                                    .bg(colors.ghost_element_hover)
+                                    .text_color(colors.text_muted)
+                                    .child(icon),
+                            )
+                            .child(crate::tooltip_container(cx, |el, _| {
+                                el.max_w(px(260.))
+                                    .gap(px(2.))
+                                    .child(
+                                        h_flex()
+                                            .gap(px(8.))
+                                            .child(title)
+                                            .children(key.map(crate::Kbd::new)),
+                                    )
+                                    .when_some(meta, |el, description| {
+                                        el.child(
+                                            div().text_color(colors.text_muted).child(description),
+                                        )
+                                    })
+                            })),
+                    );
+                }
+                examples.into_any_element()
+            }
+            _ => return None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{TestAppContext, VisualTestContext};
 
     use super::*;
+
+    #[gpui::test]
+    fn agent_group_precedes_normal_actions(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let menu = cx.update(|window, cx| {
+            ContextMenu::build(window, cx, |menu, _, _| {
+                menu.agent_action("Ask", Box::new(menu::Confirm))
+                    .separator()
+                    .action("Copy", Box::new(menu::Cancel))
+            })
+        });
+        menu.read_with(cx, |menu, _| {
+            assert!(matches!(
+                menu.items.as_slice(),
+                [
+                    ContextMenuItem::Entry(ContextMenuEntry {
+                        kind: EntryKind::Agent,
+                        ..
+                    }),
+                    ContextMenuItem::Separator,
+                    ContextMenuItem::Entry(ContextMenuEntry {
+                        kind: EntryKind::Normal,
+                        ..
+                    })
+                ]
+            ))
+        });
+    }
+
+    #[gpui::test]
+    fn closing_menu_ignores_repeat_confirmation(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let calls = Rc::new(Cell::new(0));
+        let dismissed = Rc::new(Cell::new(0));
+        let menu = cx.update(|window, cx| {
+            let calls = calls.clone();
+            ContextMenu::build(window, cx, |menu, _, _| {
+                menu.entry("Confirm", None, move |_, _| calls.set(calls.get() + 1))
+            })
+        });
+        let _subscription = cx.update(|_, cx| {
+            let dismissed = dismissed.clone();
+            cx.subscribe(&menu, move |_, _: &DismissEvent, _| {
+                dismissed.set(dismissed.get() + 1)
+            })
+        });
+        menu.update_in(cx, |menu, window, cx| {
+            cx.set_reduce_motion_override(Some(false));
+            menu.opened_at = Some(cx.background_executor().now());
+            menu.select_first(&SelectFirst, window, cx);
+            menu.confirm(&menu::Confirm, window, cx);
+            menu.confirm(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(dismissed.get(), 0);
+        cx.executor().advance_clock(MoonDuration::MENU_CLOSE);
+        cx.run_until_parked();
+        assert_eq!(dismissed.get(), 1);
+    }
 
     fn focus_menu(menu: &Entity<ContextMenu>, cx: &mut VisualTestContext) {
         cx.update(|window, cx| window.blur(cx));

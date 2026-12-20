@@ -333,7 +333,13 @@ impl ParentElement for ListItem {
 
 impl RenderOnce for ListItem {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let selected_fill = if self.inactive {
+        let menu_row = matches!(
+            self.aria_role,
+            Some(Role::MenuItem | Role::MenuItemCheckBox)
+        );
+        let selected_fill = if menu_row {
+            cx.theme().colors().ghost_element_hover
+        } else if self.inactive {
             cx.theme().moon().ghost_selected_inactive
         } else {
             cx.theme().colors().ghost_element_selected
@@ -365,12 +371,13 @@ impl RenderOnce for ListItem {
                     let focus_shadows = moon_focus_shadows(cx);
                     this.hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
                         .active(|style| style.bg(cx.theme().colors().ghost_element_active))
-                        .focus_visible(move |style| style.shadow(focus_shadows.clone()))
+                        .focus_visible(move |style| style.shadow(focus_shadows))
                         .when(self.outlined, |this| this.rounded_sm())
                         .when(self.selected, |this| this.bg(selected_fill))
                 })
             })
             .when(self.rounded, |this| this.rounded_sm())
+            .when(menu_row, |row| row.rounded(px(6.)))
             .when_some(self.on_hover, |this, on_hover| this.on_hover(on_hover))
             .child(
                 h_flex()
@@ -404,6 +411,21 @@ impl RenderOnce for ListItem {
                     .relative()
                     .gap_1()
                     .px(DynamicSpacing::Base06.rems(cx))
+                    .when(menu_row, |row| {
+                        row.h_full().px(px(8.)).rounded(px(6.)).when(
+                            self.aria_active_descendant && !self.disabled,
+                            |row| {
+                                row.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(cx.theme().colors().border_focused),
+                                )
+                            },
+                        )
+                    })
                     .map(|this| match self.spacing {
                         ListItemSpacing::Dense => this,
                         ListItemSpacing::ExtraDense => this.py_neg_px(),
@@ -421,7 +443,7 @@ impl RenderOnce for ListItem {
                             let focus_shadows = moon_focus_shadows(cx);
                             this.hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
                                 .active(|style| style.bg(cx.theme().colors().ghost_element_active))
-                                .focus_visible(move |style| style.shadow(focus_shadows.clone()))
+                                .focus_visible(move |style| style.shadow(focus_shadows))
                                 .when(self.selected, |this| this.bg(selected_fill))
                         })
                     })
