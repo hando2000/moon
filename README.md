@@ -1,132 +1,115 @@
 <div align="center">
-  <img src="assets/images/moon_icon.png" alt="" width="88">
+  <img src="assets/images/moon_icon.png" alt="" width="96">
   <h1>Moon</h1>
-  <p><strong>A native code editor built for speed — and for builders who want to reshape it.</strong></p>
-  <p>Rust · GPUI · plugin kernel · macOS Apple Silicon</p>
+  <p><strong>The native code editor where every AI agent works beside you, and nothing lands until you say so.</strong></p>
   <p>
-    <a href="#workspace">Workspace</a> ·
-    <a href="#onboarding">Onboarding</a> ·
-    <a href="#colors">Colors</a> ·
-    <a href="#plugin-architecture">Plugins</a> ·
+    <img alt="Platform: macOS Apple Silicon" src="https://img.shields.io/badge/macOS-Apple%20Silicon-1b1f2e">
+    <img alt="Written in Rust" src="https://img.shields.io/badge/Rust-GPUI%20on%20Metal-5468cf">
+    <img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-ad7426">
+  </p>
+  <p>
     <a href="#install">Install</a> ·
+    <a href="#why-moon">Why Moon</a> ·
+    <a href="#a-quick-tour">Tour</a> ·
+    <a href="#build-a-plugin">Build a plugin</a> ·
     <a href="CONTRIBUTING.md">Contribute</a>
   </p>
 </div>
 
 <p align="center">
-  <img src="docs/workspace.png" alt="Moon workspace: editor, agent panel, terminal, and permission prompt in Nocturne">
+  <img src="docs/images/workspace-nocturne.png" alt="Moon in the Nocturne theme: file tree with Git status, a Rust file open, and the agent rail on the right" width="100%">
 </p>
 
-Moon is a fork of Zed that treats **performance as a default** and **plugins as the product surface**. The UI renders on the GPU through [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui). Features start through a small kernel with hard dependency rings — so you can ship an agent, a review lens, or a new workspace surface without dragging the whole IDE with you.
+Moon is a Rust code editor that draws its whole UI on the GPU. It runs the coding agents you already use, Claude Code, Codex, OpenCode, Antigravity, Grok and DeepSeek, side by side in one window. Every edit an agent makes is tracked hunk by hunk, and you accept or reject it before it is yours.
 
-Bring the CLI agent you already use. Review what it changes before you keep it. Start only the features you need from the same binary.
-
-## Workspace
-
-Agents work beside your code — inline proposals, a session rail, terminal output, and permission prompts in one frame. You decide what stays. Same layout in **Daymoon**:
-
-<p align="center">
-  <img src="docs/workspace-daymoon.png" alt="Workspace in Daymoon: editor, agent panel, and permission prompt" width="900">
-</p>
-
-## Onboarding
-
-Six guided steps: welcome, theme, keymap, agents, profile, first light. Connect the CLIs you already have — nothing leaves your machine until you start a session.
-
-<p align="center">
-  <img src="docs/onboarding.png" alt="Onboarding: connect your agents with orbit visual" width="900">
-</p>
-
-<p align="center">
-  <img src="docs/onboarding-daymoon.png" alt="Onboarding in Daymoon" width="900">
-</p>
-
-Home keeps recent projects as a constellation and shows which agents are ready:
-
-<p align="center">
-  <img src="docs/home.png" alt="Home constellation of recent projects and agent status" width="900">
-</p>
-
-## Colors
-
-Two light sources, never mixed by accident:
-
-| Role | Scale | Accent | Meaning |
-| --- | --- | --- | --- |
-| **You** | Selene (blue) | `#9FB4FF` / `#5468CF` | Focus, selection, Allow / Accept / Continue |
-| **Agents** | Harvest (gold) | `#F5C46B` / `#AD7426` | Proposals, orbit marks, “needs you”, ghost text |
-
-Themes share one token set: **Nocturne** (dark), **Daymoon** (light), **Eclipse** (high contrast). Surfaces step through Mare; body text through Regolith. Status colors always ship with an icon — Aurora success, Solarflare error, Eclipse-orange warning.
-
-Browse the live theme at [`assets/themes/moon/moon.json`](assets/themes/moon/moon.json).
+```sh
+curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | sh
+```
 
 ## Why Moon
 
-| | |
-| --- | --- |
-| **Native speed** | Written in Rust. Layout and paint run through GPUI on Metal — the same stack that targets fluid, high-refresh editing, not Electron chrome. |
-| **Plugin-first** | Agents, IDE tools, and workspace surfaces are plugins with typed service keys, effect scopes, and CI-enforced rings. Failures stay isolated; the editor keeps opening. |
-| **Creative freedom** | Implement `moon_kernel::Plugin`, register it in bootstrap, and you own the feature. Reversible plugins can start and stop while Moon runs. |
-| **Agent-native** | Claude Code, Codex, OpenCode, Antigravity, Grok, and a native DeepSeek path share one chat surface and one permission gate. |
+**Native, not a browser.** Moon is a fork of [Zed](https://github.com/zed-industries/zed): Rust all the way down, laid out and painted by [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) on Metal. There is no Chromium and no JavaScript runtime between your keystroke and the frame.
 
-If you care about **how an editor is composed** — not only what it ships — Moon is built for you.
+**Your agents, not ours.** Moon drives the agent CLIs you already pay for, with their own sign-in. Run Claude Code on one task and Codex on another, each in its own session on the Orbit rail. A native DeepSeek agent talks to the API directly when you want no CLI at all.
 
-## Plugin architecture
+**Review before you keep.** Agent edits arrive as hunks in a Review tab: `⌘Y` accepts, `⌘⇧⌫` rejects, and the "why" sits above the diff. Files with unreviewed changes carry a ◐ mark in the tree and on their tab, and Moon will not commit or format them until you decide.
 
-Moon does not bolt plugins onto a monolith. The desktop boots a kernel; everything optional is a plugin.
+**One gate for every action.** A command, a file write or a network call from any agent stops at the same permission prompt. Allow once, allow always, or deny, and Moon remembers what you chose.
 
-```mermaid
-flowchart LR
-    App["App composition"] --> Kernel["moon_kernel"]
-    Kernel --> Rings["kernel → spi → host → plugin"]
-    Rings --> Agents["Agent providers"]
-    Rings --> IDE["Editor features"]
-    Rings --> Review["Review / Orbit / Home"]
-    Agents --> SPI["agent_spi contracts"]
-    Review --> SPI
-```
+**Two lights, never mixed up.** Blue (Selene) is you: focus, selection, the buttons you press. Gold (Harvest) is an agent: proposals, ghost text, "needs you". You can tell at a glance who touched what.
 
-| Ring | Role | Examples |
-| --- | --- | --- |
-| `kernel` | Registry, service keys, effect scopes | `moon_kernel` |
-| `spi` | Shared traits and value types | `agent_spi` |
-| `host` | Libraries plugins build on | `agent_harness`, `workspace_spi` |
-| `plugin` | A feature the app starts | `agent_chat`, `plugin_agent_*`, `git_ui` |
-| `app` | Composition root only | `moon` |
+**A plugin kernel, not a monolith.** Every optional feature, agents included, is a plugin that starts through a small kernel. Dependency rings are checked in CI, so a broken provider cannot take the editor down with it, and you can ship your own surface without forking the world.
 
-**Rules that keep the tree honest**
+### How it compares
 
-- Plugins never depend on other plugins — they talk through SPIs and host crates.
-- `cargo xtask check-rings` fails the PR if a dependency crosses a ring.
-- Reversible plugins own every subscription and task in an `EffectScope`; deactivate must leave the registry clean.
-- One-way bootstrap stages wrap legacy `init` once; optional features activate independently so a broken provider cannot sink the session.
+| | Moon | VS Code, Cursor | Zed |
+| --- | --- | --- | --- |
+| UI runtime | Rust, GPU (GPUI on Metal) | Electron (Chromium and Node.js) | Rust, GPU (GPUI) |
+| AI agents | The CLI agents you already use, several at once, one permission gate | Copilot or Cursor's own agent, others through extensions | Zed's agent, plus external agents over ACP |
+| Reviewing agent edits | Per-hunk Review tab, ◐ marks, commit and format guards | Inline accept and reject | Inline accept and reject |
+| Extending it | Rust plugins on a kernel with checked dependency rings | JavaScript extensions | WebAssembly extensions |
+| Source | GPL-3.0-or-later | VS Code: MIT source, proprietary build. Cursor: proprietary | GPL, AGPL and Apache |
 
-**Ship your own feature**
+## A quick tour
 
-1. Create a crate with `ring = "plugin"` (name it `plugin_*` for new surfaces).
-2. Implement `moon_kernel::Plugin` — manifest, service keys, `activate`.
-3. Share types through an SPI or host crate.
-4. Register it from `apps/desktop/src/bootstrap.rs`.
-5. Add a reversibility test if it can stop at runtime.
+### Agents beside your code
 
-The [architecture guide](docs/architecture.md) is the rulebook. Start from the [Codex adapter](agents/plugin_agent_codex) or [agent review](agents/plugin_agent_review) to see a full path from config to UI.
+<table>
+  <tr>
+    <td width="40%"><img src="docs/images/orbit.png" alt="Orbit panel: Claude Code reads files, edits client.rs, and asks before running cargo fmt"></td>
+    <td><img src="docs/images/review.png" alt="Review tab: changes by Claude grouped by file, each hunk with Accept and Reject"></td>
+  </tr>
+  <tr>
+    <td><b>Orbit</b> shows each session's plan, tool calls and the commands waiting on you. The rail on the right switches between agents.</td>
+    <td><b>Review</b> opens as an editor tab. Walk hunks with <code>J</code> / <code>K</code>, accept or reject each, or ask a follow-up about one.</td>
+  </tr>
+</table>
 
-```sh
-cargo xtask check-rings
-cargo xtask plugin-lints
-cargo test --locked -p moon_kernel
-make check
-```
+### Find anything from one bar
 
-## Features
+`⌘P` opens the Moon Bar. Type to find files, or start with a prefix: `>` commands, `@` symbols in the file, `#` symbols in the project, `%` text, `:` a line, `/` ask an agent. `⌘⇧F` searches the project and previews each match without stealing focus from the results.
 
-- **Bring your own agent.** Claude Code, Codex, OpenCode, Antigravity, and Grok run through their CLIs and keep their own sign-in. A native DeepSeek agent talks to the API directly.
-- **Review before you keep it.** Agent edits are tracked per file and per hunk — accept, reject, or recover partial changes with the editor still open.
-- **Permission prompts.** Moon asks before a command or file write, routes requests into chat and actionable notifications, and can remember what you allowed.
-- **Orbit and Ask.** Inline Ask hand-off, session modes, and an Orbit rail keep agent work next to the code.
-- **Runtime profiles.** Minimal, Standard, and Creator start different feature sets from one build.
-- **Moon themes.** Nocturne, Daymoon, Eclipse, and Nocturne Translucent — plus Night mode and a startup splash.
-- **Signed updates.** Every release is verified with SHA-256 and an Ed25519 [minisign](https://jedisct1.github.io/minisign/) signature before it is installed.
+<p align="center">
+  <img src="docs/images/search.png" alt="Project search for backoff: results grouped by file, with retry.rs previewed in the editor" width="85%">
+</p>
+
+### Three themes from one token set
+
+**Nocturne** for night, **Daymoon** for day, **Eclipse** for maximum contrast with 1.5px borders and no glow. Moon follows macOS Reduce Motion, Increase Contrast and VoiceOver.
+
+<p align="center">
+  <img src="docs/images/themes.png" alt="The same workspace in Nocturne, Daymoon and Eclipse" width="100%">
+</p>
+
+### Start in a minute
+
+Onboarding takes five short steps: welcome, theme, keymap, agents and first light. Home keeps recent projects as a constellation and shows which agents are ready.
+
+<table>
+  <tr>
+    <td><img src="docs/images/onboarding.png" alt="Onboarding welcome step: Code by moonlight"></td>
+    <td><img src="docs/images/home.png" alt="Home in Daymoon: recent projects as a constellation, agent status on the right"></td>
+  </tr>
+</table>
+
+### And the rest of a real editor
+
+- **Tree-sitter and language servers** for highlighting, diagnostics, go-to-definition and rename.
+- **Git** built in: status in the tree, a changes panel, branches and conflicts.
+- **Terminal, debugger, outline and problems** in a dock that stays out of the way.
+- **Night mode** dims everything but the line you are on.
+- **Runtime profiles**: Minimal, Standard and Creator start different feature sets from the same binary.
+- **English and Vietnamese UI**, following your system language.
+- **Signed updates**, checked against SHA-256 and an Ed25519 [minisign](https://jedisct1.github.io/minisign/) signature before install.
+
+## Built to stay fast
+
+Moon inherits Zed's GPU renderer and keeps it honest:
+
+- **Animation budget.** At most two looping animations are visible at once, they pause when the window loses focus, and every motion becomes a short crossfade under Reduce Motion.
+- **Large trees.** The file tree is virtualized; folders with thousands of children page in 500 at a time, and more than six roots start collapsed.
+- **Pixel-checked UI.** Every design card is rendered in all three themes and compared with a golden image on every pull request that touches the UI.
+- **Start only what you need.** `make run-minimal` boots the editor, file finder and search, nothing else.
 
 ## Install
 
@@ -191,9 +174,10 @@ minisign -V -p crates/auto_update/moon_update.pub -m Moon-aarch64.dmg
 
 Moon checks GitHub Releases at launch and every 12 hours, downloads a new version in the background, and shows **Restart to update** in the title bar. **Moon → Check for Updates** checks right away. This works for the install script, Homebrew and DMG installs alike; turn it off with `"auto_update": false`. Moon 0.2.0 shipped with automatic checks off, so on 0.2.0 run **Check for Updates** once. Moon refuses any update whose signature does not match its built-in public key.
 
-## Uninstall
+<details>
+<summary><b>Uninstall</b></summary>
 
-### Installed with the script
+#### Installed with the script
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | sh -s -- --uninstall
@@ -201,7 +185,7 @@ curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/instal
 
 This removes `Moon.app` (from `/Applications` or `~/Applications`) and the `~/.local/bin/moon` CLI link. Your settings and data are kept.
 
-### Installed with Homebrew
+#### Installed with Homebrew
 
 ```sh
 brew uninstall --cask moon        # app and CLI link
@@ -209,14 +193,14 @@ brew uninstall --zap --cask moon  # also settings, data, caches and logs
 brew untap handonn2000/moon       # optional
 ```
 
-### Installed manually
+#### Installed manually
 
 ```sh
 rm -rf /Applications/Moon.app
 rm -f ~/.local/bin/moon
 ```
 
-### Remove settings, data, caches and logs
+#### Remove settings, data, caches and logs
 
 ```sh
 rm -rf ~/.config/moon
@@ -231,6 +215,8 @@ rm -rf ~/Library/Saved\ Application\ State/io.github.handonn2000.Moon.savedState
 ```
 
 This does not touch the agent CLIs themselves or their sign-ins.
+
+</details>
 
 ## Build from source
 
@@ -252,7 +238,7 @@ Choose **Open folder** to start coding. You can skip agent setup entirely. To re
 
 Profiles control activation at startup. Switching profiles requires a restart.
 
-## Make it yours
+## Configure
 
 Put project settings in `.moon/settings.json` at the project root:
 
@@ -276,6 +262,49 @@ Set `MOON_NATIVE_DEEPSEEK_API_KEY` in the environment of the Moon process, then 
 
 The agent can read unsaved editor text and diagnostics. Approved edits stay in the buffer until you save, and one Undo reverses each tool edit. Prompts and tool results used by the model are sent to DeepSeek.
 
+## Build a plugin
+
+Moon does not bolt plugins onto a monolith. The desktop boots a kernel; everything optional is a plugin.
+
+```mermaid
+flowchart LR
+    App["App composition"] --> Kernel["moon_kernel"]
+    Kernel --> Rings["kernel → spi → host → plugin"]
+    Rings --> Agents["Agent providers"]
+    Rings --> IDE["Editor features"]
+    Rings --> Review["Review / Orbit / Home"]
+    Agents --> SPI["agent_spi contracts"]
+    Review --> SPI
+```
+
+| Ring | Role | Examples |
+| --- | --- | --- |
+| `kernel` | Registry, service keys, effect scopes | `moon_kernel` |
+| `spi` | Shared traits and value types | `agent_spi` |
+| `host` | Libraries plugins build on | `agent_harness`, `workspace_spi` |
+| `plugin` | A feature the app starts | `agent_chat`, `plugin_agent_*`, `git_ui` |
+| `app` | Composition root only | `moon` |
+
+Plugins never depend on other plugins; they talk through SPIs and host crates. `cargo xtask check-rings` fails a pull request whose dependencies cross a ring. Reversible plugins own every subscription and task in an `EffectScope`, so stopping one leaves the registry clean.
+
+To ship your own feature:
+
+1. Create a crate with `ring = "plugin"` (name it `plugin_*` for new surfaces).
+2. Implement `moon_kernel::Plugin`: manifest, service keys, `activate`.
+3. Share types through an SPI or host crate.
+4. Register it from `apps/desktop/src/bootstrap.rs`.
+5. Add a reversibility test if it can stop at runtime.
+
+The [architecture guide](docs/architecture.md) is the rulebook. The [Codex adapter](agents/plugin_agent_codex) and [agent review](agents/plugin_agent_review) show a full path from config to UI.
+
+```sh
+cargo xtask check-rings
+cargo xtask plugin-lints
+make check
+make test
+make visual CARD=Orbit   # macOS: compare one design card with its goldens
+```
+
 ## Where to look
 
 | Path | What you can change |
@@ -289,6 +318,6 @@ The agent can read unsaved editor text and diagnostics. Approved edits stay in t
 
 See the [contribution guide](CONTRIBUTING.md), [security policy](SECURITY.md) and [release notes](.github/release/CHANGELOG.md).
 
-## Licensing
+## License
 
 Moon is derived from Wu and Zed. See [NOTICE](NOTICE) for source history and credits. The editor uses [GPL-3.0-or-later](LICENSE-GPL), with [Apache-2.0](LICENSE-APACHE) and other components as marked.
