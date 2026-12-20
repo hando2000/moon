@@ -418,6 +418,7 @@ impl Onboarding {
             }
             _ => {}
         }
+        #[cfg(not(target_os = "windows"))]
         if self.flow.progress.install_cli {
             window.dispatch_action(install_cli::InstallCliBinary.boxed_clone(), cx);
         }
