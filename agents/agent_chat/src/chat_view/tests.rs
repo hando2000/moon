@@ -146,6 +146,7 @@ async fn tool_and_error_accessibility_tree(cx: &mut TestAppContext) {
         &session,
         vec![
             tool_call("a", "Bash"),
+            tool_call("b", "Bash"),
             agent_harness::AgentEvent::Error {
                 message: "Connection failed".into(),
             },
@@ -178,9 +179,10 @@ async fn tool_and_error_accessibility_tree(cx: &mut TestAppContext) {
     let tool = nodes
         .values()
         .find(|node| {
-            node["element_id"]
-                .as_str()
-                .is_some_and(|id| id.contains("tool-a"))
+            node["aria"]["role"] == "Button"
+                && node["element_id"]
+                    .as_str()
+                    .is_some_and(|id| id.contains("tool-a"))
         })
         .expect("tool row");
     assert_eq!(tool["aria"]["role"], "Button");

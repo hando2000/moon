@@ -506,24 +506,6 @@ impl AgentSession {
         true
     }
 
-    pub(crate) fn restart_from_last_request(&mut self, cx: &mut Context<Self>) {
-        let Some(request) = self.entries().iter().rev().find_map(|entry| match entry {
-            Entry::User { text, .. } => Some(text.to_string()),
-            _ => None,
-        }) else {
-            self.push_notice(
-                "No previous request was found. Resume the session instead.".into(),
-                true,
-                cx,
-            );
-            return;
-        };
-        let summary = format!(
-            "The previous session stopped unexpectedly. Review partial changes in the working directory before continuing the last request:\n{request}"
-        );
-        self.start_fresh_with_summary(summary, cx);
-    }
-
     pub fn start_fresh_with_summary(&mut self, summary: String, cx: &mut Context<Self>) -> bool {
         let summary = summary.trim().to_string();
         if !matches!(self.phase, agent_spi::SessionPhase::Crashed { .. })

@@ -13,6 +13,10 @@ Moon's desktop manifest starts at version 0.1.0. See [NOTICE](../../NOTICE) for 
 - Improved Moon controls, Home, empty panels, review actions, agent tab markers, and the app icon.
 - Fixed the install script when a release only published per-platform SHA-256 checksums, and updated the Homebrew cask to 0.2.0.
 - Improved updates: Moon now checks for, downloads and installs new releases automatically, and confirms when you already have the latest version.
+- Improved the Orbit rail and header: one round avatar per agent whose state is a shape (an orbiting dot while it works, a dot for "Needs you", ▲ for sign-in, ⊗ for an error), a new-session button and a usage ring at the bottom of the rail, and a panel header with the agent, model, usage ring and menu. The panel opens 400px wide and overlays the editor in narrow windows.
+- Improved Orbit chat: an empty state with three suggestions, Ask, Edit and Agent modes inside the composer, a send button that lights up only when there is something to send, YOU and agent labels, one-line tool calls, approval requests that expand with Allow once (⌘↵), Always allow and Deny, and a Changes card with Review (⌘R). On Linux and Windows, Ctrl-R opens the review and Ctrl-Enter and Ctrl-Shift-Backspace answer a pending request.
+- Improved agent errors and toasts: a failed session shows a card with what happened, the real cause, whether your unreviewed changes are kept, up to three log lines and one next step such as Restart session or Open settings; agent toasts carry the provider's logo, and "needs you" toasts stay until you choose Allow or Deny.
+- Improved review: each hunk has a header with its file, line counts, Reject and Accept; the Review panel lists files in a 280px column with ◐ or ✓ per file, shows the agent's reason, and moves to the next hunk after each decision (J and K to move, E to edit a hunk). After the last decision Moon says "Changes accepted. They're yours now." and closes the review after two seconds.
 
 ## 0.2.0 - 2026-12-18
 

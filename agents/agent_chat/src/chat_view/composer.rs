@@ -1,20 +1,15 @@
 use super::*;
 use crate::{
     agent_panel::open_agent_chat_settings,
-    chat_style::{
-        composer_surface, icon, icon_size_px, primary_accent, tinted_surface, tracked_upper,
-    },
+    chat_style::{composer_surface, icon, icon_size_px, tracked_upper},
     session::AgentUpdateStatus,
 };
 use agent_spi::CatalogFailureCode;
 
-const NEW_CHAT_TEXTAREA_MIN: f32 = 76.;
 const TEXTAREA_MAX: f32 = 260.;
-const ACTIONS_ROW_HEIGHT: f32 = 42.;
-const ACTION_BUTTON_SIZE: f32 = 28.;
+const COMPOSER_INSET: f32 = 12.;
 const ACTION_PRIMARY_GAP: f32 = 8.;
 const MODEL_CHIP_PADDING: f32 = 6.;
-const ACTION_INSET: f32 = 12.;
 const TRAY_RADIUS: f32 = 16.;
 pub(super) const TRAY_SIDE_INSET: f32 = 16.;
 pub(super) const TRAY_COMPOSER_OVERLAP: f32 = 18.;
@@ -111,11 +106,8 @@ impl ChatView {
         let session = self.session.read(cx);
         let is_working = session.is_working();
         let text = self.composer.read(cx).text(cx);
-        let has_text = self.staging_count == 0
-            && (!text.trim().is_empty()
-                || !self.attachments.is_empty()
-                || !self.attached_contexts.is_empty());
-        let can_send = has_text
+        let has_content = self.composer_has_content(cx);
+        let can_send = has_content
             && !self.composer_is_composing(cx)
             && (session.provider_registered(cx)
                 || self.editing_queued.is_some()
@@ -124,21 +116,17 @@ impl ChatView {
                     && app_command_for_text(&text, &self.command_items(cx)).is_some()));
         let focus_handle = self.composer.focus_handle(cx);
         let plate = page(cx);
-        let (send_bg, send_fg) = primary_accent(cx);
-        let circle = |id: &'static str, bg: Hsla| {
+        let stop = is_working.then(|| {
+            let focus_handle = focus_handle.clone();
             div()
-                .id(id)
-                .size(px(SEND_BUTTON_SIZE))
+                .id("agent-stop")
+                .size(px(scene::SEND_BUTTON_SIZE))
                 .flex_none()
                 .rounded_full()
-                .bg(bg)
+                .bg(colors.text)
                 .flex()
                 .items_center()
                 .justify_center()
-        };
-        let stop = is_working.then(|| {
-            let focus_handle = focus_handle.clone();
-            circle("agent-stop", colors.text)
                 .cursor_pointer()
                 .hover(|style| style.opacity(0.85))
                 .tooltip(move |_, cx| {
@@ -147,14 +135,14 @@ impl ChatView {
                 .on_click(cx.listener(|this, _, window, cx| this.stop(&Stop, window, cx)))
                 .child(div().size(px(11.)).rounded(px(3.)).bg(plate))
         });
-        if !has_text && let Some(stop) = stop {
+        if !has_content && let Some(stop) = stop {
             return stop.into_any_element();
         }
-        let send = circle("agent-send", send_bg)
-            .when(!can_send, |this| this.opacity(0.35))
+        let hover_background = cx.theme().moon().accent_human_hover;
+        let send = scene::send_button(can_send, cx)
             .when(can_send, |this| {
                 this.cursor_pointer()
-                    .hover(|style| style.opacity(0.85))
+                    .hover(move |style| style.bg(hover_background))
                     .on_click(cx.listener(|this, _, window, cx| this.send(&Send, window, cx)))
             })
             .tooltip(move |_, cx| {
@@ -168,13 +156,35 @@ impl ChatView {
                     &focus_handle,
                     cx,
                 )
-            })
-            .child(icon(IconName::AgentSend, px(14.), send_fg));
+            });
         h_flex()
             .gap(px(ACTION_PRIMARY_GAP))
             .children(stop)
             .child(send)
             .into_any_element()
+    }
+
+    fn render_mode_segment(&self, cx: &Context<Self>) -> impl IntoElement {
+        let session = self.session.clone();
+        let handler: scene::ModeHandler = std::rc::Rc::new(move |mode, _window, cx| {
+            session.update(cx, |session, cx| session.set_agent_mode(mode, cx));
+        });
+        scene::mode_segment(self.session.read(cx).agent_mode(), Some(handler), cx)
+    }
+
+    fn render_mention_button(&self, cx: &Context<Self>) -> impl IntoElement {
+        let hover = ink(0.10, cx);
+        scene::mention_glyph(cx)
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover))
+            .tooltip(Tooltip::text(ui_text::text!("Add context")))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.composer.update(cx, |editor, cx| {
+                    editor.insert("@", window, cx);
+                });
+                let focus_handle = this.composer.focus_handle(cx);
+                window.focus(&focus_handle, cx);
+            }))
     }
 
     fn render_context_chips(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -249,46 +259,35 @@ impl ChatView {
 
     fn render_attach_button(&self, dictating: bool, cx: &Context<Self>) -> impl IntoElement {
         let hover = ink(0.10, cx);
-        let muted = cx.theme().colors().text_muted;
-        div()
-            .id("agent-attach")
-            .size(px(ACTION_BUTTON_SIZE))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover))
-            .tooltip(Tooltip::text(if dictating {
-                ui_text::text!("Cancel dictation")
+        scene::bar_glyph(
+            "agent-attach",
+            if dictating {
+                IconName::AgentClose
             } else {
-                ui_text::text!("Attach images")
-            }))
-            .child(if dictating {
-                icon(IconName::AgentClose, px(16.), muted)
+                IconName::Plus
+            },
+            cx,
+        )
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .tooltip(Tooltip::text(if dictating {
+            ui_text::text!("Cancel dictation")
+        } else {
+            ui_text::text!("Attach images")
+        }))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if dictating {
+                this.cancel_dictation(cx);
             } else {
-                icon(IconName::Plus, px(18.), muted)
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if dictating {
-                    this.cancel_dictation(cx);
-                } else {
-                    this.pick_images(window, cx);
-                }
-            }))
+                this.pick_images(window, cx);
+            }
+        }))
     }
 
-    pub(super) fn render_pill(
-        &self,
-        radius: f32,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let colors = cx.theme().colors();
-        let show_commands = self.command_menu.is_some()
-            && self.composer.focus_handle(cx).is_focused(window)
-            && !self.composer_is_composing(cx);
+    pub(super) fn render_pill(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let focused = self.composer.focus_handle(cx).is_focused(window);
+        let show_commands =
+            self.command_menu.is_some() && focused && !self.composer_is_composing(cx);
         let mut key_context = KeyContext::default();
         key_context.add("AgentComposer");
         key_context.add("OrbitComposer");
@@ -298,35 +297,39 @@ impl ChatView {
         if show_commands {
             key_context.add("command_menu");
         }
-        let new_chat = {
-            let session = self.session.read(cx);
-            session.entries().is_empty() && !session.is_working()
-        };
         let dictating = self.dictation_active();
-        let microphone = self.render_dictation_button(cx);
+        // The microphone is not default chrome (ORB-05): it appears once dictation is in use.
+        let microphone = (!matches!(self.dictation, dictation::DictationState::Idle))
+            .then(|| self.render_dictation_button(cx))
+            .flatten();
         let voice_track = microphone
             .is_some()
             .then(|| self.render_voice_track(cx))
             .flatten();
-        let model_picker = voice_track.is_none().then(|| {
+        // Docked in Orbit, the panel header owns the model menu.
+        let model_picker = (!self.docked && voice_track.is_none()).then(|| {
             div()
                 .flex_1()
                 .min_w_0()
                 .child(self.render_model_chip(window, cx))
+                .into_any_element()
         });
-        let trailing = h_flex()
-            .min_w_0()
-            .gap(px(ACTION_PRIMARY_GAP))
-            .children(voice_track)
-            .children(microphone)
-            .child(self.render_send_controls(cx));
-        let textarea_min = if new_chat { NEW_CHAT_TEXTAREA_MIN } else { 0. };
-        let has_top_strip = !self.attachments.is_empty()
-            || self.attachment_error.is_some()
-            || self.staging_count > 0
-            || !self.attached_contexts.is_empty();
-        let textarea_top = if has_top_strip { 10. } else { 16. };
-        let pill = div()
+        let leading = [
+            Some(self.render_attach_button(dictating, cx).into_any_element()),
+            (!dictating).then(|| self.render_mention_button(cx).into_any_element()),
+            model_picker,
+        ]
+        .into_iter()
+        .flatten();
+        let trailing = [
+            voice_track,
+            microphone,
+            Some(self.render_mode_segment(cx).into_any_element()),
+            Some(self.render_send_controls(cx)),
+        ]
+        .into_iter()
+        .flatten();
+        let pill = scene::composer_frame(focused, cx)
             .key_context(key_context)
             .relative()
             .capture_action(cx.listener(|this, _: &editor::actions::Paste, _, cx| {
@@ -337,41 +340,23 @@ impl ChatView {
             .when(show_commands, |this| {
                 this.child(self.render_command_menu(cx))
             })
-            .w_full()
-            .rounded(px(radius))
-            .border_1()
-            .border_color(colors.border)
-            .bg(composer_surface(cx))
-            .flex()
-            .flex_col()
             .children(self.render_attachment_strip(cx))
             .children(self.render_context_chips(cx))
             .child(
                 div()
-                    .flex_none()
-                    .px(px(16.))
-                    .pt(px(textarea_top))
-                    .pb(px(10.))
-                    .min_h(px(textarea_min))
+                    .flex_1()
+                    .px(px(COMPOSER_INSET))
+                    .pt(px(10.))
+                    .pb(px(4.))
                     .max_h(px(TEXTAREA_MAX))
                     .child(self.composer.clone()),
             )
             .child(
-                h_flex()
-                    .h(px(ACTIONS_ROW_HEIGHT))
-                    .pt(px(2.))
-                    .pb(px(8.))
-                    .px(px(ACTION_INSET))
-                    .gap(px(ACTION_PRIMARY_GAP))
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(ACTION_PRIMARY_GAP))
-                            .child(self.render_attach_button(dictating, cx))
-                            .children(model_picker),
-                    )
-                    .child(trailing),
+                div()
+                    .flex_none()
+                    .px(px(COMPOSER_INSET))
+                    .pb(px(10.))
+                    .child(scene::composer_bar(leading, trailing, cx)),
             );
         v_flex()
             .w_full()
@@ -395,10 +380,6 @@ impl ChatView {
             .font_weight(FontWeight::MEDIUM)
             .text_color(Self::footer_label_color(cx))
             .child(leading)
-    }
-
-    pub(super) fn footer_label_shell(icon_name: IconName, cx: &App) -> gpui::Div {
-        Self::footer_label_row(icon(icon_name, px(12.), Self::footer_label_color(cx)), cx)
     }
 
     pub(super) fn render_agent_update(&self, cx: &App) -> Option<AnyElement> {
@@ -454,19 +435,6 @@ impl ChatView {
         )
     }
 
-    pub(super) fn render_composer_hint() -> AnyElement {
-        div()
-            .flex_none()
-            .opacity(0.75)
-            .child(
-                Label::new(ui_text::text!("@ files · / commands"))
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted)
-                    .single_line(),
-            )
-            .into_any_element()
-    }
-
     pub(super) fn render_footer(&self, cx: &Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
         let kind = session.kind();
@@ -491,7 +459,6 @@ impl ChatView {
                     .min_w_0()
                     .pl(px(10.))
                     .gap(px(8.))
-                    .child(Self::render_composer_hint())
                     .children(self.render_agent_update(cx)),
             )
             .children(self.render_background_indicator(cx))
@@ -556,39 +523,6 @@ impl ChatView {
                         .icon(IconName::Stop)
                         .into_any_element(),
                 )
-            } else if session.run_failed() {
-                let error_kind = session
-                    .entries()
-                    .iter()
-                    .rev()
-                    .find_map(|entry| match entry {
-                        Entry::Notice {
-                            text,
-                            is_error: true,
-                        } => Some(transcript_rows::classify_error_notice(text)),
-                        _ => None,
-                    })
-                    .unwrap_or(transcript_rows::ErrorKind::RunOrNetwork);
-                Some(match error_kind {
-                    transcript_rows::ErrorKind::AuthRequired => {
-                        ui::StatusPill::new(ui_text::text!("Authentication required"))
-                            .tone(ui::StatusTone::Warning)
-                            .icon(IconName::Warning)
-                            .into_any_element()
-                    }
-                    transcript_rows::ErrorKind::MissingExecutable => {
-                        ui::StatusPill::new(ui_text::text!("Executable not found"))
-                            .tone(ui::StatusTone::Error)
-                            .icon(IconName::AgentDangerTriangle)
-                            .into_any_element()
-                    }
-                    transcript_rows::ErrorKind::RunOrNetwork => {
-                        ui::StatusPill::new(ui_text::text!("Run failed"))
-                            .tone(ui::StatusTone::Error)
-                            .icon(IconName::AgentDangerTriangle)
-                            .into_any_element()
-                    }
-                })
             } else {
                 None
             };
@@ -604,128 +538,70 @@ impl ChatView {
         let session = self.session.read(cx);
         let kind = session.kind().clone();
         let display_name = agent_spi::agent_registry(cx).display_name(&kind);
-        let (is_warning, title, detail) = if !session.provider_registered(cx) {
+        let (tone, title, detail, retry_label) = if !session.provider_registered(cx) {
             (
-                false,
-                ui_text::text!("This agent provider is unavailable."),
+                scene::CalloutTone::Muted,
+                ui_text::text!("{agent} is unavailable", agent = display_name),
                 ui_text::text!(
                     "Enable or configure {agent} in Agent Settings.",
                     agent = display_name
                 ),
+                ui_text::text!("Check again"),
             )
         } else {
             match self.store.read(cx).model_discovery_failure(&kind)? {
                 CatalogFailureCode::MissingExecutable => (
-                    false,
-                    ui_text::text!("The agent executable was not found."),
+                    scene::CalloutTone::Muted,
+                    scene::not_installed_title(&display_name),
                     ui_text::text!(
                         "Install {agent} CLI or verify its path in Agent Settings, then retry.",
                         agent = display_name
                     ),
+                    scene::check_again_label(),
                 ),
                 CatalogFailureCode::AuthRequired => (
-                    true,
-                    ui_text::text!("Agent model discovery requires authentication."),
+                    scene::CalloutTone::Warning,
+                    scene::sign_in_title(&display_name),
                     ui_text::text!(
                         "Sign in via {agent}'s CLI in your terminal, or check Agent Settings, then retry.",
                         agent = display_name
                     ),
+                    ui_text::text!("Check again"),
                 ),
                 CatalogFailureCode::Timeout => (
-                    true,
-                    ui_text::text!("Agent model discovery timed out."),
+                    scene::CalloutTone::Warning,
+                    ui_text::text!("{agent} did not answer in time.", agent = display_name),
                     ui_text::text!("Check your connection or CLI status and retry."),
+                    ui_text::text!("Check again"),
                 ),
                 CatalogFailureCode::Failed => return None,
             }
         };
-        let status = cx.theme().status();
-        let (base_fg, raw_bg, raw_border) = if is_warning {
-            (
-                status.warning,
-                status.warning_background,
-                status.warning_border,
-            )
-        } else {
-            (status.error, status.error_background, status.error_border)
-        };
-        let (card_bg, card_border) = tinted_surface(base_fg, raw_bg, raw_border, cx);
-        let title_color = if is_warning {
-            Color::Warning
-        } else {
-            Color::Error
-        };
         let store = self.store.clone();
         Some(
-            v_flex()
-                .w_full()
-                .gap(px(8.))
-                .p(px(12.))
-                .mb(px(8.))
-                .rounded(px(12.))
-                .border_1()
-                .border_color(card_border)
-                .bg(card_bg)
-                .child(
-                    h_flex()
-                        .gap(px(8.))
-                        .items_start()
-                        .child(
-                            Icon::new(if is_warning {
-                                IconName::Warning
-                            } else {
-                                IconName::AgentDangerTriangle
-                            })
-                            .size(IconSize::Small)
-                            .color(title_color),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(
-                                    Label::new(title)
-                                        .size(LabelSize::Small)
-                                        .weight(FontWeight::MEDIUM)
-                                        .color(title_color),
-                                )
-                                .child(
-                                    Label::new(detail)
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
-                                ),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap(px(8.))
-                        .flex_wrap()
-                        .child(
-                            ui::Button::new(
-                                "open-agent-settings",
-                                ui_text::text!("Open Agent Settings"),
-                            )
-                            .style(ui::ButtonStyle::Primary)
-                            .label_size(LabelSize::Small)
-                            .on_click(|_, window, cx| {
-                                open_agent_chat_settings(window, cx);
-                            }),
-                        )
-                        .child(
-                            ui::Button::new("retry-agent-discovery", ui_text::text!("Retry"))
-                                .style(ui::ButtonStyle::Outlined)
-                                .label_size(LabelSize::Small)
-                                .start_icon(Icon::new(IconName::RotateCw).size(IconSize::XSmall))
-                                .on_click(move |_, _, cx| {
-                                    store.update(cx, |store, cx| {
-                                        store.ensure_models(kind.clone(), cx);
-                                        store.refresh_plan_usage(&kind, true, cx);
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
-                ),
+            div().w_full().mb(px(8.)).child(
+                scene::ProviderCallout::new("agent-provider-issue", tone, title, detail)
+                    .action(scene::CalloutAction {
+                        id: "open-agent-settings",
+                        label: ui_text::text!("Open Agent Settings"),
+                        style: scene::SceneButtonStyle::Secondary,
+                        on_click: Some(std::rc::Rc::new(|window, cx| {
+                            open_agent_chat_settings(window, cx);
+                        })),
+                    })
+                    .action(scene::CalloutAction {
+                        id: "retry-agent-discovery",
+                        label: retry_label,
+                        style: scene::SceneButtonStyle::Ghost,
+                        on_click: Some(std::rc::Rc::new(move |_window, cx| {
+                            store.update(cx, |store, cx| {
+                                store.ensure_models(kind.clone(), cx);
+                                store.refresh_plan_usage(&kind, true, cx);
+                                cx.notify();
+                            });
+                        })),
+                    }),
+            ),
         )
     }
 

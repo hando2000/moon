@@ -3,8 +3,7 @@ use crate::chat_style::hairline;
 use editor::Editor;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Context, Entity, ExternalPaths, FocusHandle,
-    Focusable, IntoElement, ParentElement, SharedString, Styled, Task, Window, canvas,
-    px,
+    Focusable, IntoElement, ParentElement, SharedString, Styled, Task, Window, canvas, px,
 };
 use std::time::Duration;
 use theme::ActiveTheme as _;

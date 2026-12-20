@@ -49,6 +49,9 @@ impl ChatView {
                 .children(items.map(|index| self.render_subagent_chip(index, cx)))
                 .into_any_element();
         }
+        if let [Entry::Tool(_)] = group {
+            return self.render_tree_row(items.start, window, cx);
+        }
         let group_key = match group.first() {
             Some(Entry::Tool(tool)) => format!("tools-{}", tool.id),
             _ => format!("tools-at-{}", items.start),
@@ -59,37 +62,26 @@ impl ChatView {
             .copied()
             .unwrap_or(is_live);
         let summary: SharedString = self.group_summary(items.clone(), cx).into();
-        let colors = cx.theme().colors();
-        let title = if is_live && !cx.reduce_motion() {
-            shimmer_title(
-                summary,
-                ElementId::Name(format!("{group_key}-shimmer").into()),
-                colors.text_muted,
-                colors.text,
-            )
-        } else {
-            summary.into_any_element()
-        };
-        let header = self
-            .group_header(
-                ElementId::Name(format!("{group_key}-header").into()),
-                open,
-                title,
-                cx,
-            )
-            .role(gpui::Role::Button)
-            .aria_label(self.group_summary(items.clone(), cx))
-            .aria_expanded(open)
-            .tab_index(0)
-            .on_click(cx.listener({
-                move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.group_overrides.insert(group_key.clone(), !open);
-                    cx.notify();
-                }
-            }));
 
         if let [Entry::Thinking(markdown)] = group {
+            let header = self
+                .group_header(
+                    ElementId::Name(format!("{group_key}-header").into()),
+                    open,
+                    summary.clone().into_any_element(),
+                    cx,
+                )
+                .role(gpui::Role::Button)
+                .aria_label(summary)
+                .aria_expanded(open)
+                .tab_index(0)
+                .on_click(cx.listener({
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.group_overrides.insert(group_key.clone(), !open);
+                        cx.notify();
+                    }
+                }));
             return v_flex()
                 .tab_group()
                 .w_full()
@@ -110,15 +102,49 @@ impl ChatView {
                 })
                 .into_any_element();
         }
-        let last = items.end.saturating_sub(1);
+        let any_failed = group
+            .iter()
+            .any(|entry| matches!(entry, Entry::Tool(tool) if tool.status == ToolStatus::Failed));
+        let icon_name = group
+            .iter()
+            .find_map(|entry| match entry {
+                Entry::Tool(tool) => Some(tool_icon(&tool.call)),
+                _ => None,
+            })
+            .unwrap_or(IconName::AgentChatRoundLine);
+        let view = self.this.clone();
+        let header = scene::ToolLine::new(
+            ElementId::Name(format!("{group_key}-header").into()),
+            icon_name,
+            summary,
+        )
+        .status(if is_live {
+            scene::ToolLineStatus::Running
+        } else if any_failed {
+            scene::ToolLineStatus::Failed
+        } else {
+            scene::ToolLineStatus::Done
+        })
+        .expanded(open)
+        .on_click(std::rc::Rc::new(move |_window, cx| {
+            view.update(cx, |this, cx| {
+                this.group_overrides.insert(group_key.clone(), !open);
+                cx.notify();
+            })
+            .log_err();
+        }));
         v_flex()
             .tab_group()
             .w_full()
             .child(header)
             .when(open, |this| {
-                this.child(v_flex().pt(px(CHIPS_TOP_PAD)).children(
-                    items.map(|index| self.render_tree_row(index, index < last, window, cx)),
-                ))
+                this.child(
+                    v_flex()
+                        .pl(px(scene::APPROVAL_INDENT))
+                        .pt(px(TOOL_LINE_GAP))
+                        .gap(px(TOOL_LINE_GAP))
+                        .children(items.map(|index| self.render_tree_row(index, window, cx))),
+                )
             })
             .into_any_element()
     }
@@ -126,15 +152,12 @@ impl ChatView {
     pub(super) fn render_tree_row(
         &self,
         index: usize,
-        continues: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let Some(entry) = self.entries(cx).get(index) else {
             return div().into_any_element();
         };
-        let colors = cx.theme().colors();
-        let danger = cx.theme().status().error;
         let (key, icon_name, label, detail, failed): (
             String,
             IconName,
@@ -185,149 +208,52 @@ impl ChatView {
                 .into_any_element(),
             _ => div().into_any_element(),
         });
-        let tint = if failed { danger } else { colors.text_muted };
-        let text = colors.text;
-        let accessible_label = if detail.is_empty() {
-            label.to_string()
-        } else {
-            format!("{label}: {detail}")
+        let status = match entry {
+            Entry::Tool(tool) => match tool.status {
+                ToolStatus::Running => scene::ToolLineStatus::Running,
+                ToolStatus::Failed => scene::ToolLineStatus::Failed,
+                ToolStatus::Completed | ToolStatus::Canceled => scene::ToolLineStatus::Done,
+            },
+            _ => scene::ToolLineStatus::Pending,
         };
-        let accessible_label = if failed {
-            format!("{accessible_label}, failed")
+        let status = if failed {
+            scene::ToolLineStatus::Failed
         } else {
-            accessible_label
+            status
         };
-        let hover_group: SharedString = format!("{key}-header").into();
-        let hover_text = !failed;
-        let header_row = h_flex()
-            .group(hover_group.clone())
-            .h(px(CHIP_CARD_HEIGHT))
+        let view = self.this.clone();
+        let line = scene::ToolLine::new(ElementId::Name(key.clone().into()), icon_name, label)
+            .target(detail)
+            .stats(stats)
+            .status(status)
+            .expanded(expanded)
+            .on_click(std::rc::Rc::new(move |_window, cx| {
+                view.update(cx, |this, cx| {
+                    if !this.expanded_rows.remove(&key) {
+                        this.expanded_rows.insert(key.clone());
+                    }
+                    cx.notify();
+                })
+                .log_err();
+            }));
+        v_flex()
             .w_full()
             .min_w_0()
-            .gap(px(8.))
-            .text_size(px(TOOL_TEXT_SIZE))
-            .line_height(px(TOOL_LINE_HEIGHT))
-            .child(
-                div()
-                    .id(ElementId::Name(format!("{key}-label").into()))
-                    .flex_none()
-                    .h(px(TOOL_LINE_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .text_color(tint)
-                    .when(hover_text, |this| {
-                        this.group_hover(hover_group.clone(), |style| style.text_color(text))
-                    })
-                    .child(label),
-            )
-            .child(
-                div()
-                    .id(ElementId::Name(format!("{key}-detail").into()))
-                    .min_w_0()
-                    .h(px(TOOL_LINE_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .when(detail.is_empty(), |this| this.hidden())
-                    .truncate()
-                    .text_color(tint)
-                    .when(hover_text, |this| {
-                        this.group_hover(hover_group.clone(), |style| style.text_color(text))
-                    })
-                    .child(div().min_w_0().truncate().child(detail)),
-            )
-            .when_some(stats, |this, (additions, deletions)| {
-                let status = cx.theme().status();
-                this.child(
-                    h_flex()
-                        .flex_none()
-                        .gap(px(4.))
-                        .font(code_font(cx))
-                        .text_size(px(11.))
-                        .when(additions > 0, |this| {
-                            this.child(
-                                div()
-                                    .text_color(status.created)
-                                    .child(format!("+{additions}")),
-                            )
-                        })
-                        .when(deletions > 0, |this| {
-                            this.child(
-                                div()
-                                    .text_color(status.deleted)
-                                    .child(format!("−{deletions}")),
-                            )
-                        }),
-                )
-            })
-            .child(
-                div()
-                    .size(px(18.))
-                    .flex_none()
-                    .opacity(0.)
-                    .group_hover(hover_group.clone(), |style| style.opacity(1.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        icon(
-                            if expanded {
-                                IconName::AgentArrowDown
-                            } else {
-                                IconName::AgentArrowRight
-                            },
-                            12.,
-                        )
-                        .text_color(text_faint(cx))
-                        .group_hover(hover_group, move |style| {
-                            style.text_color(if failed { danger } else { text })
-                        }),
-                    ),
-            );
-        let card = v_flex()
-            .ml(px(TREE_TEXT_GAP))
-            .my(px((TREE_ROW_HEIGHT - CHIP_CARD_HEIGHT) / 2.))
-            .min_w_0()
-            .flex_1()
-            .overflow_hidden()
-            .child(
-                div()
-                    .id(ElementId::Name(key.clone().into()))
-                    .role(gpui::Role::Button)
-                    .aria_label(accessible_label)
-                    .aria_expanded(expanded)
-                    .tab_index(0)
-                    .h(px(CHIP_CARD_HEIGHT))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .child(header_row)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if !this.expanded_rows.remove(&key) {
-                            this.expanded_rows.insert(key.clone());
-                        }
-                        cx.notify();
-                    })),
-            )
-            .children(body);
-        div()
-            .w_full()
             .flex_none()
-            .flex()
-            .flex_row()
             .with_animation(
                 ("agent-tree-row-fade", index),
-                Animation::new(FADE_IN).with_easing(ui::MoonEasing::MoonEase.curve()),
+                Animation::new(ui::motion_duration(ui::MoonDuration::SMOOTH, cx))
+                    .with_easing(ui::MoonEasing::MoonEase.curve()),
                 |this, delta| this.opacity(delta),
             )
-            .child(activity_rail(
-                icon_name,
-                tint,
-                continues,
-                hairline(0.12, cx),
-            ))
-            .child(card)
+            .child(line)
+            .children(body.map(|body| {
+                div()
+                    .pl(px(scene::APPROVAL_INDENT))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(body)
+            }))
             .into_any_element()
     }
 
@@ -586,95 +512,74 @@ impl ChatView {
     }
 
     pub(super) fn render_new_chat(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let project_name: SharedString = self
-            .session
-            .read(cx)
-            .metadata()
-            .cwd
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned().into())
-            .unwrap_or_default();
+        let (project_name, agent_name) = {
+            let session = self.session.read(cx);
+            let project_name: SharedString = session
+                .metadata()
+                .cwd
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned().into())
+                .unwrap_or_default();
+            (
+                project_name,
+                agent_spi::agent_registry(cx).display_name(session.kind()),
+            )
+        };
         let provider_issue = self.render_provider_issue(cx);
+        let view = cx.entity().downgrade();
         let welcome = provider_issue.is_none().then(|| {
-            let (kind, state) = {
-                let session = self.session.read(cx);
-                (
-                    session.kind().clone(),
-                    crate::orbit::avatar_state(session.phase(), 0, false, false).paint_state(),
-                )
-            };
-            let registry = agent_spi::agent_registry(cx);
-            let display_name = registry.display_name(&kind);
-            let icon = crate::orbit::provider_logo(&kind, cx);
-            let empty_title = ui_text::lookup_key("empty.orbit.sessions.title", "No satellites yet.");
-            let empty_sub = ui_text::lookup_key(
-                "empty.orbit.sessions.sub",
-                "Start a session to have an agent work alongside you. ⌥⌘N",
-            );
-            v_flex()
-                .w_full()
-                .items_center()
-                .gap(px(10.))
-                .pb(px(12.))
-                .child(
-                    ui::AgentAvatar::new("orbit-welcome-avatar", display_name.clone())
-                        .provider_icon(Some(icon))
-                        .size(ui::AgentAvatarSize::Custom(px(20.)))
-                        .state(state),
-                )
-                .child(
-                    Label::new(empty_title)
-                        .size(LabelSize::Large)
-                        .italic()
-                        .color(Color::Default),
-                )
-                .child(
-                    div().max_w(px(300.)).px(px(12.)).child(
-                        Label::new(empty_sub)
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    ),
-                )
-                .child(
-                    Label::new(display_name)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                )
+            scene::OrbitEmptyState::new(project_name, agent_name).on_suggestion(std::rc::Rc::new(
+                move |suggestion, window, cx| {
+                    view.update(cx, |this, cx| this.fill_composer(suggestion, window, cx))
+                        .log_err();
+                },
+            ))
         });
         v_flex()
             .size_full()
-            .justify_center()
-            .items_center()
-            .pt(px(16.))
             .child(
                 v_flex()
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .max_w(px(COMPOSER_WIDTH))
-                    .px(px(16.))
-                    .gap(px(8.))
-                    .children(welcome)
+                    .items_center()
+                    .justify_center()
+                    .when(self.docked && self.side_pane.is_none(), |this| {
+                        this.bg(cx.theme().colors().editor_background)
+                    })
                     .child(
-                        h_flex().h(px(20.)).px(px(10.)).justify_end().child(
-                            Self::footer_label_shell(IconName::AgentFolder, cx)
-                                .child(div().min_w_0().truncate().child(project_name)),
-                        ),
-                    )
-                    .children(provider_issue)
-                    .child(self.render_pill(COMPOSER_RADIUS, window, cx))
-                    .child(
-                        h_flex()
-                            .h(px(24.))
-                            .px(px(10.))
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(8.))
-                                    .child(Self::render_composer_hint())
-                                    .children(self.render_agent_update(cx)),
-                            )
-                            .children(self.render_move_to_panel(cx)),
+                        v_flex()
+                            .w_full()
+                            .max_w(px(COMPOSER_WIDTH))
+                            .p(px(16.))
+                            .gap(px(12.))
+                            .children(welcome)
+                            .children(provider_issue),
                     ),
+            )
+            .child(
+                h_flex().w_full().justify_center().child(
+                    v_flex()
+                        .w_full()
+                        .max_w(px(COMPOSER_WIDTH))
+                        .px(px(12.))
+                        .pt(px(8.))
+                        .pb(px(8.))
+                        .child(self.render_pill(window, cx))
+                        .child(
+                            h_flex()
+                                .h(px(24.))
+                                .px(px(10.))
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(8.))
+                                        .children(self.render_agent_update(cx)),
+                                )
+                                .children(self.render_move_to_panel(cx)),
+                        ),
+                ),
             )
             .into_any_element()
     }

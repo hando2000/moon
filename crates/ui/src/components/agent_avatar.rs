@@ -26,8 +26,6 @@ pub enum AgentAvatarSize {
     /// 24px — transcript rows (default).
     #[default]
     Transcript24,
-    /// 26px — `AgentErrorBlock` card header.
-    Error26,
     /// 32px — agent panel header.
     Header32,
     /// 48px — onboarding provider card.
@@ -43,7 +41,6 @@ impl AgentAvatarSize {
             Self::Inline16 => px(16.0),
             Self::List20 => px(20.0),
             Self::Transcript24 => px(24.0),
-            Self::Error26 => px(26.0),
             Self::Header32 => px(32.0),
             Self::Card48 => px(48.0),
             Self::Custom(size) => size,
@@ -671,7 +668,6 @@ mod tests {
         assert_eq!(AgentAvatarSize::Inline16.pixels(), px(16.0));
         assert!(!AgentAvatarSize::Inline16.shows_orbit_path());
         assert!(AgentAvatarSize::List20.shows_orbit_path());
-        assert_eq!(AgentAvatarSize::Error26.pixels(), px(26.0));
         assert_eq!(AgentAvatarSize::Card48.pixels(), px(48.0));
 
         // 07 §16: glyph is 56% of badge diameter.

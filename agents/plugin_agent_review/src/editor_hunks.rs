@@ -14,16 +14,20 @@ use editor::hunk_source::{
     reject_fade, visible_alpha,
 };
 use editor::{Editor, EditorMode};
+use gpui::PromptButton;
 use gpui::{AnyElement, App, Entity, Focusable as _, IntoElement, WeakEntity, Window};
 use language::Buffer;
 use project::ProjectPath;
 use text::Anchor;
-use ui::{Button, ButtonSize, ButtonStyle, prelude::*};
+use ui::prelude::*;
 use util::ResultExt as _;
 
 use crate::{
-    Fade, ShownHunk, present_hunk_diff, review_state, schedule_editor_notify, watch_reject,
-    watch_resolve,
+    Fade, ShownHunk, offer_undo, present_hunk_diff, remember_task, review_panel,
+    review_scene::{
+        DiffHunkScene, HUNK_RADIUS, HunkHandlers, HunkPhase, HunkSurface, SceneHandler, hunk_header,
+    },
+    review_state, schedule_editor_notify, watch_reject, watch_resolve,
 };
 
 pub(crate) struct AgentHunkSource {
@@ -87,6 +91,12 @@ impl ExternalHunkSource for AgentHunkSource {
         let now = Instant::now();
         let token_alpha = cx.theme().moon().accent_agent_glow.a;
         let agent_hunks = tracker.read(cx).hunks(HunkFilter::Path(path.clone()), cx);
+        let mut order: Vec<_> = agent_hunks
+            .iter()
+            .filter(|hunk| !matches!(hunk.status, HunkStatus::Stale | HunkStatus::Rejected))
+            .map(|hunk| (hunk.baseline_range.start, hunk.id))
+            .collect();
+        order.sort_by_key(|(start, id)| (*start, id.0));
         let mut shown = Vec::new();
         let mut painted = Vec::new();
         {
@@ -112,6 +122,13 @@ impl ExternalHunkSource for AgentHunkSource {
                     range: hunk.current_range.clone(),
                     buffer_id,
                     status: hunk.status.clone(),
+                    additions: hunk.additions,
+                    deletions: hunk.deletions,
+                    ordinal: order
+                        .iter()
+                        .position(|(_, id)| *id == hunk.id)
+                        .map_or(1, |index| index + 1),
+                    total: order.len().max(1),
                 });
                 painted.push(ExternalHunk {
                     range: hunk.current_range,
@@ -147,79 +164,80 @@ impl ExternalHunkSource for AgentHunkSource {
                 .find(|entry| entry.range == hunk.range)
                 .cloned()
         }?;
-        let conflicted = matches!(shown.status, HunkStatus::Conflicted { .. });
-        let pending = matches!(shown.status, HunkStatus::Pending);
-        if !conflicted && !pending {
-            return None;
-        }
-        let editor = self.editor.clone();
-        let border = cx.theme().moon().accent_agent;
-        let mut row = h_flex()
-            .gap_1()
-            .px_1()
-            .py_0p5()
-            .rounded_md()
-            .border_1()
-            .border_color(border)
-            .bg(cx.theme().colors().editor_background);
-        if conflicted {
-            let keep_session = shown.session.clone();
-            let keep_id = shown.id;
-            let take_session = shown.session.clone();
-            let take_id = shown.id;
-            row = row
-                .child(
-                    Button::new(format!("agent-keep-{}", shown.id.0), "Keep mine")
-                        .style(ButtonStyle::PrimaryHuman)
-                        .size(ButtonSize::Compact)
-                        .on_click(move |_event, _window, cx| {
-                            resolve_conflict(&keep_session, keep_id, Resolution::KeepMine, cx);
-                        }),
-                )
-                .child(
-                    Button::new(format!("agent-take-{}", shown.id.0), "Take agent's")
-                        .style(ButtonStyle::Secondary)
-                        .size(ButtonSize::Compact)
-                        .on_click(move |_event, _window, cx| {
-                            resolve_conflict(&take_session, take_id, Resolution::TakeAgent, cx);
-                        }),
-                );
-        } else {
-            let accept_session = shown.session.clone();
-            let accept_id = shown.id;
-            let accept_status = shown.status.clone();
-            let reject_session = shown.session.clone();
-            let reject_id = shown.id;
-            let reject_status = shown.status.clone();
-            row = row
-                .child(
-                    Button::new(format!("agent-accept-{}", shown.id.0), "Accept ⌘Y")
-                        .style(ButtonStyle::PrimaryHuman)
-                        .size(ButtonSize::Compact)
-                        .on_click(move |_event, _window, cx| {
-                            decide_one(&accept_session, accept_id, &accept_status, true, cx);
-                        }),
-                )
-                .child(
-                    Button::new(format!("agent-reject-{}", shown.id.0), "Reject ⌘⇧⌫")
-                        .style(ButtonStyle::Danger)
-                        .size(ButtonSize::Compact)
-                        .on_click(move |_event, _window, cx| {
-                            decide_one(&reject_session, reject_id, &reject_status, false, cx);
-                        }),
-                );
-        }
-        let diff_shown = shown.clone();
-        row = row.child(
-            Button::new(format!("agent-diff-{}", shown.id.0), "Diff")
-                .style(ButtonStyle::Secondary)
-                .size(ButtonSize::Compact)
-                .on_click(move |_event, window, cx| {
-                    open_diff(&editor, &diff_shown, window, cx);
-                }),
-        );
-        Some(row.into_any_element())
+        let phase = match shown.status {
+            HunkStatus::Pending => HunkPhase::Pending,
+            HunkStatus::Conflicted { .. } => HunkPhase::Conflicted,
+            HunkStatus::Accepted
+            | HunkStatus::Rejected
+            | HunkStatus::Stale
+            | HunkStatus::Applying => return None,
+        };
+        let registry = agent_spi::agent_registry(cx);
+        let file_name = shown
+            .path
+            .path
+            .file_name()
+            .map(|name| name.to_owned())
+            .unwrap_or_else(|| shown.path.path.as_ref().as_unix_str().to_owned());
+        let scene = DiffHunkScene {
+            id: format!("agent-hunk-{}", shown.id.0).into(),
+            agent: registry.display_name(&shown.session.provider),
+            agent_icon: Some(registry.icon(&shown.session.provider)),
+            show_avatar: true,
+            title: hunk_title(&file_name, shown.ordinal, shown.total).into(),
+            stats: Some((shown.additions, shown.deletions)),
+            lines: Vec::new(),
+            phase,
+            selected: true,
+            reduce_motion: cx.reduce_motion(),
+        };
+        let handler = |shown: &ShownHunk, action: fn(&ShownHunk, &mut App)| -> SceneHandler {
+            let shown = shown.clone();
+            Rc::new(move |_window, cx| action(&shown, cx))
+        };
+        let handlers = HunkHandlers {
+            accept: Some(handler(&shown, |shown, cx| {
+                decide_one(&shown.session, shown.id, &shown.status, true, cx);
+            })),
+            reject: Some(handler(&shown, |shown, cx| {
+                decide_one(&shown.session, shown.id, &shown.status, false, cx);
+            })),
+            keep_mine: Some(handler(&shown, |shown, cx| {
+                resolve_conflict(&shown.session, shown.id, Resolution::KeepMine, cx);
+            })),
+            take_agent: Some(handler(&shown, |shown, cx| {
+                resolve_conflict(&shown.session, shown.id, Resolution::TakeAgent, cx);
+            })),
+            select: None,
+            open_review: Some({
+                let editor = self.editor.clone();
+                let shown = shown.clone();
+                Rc::new(move |window, cx| open_diff(&editor, &shown, window, cx))
+            }),
+        };
+        // The editor lays controls out in a 420x32 box pinned to the right of the hunk's first
+        // row, so the header floats there as its own rounded surface instead of spanning the
+        // text column.
+        Some(
+            div()
+                .rounded(HUNK_RADIUS)
+                .overflow_hidden()
+                .shadow(ui::ElevationIndex::Surface.shadow(cx))
+                .child(hunk_header(&scene, &handlers, HunkSurface::Editor, cx))
+                .into_any_element(),
+        )
     }
+}
+
+/// "client.rs · hunk 1 of 2", as in the DiffHunk card header.
+pub(crate) fn hunk_title(file_name: &str, ordinal: usize, total: usize) -> String {
+    ui_text::text!(
+        "{file} · hunk {ordinal} of {total}",
+        file = file_name,
+        ordinal = ordinal,
+        total = total
+    )
+    .to_string()
 }
 
 fn glow_factor(
@@ -451,7 +469,7 @@ pub(crate) fn decide_all(hunks: &[AgentHunk], accept: bool, cx: &mut App) {
 
 /// Reject all on a session that still has hunks in more than one file waits for the confirm
 /// dialog. Writing the focused file first would reject work before that dialog can open.
-fn reject_spans_files(hunks: &[AgentHunk], cx: &App) -> bool {
+pub(crate) fn reject_spans_files(hunks: &[AgentHunk], cx: &App) -> bool {
     let Some(tracker) = agent_changes(cx) else {
         return false;
     };
@@ -477,6 +495,74 @@ fn reject_spans_files(hunks: &[AgentHunk], cx: &App) -> bool {
         }
     }
     false
+}
+
+/// Opens the Eclipse confirm dialog for a reject that reaches past the focused file, and rejects
+/// every pending hunk of the affected sessions once the person confirms.
+pub(crate) fn confirm_reject_all(hunks: &[AgentHunk], window: &mut Window, cx: &mut App) {
+    let Some(tracker) = agent_changes(cx) else {
+        return;
+    };
+    let mut sessions = Vec::new();
+    for hunk in hunks {
+        if !sessions.contains(&hunk.session) {
+            sessions.push(hunk.session.clone());
+        }
+    }
+    let pending: Vec<AgentHunk> = tracker
+        .read(cx)
+        .hunks(HunkFilter::PendingOnly, cx)
+        .into_iter()
+        .filter(|hunk| {
+            matches!(hunk.status, HunkStatus::Pending) && sessions.contains(&hunk.session)
+        })
+        .collect();
+    let files = pending
+        .iter()
+        .map(|hunk| &hunk.path)
+        .collect::<HashSet<_>>()
+        .len();
+    if files == 0 {
+        return;
+    }
+    let detail = ui_text::text!(
+        "This will reject pending changes across {files} files.",
+        files = files
+    );
+    let answer = window.prompt(
+        gpui::PromptLevel::Critical,
+        &ui_text::text!("Reject all pending changes?"),
+        Some(&detail),
+        &[
+            PromptButton::new(ui_text::text!("Reject all")),
+            PromptButton::cancel(ui_text::text!("Cancel")),
+        ],
+        cx,
+    );
+    let task = cx.spawn(async move |cx| match answer.await {
+        Ok(0) => {
+            let epochs: HashMap<_, _> = tracker.update(cx, |tracker, cx| {
+                sessions
+                    .iter()
+                    .map(|session| (session.clone(), tracker.inline_epoch(session, cx)))
+                    .collect()
+            });
+            let groups = review_panel::reject_groups(&pending, pending.clone(), &epochs);
+            let (decisions, error) = review_panel::reject_layers(&tracker, groups, cx).await;
+            cx.update(|cx| {
+                if let Some(&decision) = decisions.last() {
+                    offer_undo(decision, cx);
+                }
+                if let Some(error) = error {
+                    log::error!("reject all agent hunks failed: {error}");
+                }
+                schedule_editor_notify(cx);
+            });
+        }
+        Ok(_) => {}
+        Err(error) => log::error!("reject all confirmation failed: {error:#}"),
+    });
+    remember_task(task);
 }
 
 fn accept_ids(session: &SessionKey, ids: &[HunkId], cx: &mut App) {

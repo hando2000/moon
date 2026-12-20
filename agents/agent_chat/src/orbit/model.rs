@@ -1,25 +1,11 @@
-use agent_spi::{AgentProfileId, ContextSnapshot, SessionHandle, SessionPhase};
-use gpui::{App, SharedString};
-use ui::{AgentAvatarState, IconName};
+use agent_spi::{
+    AgentProfileId, ContextSnapshot, ProviderAvailability, SessionHandle, SessionPhase,
+};
+use gpui::App;
+use ui::IconName;
 
-/// Orbit rail width (07 §6).
-pub(crate) const RAIL_WIDTH_PX: f32 = 44.0;
-/// Orbit panel header height (C.9.1).
-pub(crate) const HEADER_HEIGHT_PX: f32 = 44.0;
-/// Avatar disc on the rail (C.5.6).
-pub(crate) const RAIL_AVATAR_PX: f32 = 28.0;
-/// Avatar disc in the panel header (C.9.1).
-pub(crate) const HEADER_AVATAR_PX: f32 = 20.0;
-/// Square slot around a rail avatar.
-pub(crate) const RAIL_SLOT_PX: f32 = 36.0;
-/// Overflow chip hit target (07 §6, at least 24×24).
-pub(crate) const OVERFLOW_CHIP_PX: f32 = 24.0;
-/// Avatars shown before the overflow chip (C.5.6).
-pub(crate) const MAX_RAIL_AVATARS: usize = 8;
-/// Default Orbit panel width (07 §6).
-pub(crate) const PANEL_WIDTH_PX: f32 = 400.0;
-/// Minimum Orbit panel width.
-pub(crate) const PANEL_MIN_PX: f32 = 320.0;
+use super::scene::{MAX_RAIL_AVATARS, OrbitAvatarState, UsageTone};
+
 /// Q8 / BR-20. Subagents are not sessions, so they never increment this.
 #[cfg(test)]
 pub(crate) const DEFAULT_CONCURRENT_SESSIONS: u8 = 4;
@@ -34,90 +20,124 @@ const QUOTA_ARC_MIN: f32 = 0.5;
 pub(crate) struct RailEntry {
     pub handle: SessionHandle,
     pub provider: AgentProfileId,
-    pub title: SharedString,
     pub phase: SessionPhase,
     pub pending_review: usize,
     pub finished_while_away: bool,
-    pub queued: bool,
     pub updated_at: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UsageTone {
-    Calm,
-    Warning,
-    Danger,
+/// One avatar per provider: its sessions collapse into the most urgent state.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ProviderEntry {
+    pub provider: AgentProfileId,
+    pub state: OrbitAvatarState,
+    pub pending_review: usize,
+    pub session_count: usize,
+    /// The session a click opens: the most urgent, then the most recent. `None` starts one.
+    pub target: Option<SessionHandle>,
 }
 
-/// Running and waiting sessions stay at the top of the rail.
-pub(crate) fn activity_rank(phase: &SessionPhase) -> u8 {
+/// Maps a session onto the avatar shapes. Color comes from this state, never from `brand_rgb`
+/// (BR-18).
+pub(crate) fn session_state(phase: &SessionPhase, finished_while_away: bool) -> OrbitAvatarState {
     match phase {
-        SessionPhase::WaitingInput | SessionPhase::NeedsAuth => 0,
-        SessionPhase::Working | SessionPhase::WarmingUp => 1,
-        SessionPhase::RateLimited { .. } | SessionPhase::Crashed { .. } => 2,
-        SessionPhase::Ready | SessionPhase::Offline { .. } | SessionPhase::Restricted => 3,
+        SessionPhase::Working | SessionPhase::WarmingUp => OrbitAvatarState::Running,
+        SessionPhase::WaitingInput => OrbitAvatarState::NeedsYou,
+        SessionPhase::NeedsAuth => OrbitAvatarState::NeedsSignIn,
+        SessionPhase::Crashed { .. } | SessionPhase::RateLimited { .. } => OrbitAvatarState::Error,
+        SessionPhase::Offline { .. } | SessionPhase::Restricted => OrbitAvatarState::Unavailable,
+        SessionPhase::Ready if finished_while_away => OrbitAvatarState::Done,
+        SessionPhase::Ready => OrbitAvatarState::Idle,
     }
 }
 
-/// At most [`MAX_RAIL_AVATARS`] stay visible; the rest become the overflow chip.
-pub(crate) fn arrange_rail(mut entries: Vec<RailEntry>) -> (Vec<RailEntry>, Vec<RailEntry>) {
-    entries.sort_by(|left, right| {
-        activity_rank(&left.phase)
-            .cmp(&activity_rank(&right.phase))
-            .then_with(|| right.updated_at.cmp(&left.updated_at))
-            .then_with(|| left.title.cmp(&right.title))
-    });
+/// What a provider shows before any of its sessions speak. `None` keeps it off the rail.
+pub(crate) fn availability_state(availability: &ProviderAvailability) -> Option<OrbitAvatarState> {
+    match availability {
+        ProviderAvailability::NeedsAuth { .. } | ProviderAvailability::NeedsKey => {
+            Some(OrbitAvatarState::NeedsSignIn)
+        }
+        ProviderAvailability::NotInstalled { .. } | ProviderAvailability::Skipped => None,
+        ProviderAvailability::Outdated { .. } | ProviderAvailability::Error { .. } => {
+            Some(OrbitAvatarState::Unavailable)
+        }
+        ProviderAvailability::Detecting
+        | ProviderAvailability::CheckingVersion
+        | ProviderAvailability::Ready { .. } => Some(OrbitAvatarState::Idle),
+    }
+}
+
+/// `providers` fixes the order and gives each provider's state without sessions. A provider
+/// that is only known through its sessions is appended after them.
+pub(crate) fn collapse_by_provider(
+    providers: &[(AgentProfileId, OrbitAvatarState)],
+    sessions: &[RailEntry],
+) -> Vec<ProviderEntry> {
+    let mut entries: Vec<ProviderEntry> = providers
+        .iter()
+        .map(|(provider, state)| ProviderEntry {
+            provider: provider.clone(),
+            state: *state,
+            pending_review: 0,
+            session_count: 0,
+            target: None,
+        })
+        .collect();
+    let mut best: Vec<Option<(u8, i64)>> = vec![None; entries.len()];
+    for session in sessions {
+        let index = match entries
+            .iter()
+            .position(|entry| entry.provider == session.provider)
+        {
+            Some(index) => index,
+            None => {
+                entries.push(ProviderEntry {
+                    provider: session.provider.clone(),
+                    state: OrbitAvatarState::Idle,
+                    pending_review: 0,
+                    session_count: 0,
+                    target: None,
+                });
+                best.push(None);
+                entries.len() - 1
+            }
+        };
+        let (Some(entry), Some(best)) = (entries.get_mut(index), best.get_mut(index)) else {
+            continue;
+        };
+        let state = session_state(&session.phase, session.finished_while_away);
+        let rank = (state.urgency(), session.updated_at);
+        if best.is_none_or(|current| rank > current) {
+            *best = Some(rank);
+            entry.target = Some(session.handle.clone());
+        }
+        if state.urgency() > entry.state.urgency() {
+            entry.state = state;
+        }
+        entry.pending_review += session.pending_review;
+        entry.session_count += 1;
+    }
+    entries
+}
+
+/// At most [`MAX_RAIL_AVATARS`] stay visible. Order is kept, except that when the rail
+/// overflows, the selected provider and those that are not idle take the visible places first.
+pub(crate) fn arrange_providers(
+    mut entries: Vec<ProviderEntry>,
+    selected: Option<&AgentProfileId>,
+) -> (Vec<ProviderEntry>, Vec<ProviderEntry>) {
     if entries.len() <= MAX_RAIL_AVATARS {
         return (entries, Vec::new());
     }
+    entries.sort_by_key(|entry| {
+        let quiet = matches!(
+            entry.state,
+            OrbitAvatarState::Idle | OrbitAvatarState::Unavailable
+        );
+        quiet && selected != Some(&entry.provider)
+    });
     let overflow = entries.split_off(MAX_RAIL_AVATARS);
     (entries, overflow)
-}
-
-/// How the rail and header paint a session. Sign-in and unavailable are not [`AgentAvatarState`]:
-/// the avatar component has no triangle or disabled glyph, so the rail draws those itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SessionMark {
-    Avatar(AgentAvatarState),
-    SignIn,
-    Offline,
-    Restricted,
-}
-
-impl SessionMark {
-    pub(crate) fn paint_state(self) -> AgentAvatarState {
-        match self {
-            Self::Avatar(state) => state,
-            Self::SignIn | Self::Offline | Self::Restricted => AgentAvatarState::Idle,
-        }
-    }
-}
-
-/// Maps a session phase onto the monochrome avatar. Color comes from this state, never from
-/// `brand_rgb` (BR-18). A queued session that is not running uses the static paused mark (Q8).
-pub(crate) fn avatar_state(
-    phase: &SessionPhase,
-    pending_review: usize,
-    finished_while_away: bool,
-    queued: bool,
-) -> SessionMark {
-    match phase {
-        SessionPhase::Working | SessionPhase::WarmingUp => {
-            SessionMark::Avatar(AgentAvatarState::Running)
-        }
-        SessionPhase::WaitingInput => SessionMark::Avatar(AgentAvatarState::NeedsYou),
-        SessionPhase::NeedsAuth => SessionMark::SignIn,
-        SessionPhase::Crashed { .. } | SessionPhase::RateLimited { .. } => {
-            SessionMark::Avatar(AgentAvatarState::Error)
-        }
-        SessionPhase::Offline { .. } => SessionMark::Offline,
-        SessionPhase::Restricted => SessionMark::Restricted,
-        SessionPhase::Ready if queued => SessionMark::Avatar(AgentAvatarState::Paused),
-        SessionPhase::Ready if finished_while_away && pending_review == 0 => {
-            SessionMark::Avatar(AgentAvatarState::Done)
-        }
-        SessionPhase::Ready => SessionMark::Avatar(AgentAvatarState::Idle),
-    }
 }
 
 /// The arc drawn on the rail. Quota under 50% stays in the tooltip; context is the arc then.
@@ -209,118 +229,200 @@ mod tests {
     use gpui::TestAppContext;
     use settings::Settings as _;
 
-    fn entry(title: &str, phase: SessionPhase) -> RailEntry {
+    fn claude() -> AgentProfileId {
+        AgentProfileId::new("claude_code")
+    }
+
+    fn codex() -> AgentProfileId {
+        AgentProfileId::new("codex")
+    }
+
+    fn entry(
+        handle: &str,
+        provider: AgentProfileId,
+        phase: SessionPhase,
+        updated_at: i64,
+    ) -> RailEntry {
         RailEntry {
-            handle: SessionHandle(title.into()),
-            provider: AgentProfileId::new("claude_code"),
-            title: title.into(),
+            handle: SessionHandle(handle.to_string().into()),
+            provider,
             phase,
             pending_review: 0,
             finished_while_away: false,
-            queued: false,
-            updated_at: 0,
+            updated_at,
+        }
+    }
+
+    fn crashed() -> SessionPhase {
+        SessionPhase::Crashed {
+            exit_code: Some(1),
+            at: chrono::Utc::now(),
+            output_tail: Vec::new(),
         }
     }
 
     #[test]
-    fn orbit_measures_follow_the_design() {
-        assert_eq!(RAIL_WIDTH_PX, 44.0);
-        assert_eq!(HEADER_HEIGHT_PX, 44.0);
-        assert_eq!(RAIL_AVATAR_PX, 28.0);
-        assert_eq!(HEADER_AVATAR_PX, 20.0);
-        assert_eq!(RAIL_SLOT_PX, 36.0);
-        assert_eq!(OVERFLOW_CHIP_PX, 24.0);
-        assert_eq!(MAX_RAIL_AVATARS, 8);
-        assert_eq!(PANEL_WIDTH_PX, 400.0);
-        assert_eq!(PANEL_MIN_PX, 320.0);
-        assert_eq!(DEFAULT_CONCURRENT_SESSIONS, 4);
+    fn sessions_of_one_provider_collapse_into_one_avatar() {
+        let providers = [
+            (claude(), OrbitAvatarState::Idle),
+            (codex(), OrbitAvatarState::Idle),
+        ];
+        let mut reviewed = entry("claude-idle", claude(), SessionPhase::Ready, 30);
+        reviewed.pending_review = 2;
+        let sessions = [
+            reviewed,
+            entry("claude-working", claude(), SessionPhase::Working, 10),
+            entry("claude-working-newer", claude(), SessionPhase::Working, 20),
+            entry("codex-waiting", codex(), SessionPhase::WaitingInput, 5),
+        ];
+        let entries = collapse_by_provider(&providers, &sessions);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].provider, claude());
+        assert_eq!(entries[0].state, OrbitAvatarState::Running);
+        assert_eq!(entries[0].session_count, 3);
+        assert_eq!(entries[0].pending_review, 2);
+        assert_eq!(
+            entries[0].target,
+            Some(SessionHandle("claude-working-newer".into()))
+        );
+        assert_eq!(entries[1].state, OrbitAvatarState::NeedsYou);
+        assert_eq!(
+            entries[1].target,
+            Some(SessionHandle("codex-waiting".into()))
+        );
+    }
+
+    #[test]
+    fn most_urgent_session_wins_the_avatar() {
+        let providers = [(claude(), OrbitAvatarState::Idle)];
+        let mut done = entry("done", claude(), SessionPhase::Ready, 90);
+        done.finished_while_away = true;
+        let mut sessions = vec![entry("idle", claude(), SessionPhase::Ready, 99), done];
+        let state = |sessions: &[RailEntry]| collapse_by_provider(&providers, sessions)[0].state;
+        assert_eq!(state(&sessions), OrbitAvatarState::Done);
+        sessions.push(entry("working", claude(), SessionPhase::Working, 1));
+        assert_eq!(state(&sessions), OrbitAvatarState::Running);
+        sessions.push(entry("sign-in", claude(), SessionPhase::NeedsAuth, 1));
+        assert_eq!(state(&sessions), OrbitAvatarState::NeedsSignIn);
+        sessions.push(entry("crashed", claude(), crashed(), 1));
+        assert_eq!(state(&sessions), OrbitAvatarState::Error);
+        sessions.push(entry("waiting", claude(), SessionPhase::WaitingInput, 0));
+        assert_eq!(state(&sessions), OrbitAvatarState::NeedsYou);
+        assert_eq!(
+            collapse_by_provider(&providers, &sessions)[0].target,
+            Some(SessionHandle("waiting".into()))
+        );
+    }
+
+    #[test]
+    fn provider_without_sessions_keeps_its_availability_state() {
+        let providers = [
+            (claude(), OrbitAvatarState::Idle),
+            (codex(), OrbitAvatarState::NeedsSignIn),
+        ];
+        let sessions = [entry("codex-idle", codex(), SessionPhase::Ready, 1)];
+        let entries = collapse_by_provider(&providers, &sessions);
+        assert_eq!(entries[0].target, None);
+        assert_eq!(entries[0].session_count, 0);
+        assert_eq!(entries[1].state, OrbitAvatarState::NeedsSignIn);
+    }
+
+    #[test]
+    fn unlisted_provider_with_a_session_still_gets_an_avatar() {
+        let providers = [(claude(), OrbitAvatarState::Idle)];
+        let sessions = [entry("codex-working", codex(), SessionPhase::Working, 1)];
+        let entries = collapse_by_provider(&providers, &sessions);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].provider, codex());
+        assert_eq!(entries[1].state, OrbitAvatarState::Running);
+    }
+
+    #[test]
+    fn availability_decides_who_is_on_the_rail() {
+        assert_eq!(
+            availability_state(&ProviderAvailability::NeedsAuth {
+                login_command: None
+            }),
+            Some(OrbitAvatarState::NeedsSignIn)
+        );
+        assert_eq!(
+            availability_state(&ProviderAvailability::NotInstalled {
+                install_command: None,
+                guide_url: None,
+            }),
+            None
+        );
+        assert_eq!(
+            availability_state(&ProviderAvailability::Detecting),
+            Some(OrbitAvatarState::Idle)
+        );
+    }
+
+    fn provider_entries(count: usize) -> Vec<ProviderEntry> {
+        (0..count)
+            .map(|index| ProviderEntry {
+                provider: AgentProfileId::new(format!("agent-{index}")),
+                state: OrbitAvatarState::Idle,
+                pending_review: 0,
+                session_count: 0,
+                target: None,
+            })
+            .collect()
     }
 
     #[test]
     fn rail_keeps_eight_avatars_and_counts_the_rest() {
-        let entries: Vec<_> = (0..10)
-            .map(|index| entry(&format!("chat-{index}"), SessionPhase::Ready))
-            .collect();
-        let (visible, overflow) = arrange_rail(entries);
+        let (visible, overflow) = arrange_providers(provider_entries(8), None);
         assert_eq!(visible.len(), 8);
+        assert!(overflow.is_empty());
+        let (visible, overflow) = arrange_providers(provider_entries(11), None);
+        assert_eq!(visible.len(), 8);
+        assert_eq!(super::super::scene::overflow_label(overflow.len()), "+3");
+        assert_eq!(visible[0].provider, AgentProfileId::new("agent-0"));
+        assert_eq!(overflow[0].provider, AgentProfileId::new("agent-8"));
+    }
+
+    #[test]
+    fn overflowing_rail_keeps_urgent_and_selected_providers_visible() {
+        let mut entries = provider_entries(10);
+        entries[9].state = OrbitAvatarState::NeedsYou;
+        let selected = AgentProfileId::new("agent-8");
+        let (visible, overflow) = arrange_providers(entries, Some(&selected));
+        let visible: Vec<_> = visible.iter().map(|entry| entry.provider.clone()).collect();
+        assert!(visible.contains(&AgentProfileId::new("agent-9")));
+        assert!(visible.contains(&selected));
+        assert_eq!(visible[2], AgentProfileId::new("agent-0"));
         assert_eq!(overflow.len(), 2);
+        assert_eq!(overflow[0].provider, AgentProfileId::new("agent-6"));
     }
 
     #[test]
-    fn waiting_sessions_sort_ahead_of_idle_ones() {
-        let entries = vec![
-            entry("later", SessionPhase::Ready),
-            entry("needs-you", SessionPhase::WaitingInput),
-            entry("running", SessionPhase::Working),
-        ];
-        let (visible, overflow) = arrange_rail(entries);
-        assert!(overflow.is_empty());
-        assert_eq!(visible[0].title.as_ref(), "needs-you");
-        assert_eq!(visible[1].title.as_ref(), "running");
-        assert_eq!(visible[2].title.as_ref(), "later");
-    }
-
-    #[test]
-    fn same_activity_sorts_newest_first() {
-        let mut older = entry("older", SessionPhase::Ready);
-        older.updated_at = 10;
-        let mut newer = entry("newer", SessionPhase::Ready);
-        newer.updated_at = 40;
-        let (visible, overflow) = arrange_rail(vec![older, newer]);
-        assert!(overflow.is_empty());
-        assert_eq!(visible[0].title.as_ref(), "newer");
-        assert_eq!(visible[1].title.as_ref(), "older");
-    }
-
-    #[test]
-    fn avatar_state_follows_phase_and_never_a_brand_color() {
+    fn session_state_follows_phase_and_never_a_brand_color() {
         assert_eq!(
-            avatar_state(&SessionPhase::Working, 0, false, false),
-            SessionMark::Avatar(AgentAvatarState::Running)
+            session_state(&SessionPhase::Working, false),
+            OrbitAvatarState::Running
         );
         assert_eq!(
-            avatar_state(&SessionPhase::WaitingInput, 0, false, false),
-            SessionMark::Avatar(AgentAvatarState::NeedsYou)
+            session_state(&SessionPhase::WaitingInput, false),
+            OrbitAvatarState::NeedsYou
         );
         assert_eq!(
-            avatar_state(&SessionPhase::NeedsAuth, 0, false, false),
-            SessionMark::SignIn
+            session_state(&SessionPhase::NeedsAuth, false),
+            OrbitAvatarState::NeedsSignIn
         );
         assert_eq!(
-            avatar_state(
+            session_state(
                 &SessionPhase::Offline {
                     previous: Box::new(SessionPhase::Ready),
                 },
-                0,
-                false,
                 false
             ),
-            SessionMark::Offline
+            OrbitAvatarState::Unavailable
         );
+        assert_eq!(session_state(&crashed(), false), OrbitAvatarState::Error);
         assert_eq!(
-            avatar_state(&SessionPhase::Restricted, 0, false, false),
-            SessionMark::Restricted
-        );
-        assert_eq!(
-            avatar_state(
-                &SessionPhase::Crashed {
-                    exit_code: Some(1),
-                    at: chrono::Utc::now(),
-                    output_tail: Vec::new(),
-                },
-                0,
-                false,
-                false
-            ),
-            SessionMark::Avatar(AgentAvatarState::Error)
-        );
-        assert_eq!(
-            avatar_state(&SessionPhase::Ready, 0, false, true),
-            SessionMark::Avatar(AgentAvatarState::Paused)
-        );
-        assert_eq!(
-            avatar_state(&SessionPhase::Ready, 0, true, false),
-            SessionMark::Avatar(AgentAvatarState::Done)
+            session_state(&SessionPhase::Ready, true),
+            OrbitAvatarState::Done
         );
         assert_eq!(
             monochrome_logo(IconName::AgentClaude, Some(0xD97757)),

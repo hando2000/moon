@@ -1,6 +1,7 @@
 mod header;
 mod model;
 mod rail;
+pub mod scene;
 
 use std::rc::Rc;
 
@@ -12,9 +13,10 @@ use workspace::{MultiWorkspace, Panel, Workspace};
 
 use crate::{AgentChatSettings, session::AgentSession};
 
-pub(crate) use header::panel_header;
-pub(crate) use model::{PANEL_MIN_PX, PANEL_WIDTH_PX, avatar_state, provider_logo};
+pub(crate) use header::{panel_header, session_strip};
+pub(crate) use model::provider_logo;
 use rail::OrbitRail;
+pub(crate) use scene::{PANEL_MIN_PX, PANEL_WIDTH_PX, panel_default_width};
 
 pub(crate) fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
@@ -66,7 +68,7 @@ pub(crate) fn register_rail(
         workspace_spi::EdgeRailSpec {
             id: SharedString::new_static("orbit"),
             side: workspace_spi::EdgeSide::Right,
-            width: px(model::RAIL_WIDTH_PX),
+            width: px(scene::RAIL_WIDTH_PX),
             order: 0,
             pending_badge: Some(Rc::new({
                 let directory = directory.clone();
@@ -113,6 +115,15 @@ pub(crate) fn open_new_session(
     let Some(kind) = default_provider(cx) else {
         return;
     };
+    open_session_with(workspace, kind, window, cx);
+}
+
+pub(crate) fn open_session_with(
+    workspace: &mut Workspace,
+    kind: AgentProfileId,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let Some(session) = crate::agent_panel::create_session(workspace, kind, window, cx) else {
         return;
     };
@@ -121,7 +132,7 @@ pub(crate) fn open_new_session(
     crate::agent_panel::open_chat(workspace, session, window, cx);
 }
 
-fn default_provider(cx: &App) -> Option<AgentProfileId> {
+pub(crate) fn default_provider(cx: &App) -> Option<AgentProfileId> {
     let settings = AgentChatSettings::get_global(cx);
     if let Some(name) = settings.default_agent.as_deref() {
         let id = AgentProfileId::new(name);
@@ -151,6 +162,12 @@ pub(crate) fn focused_session_id(window: &Window, cx: &App) -> Option<String> {
     let multi = window.root::<MultiWorkspace>().flatten()?;
     let workspace = multi.read(cx).workspace().clone();
     focused_session(&workspace.read(cx), cx).map(|session| session.read(cx).metadata().id.clone())
+}
+
+pub(crate) fn focused_provider(window: &Window, cx: &App) -> Option<AgentProfileId> {
+    let multi = window.root::<MultiWorkspace>().flatten()?;
+    let workspace = multi.read(cx).workspace().clone();
+    focused_session(workspace.read(cx), cx).map(|session| session.read(cx).kind().clone())
 }
 
 pub(crate) fn with_workspace(

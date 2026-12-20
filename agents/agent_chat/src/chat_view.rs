@@ -13,6 +13,7 @@ mod outline;
 mod persistence;
 mod queue_panel;
 mod render_helpers;
+pub mod scene;
 mod search;
 mod side_pane;
 mod todo_panel;
@@ -28,8 +29,8 @@ use crate::agent_chat_settings::AgentChatSendKey;
 use crate::{
     AgentChatSettings, MoveChatToPanel, MoveChatToTab, RenameChat, Send, Stop, SubmitAnswer,
     chat_style::{
-        Chip, accent, agent_loader, flavour_seed, flavour_word, format_elapsed, hairline, ink, mix,
-        page, text_faint, ui, wash, working_animation,
+        Chip, accent, agent_loader, flavour_seed, flavour_word, format_elapsed, hairline, ink,
+        page, text_faint, ui,
     },
     model_picker::{ModelPicker, Selection, agent_icon},
     session::{AgentSession, AgentStore, Entry, PendingQuestion, Prompt, ToolEntry, ToolStatus},
@@ -44,12 +45,11 @@ use gpui::Font;
 #[cfg(test)]
 use gpui::ListOffset;
 use gpui::{
-    Anchor, Animation, AnimationExt as _, AnyElement, App, Bounds, ClipboardItem, ContentMask,
-    Context, Entity, EventEmitter, FillOptions, FillRule, FocusHandle, Focusable, FontWeight, Hsla,
-    IntoElement, KeyContext, ObjectFit, ParentElement, PathBuilder, PathStyle, Pixels, Point,
-    Render, ScrollHandle, SharedString, StyleRefinement, Styled, Subscription, Svg, Task,
-    TextAlign, TextRun, TextStyleRefinement, Transformation, UnderlineStyle, WeakEntity, Window,
-    canvas, div, ease_out_quint, img, point, px, radians, size, svg,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, Bounds, ClipboardItem, Context, Entity,
+    EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, IntoElement, KeyContext, ObjectFit,
+    ParentElement, Pixels, Render, ScrollHandle, SharedString, StyleRefinement, Styled,
+    Subscription, Svg, Task, TextStyleRefinement, Transformation, UnderlineStyle, WeakEntity,
+    Window, canvas, div, ease_out_quint, img, point, px, radians, svg,
 };
 use gpui::{FollowMode, ListAlignment, ListState, list};
 use markdown::{
@@ -82,8 +82,6 @@ const LIST_OVERDRAW: f32 = 1200.;
 const SCROLL_BUTTON_THRESHOLD: f32 = 320.;
 const AT_BOTTOM: f32 = 2.;
 const COMPOSER_RADIUS: f32 = 26.;
-const DOCKED_COMPOSER_RADIUS: f32 = 22.;
-const SEND_BUTTON_SIZE: f32 = 28.;
 const USER_COLLAPSED_LINES: usize = 5;
 const USER_COLLAPSE_CHARS: usize = 400;
 const USER_LINE_HEIGHT: f32 = 22.;
@@ -99,27 +97,19 @@ const FIRST_ROW_BREATHING_ROOM: f32 = 10.;
 const TRANSCRIPT_BOTTOM_PAD: f32 = 32.;
 const REVEALED_HIGHLIGHT_PAD: f32 = 10.;
 const MD_BLOCK_GAP: f32 = 12.;
-const TREE_ROW_HEIGHT: f32 = 32.;
-const TREE_GUTTER: f32 = 48.;
 const TREE_TRUNK_X: f32 = 12.5;
-const TREE_BEND_RADIUS: f32 = 6.;
-const TREE_BRANCH_END_X: f32 = 28.;
-const TREE_ICON_LEFT: f32 = 32.;
-const TREE_ICON_SIZE: f32 = 16.;
-const TREE_TEXT_GAP: f32 = 8.;
 const CHIP_HEIGHT: f32 = 38.;
 const CHIP_CARD_HEIGHT: f32 = 30.;
 const CHIP_HEADER_HEIGHT: f32 = CHIP_CARD_HEIGHT - 2.;
 const CHIPS_TOP_PAD: f32 = 2.;
 const TOOL_GROUP_HEADER_HEIGHT: f32 = 26.;
+const TOOL_LINE_GAP: f32 = 4.;
 const GROUP_CHEVRON_WIDTH: f32 = 22.;
 const GROUP_HEADER_GAP: f32 = 6.;
 const TOOL_TEXT_SIZE: f32 = 12.;
 const THOUGHT_BODY_SIZE: f32 = 15.;
 const THOUGHT_CODE_SIZE: f32 = 14.;
 const TOOL_LINE_HEIGHT: f32 = 18.;
-const TOOL_SHIMMER_HALF_WIDTH: f32 = 0.36;
-const TOOL_SHIMMER_STRIP_WIDTH: f32 = 2.;
 const DETAIL_SEPARATOR: f32 = 1.;
 const BLOB_AFFORDANCE_HEIGHT: f32 = 24.;
 const CALL_WRAP_COLUMNS: usize = 80;
@@ -134,8 +124,6 @@ const REVEALED_HIGHLIGHT: Duration = Duration::from_secs(2);
 const AUTO_ADVANCE: Duration = Duration::from_millis(220);
 const USAGE_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const SEARCH_REFRESH_DELAY: Duration = Duration::from_millis(250);
-const GROUP_SHIMMER: Duration = Duration::from_millis(3400);
-const FADE_IN: Duration = Duration::from_millis(260);
 const GLIDE: Duration = Duration::from_millis(280);
 const GLIDE_FRAME: Duration = Duration::from_millis(16);
 const MAX_CONTEXT_SNIPPET_CHARS: usize = 4_000;
@@ -362,6 +350,7 @@ pub struct ChatView {
     store: Entity<AgentStore>,
     project: Entity<Project>,
     composer: Entity<Editor>,
+    composer_placeholder: SharedString,
     list: ListState,
     transcript: Transcript,
     hovered_row: Option<Row>,
@@ -440,6 +429,7 @@ pub struct ChatView {
     command_scroll: ScrollHandle,
     model_picker: PopoverMenuHandle<ModelPicker>,
     copied: Option<SharedString>,
+    install_help: Option<usize>,
     revealed_turn: Option<usize>,
     flavour_seed: u64,
     _copied_reset: Task<()>,
@@ -471,17 +461,17 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Self {
         let flavour = flavour_seed(&session.read(cx).metadata().id);
+        let placeholder = scene::composer_placeholder(
+            scene::ComposerState::Ready,
+            &agent_spi::agent_registry(cx).display_name(session.read(cx).kind()),
+        );
         let composer = cx.new(|cx| {
             let mut editor = Editor::auto_height(1, 10, window, cx);
-            editor.set_placeholder_text(
-                &ui_text::text!("Ask the agent (@ files, / commands)"),
-                window,
-                cx,
-            );
+            editor.set_placeholder_text(&placeholder, window, cx);
             editor.set_bar_cursor_width(px(1.), cx);
             editor.set_text_style_refinement(TextStyleRefinement {
-                font_size: Some(ui(14.).into()),
-                line_height: Some(ui(22.75).into()),
+                font_size: Some(ui(13.).into()),
+                line_height: Some(ui(20.).into()),
                 ..Default::default()
             });
             editor
@@ -506,7 +496,7 @@ impl ChatView {
         let diagrams = cx.new(|_| MermaidDiagrams::default());
         let images = image_viewer::ChatImageCache::new(cx);
         let initial_working = session.read(cx).is_working();
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.observe_in(&session, window, |this, session, window, cx| {
                 if session.read(cx).is_deleted() {
                     cx.emit(ItemEvent::CloseItem);
@@ -568,6 +558,11 @@ impl ChatView {
                 cx.notify();
             }),
         ];
+        if subagent.is_none()
+            && let Some(tracker) = agent_changes::agent_changes(cx)
+        {
+            subscriptions.push(cx.observe(&tracker, |_, _, cx| cx.notify()));
+        }
         let mut view = Self {
             session,
             subagent,
@@ -581,6 +576,7 @@ impl ChatView {
             store,
             project,
             composer,
+            composer_placeholder: placeholder,
             list,
             transcript: Transcript::default(),
             hovered_row: None,
@@ -659,6 +655,7 @@ impl ChatView {
             command_scroll: ScrollHandle::new(),
             model_picker: PopoverMenuHandle::default(),
             copied: None,
+            install_help: None,
             revealed_turn: None,
             flavour_seed: flavour,
             _copied_reset: Task::ready(()),
@@ -1180,9 +1177,68 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let approval_pending = !self.session.read(cx).approvals.is_empty();
+        if scene::approval_for_send_shortcut(approval_pending, self.composer_has_content(cx))
+            == Some(scene::ApprovalChoice::AllowOnce)
+        {
+            self.respond_to_approval(scene::ApprovalChoice::AllowOnce, cx);
+            return;
+        }
         self.session
             .update(cx, |session, cx| session.interrupt_for_send(cx));
         self.send(&Send, window, cx);
+    }
+
+    fn composer_has_content(&self, cx: &App) -> bool {
+        scene::send_enabled(
+            &self.composer.read(cx).text(cx),
+            self.attachments.len(),
+            self.attached_contexts.len(),
+            self.staging_count,
+        )
+    }
+
+    fn composer_state(&self, cx: &App) -> scene::ComposerState {
+        let session = self.session.read(cx);
+        match self.store.read(cx).model_discovery_failure(session.kind()) {
+            Some(agent_spi::CatalogFailureCode::AuthRequired) => scene::ComposerState::NeedsSignIn,
+            Some(agent_spi::CatalogFailureCode::MissingExecutable) => {
+                scene::ComposerState::NotInstalled
+            }
+            _ if session.run_failed() && !session.is_working() => {
+                scene::ComposerState::SessionEnded
+            }
+            _ => scene::ComposerState::Ready,
+        }
+    }
+
+    fn sync_composer_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_queued.is_some() || self.dictation_active() {
+            return;
+        }
+        let agent_name = agent_spi::agent_registry(cx).display_name(self.session.read(cx).kind());
+        let placeholder = scene::composer_placeholder(self.composer_state(cx), &agent_name);
+        if placeholder != self.composer_placeholder {
+            self.composer_placeholder = placeholder.clone();
+            self.composer.update(cx, |editor, cx| {
+                editor.set_placeholder_text(&placeholder, window, cx)
+            });
+        }
+    }
+
+    pub(crate) fn fill_composer(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer.update(cx, |editor, cx| {
+            editor.set_text(text, window, cx);
+            editor.move_to_end(&editor::actions::MoveToEnd, window, cx);
+        });
+        let focus_handle = self.composer.focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        cx.notify();
     }
 
     fn send(&mut self, _: &Send, window: &mut Window, cx: &mut Context<Self>) {
@@ -1447,6 +1503,17 @@ impl ChatView {
         context
     }
 
+    /// While a request is pending the root also answers the `ToolRow && approval` bindings, so
+    /// ⌘⇧⌫ denies from the composer without moving focus.
+    fn root_key_context(&self, cx: &App) -> KeyContext {
+        let mut context = self.key_context();
+        if !self.session.read(cx).approvals.is_empty() {
+            context.add("ToolRow");
+            context.add("approval");
+        }
+        context
+    }
+
     fn gutter(&self) -> f32 {
         if self.docked { SPACE_LG } else { SIDE_GUTTER }
     }
@@ -1478,6 +1545,9 @@ impl ChatView {
             }
         }
         self.sync_transcript(cx);
+        if self.subagent.is_none() {
+            self.sync_composer_placeholder(window, cx);
+        }
         self.update_scroll_state();
         self.refresh_diagrams(cx);
         self.release_dropped_diagram_images(window, cx);
@@ -1492,6 +1562,9 @@ impl ChatView {
             .relative()
             .flex_1()
             .min_h_0()
+            .when(self.docked && self.side_pane.is_none(), |this| {
+                this.bg(cx.theme().colors().editor_background)
+            })
             .child(
                 canvas(
                     move |bounds, _, _| container.set(Some(bounds)),
@@ -1569,7 +1642,7 @@ impl Render for ChatView {
             .map(|pending| pending.id().to_string());
         let drop_highlight = cx.theme().colors().drop_target_background;
         let root = v_flex()
-            .key_context(self.key_context())
+            .key_context(self.root_key_context(cx))
             .relative()
             .size_full()
             .when(self.side_pane.is_none(), |root| {
@@ -1591,6 +1664,9 @@ impl Render for ChatView {
             .children(self.render_link_menu())
             .on_action(cx.listener(Self::send))
             .on_action(cx.listener(Self::send_and_interrupt))
+            .on_action(cx.listener(Self::allow_once))
+            .on_action(cx.listener(Self::allow_always))
+            .on_action(cx.listener(Self::deny))
             .on_action(cx.listener(Self::stop))
             .on_action(cx.listener(Self::submit_answer))
             .on_action(cx.listener(Self::select_previous_command))
@@ -1619,7 +1695,7 @@ impl Render for ChatView {
                 .map(|pending| self.render_question_panel(pending, cx))
         }) {
             Some(panel) => panel,
-            None => self.render_pill(DOCKED_COMPOSER_RADIUS, window, cx),
+            None => self.render_pill(window, cx),
         };
         let chat = v_flex()
             .size_full()
@@ -1629,15 +1705,16 @@ impl Render for ChatView {
                     v_flex()
                         .w_full()
                         .max_w(px(COMPOSER_WIDTH))
-                        .px(px(16.))
+                        .px(px(12.))
                         .pb(px(8.))
                         .child(self.render_status_strip(cx))
+                        .children(self.render_changes_card(cx))
                         .children(self.render_approval(cx))
                         .children(self.render_provider_issue(cx))
                         .children(self.render_todo_panel(cx))
                         .children(self.render_queue_panel(cx))
                         .child(composer_area)
-                        .child(div().pt(px(8.)).child(self.render_footer(cx))),
+                        .child(self.render_footer(cx)),
                 ),
             );
         root.child(self.render_with_side_pane(chat.into_any_element(), cx))
@@ -1928,6 +2005,54 @@ mod context_tests {
         assert_eq!(
             transcript_rows::classify_error_notice("connection reset by peer"),
             transcript_rows::ErrorKind::RunOrNetwork
+        );
+    }
+
+    #[test]
+    fn error_card_offers_at_most_two_actions_and_leads_with_the_way_forward() {
+        use transcript_rows::{ErrorCardAction, ErrorSituation, error_card_actions};
+
+        assert_eq!(
+            error_card_actions(
+                ErrorSituation::Crashed { exit_code: Some(1) },
+                true,
+                false,
+                false
+            ),
+            [ErrorCardAction::RestartSession, ErrorCardAction::ViewLog]
+        );
+        assert_eq!(
+            error_card_actions(
+                ErrorSituation::Crashed { exit_code: None },
+                false,
+                false,
+                false
+            ),
+            [ErrorCardAction::OpenSettings, ErrorCardAction::ViewLog]
+        );
+        assert_eq!(
+            error_card_actions(ErrorSituation::MissingExecutable, true, true, true),
+            [ErrorCardAction::OpenSettings, ErrorCardAction::HowToInstall]
+        );
+        assert_eq!(
+            error_card_actions(ErrorSituation::MissingExecutable, true, true, false),
+            [ErrorCardAction::OpenSettings, ErrorCardAction::Retry]
+        );
+        assert_eq!(
+            error_card_actions(ErrorSituation::AuthRequired, true, true, false),
+            [ErrorCardAction::Retry, ErrorCardAction::OpenSettings]
+        );
+        assert_eq!(
+            error_card_actions(ErrorSituation::RunOrNetwork, true, true, false),
+            [ErrorCardAction::Retry]
+        );
+        assert_eq!(
+            error_card_actions(ErrorSituation::RunOrNetwork, true, false, false),
+            [ErrorCardAction::OpenSettings]
+        );
+        assert_eq!(
+            error_card_actions(ErrorSituation::Offline, false, false, true),
+            [ErrorCardAction::OpenSettings]
         );
     }
 

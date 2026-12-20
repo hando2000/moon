@@ -267,12 +267,32 @@ static VISUAL_CARDS: &[VisualCard] = &[
         name: "Toast",
         full_bleed: false,
         reduce_motion: false,
-        cells: &[VisualCell {
-            id: "announcement",
-            width: 400.0,
-            height: 240.0,
-            render: render_toast_announcement,
-        }],
+        cells: &[
+            VisualCell {
+                id: "announcement",
+                width: 400.0,
+                height: 240.0,
+                render: render_toast_announcement,
+            },
+            VisualCell {
+                id: "agent-done",
+                width: AGENT_TOAST_CELL_WIDTH,
+                height: AGENT_TOAST_CELL_HEIGHT,
+                render: render_toast_agent_done,
+            },
+            VisualCell {
+                id: "agent-needs-you",
+                width: AGENT_TOAST_CELL_WIDTH,
+                height: AGENT_TOAST_CELL_HEIGHT,
+                render: render_toast_agent_needs_you,
+            },
+            VisualCell {
+                id: "agent-error",
+                width: AGENT_TOAST_CELL_WIDTH,
+                height: AGENT_TOAST_CELL_HEIGHT,
+                render: render_toast_agent_error,
+            },
+        ],
     },
     VisualCard {
         name: "Splash",
@@ -565,7 +585,139 @@ static VISUAL_CARDS: &[VisualCard] = &[
             },
         ],
     },
+    VisualCard {
+        name: "Orbit",
+        full_bleed: false,
+        reduce_motion: true,
+        cells: &[
+            VisualCell {
+                id: "empty",
+                width: ORBIT_CELL_WIDTH,
+                height: ORBIT_CELL_HEIGHT,
+                render: render_orbit_empty,
+            },
+            VisualCell {
+                id: "working",
+                width: ORBIT_CELL_WIDTH,
+                height: ORBIT_CELL_HEIGHT,
+                render: render_orbit_working,
+            },
+            VisualCell {
+                id: "error",
+                width: ORBIT_CELL_WIDTH,
+                height: ORBIT_CELL_HEIGHT,
+                render: render_orbit_error,
+            },
+            VisualCell {
+                id: "sign-in",
+                width: ORBIT_CELL_WIDTH,
+                height: ORBIT_CELL_HEIGHT,
+                render: render_orbit_sign_in,
+            },
+        ],
+    },
+    VisualCard {
+        name: "AgentAvatar",
+        full_bleed: false,
+        reduce_motion: true,
+        cells: &[
+            VisualCell {
+                id: "states",
+                width: 820.0,
+                height: 110.0,
+                render: render_agent_avatar_states,
+            },
+            VisualCell {
+                id: "transcript-states",
+                width: 820.0,
+                height: 110.0,
+                render: render_agent_avatar_transcript_states,
+            },
+        ],
+    },
+    VisualCard {
+        name: "AgentError",
+        full_bleed: false,
+        reduce_motion: true,
+        cells: &[
+            VisualCell {
+                id: "could-not-start",
+                width: AGENT_ERROR_CELL_WIDTH,
+                height: 170.0,
+                render: render_agent_error_could_not_start,
+            },
+            VisualCell {
+                id: "stopped-unexpectedly",
+                width: AGENT_ERROR_CELL_WIDTH,
+                height: 220.0,
+                render: render_agent_error_stopped_unexpectedly,
+            },
+        ],
+    },
+    VisualCard {
+        name: "DiffHunk",
+        full_bleed: false,
+        reduce_motion: true,
+        cells: &[
+            VisualCell {
+                id: "pending",
+                width: DIFF_HUNK_CELL_WIDTH,
+                height: DIFF_HUNK_CELL_HEIGHT,
+                render: render_diff_hunk_pending,
+            },
+            VisualCell {
+                id: "accepting",
+                width: DIFF_HUNK_CELL_WIDTH,
+                height: DIFF_HUNK_CELL_HEIGHT,
+                render: render_diff_hunk_accepting,
+            },
+            VisualCell {
+                id: "accepted",
+                width: DIFF_HUNK_CELL_WIDTH,
+                height: DIFF_HUNK_CELL_HEIGHT,
+                render: render_diff_hunk_accepted,
+            },
+            VisualCell {
+                id: "rejecting",
+                width: DIFF_HUNK_CELL_WIDTH,
+                height: DIFF_HUNK_CELL_HEIGHT,
+                render: render_diff_hunk_rejecting,
+            },
+            VisualCell {
+                id: "conflicted",
+                width: DIFF_HUNK_CELL_WIDTH,
+                height: DIFF_HUNK_CELL_HEIGHT,
+                render: render_diff_hunk_conflicted,
+            },
+        ],
+    },
+    VisualCard {
+        name: "ReviewTab",
+        full_bleed: true,
+        reduce_motion: true,
+        cells: &[VisualCell {
+            id: "review",
+            width: 1200.0,
+            height: 580.0,
+            render: render_review_tab,
+        }],
+    },
 ];
+
+/// One Orbit card frame (panel 400 + rail 44, 720 tall) plus the 16px card padding on each side.
+const ORBIT_CELL_WIDTH: f32 = 476.0;
+const ORBIT_CELL_HEIGHT: f32 = 752.0;
+
+/// One agent toast (360 wide) plus the card padding, tall enough for two body lines and actions.
+const AGENT_TOAST_CELL_WIDTH: f32 = 392.0;
+const AGENT_TOAST_CELL_HEIGHT: f32 = 150.0;
+
+/// One AgentError card (400 wide) plus the card padding.
+const AGENT_ERROR_CELL_WIDTH: f32 = 432.0;
+
+/// One DiffHunk card (620 wide, header 32 and six 20px rows) plus the card padding and shadow.
+const DIFF_HUNK_CELL_WIDTH: f32 = 652.0;
+const DIFF_HUNK_CELL_HEIGHT: f32 = 200.0;
 
 /// The wide rows of the Chrome card (title bar, editor tab, editor area).
 const CHROME_WIDE_CELL_WIDTH: f32 = 1392.0;
@@ -2902,7 +3054,7 @@ impl gpui::Render for MoonComponentsTestView {
         _window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> impl gpui::IntoElement {
-        use agent_ui::{AgentErrorAction, AgentErrorBlock, ToolKind, ToolRowFrame, ToolRowStatus};
+        use agent_ui::{ToolKind, ToolRowFrame, ToolRowStatus};
         use std::f32::consts::FRAC_PI_2;
         use ui::{
             AgentAvatar, AgentAvatarSize, AgentAvatarState, Button, ButtonSize, ButtonStyle,
@@ -3050,28 +3202,9 @@ impl gpui::Render for MoonComponentsTestView {
                                     .status(ToolRowStatus::NeedsPermission { destructive: true })
                                     .show_always_allow(true),
                             )
-                            .child(
-                                AgentErrorBlock::new(
-                                    "agent_err",
-                                    "OpenCode",
-                                    "Couldn't start OpenCode",
-                                    "`opencode` was not found in PATH. Install it or set the path in Settings › Agents.",
-                                )
-                                .provider_icon(IconName::AgentOpencode)
-                                .reassurance("Your 3 unreviewed changes are safe in Review.")
-                                .log_lines([
-                                    "exec: opencode --stdio: ENOENT",
-                                    "PATH=/usr/local/bin:/usr/bin:/bin",
-                                ])
-                                .action(AgentErrorAction::restart_agent(
-                                    "err_restart",
-                                    "Restart session",
-                                ))
-                                .action(AgentErrorAction::secondary(
-                                    "err_settings",
-                                    "Open settings",
-                                )),
-                            ),
+                            .child(agent_ui::agent_error_card_cell(
+                                agent_ui::AgentErrorCardCell::CouldNotStart,
+                            )),
                     )
                     .child(
                         MoonDialog::eclipse_confirm(
@@ -3344,4 +3477,328 @@ fn render_chrome_editor_empty(_window: &mut gpui::Window, cx: &mut gpui::App) ->
             cx,
         ))
         .into_any_element()
+}
+
+fn orbit_frame(
+    rail: agent_chat::orbit_scene::OrbitRailScene,
+    header: agent_chat::orbit_scene::OrbitHeaderScene,
+    strip: Option<(&'static str, &'static str)>,
+    chat: gpui::AnyElement,
+    cx: &gpui::App,
+) -> gpui::AnyElement {
+    use agent_chat::orbit_scene::{
+        OrbitHeaderSlots, OrbitRailHandlers, PANEL_WIDTH_PX, RAIL_WIDTH_PX, orbit_header,
+        orbit_rail, session_strip,
+    };
+    use ui::prelude::*;
+    let colors = cx.theme().colors();
+    h_flex()
+        .w(px(PANEL_WIDTH_PX + RAIL_WIDTH_PX))
+        .h(px(720.0))
+        .rounded(px(10.0))
+        .overflow_hidden()
+        .bg(colors.background)
+        .child(
+            v_flex()
+                .w(px(PANEL_WIDTH_PX))
+                .h_full()
+                .border_l_1()
+                .border_color(colors.border_variant)
+                .child(orbit_header(header, OrbitHeaderSlots::default()))
+                .children(strip.map(|(title, meta)| {
+                    session_strip(
+                        SharedString::new_static(title),
+                        Some(SharedString::new_static(meta)),
+                        cx,
+                    )
+                }))
+                .child(div().flex_1().min_h_0().w_full().child(chat)),
+        )
+        .child(orbit_rail(rail, OrbitRailHandlers::default()))
+        .into_any_element()
+}
+
+fn render_orbit_empty(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    use agent_chat::{chat_scene, orbit_scene::fixtures};
+    use gpui::IntoElement as _;
+    orbit_frame(
+        fixtures::empty_rail(),
+        fixtures::empty_header(),
+        None,
+        chat_scene::empty_scene("moon-core", "Claude Code", cx).into_any_element(),
+        cx,
+    )
+}
+
+fn render_orbit_working(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    use agent_chat::{chat_scene, orbit_scene::fixtures};
+    use gpui::IntoElement as _;
+    orbit_frame(
+        fixtures::working_rail(),
+        fixtures::working_header(),
+        Some(("Add retry to HTTP client", "✎ · 2m")),
+        chat_scene::working_scene(
+            chat_scene::WorkingFixture::card(Some(ui::IconName::AgentClaude)),
+            cx,
+        )
+        .into_any_element(),
+        cx,
+    )
+}
+
+fn render_orbit_error(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    use agent_chat::{chat_scene, orbit_scene::fixtures};
+    use agent_ui::{AgentErrorAction, AgentErrorBlock, AgentErrorCause};
+    use gpui::IntoElement as _;
+    let cause = AgentErrorCause::ProcessExited {
+        exit_code: Some(1),
+        ran_for: None,
+    };
+    let mut block = AgentErrorBlock::from_cause("orbit-error-block", "Codex", &cause, 3)
+        .provider_icon(ui::IconName::AgentCodex)
+        .log_lines([
+            "error: stream disconnected before completion",
+            "exit status: 1",
+        ]);
+    for (index, (label, kind)) in agent_ui::agent_error_default_actions(&cause)
+        .into_iter()
+        .enumerate()
+    {
+        block = block.action(AgentErrorAction::with_kind(
+            ("orbit-error-action", index),
+            label,
+            kind,
+        ));
+    }
+    orbit_frame(
+        fixtures::error_rail(),
+        fixtures::error_header(),
+        Some(("Write tests for parser", "⊗ · 14:02")),
+        chat_scene::error_scene(
+            "Codex",
+            "Write property tests for the tokenizer.",
+            block,
+            cx,
+        )
+        .into_any_element(),
+        cx,
+    )
+}
+
+fn render_orbit_sign_in(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    use agent_chat::{chat_scene, orbit_scene::fixtures};
+    use gpui::IntoElement as _;
+    orbit_frame(
+        fixtures::sign_in_rail(),
+        fixtures::sign_in_header(),
+        None,
+        chat_scene::provider_scene(
+            "Antigravity",
+            "agy 1.3 is installed but signed out. Moon opens the CLI login in a terminal; your account stays on this Mac.",
+            "Claude Code",
+            "OpenCode",
+            "npm i -g opencode-ai",
+            cx,
+        )
+        .into_any_element(),
+        cx,
+    )
+}
+
+fn avatar_state_column(
+    avatar: gpui::AnyElement,
+    caption: &'static str,
+    cx: &gpui::App,
+) -> gpui::AnyElement {
+    use ui::prelude::*;
+    v_flex()
+        .gap(px(12.0))
+        .items_center()
+        .child(avatar)
+        .child(chrome_caption(caption, cx))
+        .into_any_element()
+}
+
+/// The AgentAvatar card row, drawn with the rail avatar the Orbit rail uses.
+fn render_agent_avatar_states(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    use agent_chat::orbit_scene::{OrbitAvatar, OrbitAvatarState, RAIL_AVATAR_PX};
+    use ui::prelude::*;
+    let columns: Vec<gpui::AnyElement> = [
+        ("agent-avatar-running", OrbitAvatarState::Running, "running"),
+        ("agent-avatar-idle", OrbitAvatarState::Idle, "idle"),
+        (
+            "agent-avatar-needs-you",
+            OrbitAvatarState::NeedsYou,
+            "needs you · “Needs you”",
+        ),
+        ("agent-avatar-error", OrbitAvatarState::Error, "error"),
+        (
+            "agent-avatar-done",
+            OrbitAvatarState::Done,
+            "done (full moon, 800ms)",
+        ),
+        (
+            "agent-avatar-sign-in",
+            OrbitAvatarState::NeedsSignIn,
+            "needs sign-in (▲)",
+        ),
+    ]
+    .into_iter()
+    .map(|(id, state, caption)| {
+        avatar_state_column(
+            OrbitAvatar::new(id, "Claude Code")
+                .logo(Some(IconName::AgentClaude))
+                .diameter(px(RAIL_AVATAR_PX))
+                .state(state)
+                .on_rail(true)
+                .frozen_orbit_angle(Some(-std::f32::consts::FRAC_PI_6))
+                .into_any_element(),
+            caption,
+            cx,
+        )
+    })
+    .collect();
+    h_flex()
+        .size_full()
+        .gap(px(36.0))
+        .items_center()
+        .justify_center()
+        .children(columns)
+        .into_any_element()
+}
+
+/// The same states on the transcript avatar (`ui::AgentAvatar`).
+fn render_agent_avatar_transcript_states(
+    _window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> gpui::AnyElement {
+    use ui::{AgentAvatar, AgentAvatarSize, AgentAvatarState, prelude::*};
+    let columns: Vec<gpui::AnyElement> = [
+        (
+            "agent-avatar-ui-running",
+            AgentAvatarState::Running,
+            "running",
+        ),
+        (
+            "agent-avatar-ui-thinking",
+            AgentAvatarState::Thinking,
+            "thinking",
+        ),
+        ("agent-avatar-ui-idle", AgentAvatarState::Idle, "idle"),
+        (
+            "agent-avatar-ui-needs-you",
+            AgentAvatarState::NeedsYou,
+            "needs you",
+        ),
+        ("agent-avatar-ui-error", AgentAvatarState::Error, "error"),
+        ("agent-avatar-ui-done", AgentAvatarState::Done, "done"),
+        ("agent-avatar-ui-paused", AgentAvatarState::Paused, "paused"),
+    ]
+    .into_iter()
+    .map(|(id, state, caption)| {
+        avatar_state_column(
+            AgentAvatar::new(id, "Claude Code")
+                .provider_icon(IconName::AgentClaude)
+                .size(AgentAvatarSize::Transcript24)
+                .state(state)
+                .orbit_angle(-std::f32::consts::FRAC_PI_6)
+                .into_any_element(),
+            caption,
+            cx,
+        )
+    })
+    .collect();
+    h_flex()
+        .size_full()
+        .gap(px(36.0))
+        .items_center()
+        .justify_center()
+        .children(columns)
+        .into_any_element()
+}
+
+fn render_agent_error_could_not_start(
+    _window: &mut gpui::Window,
+    _cx: &mut gpui::App,
+) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    agent_ui::agent_error_card_cell(agent_ui::AgentErrorCardCell::CouldNotStart).into_any_element()
+}
+
+fn render_agent_error_stopped_unexpectedly(
+    _window: &mut gpui::Window,
+    _cx: &mut gpui::App,
+) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    agent_ui::agent_error_card_cell(agent_ui::AgentErrorCardCell::StoppedUnexpectedly)
+        .into_any_element()
+}
+
+fn diff_hunk_cell(
+    id: &'static str,
+    phase: plugin_agent_review::review_scene::HunkPhase,
+    cx: &gpui::App,
+) -> gpui::AnyElement {
+    use plugin_agent_review::review_scene::{
+        HunkHandlers, HunkSurface, diff_hunk, diff_hunk_fixture,
+    };
+    let mut scene = diff_hunk_fixture(phase);
+    scene.id = id.into();
+    diff_hunk(&scene, &HunkHandlers::default(), HunkSurface::Editor, cx)
+}
+
+fn render_diff_hunk_pending(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    use plugin_agent_review::review_scene::HunkPhase;
+    diff_hunk_cell("diff-hunk-pending", HunkPhase::Pending, cx)
+}
+
+fn render_diff_hunk_accepting(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    use plugin_agent_review::review_scene::HunkPhase;
+    diff_hunk_cell(
+        "diff-hunk-accepting",
+        HunkPhase::Accepting { progress: 0.5 },
+        cx,
+    )
+}
+
+fn render_diff_hunk_accepted(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    use plugin_agent_review::review_scene::HunkPhase;
+    diff_hunk_cell("diff-hunk-accepted", HunkPhase::Accepted, cx)
+}
+
+fn render_diff_hunk_rejecting(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    use plugin_agent_review::review_scene::HunkPhase;
+    diff_hunk_cell(
+        "diff-hunk-rejecting",
+        HunkPhase::Rejecting { progress: 0.5 },
+        cx,
+    )
+}
+
+fn render_diff_hunk_conflicted(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    use plugin_agent_review::review_scene::HunkPhase;
+    diff_hunk_cell("diff-hunk-conflicted", HunkPhase::Conflicted, cx)
+}
+
+fn render_review_tab(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::AnyElement {
+    use plugin_agent_review::review_scene::{ReviewHandlers, review_tab, review_tab_fixture};
+    review_tab(&review_tab_fixture(), &ReviewHandlers::default(), None, cx)
+}
+
+fn render_toast_agent_done(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    workspace::toast_stack::ToastScene::agent_done().into_any_element()
+}
+
+fn render_toast_agent_needs_you(
+    _window: &mut gpui::Window,
+    _cx: &mut gpui::App,
+) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    workspace::toast_stack::ToastScene::agent_needs_you().into_any_element()
+}
+
+fn render_toast_agent_error(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    workspace::toast_stack::ToastScene::agent_error().into_any_element()
 }

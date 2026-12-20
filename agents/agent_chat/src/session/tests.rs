@@ -106,7 +106,7 @@ pub(crate) fn run_until(
     }
     panic!("the agent never reached the expected state");
 }
-pub(super) fn last_reply(session: &Entity<AgentSession>, cx: &mut TestAppContext) -> String {
+pub(crate) fn last_reply(session: &Entity<AgentSession>, cx: &mut TestAppContext) -> String {
     session.read_with(cx, |session, cx| {
         session
             .entries()
