@@ -5845,7 +5845,9 @@ impl ProjectPanel {
                     .path_for_entry(target_entry_id, cx)
                     .and_then(|path| {
                         if is_file {
-                            path.path.parent().map(|parent| parent.as_unix_str().to_string())
+                            path.path
+                                .parent()
+                                .map(|parent| parent.as_unix_str().to_string())
                         } else {
                             Some(path.path.as_unix_str().to_string())
                         }

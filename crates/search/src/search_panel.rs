@@ -152,7 +152,6 @@ fn step_through_matches(
     });
 }
 
-
 /// One replacement, undoable per buffer even after the results were searched again. The
 /// buffers are held strongly: once the results are refreshed nothing else may keep them open.
 struct ReplaceUndo {
@@ -2077,7 +2076,9 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_confirming_a_match_previews_it_and_keeps_focus_in_the_results(cx: &mut TestAppContext) {
+    async fn test_confirming_a_match_previews_it_and_keeps_focus_in_the_results(
+        cx: &mut TestAppContext,
+    ) {
         let (_, workspace, panel, mut cx) = setup(cx).await;
 
         panel.update_in(&mut cx, |panel, window, cx| {
@@ -2110,7 +2111,7 @@ mod tests {
         });
         cx.run_until_parked();
 
-        workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.update_in(&mut cx, |workspace, _window, cx| {
             let editor = workspace
                 .active_item(cx)
                 .and_then(|item| item.act_as::<Editor>(cx))
@@ -2662,7 +2663,7 @@ mod tests {
         assert_eq!(
             toast,
             Some(vec![(
-                search_panel_scene::replaced_toast_text(4, 3).to_string(),
+                search_panel_scene::replaced_toast_text(4, 3),
                 vec!["search_panel::UndoReplace"]
             )]),
             "the toast offers Undo"

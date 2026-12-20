@@ -1231,10 +1231,14 @@ mod tests {
     #[gpui::test]
     async fn responsive_chat_keeps_the_same_view_when_resized(cx: &mut TestAppContext) {
         let (setup, cx) = setup(cx).await;
+        // Widths are read right after docking, so the 240ms dock slide is turned off.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
         let chat = open_tab(&setup, cx);
         dock(&setup, &chat, cx);
+        // Orbit card: Orbit stays 400 and floats over the editor where docking would leave the
+        // editor under 560.
         for (width, height, chat_width) in
-            [(1512., 982., 400.), (1280., 800., 400.), (900., 768., 320.)]
+            [(1512., 982., 400.), (1280., 800., 400.), (900., 768., 400.)]
         {
             cx.simulate_resize(gpui::size(px(width), px(height)));
             cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -1250,6 +1254,7 @@ mod tests {
     #[gpui::test]
     async fn close_button_and_toggle_orbit_open_and_close_the_dock(cx: &mut TestAppContext) {
         let (setup, cx) = setup(cx).await;
+        cx.update(|_, cx| cx.set_reduce_motion(true));
         let chat = open_tab(&setup, cx);
         dock(&setup, &chat, cx);
         cx.simulate_resize(gpui::size(px(1512.), px(982.)));
