@@ -489,7 +489,7 @@
   },
   "search_panel": {
     "button": true,
-    "default_width": 300.0,
+    "default_width": 320.0,
     "dock": "left"
   },
   "node": {

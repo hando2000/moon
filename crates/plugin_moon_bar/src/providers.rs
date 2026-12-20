@@ -1,7 +1,9 @@
 use std::{ops::Range, sync::atomic::AtomicBool};
 
 use editor::{Editor, SelectionEffects, scroll::Autoscroll};
-use fuzzy_nucleo::{Case, LengthPenalty, PathMatchCandidateSet as NucleoPathSet, StringMatchCandidate};
+use fuzzy_nucleo::{
+    Case, LengthPenalty, PathMatchCandidateSet as NucleoPathSet, StringMatchCandidate,
+};
 use gpui::{App, Entity, SharedString, Task, TaskExt, Window};
 use project::{
     ProjectPath, WorktreeId,
@@ -20,25 +22,6 @@ pub fn builtin_providers() -> Vec<std::rc::Rc<dyn MoonBarProvider>> {
         std::rc::Rc::new(TextProvider),
         std::rc::Rc::new(LineProvider),
     ]
-}
-
-pub fn files_placeholder(window: &Window, cx: &App) -> String {
-    let Some(workspace) = Workspace::for_window(window, cx) else {
-        return "Search files".to_string();
-    };
-    let names: Vec<_> = workspace
-        .read(cx)
-        .project()
-        .read(cx)
-        .visible_worktrees(cx)
-        .map(|worktree| worktree.read(cx).root_name_str().to_string())
-        .filter(|name| !name.is_empty())
-        .collect();
-    if names.is_empty() {
-        "Search files".to_string()
-    } else {
-        format!("Search files in {}", names.join(", "))
-    }
 }
 
 fn note(id: &str, label: &str) -> MoonBarItem {
@@ -116,14 +99,12 @@ impl MoonBarProvider for FilesProvider {
             matches
                 .into_iter()
                 .map(|matched| {
-                    let label = matched.path.display(style).to_string();
-                    let highlights = ranges_from_positions(&label, &matched.positions);
-                    let id = format!(
-                        "file:{}:{}",
+                    file_item(
                         matched.worktree_id,
-                        matched.path.as_unix_str()
-                    );
-                    MoonBarItem::new(id, label).with_highlights(highlights)
+                        &matched.path,
+                        style,
+                        &matched.positions,
+                    )
                 })
                 .collect()
         })
@@ -139,17 +120,16 @@ impl MoonBarProvider for FilesProvider {
         let Some(workspace) = Workspace::for_window(window, cx) else {
             return;
         };
-        workspace
-            .update(cx, |workspace, cx| {
-                let pane = if kind == ConfirmKind::Secondary {
-                    Some(workspace.adjacent_pane(window, cx).downgrade())
-                } else {
-                    None
-                };
-                workspace
-                    .open_path(project_path, pane, true, window, cx)
-                    .detach_and_log_err(cx);
-            });
+        workspace.update(cx, |workspace, cx| {
+            let pane = if kind == ConfirmKind::Secondary {
+                Some(workspace.adjacent_pane(window, cx).downgrade())
+            } else {
+                None
+            };
+            workspace
+                .open_path(project_path, pane, true, window, cx)
+                .detach_and_log_err(cx);
+        });
     }
 }
 
@@ -179,6 +159,54 @@ fn file_candidate_sets(
         .collect()
 }
 
+pub(crate) const FILES_GROUP: &str = "Files";
+pub(crate) const COMMANDS_GROUP: &str = "Commands";
+pub(crate) const SYMBOLS_GROUP: &str = "Symbols";
+pub(crate) const TEXT_GROUP: &str = "Text";
+
+/// A Files row shows the file name with its directory dimmed after it, so the
+/// fuzzy positions over the whole path are moved onto the name alone.
+fn file_item(
+    worktree_id: usize,
+    path: &RelPath,
+    style: PathStyle,
+    positions: &[usize],
+) -> MoonBarItem {
+    let full = path.display(style).to_string();
+    let (name, directory) = split_file_label(&full, path.file_name());
+    let name_start = full.len() - name.len();
+    let name_positions: Vec<usize> = positions
+        .iter()
+        .filter_map(|position| position.checked_sub(name_start))
+        .collect();
+    let highlights = ranges_from_positions(name, &name_positions);
+    let id = format!("file:{worktree_id}:{}", path.as_unix_str());
+    let item = MoonBarItem::new(id, name.to_string())
+        .with_highlights(highlights)
+        .with_group(FILES_GROUP);
+    match directory {
+        Some(directory) => item.with_detail(directory.to_string()),
+        None => item,
+    }
+}
+
+/// Splits a displayed path into its file name and the directory before it.
+pub(crate) fn split_file_label<'a>(
+    full: &'a str,
+    file_name: Option<&str>,
+) -> (&'a str, Option<&'a str>) {
+    let name_start = match file_name {
+        Some(name) if full.ends_with(name) => full.len() - name.len(),
+        _ => full.rfind(['/', '\\']).map_or(0, |index| index + 1),
+    };
+    let name = full.get(name_start..).unwrap_or(full);
+    let directory = full
+        .get(..name_start)
+        .map(|directory| directory.trim_end_matches(['/', '\\']))
+        .filter(|directory| !directory.is_empty());
+    (name, directory)
+}
+
 fn first_files(sets: &[project::PathMatchCandidateSet], limit: usize) -> Vec<MoonBarItem> {
     let mut items = Vec::new();
     for set in sets {
@@ -188,9 +216,7 @@ fn first_files(sets: &[project::PathMatchCandidateSet], limit: usize) -> Vec<Moo
             if items.len() == limit {
                 return items;
             }
-            let label = candidate.path.display(style).to_string();
-            let id = format!("file:{worktree_id}:{}", candidate.path.as_unix_str());
-            items.push(MoonBarItem::new(id, label));
+            items.push(file_item(worktree_id, &candidate.path, style, &[]));
         }
     }
     items
@@ -248,7 +274,8 @@ impl MoonBarProvider for CommandsProvider {
                     Some(
                         MoonBarItem::new(name.clone(), label.clone())
                             .with_highlights(highlights)
-                            .with_group(group.clone()),
+                            .with_detail(group.clone())
+                            .with_group(COMMANDS_GROUP),
                     )
                 })
                 .collect()
@@ -297,10 +324,16 @@ impl MoonBarProvider for FileSymbolsProvider {
         cx: &mut App,
     ) -> Task<Vec<MoonBarItem>> {
         let Some(editor) = active_editor(window, cx) else {
-            return Task::ready(vec![note("file-symbols", "Open a file to search its symbols")]);
+            return Task::ready(vec![note(
+                "file-symbols",
+                "Open a file to search its symbols",
+            )]);
         };
         let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() else {
-            return Task::ready(vec![note("file-symbols", "Open a file to search its symbols")]);
+            return Task::ready(vec![note(
+                "file-symbols",
+                "Open a file to search its symbols",
+            )]);
         };
         let buffer_id = buffer.read(cx).remote_id();
         let outline = editor.update(cx, |editor, cx| editor.buffer_outline_items(buffer_id, cx));
@@ -323,9 +356,7 @@ impl MoonBarProvider for FileSymbolsProvider {
                 executor,
             )
             .await;
-            let Some(snapshot) = cx
-                .update(|_, cx| buffer.read(cx).snapshot().text)
-                .log_err()
+            let Some(snapshot) = cx.update(|_, cx| buffer.read(cx).snapshot().text).log_err()
             else {
                 return Vec::new();
             };
@@ -336,7 +367,11 @@ impl MoonBarProvider for FileSymbolsProvider {
                     let point = item.range.start.to_point(&snapshot);
                     let highlights = ranges_from_positions(&item.text, &matched.positions);
                     let id = format!("sym:{}:{}", point.row, point.column);
-                    Some(MoonBarItem::new(id, item.text.clone()).with_highlights(highlights))
+                    Some(
+                        MoonBarItem::new(id, item.text.clone())
+                            .with_highlights(highlights)
+                            .with_group(SYMBOLS_GROUP),
+                    )
                 })
                 .collect()
         })
@@ -378,7 +413,10 @@ impl MoonBarProvider for LineProvider {
         } else {
             format!("Line {}, column {}", row + 1, column + 1)
         };
-        Task::ready(vec![MoonBarItem::new(format!("goto:{row}:{column}"), label)])
+        Task::ready(vec![MoonBarItem::new(
+            format!("goto:{row}:{column}"),
+            label,
+        )])
     }
 
     fn confirm(&self, item: &MoonBarItem, _kind: ConfirmKind, window: &mut Window, cx: &mut App) {
@@ -399,7 +437,11 @@ fn parse_line_query(query: &str) -> Option<(u32, u32)> {
         None => (query, "1"),
     };
     let line: u32 = line.parse().ok()?;
-    let column: u32 = if column.is_empty() { 1 } else { column.parse().ok()? };
+    let column: u32 = if column.is_empty() {
+        1
+    } else {
+        column.parse().ok()?
+    };
     if line == 0 || column == 0 {
         return None;
     }
@@ -417,15 +459,14 @@ fn jump_in_active_editor(row: u32, column: u32, window: &mut Window, cx: &mut Ap
         return;
     };
     let point = Point::new(row, column);
-    editor
-        .update(cx, |editor, cx| {
-            editor.change_selections(
-                SelectionEffects::scroll(Autoscroll::center()),
-                window,
-                cx,
-                |selections| selections.select_ranges([point..point]),
-            );
-        });
+    editor.update(cx, |editor, cx| {
+        editor.change_selections(
+            SelectionEffects::scroll(Autoscroll::center()),
+            window,
+            cx,
+            |selections| selections.select_ranges([point..point]),
+        );
+    });
 }
 
 struct TextProvider;
@@ -514,7 +555,8 @@ impl MoonBarProvider for TextProvider {
                             );
                             items.push(
                                 MoonBarItem::new(id, format!("{file_name}:{}", point.row + 1))
-                                    .with_detail(detail.clone()),
+                                    .with_detail(detail.clone())
+                                    .with_group(TEXT_GROUP),
                             );
                         }
                     }
@@ -565,4 +607,34 @@ fn parse_text_id(id: &str) -> Option<(usize, u32, u32, &str)> {
     let column = parts.next()?.parse().ok()?;
     let path = parts.next()?;
     Some((worktree_id, row, column, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_rows_split_the_name_from_its_dimmed_directory() {
+        assert_eq!(
+            split_file_label("crates/client/tests/test_retry.rs", Some("test_retry.rs")),
+            ("test_retry.rs", Some("crates/client/tests"))
+        );
+        assert_eq!(
+            split_file_label("Cargo.toml", Some("Cargo.toml")),
+            ("Cargo.toml", None)
+        );
+        assert_eq!(split_file_label("a\\b.rs", None), ("b.rs", Some("a")));
+    }
+
+    #[test]
+    fn file_row_highlights_land_on_the_name_only() {
+        let path = RelPath::from_unix_str("crates/client/retry.rs").expect("path");
+        // "crates/client/" is 14 bytes; positions 0 and 15..19 hit "c" of crates and "etry".
+        let item = file_item(3, path, PathStyle::Unix, &[0, 14, 15, 16, 17]);
+        assert_eq!(item.label.as_ref(), "retry.rs");
+        assert_eq!(item.detail.as_deref(), Some("crates/client"));
+        assert_eq!(item.group.as_deref(), Some(FILES_GROUP));
+        assert_eq!(item.label_highlights, vec![0..1, 1..2, 2..3, 3..4]);
+        assert_eq!(item.id.as_ref(), "file:3:crates/client/retry.rs");
+    }
 }

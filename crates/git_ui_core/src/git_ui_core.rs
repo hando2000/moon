@@ -9,6 +9,7 @@ use project::{ProjectPath, git_store::Repository};
 use workspace::Workspace;
 
 pub mod askpass_modal;
+pub mod branch_switch_notice;
 pub mod created_worktrees;
 pub mod file_diff_view;
 pub mod git_panel_settings_content;

@@ -1,3 +1,4 @@
+pub mod dock_scene;
 mod persistence;
 pub mod terminal_element;
 pub mod terminal_panel;
@@ -1444,6 +1445,8 @@ impl Render for TerminalView {
             .then(|| terminal.foreground_process_command_name())
             .flatten();
         let show_session_header = working_directory.is_some() || foreground_process.is_some();
+        let failed_exit_code = terminal.exit_code().filter(|code| *code != 0);
+        let has_task = terminal.task().is_some();
 
         div()
             .id("terminal-view")
@@ -1603,7 +1606,39 @@ impl Render for TerminalView {
                                     cx,
                                 )
                             }),
-                    ),
+                    )
+                    .when_some(failed_exit_code, |this, code| {
+                        let on_rerun: Option<dock_scene::DockClickHandler> = has_task.then(|| {
+                            let view = cx.entity().downgrade();
+                            Rc::new(
+                                move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                                    view.update(cx, |view, cx| {
+                                        view.rerun_task(&RerunTask, window, cx);
+                                    })
+                                    .log_err();
+                                },
+                            ) as dock_scene::DockClickHandler
+                        });
+                        this.child(
+                            div()
+                                .flex_none()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .border_t_1()
+                                .border_color(cx.theme().colors().border_variant)
+                                .child(dock_scene::exit_status_line(
+                                    code,
+                                    on_rerun,
+                                    Some(Rc::new(|_, window, cx| {
+                                        window.dispatch_action(
+                                            moon_actions::agent::NewSession.boxed_clone(),
+                                            cx,
+                                        );
+                                    })),
+                                    cx,
+                                )),
+                        )
+                    }),
             )
             .children(self.context_menu.as_ref().map(|(menu, position, _)| {
                 deferred(

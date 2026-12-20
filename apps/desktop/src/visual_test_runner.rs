@@ -183,6 +183,28 @@ struct VisualCell {
     render: CellRender,
 }
 
+/// A cell drawn by a crate's `*_cell(id, window, cx)` scene function. `width` and `height` are the
+/// scene's own size; the 16px card padding is added here.
+macro_rules! scene_cell {
+    ($scene:path, $id:literal, $width:expr, $height:expr) => {
+        VisualCell {
+            id: $id,
+            width: $width + 32.0,
+            height: $height + 32.0,
+            render: |window, cx| {
+                $scene($id, window, cx).unwrap_or_else(|| missing_scene_cell($id))
+            },
+        }
+    };
+}
+
+fn missing_scene_cell(id: &'static str) -> gpui::AnyElement {
+    use ui::prelude::*;
+    div()
+        .child(format!("missing scene cell: {id}"))
+        .into_any_element()
+}
+
 static VISUAL_CARDS: &[VisualCard] = &[
     VisualCard {
         name: "PhaseLoader",
@@ -428,6 +450,118 @@ static VISUAL_CARDS: &[VisualCard] = &[
                 width: CHROME_WIDE_CELL_WIDTH,
                 height: 300.0,
                 render: render_chrome_editor_empty,
+            },
+        ],
+    },
+    VisualCard {
+        name: "ProjectPanel",
+        full_bleed: false,
+        reduce_motion: true,
+        cells: &[
+            scene_cell!(project_panel::project_panel_scene::project_panel_cell, "default", 320.0, 560.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_cell, "filter", 320.0, 560.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_cell, "packages", 320.0, 560.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_cell, "focused-root", 320.0, 560.0),
+        ],
+    },
+    VisualCard {
+        name: "ProjectPanelStates",
+        full_bleed: false,
+        reduce_motion: true,
+        cells: &[
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "hover", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "selected", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "selected-unfocused", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "multi-select", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "keyboard-focus", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "pressed", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "new-file", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "rename", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "rename-error", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "drag-over", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "drag-not-allowed", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "cut", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "agent-writing", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "agent-review", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "git", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "loading", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "no-folder", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "empty-folder", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "no-match", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "permission-denied", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "offline", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "root-missing", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "large-folder", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "not-git", 268.0, 300.0),
+            scene_cell!(project_panel::project_panel_scene::project_panel_states_cell, "context-menu", 268.0, 300.0),
+        ],
+    },
+    VisualCard {
+        name: "SearchPanel",
+        full_bleed: false,
+        reduce_motion: true,
+        cells: &[
+            scene_cell!(search::search_panel_cell, "empty", 320.0, 430.0),
+            scene_cell!(search::search_panel_cell, "searching", 320.0, 430.0),
+            scene_cell!(search::search_panel_cell, "results", 320.0, 430.0),
+            scene_cell!(search::search_panel_cell, "replace", 320.0, 430.0),
+            scene_cell!(search::search_panel_cell, "filters", 320.0, 430.0),
+            scene_cell!(search::search_panel_cell, "no-results", 320.0, 430.0),
+            scene_cell!(search::search_panel_cell, "invalid-regex", 320.0, 430.0),
+            scene_cell!(search::search_panel_cell, "indexing", 320.0, 430.0),
+            scene_cell!(search::search_panel_cell, "too-many", 320.0, 430.0),
+            scene_cell!(search::search_panel_cell, "replace-confirm", 320.0, 430.0),
+            scene_cell!(search::search_panel_cell, "unreadable", 320.0, 430.0),
+            scene_cell!(search::search_panel_cell, "scoped", 320.0, 430.0),
+        ],
+    },
+    VisualCard {
+        name: "MoonBar",
+        full_bleed: false,
+        reduce_motion: true,
+        cells: &[
+            scene_cell!(plugin_moon_bar::moon_bar_cell, "open", 680.0, 300.0),
+            scene_cell!(plugin_moon_bar::moon_bar_cell, "commands", 680.0, 300.0),
+            scene_cell!(plugin_moon_bar::moon_bar_cell, "empty", 680.0, 320.0),
+        ],
+    },
+    VisualCard {
+        name: "WorkspaceControls",
+        full_bleed: false,
+        reduce_motion: true,
+        cells: &[
+            scene_cell!(title_bar::title_controls::title_controls_cell, "project-button", 420.0, 52.0),
+            scene_cell!(title_bar::title_controls::title_controls_cell, "project-switcher", 324.0, 360.0),
+            scene_cell!(title_bar::title_controls::title_controls_cell, "project-switcher-loading", 324.0, 170.0),
+            scene_cell!(title_bar::title_controls::title_controls_cell, "branch-picker", 324.0, 260.0),
+            scene_cell!(title_bar::title_controls::title_controls_cell, "branch-switch-changes", 324.0, 100.0),
+            scene_cell!(title_bar::title_controls::title_controls_cell, "account-menu", 284.0, 220.0),
+            scene_cell!(title_bar::title_controls::title_controls_cell, "language-server", 284.0, 150.0),
+            scene_cell!(title_bar::title_controls::title_controls_cell, "language-mode", 264.0, 180.0),
+            scene_cell!(git_ui::git_panel_scene::cell, "git-changes", 300.0, 330.0),
+            scene_cell!(git_ui::git_panel_scene::cell, "git-clean", 300.0, 330.0),
+            scene_cell!(git_ui::git_panel_scene::cell, "git-conflicts", 300.0, 330.0),
+            scene_cell!(git_ui::git_panel_scene::cell, "git-pushing", 300.0, 330.0),
+            scene_cell!(git_ui::git_panel_scene::cell, "git-push-failed", 300.0, 330.0),
+            scene_cell!(git_ui::git_panel_scene::cell, "git-not-repo", 300.0, 330.0),
+            scene_cell!(outline_panel::outline_scene::cell, "outline-symbols", 300.0, 330.0),
+            scene_cell!(outline_panel::outline_scene::cell, "outline-loading", 300.0, 330.0),
+            scene_cell!(outline_panel::outline_scene::cell, "outline-unsupported", 300.0, 330.0),
+            scene_cell!(workspace::pane::tab_bar_scene_cell, "tabs-default", 640.0, 34.0),
+            scene_cell!(workspace::pane::tab_bar_scene_cell, "tabs-hover", 640.0, 80.0),
+            scene_cell!(workspace::pane::tab_bar_scene_cell, "tabs-overflow", 640.0, 300.0),
+            scene_cell!(workspace::pane::tab_bar_scene_cell, "tabs-close-modified", 400.0, 160.0),
+            scene_cell!(terminal_view::dock_scene::cell, "dock-terminal-running", 440.0, 230.0),
+            scene_cell!(terminal_view::dock_scene::cell, "dock-terminal-error", 440.0, 230.0),
+            scene_cell!(terminal_view::dock_scene::cell, "dock-terminal-none", 440.0, 230.0),
+            scene_cell!(terminal_view::dock_scene::cell, "dock-output", 440.0, 230.0),
+            scene_cell!(diagnostics::problems_scene::cell, "dock-problems", 440.0, 230.0),
+            scene_cell!(diagnostics::problems_scene::cell, "dock-problems-empty", 440.0, 230.0),
+            VisualCell {
+                id: "shell-banners",
+                width: 952.0,
+                height: 112.0,
+                render: ui::shell_banner_preview,
             },
         ],
     },
@@ -1991,6 +2125,40 @@ mod tests {
             u64::from(comparison.diff_pixel_count),
             u64::from(comparison.total_pixels),
         ));
+    }
+
+    /// Scene cells live in their crates; the runner's copy must list every one at the same size.
+    #[test]
+    fn scene_cards_match_their_crates() {
+        let expectations: [(&str, &[(&str, f32, f32)]); 10] = [
+            ("SearchPanel", search::SEARCH_PANEL_CELLS),
+            ("WorkspaceControls", git_ui::git_panel_scene::GIT_PANEL_CELLS),
+            ("WorkspaceControls", outline_panel::outline_scene::OUTLINE_PANEL_CELLS),
+            ("WorkspaceControls", workspace::pane::TAB_BAR_CELLS),
+            ("WorkspaceControls", terminal_view::dock_scene::DOCK_TERMINAL_CELLS),
+            ("WorkspaceControls", diagnostics::problems_scene::DOCK_PROBLEMS_CELLS),
+            ("ProjectPanel", project_panel::project_panel_scene::PROJECT_PANEL_CELLS),
+            (
+                "ProjectPanelStates",
+                project_panel::project_panel_scene::PROJECT_PANEL_STATES_CELLS,
+            ),
+            ("MoonBar", plugin_moon_bar::MOON_BAR_CELLS),
+            ("WorkspaceControls", title_bar::title_controls::TITLE_CONTROLS_CELLS),
+        ];
+        for (card_name, cells) in expectations {
+            let card = VISUAL_CARDS
+                .iter()
+                .find(|card| card.name == card_name)
+                .unwrap_or_else(|| panic!("missing card {card_name}"));
+            for (id, width, height) in cells {
+                let cell = card
+                    .cells
+                    .iter()
+                    .find(|cell| cell.id == *id)
+                    .unwrap_or_else(|| panic!("{card_name} is missing cell {id}"));
+                assert_eq!((cell.width, cell.height), (width + 32.0, height + 32.0), "{card_name}/{id}");
+            }
+        }
     }
 }
 

@@ -8,6 +8,7 @@ mod ssh_config;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Utc};
@@ -24,8 +25,9 @@ pub use remote_connections::{navigate_to_positions, open_remote_project};
 use disconnected_overlay::DisconnectedOverlay;
 use fuzzy_nucleo::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
-    Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    Subscription, Task, TaskExt, WeakEntity, Window, actions, px,
+    Action, AnimationExt as _, AnyElement, App, Context, DismissEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, Subscription, Task, TaskExt, WeakEntity, Window, actions,
+    px,
 };
 
 use picker::{
@@ -42,7 +44,8 @@ use dev_container::{DevContainerContext, find_devcontainer_configs};
 use moon_actions::{AttachToRunningContainer, OpenDevContainer, OpenRecent, OpenRemote};
 use ui::{
     ButtonLike, ContextMenu, Divider, HighlightedLabel, Indicator, KeyBinding, ListItem,
-    ListItemSpacing, ListSubHeader, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip, prelude::*,
+    ListItemSpacing, ListSubHeader, PopoverMenu, PopoverMenuHandle, SkeletonRows, TintColor,
+    Tooltip, prelude::*,
 };
 use util::{ResultExt, paths::PathExt};
 use workspace::{
@@ -101,6 +104,44 @@ enum ProjectPickerEntry {
     /// whether the picker was invoked for new-window behavior and whether this was a primary or
     /// secondary confirm.
     RecentProject(StringMatch),
+    /// Stands in for the recent list while the database read is still running, once it has
+    /// taken longer than [`RECENT_SKELETON_DELAY`].
+    RecentSkeleton,
+}
+
+/// The recent list shows a skeleton only after this long, so fast loads never flash one.
+pub const RECENT_SKELETON_DELAY: Duration = Duration::from_millis(400);
+/// The title bar's project switcher is a 300px popover.
+const POPOVER_WIDTH_REMS: f32 = 18.75;
+const POPOVER_SKELETON_ROWS: usize = 4;
+
+pub fn show_recent_skeleton(recent_loaded: bool, elapsed: Duration) -> bool {
+    !recent_loaded && elapsed >= RECENT_SKELETON_DELAY
+}
+
+/// Section titles of the project switcher popover (the modal keeps its longer titles).
+pub fn project_switcher_section_title(section: ProjectSwitcherSection) -> SharedString {
+    match section {
+        ProjectSwitcherSection::OpenNow => ui_text::text!("Open now"),
+        ProjectSwitcherSection::Recent => ui_text::text!("Recent"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectSwitcherSection {
+    OpenNow,
+    Recent,
+}
+
+/// The fixed rows under the project switcher's lists, in card order, with the action that
+/// supplies each row's keycap.
+pub fn project_switcher_footer_labels() -> [SharedString; 4] {
+    [
+        ui_text::text!("Open folder…"),
+        ui_text::text!("Open in new window…"),
+        ui_text::text!("Clone repository…"),
+        ui_text::text!("Home"),
+    ]
 }
 
 fn is_selectable_entry(entry: &ProjectPickerEntry) -> bool {
@@ -710,6 +751,20 @@ impl RecentProjects {
                 }),
             );
         }
+        if style == ProjectPickerStyle::Popover {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(RECENT_SKELETON_DELAY).await;
+                this.update_in(cx, |this, window, cx| {
+                    this.picker.update(cx, |picker, cx| {
+                        if !picker.delegate.recent_loaded {
+                            picker.update_matches(picker.query(cx), window, cx);
+                        }
+                    })
+                })
+                .log_err();
+            })
+            .detach();
+        }
         // We do not want to block the UI on a potentially lengthy call to DB, so we're gonna swap
         // out workspace locations once the future runs to completion.
         let db = WorkspaceDb::global(cx);
@@ -793,7 +848,7 @@ impl RecentProjects {
                 window_project_groups,
                 ProjectPickerStyle::Popover,
             );
-            let list = Self::new(delegate, fs, 20., window, cx);
+            let list = Self::new(delegate, fs, POPOVER_WIDTH_REMS, window, cx);
             list.picker.focus_handle(cx).focus(window, cx);
             list
         })
@@ -890,12 +945,25 @@ impl Focusable for RecentProjects {
 
 impl Render for RecentProjects {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
+        let is_popover = self.picker.read(cx).delegate.is_popover();
+        let content = v_flex()
             .key_context("RecentProjects")
             .on_action(cx.listener(Self::handle_toggle_open_menu))
             .on_action(cx.listener(Self::handle_remove_selected))
             .on_action(cx.listener(Self::handle_add_to_workspace))
-            .child(self.picker.clone())
+            .child(self.picker.clone());
+        if is_popover {
+            content
+                .with_animation(
+                    "project-switcher-open",
+                    gpui::Animation::new(ui::motion_duration(ui::MoonDuration::SWIFT, cx))
+                        .with_easing(gpui::ease_out_quint()),
+                    |content, delta| content.opacity(delta),
+                )
+                .into_any_element()
+        } else {
+            content.into_any_element()
+        }
     }
 }
 
@@ -912,6 +980,8 @@ pub struct RecentProjectsDelegate {
     focus_handle: FocusHandle,
     style: ProjectPickerStyle,
     actions_menu_handle: PopoverMenuHandle<ContextMenu>,
+    recent_loaded: bool,
+    opened_at: Instant,
 }
 
 impl RecentProjectsDelegate {
@@ -937,11 +1007,18 @@ impl RecentProjectsDelegate {
             focus_handle,
             style,
             actions_menu_handle: PopoverMenuHandle::default(),
+            recent_loaded: false,
+            opened_at: Instant::now(),
         }
     }
 
     pub fn set_workspaces(&mut self, workspaces: Vec<RecentWorkspace>) {
         self.workspaces = workspaces;
+        self.recent_loaded = true;
+    }
+
+    fn is_popover(&self) -> bool {
+        self.style == ProjectPickerStyle::Popover
     }
 
     fn filtered_entries_include_remote_project(&self) -> bool {
@@ -952,7 +1029,7 @@ impl RecentProjectsDelegate {
 
     fn entry_is_remote_project(&self, entry: &ProjectPickerEntry) -> bool {
         match entry {
-            ProjectPickerEntry::Header(_) => false,
+            ProjectPickerEntry::Header(_) | ProjectPickerEntry::RecentSkeleton => false,
             ProjectPickerEntry::OpenFolder { index, .. } => self
                 .open_folders
                 .get(*index)
@@ -979,7 +1056,11 @@ impl PickerDelegate for RecentProjectsDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        ui_text::text!("Search projects…").as_str().into()
+        if self.is_popover() {
+            ui_text::text!("Switch project").as_str().into()
+        } else {
+            ui_text::text!("Search projects…").as_str().into()
+        }
     }
 
     fn match_count(&self) -> usize {
@@ -1118,7 +1199,11 @@ impl PickerDelegate for RecentProjectsDelegate {
         };
 
         if has_projects_to_show {
-            entries.push(ProjectPickerEntry::Header(ui_text::text!("This Window")));
+            entries.push(ProjectPickerEntry::Header(if self.is_popover() {
+                project_switcher_section_title(ProjectSwitcherSection::OpenNow)
+            } else {
+                ui_text::text!("This Window")
+            }));
 
             if is_empty_query {
                 for id in 0..self.window_project_groups.len() {
@@ -1142,10 +1227,19 @@ impl PickerDelegate for RecentProjectsDelegate {
             !recent_matches.is_empty()
         };
 
-        if has_recent_to_show {
-            entries.push(ProjectPickerEntry::Header(ui_text::text!(
-                "Recent Projects"
+        if self.is_popover() && show_recent_skeleton(self.recent_loaded, self.opened_at.elapsed()) {
+            entries.push(ProjectPickerEntry::Header(project_switcher_section_title(
+                ProjectSwitcherSection::Recent,
             )));
+            entries.push(ProjectPickerEntry::RecentSkeleton);
+        }
+
+        if has_recent_to_show {
+            entries.push(ProjectPickerEntry::Header(if self.is_popover() {
+                project_switcher_section_title(ProjectSwitcherSection::Recent)
+            } else {
+                ui_text::text!("Recent Projects")
+            }));
 
             if is_empty_query {
                 for (id, workspace) in self.workspaces.iter().enumerate() {
@@ -1171,7 +1265,7 @@ impl PickerDelegate for RecentProjectsDelegate {
             self.selected_index = self
                 .filtered_entries
                 .iter()
-                .position(|e| !matches!(e, ProjectPickerEntry::Header(_)))
+                .position(is_selectable_entry)
                 .unwrap_or(0);
         }
         self.snap_selection_to_first_non_header_match = true;
@@ -1236,6 +1330,24 @@ impl PickerDelegate for RecentProjectsDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
         match self.filtered_entries.get(ix)? {
+            ProjectPickerEntry::RecentSkeleton => Some(
+                SkeletonRows::new(POPOVER_SKELETON_ROWS)
+                    .flat()
+                    .into_any_element(),
+            ),
+            ProjectPickerEntry::Header(title) if self.is_popover() => Some(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .pt(px(6.0))
+                    .pb(px(2.0))
+                    .text_size(px(10.0))
+                    .line_height(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().colors().text_placeholder)
+                    .child(title.to_uppercase())
+                    .into_any_element(),
+            ),
             ProjectPickerEntry::Header(title) => Some(
                 v_flex()
                     .w_full()
@@ -1705,71 +1817,84 @@ impl PickerDelegate for RecentProjectsDelegate {
         };
 
         if popover_style {
+            let [open_folder, open_in_new_window, clone_repository, home] =
+                project_switcher_footer_labels();
+            let row = |id: &'static str, label: SharedString, binding: Option<KeyBinding>| {
+                ButtonLike::new(id).full_width().child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .justify_between()
+                        .child(Label::new(label))
+                        .children(binding.map(|binding| binding.size(px(11.0)))),
+                )
+            };
+            let workspace = self.workspace.clone();
             return Some(
                 v_flex()
                     .flex_1()
-                    .p_1p5()
-                    .gap_1()
+                    .p_1()
                     .border_t_1()
                     .border_color(cx.theme().colors().border_variant)
-                    .child({
-                        ButtonLike::new("open_local_folder")
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap_1()
-                                    .justify_between()
-                                    .child(Label::new(ui_text::text!("Open Local Folders")))
-                                    .child(KeyBinding::for_action_in(
-                                        &workspace::Open {
-                                            create_new_window: Some(self.create_new_window),
-                                        },
-                                        &focus_handle,
-                                        cx,
-                                    )),
-                            )
-                            .on_click({
-                                let workspace = self.workspace.clone();
-                                let create_new_window = self.create_new_window;
-                                move |_, window, cx| {
-                                    open_local_project(
-                                        workspace.clone(),
-                                        create_new_window,
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            })
-                    })
                     .child(
-                        ButtonLike::new("open_remote_folder")
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap_1()
-                                    .justify_between()
-                                    .child(Label::new(ui_text::text!("Open Remote Folder")))
-                                    .child(KeyBinding::for_action(
-                                        &OpenRemote {
-                                            from_existing_connection: false,
-                                            create_new_window: Some(self.create_new_window),
-                                        },
-                                        cx,
-                                    )),
-                            )
-                            .on_click({
-                                let create_new_window = self.create_new_window;
-                                move |_, window, cx| {
-                                    window.dispatch_action(
-                                        OpenRemote {
-                                            from_existing_connection: false,
-                                            create_new_window: Some(create_new_window),
-                                        }
-                                        .boxed_clone(),
-                                        cx,
-                                    )
-                                }
-                            }),
+                        row(
+                            "open_folder",
+                            open_folder,
+                            Some(KeyBinding::for_action_in(
+                                &workspace::Open {
+                                    create_new_window: None,
+                                },
+                                &focus_handle,
+                                cx,
+                            )),
+                        )
+                        .on_click({
+                            let workspace = workspace.clone();
+                            move |_, window, cx| {
+                                open_local_project(workspace.clone(), false, window, cx);
+                            }
+                        }),
+                    )
+                    .child(
+                        row(
+                            "open_in_new_window",
+                            open_in_new_window,
+                            Some(KeyBinding::for_action_in(
+                                &workspace::Open {
+                                    create_new_window: Some(true),
+                                },
+                                &focus_handle,
+                                cx,
+                            )),
+                        )
+                        .on_click(move |_, window, cx| {
+                            open_local_project(workspace.clone(), true, window, cx);
+                        }),
+                    )
+                    .child(row("clone_repository", clone_repository, None).on_click(
+                        |_, window, cx| {
+                            // Built by name so this crate does not depend on `git` for one action.
+                            if let Some(action) = cx.build_action("git::Clone", None).log_err() {
+                                window.dispatch_action(action, cx);
+                            }
+                        },
+                    ))
+                    .child(
+                        row(
+                            "open_home",
+                            home,
+                            Some(KeyBinding::for_action_in(
+                                &moon_actions::workspace::OpenHome,
+                                &focus_handle,
+                                cx,
+                            )),
+                        )
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(
+                                moon_actions::workspace::OpenHome.boxed_clone(),
+                                cx,
+                            );
+                        }),
                     )
                     .into_any(),
             );

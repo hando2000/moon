@@ -1,5 +1,6 @@
 use gpui::AppContext as _;
 pub mod items;
+pub mod problems_scene;
 mod toolbar_controls;
 
 mod buffer_diagnostics;
@@ -43,7 +44,7 @@ use text::{BufferId, OffsetRangeExt};
 use theme::ActiveTheme;
 use toolbar_controls::DiagnosticsToolbarEditor;
 pub use toolbar_controls::ToolbarControls;
-use ui::{EmptyState, Icon, IconName, Label, h_flex, prelude::*};
+use ui::{Icon, IconName, Label, h_flex, prelude::*};
 use util::ResultExt;
 use workspace::{
     ItemNavHistory, Workspace,
@@ -136,11 +137,7 @@ impl Render for ProjectDiagnosticsEditor {
         let child = if warning_count + self.summary.error_count == 0
             && self.editor.read(cx).is_empty(cx)
         {
-            let label = if self.summary.warning_count == 0 {
-                ui_text::text!(id = "empty.problems.title", "Clear sky.")
-            } else {
-                ui_text::text!("No errors in workspace")
-            };
+            let label = ui_text::text!("No errors in workspace");
             v_flex()
                 .key_context("EmptyPane")
                 .size_full()
@@ -150,7 +147,7 @@ impl Render for ProjectDiagnosticsEditor {
                 .text_center()
                 .bg(cx.theme().colors().editor_background)
                 .child(if self.summary.warning_count == 0 {
-                    EmptyState::new(label).into_any_element()
+                    problems_scene::problems_empty_state().into_any_element()
                 } else {
                     Label::new(label).color(Color::Muted).into_any_element()
                 })

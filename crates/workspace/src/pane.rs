@@ -51,8 +51,7 @@ use ui::{
     right_click_menu,
 };
 use util::{
-    ResultExt, debug_panic, markdown::MarkdownInlineCode, maybe, paths::PathStyle,
-    serde::default_true, truncate_and_remove_front,
+    ResultExt, debug_panic, maybe, paths::PathStyle, serde::default_true, truncate_and_remove_front,
 };
 
 /// A selected entry in e.g. project panel.
@@ -2467,11 +2466,15 @@ impl Pane {
                     let answer_task = pane.update_in(cx, |pane, window, cx| {
                         if pane.save_modals_spawned.insert(item_id) {
                             pane.activate_item(item_ix, true, true, window, cx);
-                            let prompt = dirty_message_for(item.project_path(cx), path_style);
+                            let prompt = dirty_message_for(
+                                item.project_path(cx),
+                                item.tab_content_text(0, cx),
+                                path_style,
+                            );
                             Some(window.prompt(
                                 PromptLevel::Warning,
                                 &prompt,
-                                None,
+                                Some(DIRTY_PROMPT_DETAIL),
                                 &[
                                     PromptButton::new(ui_text::text!("Save")),
                                     PromptButton::new(ui_text::text!("Don't Save")),
@@ -3590,51 +3593,55 @@ impl Pane {
 
         let focus_handle = self.focus_handle.clone();
 
-        let navigate_backward = IconButton::new("navigate_backward", IconName::ArrowLeft)
-            .icon_size(IconSize::Small)
-            .on_click({
-                let entity = cx.entity();
-                move |_, window, cx| {
-                    entity.update(cx, |pane, cx| {
-                        pane.navigate_backward(&Default::default(), window, cx)
-                    })
-                }
-            })
-            .disabled(!self.can_navigate_backward())
-            .tooltip({
-                let focus_handle = focus_handle.clone();
-                move |window, cx| {
-                    Tooltip::for_action_in(
-                        ui_text::text!("Go Back"),
-                        &GoBack,
-                        &window.focused(cx).unwrap_or_else(|| focus_handle.clone()),
-                        cx,
-                    )
-                }
-            });
+        let navigate_backward = tab_bar_history_button(
+            "navigate_backward",
+            IconName::ChevronLeft,
+            self.can_navigate_backward(),
+        )
+        .on_click({
+            let entity = cx.entity();
+            move |_, window, cx| {
+                entity.update(cx, |pane, cx| {
+                    pane.navigate_backward(&Default::default(), window, cx)
+                })
+            }
+        })
+        .tooltip({
+            let focus_handle = focus_handle.clone();
+            move |window, cx| {
+                Tooltip::for_action_in(
+                    ui_text::text!("Go Back"),
+                    &GoBack,
+                    &window.focused(cx).unwrap_or_else(|| focus_handle.clone()),
+                    cx,
+                )
+            }
+        });
 
-        let navigate_forward = IconButton::new("navigate_forward", IconName::ArrowRight)
-            .icon_size(IconSize::Small)
-            .on_click({
-                let entity = cx.entity();
-                move |_, window, cx| {
-                    entity.update(cx, |pane, cx| {
-                        pane.navigate_forward(&Default::default(), window, cx)
-                    })
-                }
-            })
-            .disabled(!self.can_navigate_forward())
-            .tooltip({
-                let focus_handle = focus_handle.clone();
-                move |window, cx| {
-                    Tooltip::for_action_in(
-                        ui_text::text!("Go Forward"),
-                        &GoForward,
-                        &window.focused(cx).unwrap_or_else(|| focus_handle.clone()),
-                        cx,
-                    )
-                }
-            });
+        let navigate_forward = tab_bar_history_button(
+            "navigate_forward",
+            IconName::ChevronRight,
+            self.can_navigate_forward(),
+        )
+        .on_click({
+            let entity = cx.entity();
+            move |_, window, cx| {
+                entity.update(cx, |pane, cx| {
+                    pane.navigate_forward(&Default::default(), window, cx)
+                })
+            }
+        })
+        .tooltip({
+            let focus_handle = focus_handle.clone();
+            move |window, cx| {
+                Tooltip::for_action_in(
+                    ui_text::text!("Go Forward"),
+                    &GoForward,
+                    &window.focused(cx).unwrap_or_else(|| focus_handle.clone()),
+                    cx,
+                )
+            }
+        });
 
         let underline_track = SlideTrack::keyed(("pane-terminator", cx.entity_id()), window, cx);
         let mut tab_items = self
@@ -3752,6 +3759,11 @@ impl Pane {
     ) -> AnyElement {
         let render_trailing_tab_button = self.render_trailing_tab_button.clone();
         let trailing_button = render_trailing_tab_button(self, window, cx);
+        let hidden_tabs = hidden_tab_count(
+            self.tab_bar_scroll_handle.bounds(),
+            (0..unpinned_tabs.len())
+                .filter_map(|index| self.tab_bar_scroll_handle.bounds_for_item(index)),
+        );
         let tab_bar = self
             .configure_tab_bar_start(
                 TabBar::new("tab_bar").terminator(underline_track, terminator_variant),
@@ -3782,7 +3794,10 @@ impl Pane {
                 trailing_button,
                 tab_count,
                 cx,
-            ));
+            ))
+            .when(hidden_tabs > 0, |tab_bar| {
+                tab_bar.child(self.render_tab_overflow(hidden_tabs, cx))
+            });
         tab_bar.into_any_element()
     }
 
@@ -3843,6 +3858,57 @@ impl Pane {
                     )),
             )
             .into_any_element()
+    }
+
+    fn overflow_rows(&self, cx: &App) -> Vec<TabOverflowRow> {
+        self.items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let markers = item
+                    .project_path(cx)
+                    .map(|path| crate::markers::file_markers(&path, cx))
+                    .unwrap_or_default();
+                TabOverflowRow {
+                    index,
+                    name: item.tab_content_text(0, cx),
+                    indicator: tab_indicator(item.as_ref(), &markers, cx),
+                }
+            })
+            .collect()
+    }
+
+    fn render_tab_overflow(&self, hidden_tabs: usize, cx: &mut Context<Pane>) -> impl IntoElement {
+        let pane = cx.weak_entity();
+        h_flex()
+            .h(Tab::container_height(cx))
+            .flex_none()
+            .px(px(4.0))
+            .child(
+                PopoverMenu::new("tab-overflow-menu")
+                    .trigger(tab_overflow_chip(hidden_tabs, cx))
+                    .anchor(Anchor::TopLeft)
+                    .menu(move |window, cx| {
+                        let pane = pane.upgrade()?;
+                        let rows = pane.read(cx).overflow_rows(cx);
+                        let on_activate: TabOverflowActivate = Rc::new({
+                            let pane = pane.downgrade();
+                            move |index, window, cx| {
+                                pane.update(cx, |pane, cx| {
+                                    pane.activate_item(index, true, true, window, cx);
+                                })
+                                .log_err();
+                            }
+                        });
+                        Some(tab_overflow_menu(
+                            rows,
+                            TAB_OVERFLOW_MENU_ROWS,
+                            Some(on_activate),
+                            window,
+                            cx,
+                        ))
+                    }),
+            )
     }
 
     fn render_unpinned_tabs_container(
@@ -4514,16 +4580,28 @@ fn default_render_tab_bar_buttons(
     };
     // Ideally we would return a vec of elements here to pass directly to the [TabBar]'s
     // `end_slot`, but due to needing a view here that isn't possible.
+    let focus_handle = pane.focus_handle.clone();
     let right_children = h_flex()
         // Instead we need to replicate the spacing from the [TabBar]'s `end_slot` here.
         .gap(DynamicSpacing::Base04.rems(cx))
         .child(
+            tab_bar_action_button("new-file", IconName::Plus)
+                .tooltip(move |_window, cx| {
+                    Tooltip::for_action_in(ui_text::text!("New file"), &NewFile, &focus_handle, cx)
+                })
+                .on_click(cx.listener(|_pane, _, window, cx| {
+                    window.dispatch_action(NewFile.boxed_clone(), cx);
+                })),
+        )
+        .child(
             PopoverMenu::new("pane-tab-bar-split")
                 .trigger_with_tooltip(
-                    IconButton::new("split", IconName::Split)
-                        .icon_size(IconSize::Small)
+                    tab_bar_action_button("split", IconName::Split)
                         .disabled(!can_clone && !can_split_move),
-                    Tooltip::text(ui_text::text!("Split Pane")),
+                    Tooltip::for_action_title(
+                        ui_text::text!("Split right"),
+                        &SplitRight::default(),
+                    ),
                 )
                 .anchor(Anchor::TopRight)
                 .with_handle(pane.split_item_context_menu_handle.clone())
@@ -4565,8 +4643,7 @@ fn default_render_tab_bar_buttons(
         )
         .child({
             let zoomed = pane.is_zoomed();
-            IconButton::new("toggle_zoom", IconName::Maximize)
-                .icon_size(IconSize::Small)
+            tab_bar_action_button("toggle_zoom", IconName::Maximize)
                 .toggle_state(zoomed)
                 .selected_icon(IconName::Minimize)
                 .on_click(cx.listener(|pane, _, window, cx| {
@@ -4590,22 +4667,12 @@ fn default_render_tab_bar_buttons(
 }
 
 fn default_render_trailing_tab_button(
-    pane: &mut Pane,
+    _pane: &mut Pane,
     _window: &mut Window,
-    cx: &mut Context<Pane>,
+    _cx: &mut Context<Pane>,
 ) -> Option<AnyElement> {
-    let focus_handle = pane.focus_handle.clone();
-    Some(
-        IconButton::new("new-file", IconName::Plus)
-            .icon_size(IconSize::Small)
-            .tooltip(move |_window, cx| {
-                Tooltip::for_action_in(ui_text::text!("New File"), &NewFile, &focus_handle, cx)
-            })
-            .on_click(cx.listener(|_pane, _, window, cx| {
-                window.dispatch_action(NewFile.boxed_clone(), cx);
-            }))
-            .into_any_element(),
-    )
+    // The "+" lives with split and maximize at the end of the tab bar.
+    None
 }
 
 impl Focusable for Pane {
@@ -5284,23 +5351,30 @@ impl NavHistoryState {
     }
 }
 
-fn dirty_message_for(buffer_path: Option<ProjectPath>, path_style: PathStyle) -> String {
-    let path = buffer_path.as_ref().and_then(|p| {
-        let path = p.path.display(path_style);
-        if path.is_empty() { None } else { Some(path) }
-    });
-    match path {
-        Some(path) => {
-            let path = truncate_and_remove_front(&path, 80);
-            ui_text::text!(
-                "{path} contains unsaved edits. Do you want to save it?",
-                path = MarkdownInlineCode(path.as_str())
-            )
-            .to_string()
-        }
-        None => ui_text::text!("This buffer contains unsaved edits. Do you want to save it?")
-            .to_string(),
-    }
+/// The detail line of the close-modified-tab dialog.
+pub const DIRTY_PROMPT_DETAIL: &str = "Your changes will be lost if you don't save them.";
+
+/// "Save changes to client.rs?": the file name, or the tab's title for buffers without a path.
+fn dirty_message_for(
+    buffer_path: Option<ProjectPath>,
+    tab_title: SharedString,
+    path_style: PathStyle,
+) -> String {
+    let file_name = buffer_path
+        .as_ref()
+        .and_then(|project_path| {
+            project_path
+                .path
+                .file_name()
+                .map(|name| name.to_string())
+                .or_else(|| {
+                    let path = project_path.path.display(path_style).to_string();
+                    (!path.is_empty()).then_some(path)
+                })
+        })
+        .unwrap_or_else(|| tab_title.to_string());
+    let file_name = truncate_and_remove_front(&file_name, 80);
+    ui_text::text!("Save changes to {file}?", file = file_name).to_string()
 }
 
 pub fn tab_details(items: &[Box<dyn ItemHandle>], _window: &Window, cx: &App) -> Vec<usize> {
@@ -5335,6 +5409,368 @@ fn tab_indicator(
         }
     }
     TabIndicator::resolve(state)
+}
+
+/// ‹ and ›: disabled history buttons use `text-disabled` and take no hover (spec 11 §1).
+fn tab_bar_history_button(id: &'static str, icon: IconName, enabled: bool) -> IconButton {
+    IconButton::new(id, icon)
+        .icon_size(IconSize::Small)
+        .disabled(!enabled)
+}
+
+/// "+", split and maximize at the end of the tab bar.
+fn tab_bar_action_button(id: &'static str, icon: IconName) -> IconButton {
+    IconButton::new(id, icon)
+        .icon_size(IconSize::Small)
+        .icon_color(Color::Muted)
+}
+
+/// How many tabs are scrolled out of view, from the last layout of the tab strip.
+fn hidden_tab_count(
+    viewport: gpui::Bounds<Pixels>,
+    tabs: impl Iterator<Item = gpui::Bounds<Pixels>>,
+) -> usize {
+    if viewport.size.width <= Pixels::ZERO {
+        return 0;
+    }
+    // Sub-pixel layout rounding should not count a fully shown tab as hidden.
+    let tolerance = px(1.0);
+    tabs.filter(|tab| {
+        tab.left() < viewport.left() - tolerance || tab.right() > viewport.right() + tolerance
+    })
+    .count()
+}
+
+/// The "+8 ⌄" chip that opens the list of every tab in the pane.
+fn tab_overflow_chip(hidden_tabs: usize, cx: &App) -> ui::ButtonLike {
+    let colors = cx.theme().colors();
+    ui::ButtonLike::new("tab-overflow")
+        .style(ButtonStyle::Subtle)
+        .size(ButtonSize::None)
+        .child(
+            h_flex()
+                .h(px(22.0))
+                .px(px(6.0))
+                .gap(px(3.0))
+                .rounded(px(4.0))
+                .bg(colors.ghost_element_hover)
+                .text_size(px(12.0))
+                .text_color(colors.text_muted)
+                .child(format!("+{hidden_tabs}"))
+                .child(
+                    Icon::new(IconName::ChevronDown)
+                        .size(IconSize::Custom(rems_from_px(px(10.0))))
+                        .color(Color::Muted),
+                ),
+        )
+}
+
+/// The overflow list shows this many tabs, then "… N more".
+const TAB_OVERFLOW_MENU_ROWS: usize = 10;
+
+/// A tab in the overflow list.
+#[derive(Clone, Debug)]
+struct TabOverflowRow {
+    index: usize,
+    name: SharedString,
+    indicator: Option<TabIndicator>,
+}
+
+type TabOverflowActivate = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+fn open_tab_switcher(window: &mut Window, cx: &mut App) {
+    match cx.build_action("tab_switcher::Toggle", None) {
+        Ok(action) => window.dispatch_action(action, cx),
+        Err(error) => log::error!("tab switcher is unavailable: {error}"),
+    }
+}
+
+fn overflow_more_label(total: usize, shown: usize) -> Option<SharedString> {
+    let more = total.saturating_sub(shown);
+    (more > 0).then(|| ui_text::text!("… {count} more", count = more))
+}
+
+fn tab_overflow_marker(indicator: Option<TabIndicator>, cx: &App) -> AnyElement {
+    let moon = cx.theme().moon();
+    let (glyph, color) = match indicator {
+        Some(
+            TabIndicator::AgentEditing
+            | TabIndicator::AgentPendingReview
+            | TabIndicator::AgentConflicted,
+        ) => ("◐", moon.accent_agent),
+        Some(TabIndicator::FileConflict) => ("▲", cx.theme().status().warning),
+        Some(TabIndicator::Modified) => ("●", cx.theme().colors().text_muted),
+        None => return gpui::Empty.into_any_element(),
+    };
+    div()
+        .text_size(px(11.0))
+        .text_color(color)
+        .child(glyph)
+        .into_any_element()
+}
+
+/// The searchable tab list behind the overflow chip: "Find a tab", the pane's tabs with their
+/// markers, then Close all saved and Close all.
+fn tab_overflow_menu(
+    rows: Vec<TabOverflowRow>,
+    max_rows: usize,
+    on_activate: Option<TabOverflowActivate>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ContextMenu> {
+    let total = rows.len();
+    let switcher_keys = cx
+        .build_action("tab_switcher::Toggle", None)
+        .ok()
+        .map(|action| ui::KeyBinding::for_action(action.as_ref(), cx));
+    ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
+        menu = menu.fixed_width(px(280.0).into()).custom_entry(
+            {
+                let switcher_keys = switcher_keys.clone();
+                move |_window, cx| {
+                    h_flex()
+                        .w_full()
+                        .gap(px(6.0))
+                        .text_color(cx.theme().colors().text_placeholder)
+                        .child(
+                            Icon::new(IconName::MagnifyingGlass)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .child(div().flex_1().child(ui_text::text!("Find a tab")))
+                        .children(switcher_keys.clone())
+                        .into_any_element()
+                }
+            },
+            open_tab_switcher,
+        );
+        menu = menu.header(ui_text::text!("Open in this pane · {count}", count = total));
+        for row in rows.iter().take(max_rows).cloned() {
+            let on_activate = on_activate.clone();
+            let index = row.index;
+            menu = menu.custom_entry(
+                move |_window, cx| {
+                    h_flex()
+                        .w_full()
+                        .gap(px(6.0))
+                        .child(
+                            Icon::new(IconName::FileCode)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .child(div().flex_1().truncate().child(row.name.clone()))
+                        .child(tab_overflow_marker(row.indicator, cx))
+                        .into_any_element()
+                },
+                move |window, cx| {
+                    if let Some(on_activate) = &on_activate {
+                        on_activate(index, window, cx);
+                    }
+                },
+            );
+        }
+        if let Some(more) = overflow_more_label(total, max_rows) {
+            menu = menu.custom_entry(
+                move |_window, _cx| Label::new(more.clone()).into_any_element(),
+                open_tab_switcher,
+            );
+        }
+        menu.separator()
+            .action(
+                ui_text::text!("Close all saved"),
+                CloseCleanItems::default().boxed_clone(),
+            )
+            .custom_entry(
+                |_window, cx| {
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .child(Label::new(ui_text::text!("Close all")).color(Color::Error))
+                        .child(ui::KeyBinding::for_action(&CloseAllItems::default(), cx))
+                        .into_any_element()
+                },
+                |window, cx| {
+                    window.dispatch_action(CloseAllItems::default().boxed_clone(), cx);
+                },
+            )
+    })
+}
+
+/// The tab bar cells of the Workspace controls card: id, width, height.
+pub const TAB_BAR_CELLS: &[(&str, f32, f32)] = &[
+    ("tabs-default", 640.0, 34.0),
+    ("tabs-hover", 640.0, 80.0),
+    ("tabs-overflow", 640.0, 300.0),
+    ("tabs-close-modified", 400.0, 160.0),
+];
+
+fn scene_tab(name: &'static str, selected: bool, track: Option<SlideTrack>) -> Tab {
+    Tab::new(SharedString::new_static(name))
+        .toggle_state(selected)
+        .underline_anchor(track)
+        .child(
+            h_flex()
+                .gap(px(6.0))
+                .child(
+                    Icon::new(IconName::FileCode)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(ui::tab_label(name, None, false, false, selected)),
+        )
+}
+
+fn scene_tab_bar(
+    id: &'static str,
+    names: &[&'static str],
+    active: usize,
+    history_enabled: bool,
+    hovered_action: Option<&'static str>,
+    hidden_tabs: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> TabBar {
+    let track = SlideTrack::keyed(id, window, cx);
+    let hover = cx.theme().colors().ghost_element_hover;
+    let action = |button_id: &'static str, icon: IconName| {
+        div()
+            .rounded(px(4.0))
+            .when(hovered_action == Some(button_id), |this| this.bg(hover))
+            .child(tab_bar_action_button(button_id, icon))
+    };
+    TabBar::new(id)
+        .terminator(track.clone(), TabIndicator::terminator_variant(None, true))
+        .start_child(tab_bar_history_button(
+            "navigate_backward",
+            IconName::ChevronLeft,
+            history_enabled,
+        ))
+        .start_child(tab_bar_history_button(
+            "navigate_forward",
+            IconName::ChevronRight,
+            history_enabled,
+        ))
+        .children(names.iter().enumerate().map(|(index, name)| {
+            let selected = index == active;
+            scene_tab(name, selected, selected.then(|| track.clone()))
+        }))
+        .when(hidden_tabs > 0, |this| {
+            this.child(
+                h_flex()
+                    .px(px(4.0))
+                    .child(tab_overflow_chip(hidden_tabs, cx)),
+            )
+        })
+        .end_child(
+            h_flex()
+                .gap(DynamicSpacing::Base04.rems(cx))
+                .child(action("new-file", IconName::Plus))
+                .child(action("split", IconName::Split))
+                .child(action("toggle_zoom", IconName::Maximize)),
+        )
+}
+
+/// A preview cell of the Workspace controls card, drawn with the live tab bar parts.
+pub fn tab_bar_scene_cell(id: &str, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    let files = ["lib.rs", "client.rs", "retry.rs", "policy.rs"];
+    let element =
+        match id {
+            "tabs-default" => scene_tab_bar("tabs-default", &files, 1, false, None, 0, window, cx)
+                .into_any_element(),
+            "tabs-hover" => {
+                div()
+                    .relative()
+                    .size_full()
+                    .child(scene_tab_bar(
+                        "tabs-hover",
+                        &files,
+                        1,
+                        true,
+                        Some("split"),
+                        0,
+                        window,
+                        cx,
+                    ))
+                    .child(div().absolute().right(px(12.0)).top(px(30.0)).child(
+                        ui::tooltip_container(cx, |container, _| {
+                            container.child(
+                                h_flex()
+                                    .gap_4()
+                                    .child(ui_text::text!("Split right"))
+                                    .child(ui::Kbd::new("⌘\\")),
+                            )
+                        }),
+                    ))
+                    .into_any_element()
+            }
+            "tabs-overflow" => {
+                let rows = [
+                    ("client.rs", None),
+                    ("retry.rs", Some(TabIndicator::AgentPendingReview)),
+                    ("policy.rs", Some(TabIndicator::Modified)),
+                    ("Cargo.toml", None),
+                ]
+                .into_iter()
+                .chain(std::iter::repeat(("mod.rs", None)).take(8))
+                .enumerate()
+                .map(|(index, (name, indicator))| TabOverflowRow {
+                    index,
+                    name: SharedString::new_static(name),
+                    indicator,
+                })
+                .collect();
+                let menu = tab_overflow_menu(rows, 4, None, window, cx);
+                div()
+                    .relative()
+                    .size_full()
+                    .child(scene_tab_bar(
+                        "tabs-overflow",
+                        &["client.rs", "retry.rs", "policy.rs", "mod.rs"],
+                        1,
+                        true,
+                        None,
+                        8,
+                        window,
+                        cx,
+                    ))
+                    .child(div().absolute().left(px(330.0)).top(px(38.0)).child(menu))
+                    .into_any_element()
+            }
+            "tabs-close-modified" => {
+                let title = dirty_message_for(None, "client.rs".into(), PathStyle::Unix);
+                let buttons = [
+                    PromptButton::new(ui_text::text!("Save")),
+                    PromptButton::new(ui_text::text!("Don't Save")),
+                    PromptButton::cancel(ui_text::text!("Cancel")),
+                ];
+                let plan = crate::dialog::plan_prompt_buttons(
+                    PromptLevel::Warning,
+                    Some(DIRTY_PROMPT_DETAIL),
+                    &buttons,
+                );
+                let style = |index: usize| {
+                    plan.button_styles
+                        .get(index)
+                        .copied()
+                        .unwrap_or(ButtonStyle::Secondary)
+                };
+                let button = |index: usize| {
+                    Button::new(("prompt-action", index), buttons[index].label().to_string())
+                        .style(style(index))
+                        .size(ButtonSize::Medium)
+                };
+                ui::MoonDialog::new("tabs-close-modified", title)
+                    .variant(plan.variant)
+                    .size(plan.size)
+                    .body(DIRTY_PROMPT_DETAIL)
+                    .footer_start(button(1))
+                    .footer_action(button(2))
+                    .footer_action(button(0))
+                    .into_any_element()
+            }
+            _ => return None,
+        };
+    Some(element)
 }
 
 /// The parent directories an item shows to tell same-named tabs apart: the item's text at
@@ -8839,10 +9275,10 @@ mod tests {
         add_labeled_item(&pane, "untitled", false, cx);
         // Act: this should trigger a scroll
         add_labeled_item(&pane, "untitled", false, cx);
-        // Assert
+        // Assert: five tabs and the drop target; "+" sits with the tab bar end buttons.
         let tab_bar_scroll_handle =
             pane.update_in(cx, |pane, _window, _cx| pane.tab_bar_scroll_handle.clone());
-        assert_eq!(tab_bar_scroll_handle.children_count(), 7);
+        assert_eq!(tab_bar_scroll_handle.children_count(), 6);
         let tab_bounds = cx.debug_bounds("TAB-4").unwrap();
         let new_tab_button_bounds = cx.debug_bounds("ICON-Plus").unwrap();
         let scroll_bounds = tab_bar_scroll_handle.bounds();
@@ -9642,18 +10078,48 @@ mod tests {
     }
 
     #[test]
-    fn test_dirty_message_for_escapes_markdown_in_path() {
+    fn test_hidden_tab_count_counts_tabs_outside_the_strip() {
+        let viewport =
+            gpui::Bounds::new(gpui::point(px(100.0), px(0.0)), size(px(300.0), px(34.0)));
+        let tab =
+            |left: f32| gpui::Bounds::new(gpui::point(px(left), px(0.0)), size(px(80.0), px(34.0)));
+        let tabs = [
+            tab(20.0),
+            tab(100.0),
+            tab(180.0),
+            tab(320.4),
+            tab(380.0),
+            tab(460.0),
+        ];
+        assert_eq!(hidden_tab_count(viewport, tabs.into_iter()), 3);
+        let empty = gpui::Bounds::new(gpui::point(px(0.0), px(0.0)), size(px(0.0), px(0.0)));
+        assert_eq!(hidden_tab_count(empty, tabs.into_iter()), 0);
+    }
+
+    #[test]
+    fn test_overflow_more_label() {
+        assert_eq!(
+            overflow_more_label(12, 4)
+                .as_ref()
+                .map(|label| label.as_ref()),
+            Some("… 8 more")
+        );
+        assert_eq!(overflow_more_label(3, 10), None);
+    }
+
+    #[test]
+    fn test_dirty_message_names_the_file() {
         let project_path = ProjectPath {
             worktree_id: WorktreeId::from_usize(0),
-            path: util::rel_path::rel_path("dir/__init__.py").into(),
+            path: util::rel_path::rel_path("src/http/client.rs").into(),
         };
         assert_eq!(
-            dirty_message_for(Some(project_path), PathStyle::Unix),
-            "`dir/__init__.py` contains unsaved edits. Do you want to save it?"
+            dirty_message_for(Some(project_path), "client.rs".into(), PathStyle::Unix),
+            "Save changes to client.rs?"
         );
         assert_eq!(
-            dirty_message_for(None, PathStyle::Unix),
-            "This buffer contains unsaved edits. Do you want to save it?"
+            dirty_message_for(None, "untitled".into(), PathStyle::Unix),
+            "Save changes to untitled?"
         );
     }
 

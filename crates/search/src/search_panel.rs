@@ -1,12 +1,17 @@
 use crate::{
     EXCLUDE_PLACEHOLDER, INCLUDE_PLACEHOLDER, REPLACE_PLACEHOLDER, ReplaceAll, ReplaceNext,
-    SearchOption, SearchOptions, SearchSource, ToggleCaseSensitive, ToggleIncludeIgnored,
-    ToggleRegex, ToggleReplace, ToggleWholeWord,
+    SearchOptions, ToggleCaseSensitive, ToggleIncludeIgnored, ToggleRegex, ToggleReplace,
+    ToggleWholeWord,
     project_search::{
-        ProjectSearch, ProjectSearchSettings, ProjectSearchView, QuerySeed, SearchMode,
-        ToggleFilters, contains_uppercase, query_seed, split_glob_patterns,
+        ProjectSearch, ProjectSearchSettings, ProjectSearchView, QuerySeed, SearchActivity,
+        SearchMode, SearchState, ToggleFilters, contains_uppercase, query_seed,
+        split_glob_patterns,
     },
     search_bar::render_text_input,
+    search_panel_scene::{
+        self, ActionTarget, FileRowView, FilterChips, HeaderMode, MatchRowActions, MatchRowView,
+        QueryFieldState, RecentQuery, SearchProgress,
+    },
 };
 use anyhow::Result;
 use collections::{HashMap, HashSet};
@@ -18,21 +23,22 @@ use editor::{
 use fs::Fs;
 use gpui::{
     Action, AnyElement, App, AsyncWindowContext, ClickEvent, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, HighlightStyle, IntoElement, KeyContext, ParentElement, Pixels, Render,
-    ScrollStrategy, SharedString, StrikethroughStyle, Styled, StyledText, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window, actions, div, px, uniform_list,
+    FocusHandle, Focusable, IntoElement, KeyContext, ListAlignment, ListState, ParentElement,
+    Pixels, Render, SharedString, Styled, Subscription, Task, WeakEntity, Window, actions, div,
+    list, px,
 };
 use language::{Buffer, BufferId, BufferSnapshot, Point};
 use menu::{Cancel, Confirm, SelectFirst, SelectLast, SelectNext, SelectPrevious};
-use project::{Project, ProjectPath, search::SearchQuery};
+use project::{Project, ProjectPath, search::SearchInputKind, search::SearchQuery};
 use settings::{DockSide, IntoGpui, RegisterSetting, Settings, SettingsStore};
-use std::{ops::Range, sync::Arc, time::Duration};
-use text::{Bias, ToPoint as _};
-use ui::{Icon, IconButton, IconButtonShape, IconName, Label, ListItem, Tooltip, prelude::*};
+use std::{ops::Range, rc::Rc, sync::Arc, time::Duration};
+use text::{Bias, ToPoint as _, TransactionId};
+use ui::{IconName, prelude::*};
 use util::paths::{PathMatcher, PathStyle};
 use workspace::{
-    DeploySearch, HideStatusItem, Workspace,
+    DeploySearch, HideStatusItem, Toast, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
+    notifications::NotificationId,
     searchable::{SearchToken, SearchableItem as _},
 };
 
@@ -55,6 +61,20 @@ actions!(
         CollapseSelectedEntry,
         /// Expands the selected file.
         ExpandSelectedEntry,
+        /// Stops the running search and keeps the results found so far.
+        StopSearch,
+        /// Searches the whole project again instead of one folder.
+        ClearScope,
+        /// Searches only the files open in editors.
+        ToggleOpenFilesOnly,
+        /// Opens the include and exclude filters.
+        OpenFilters,
+        /// Opens the next search result, even from the editor.
+        NextMatch,
+        /// Opens the previous search result, even from the editor.
+        PreviousMatch,
+        /// Undoes the last replacement made from the search panel.
+        UndoReplace,
     ]
 );
 
@@ -64,7 +84,7 @@ const LEFT_CONTEXT_CHARS: usize = 24;
 const RIGHT_CONTEXT_CHARS: usize = 160;
 const MAX_MATCH_CHARS: usize = 256;
 const MATCH_LINE_BEFORE_WINDOW_BYTES: usize = 1024;
-const INDENT_STEP: Pixels = px(22.);
+const RECENT_QUERY_LIMIT: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, RegisterSetting)]
 pub struct SearchPanelSettings {
@@ -89,9 +109,53 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
             workspace.toggle_panel_focus::<SearchPanel>(window, cx);
         });
+        workspace.register_action(|workspace, _: &NextMatch, window, cx| {
+            step_through_matches(workspace, Direction::Next, window, cx);
+        });
+        workspace.register_action(|workspace, _: &PreviousMatch, window, cx| {
+            step_through_matches(workspace, Direction::Previous, window, cx);
+        });
     })
     .detach();
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction {
+    Next,
+    Previous,
+}
+
+/// F4 / ⇧F4 walk the results from anywhere in the workspace while the panel holds results.
+fn step_through_matches(
+    workspace: &mut Workspace,
+    direction: Direction,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(panel) = workspace
+        .panel::<SearchPanel>(cx)
+        .filter(|panel| !panel.read(cx).files.is_empty())
+    else {
+        cx.propagate();
+        return;
+    };
+    // Opening the match updates the workspace, which is mid-update while this action runs.
+    window.defer(cx, move |window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.step_match(direction, window, cx);
+        });
+    });
+}
+
+struct ReplaceAllToast;
+
+/// One replacement, undoable per buffer even after the results were searched again. The
+/// buffers are held strongly: once the results are refreshed nothing else may keep them open.
+struct ReplaceUndo {
+    transactions: Vec<(Entity<Buffer>, TransactionId)>,
+}
+
+const REPLACE_UNDO_LIMIT: usize = 20;
 
 pub struct SearchPanel {
     workspace: WeakEntity<Workspace>,
@@ -108,15 +172,25 @@ pub struct SearchPanel {
     search_options: SearchOptions,
     replace_enabled: bool,
     filters_enabled: bool,
+    open_files_only: bool,
+    scope: Option<SharedString>,
     error: Option<SharedString>,
     files: Vec<FileResult>,
     entries: Vec<Entry>,
     collapsed_files: HashSet<BufferId>,
     selected_entry: Option<Entry>,
-    scroll_handle: UniformListScrollHandle,
+    list_state: ListState,
     debounced_search: Option<Task<()>>,
     pending_replace_all: bool,
+    confirm_replace: Option<ReplaceSize>,
+    replace_undo_stack: Vec<ReplaceUndo>,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplaceSize {
+    matches: usize,
+    files: usize,
 }
 
 struct FileResult {
@@ -134,6 +208,7 @@ enum Entry {
 }
 
 struct MatchLine {
+    row: u32,
     text: String,
     match_range: Range<usize>,
 }
@@ -225,14 +300,18 @@ impl SearchPanel {
                 ),
                 replace_enabled: false,
                 filters_enabled: false,
+                open_files_only: false,
+                scope: None,
                 error: None,
                 files: Vec::new(),
                 entries: Vec::new(),
                 collapsed_files: HashSet::default(),
                 selected_entry: None,
-                scroll_handle: UniformListScrollHandle::new(),
+                list_state: ListState::new(0, ListAlignment::Top, px(200.)),
                 debounced_search: None,
                 pending_replace_all: false,
+                confirm_replace: None,
+                replace_undo_stack: Vec::new(),
                 _subscriptions: subscriptions,
             }
         })
@@ -250,6 +329,28 @@ impl SearchPanel {
         };
         panel.update(cx, |panel, cx| {
             panel.apply_deploy(action, query_seed, window, cx);
+        });
+    }
+
+    /// "Find in folder…": searches one folder, shown as a removable chip above the query.
+    pub fn deploy_in_directory(
+        workspace: &mut Workspace,
+        directory: String,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let Some(panel) = workspace.focus_panel::<SearchPanel>(window, cx) else {
+            return;
+        };
+        panel.update(cx, |panel, cx| {
+            panel.scope = Some(directory)
+                .filter(|directory| !directory.is_empty())
+                .map(SharedString::from);
+            panel.focus_query_editor(window, cx);
+            if !panel.query_text(cx).is_empty() {
+                panel.search(SearchMode::Manual, cx);
+            }
+            cx.notify();
         });
     }
 
@@ -366,8 +467,17 @@ impl SearchPanel {
                     .update(cx, |search, cx| search.search(query, mode, false, cx));
             }
             Err(error) => {
-                self.error = Some(error.to_string().into());
+                let message = if self.search_options.contains(SearchOptions::REGEX) {
+                    search_panel_scene::describe_regex_error(
+                        &self.query_text(cx),
+                        &error.to_string(),
+                    )
+                } else {
+                    error.to_string()
+                };
+                self.error = Some(message.into());
                 self.pending_replace_all = false;
+                self.confirm_replace = None;
             }
         }
         cx.notify();
@@ -376,22 +486,51 @@ impl SearchPanel {
     fn build_query(&self, cx: &App) -> Result<SearchQuery> {
         let project = self.project.read(cx);
         let path_style = project.path_style(cx);
-        let (included_files, excluded_files) = if self.filters_enabled {
+        let (include_patterns, excluded_files) = if self.filters_enabled {
             (
-                parse_path_matches(&self.included_files_editor.read(cx).text(cx), path_style)?,
+                glob_patterns(&self.included_files_editor.read(cx).text(cx)),
                 parse_path_matches(&self.excluded_files_editor.read(cx).text(cx), path_style)?,
             )
         } else {
-            (PathMatcher::default(), PathMatcher::default())
+            (Vec::new(), PathMatcher::default())
         };
+        let include_patterns =
+            search_panel_scene::scoped_include_patterns(self.scope.as_deref(), &include_patterns);
+        let included_files = PathMatcher::new(&include_patterns, path_style)?;
         let match_full_paths = project.visible_worktrees(cx).count() > 1;
+        let open_buffers = self.open_files_only.then(|| self.open_buffers(cx));
         self.search_options.build_query(
             self.query_text(cx),
             included_files,
             excluded_files,
             match_full_paths,
-            None,
+            open_buffers,
         )
+    }
+
+    fn open_buffers(&self, cx: &App) -> Vec<Entity<Buffer>> {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return Vec::new();
+        };
+        workspace
+            .read(cx)
+            .items_of_type::<Editor>(cx)
+            .filter_map(|editor| editor.read(cx).buffer().read(cx).as_singleton())
+            .collect()
+    }
+
+    /// Include patterns, exclude patterns and chips that differ from the defaults; shown on the
+    /// chevron while the filters are closed.
+    fn active_filter_count(&self, cx: &App) -> usize {
+        let has_text = |editor: &Entity<Editor>| !editor.read(cx).text(cx).trim().is_empty();
+        let mut count = 0;
+        if self.filters_enabled {
+            count += usize::from(has_text(&self.included_files_editor));
+            count += usize::from(has_text(&self.excluded_files_editor));
+        }
+        count += usize::from(self.open_files_only);
+        count += usize::from(self.search_options.contains(SearchOptions::INCLUDE_IGNORED));
+        count
     }
 
     fn search_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -461,6 +600,7 @@ impl SearchPanel {
     }
 
     fn rebuild_entries(&mut self) {
+        let previous_entries = std::mem::take(&mut self.entries);
         let mut entries = Vec::new();
         for (file_index, file) in self.files.iter().enumerate() {
             entries.push(Entry::File(file_index));
@@ -470,6 +610,18 @@ impl SearchPanel {
                     index,
                 }));
             }
+        }
+        // Splicing only what changed keeps the scroll position while results stream in.
+        let unchanged = previous_entries
+            .iter()
+            .zip(&entries)
+            .take_while(|(previous, current)| previous == current)
+            .count();
+        if self.list_state.item_count() != previous_entries.len() {
+            self.list_state.reset(entries.len());
+        } else if unchanged < previous_entries.len() || unchanged < entries.len() {
+            self.list_state
+                .splice(unchanged..previous_entries.len(), entries.len() - unchanged);
         }
         self.entries = entries;
         if let Some(selected) = self.selected_entry
@@ -496,8 +648,7 @@ impl SearchPanel {
             window.focus(&self.focus_handle, cx);
         }
         self.selected_entry = Some(entry);
-        self.scroll_handle
-            .scroll_to_item(index, ScrollStrategy::Nearest);
+        self.list_state.scroll_to_reveal_item(index);
         if let Entry::Match { file, index } = entry {
             self.open_match(file, index, false, true, window, cx);
         }
@@ -549,6 +700,10 @@ impl SearchPanel {
     }
 
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_replace.take().is_some() {
+            self.replace_all_now(window, cx);
+            return;
+        }
         if self.focus_handle.is_focused(window) {
             match self.selected_entry {
                 Some(Entry::File(file)) => self.toggle_file(file, cx),
@@ -562,12 +717,164 @@ impl SearchPanel {
         }
     }
 
+    /// Esc closes the replace dialog, then stops a running search, then leaves the panel.
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.focus_handle.is_focused(window) {
+        if self.confirm_replace.take().is_some() {
+            self.focus_query_editor(window, cx);
+            cx.notify();
+        } else if self.search.read(cx).pending_search.is_some() {
+            self.stop_search(&StopSearch, window, cx);
+        } else if self.focus_handle.is_focused(window) {
             self.focus_query_editor(window, cx);
         } else {
             cx.propagate();
         }
+    }
+
+    /// Esc in the query: the first press stops a running search, the next returns to the editor.
+    fn stop_search(&mut self, _: &StopSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_replace.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.debounced_search.is_none() && self.search.read(cx).pending_search.is_none() {
+            if let Some(workspace) = self.workspace.upgrade() {
+                let pane = workspace.read(cx).active_pane().clone();
+                window.focus(&pane.focus_handle(cx), cx);
+            }
+            return;
+        }
+        self.debounced_search = None;
+        self.pending_replace_all = false;
+        self.search.update(cx, |search, cx| search.stop(cx));
+        cx.notify();
+    }
+
+    fn clear_scope(&mut self, _: &ClearScope, window: &mut Window, cx: &mut Context<Self>) {
+        self.scope = None;
+        self.focus_query_editor(window, cx);
+        if !self.query_text(cx).is_empty() {
+            self.search(SearchMode::Manual, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_open_files_only(
+        &mut self,
+        _: &ToggleOpenFilesOnly,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_files_only = !self.open_files_only;
+        if !self.query_text(cx).is_empty() {
+            self.search(SearchMode::Manual, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_filters(&mut self, _: &OpenFilters, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.filters_enabled {
+            self.toggle_filters(&ToggleFilters, window, cx);
+        }
+        window.focus(&self.included_files_editor.focus_handle(cx), cx);
+    }
+
+    fn select_recent_query(
+        &mut self,
+        query: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.query_editor
+            .update(cx, |editor, cx| editor.set_text(query.as_ref(), window, cx));
+        self.search(SearchMode::Manual, cx);
+    }
+
+    fn recent_queries(&self, cx: &App) -> Vec<RecentQuery> {
+        let history = self.project.read(cx).search_history(SearchInputKind::Query);
+        let mut recent: Vec<RecentQuery> = Vec::new();
+        for query in history.iter() {
+            if recent.len() == RECENT_QUERY_LIMIT {
+                break;
+            }
+            if recent
+                .iter()
+                .any(|existing| existing.query.as_ref() == query)
+            {
+                continue;
+            }
+            recent.push(RecentQuery {
+                query: SharedString::from(query.to_string()),
+                hint: None,
+            });
+        }
+        recent
+    }
+
+    /// Moves the selection to the next or previous match, across files, and opens it.
+    fn step_match(
+        &mut self,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let all_matches: Vec<(usize, usize)> = self
+            .files
+            .iter()
+            .enumerate()
+            .flat_map(|(file, result)| (0..result.matches.len()).map(move |index| (file, index)))
+            .collect();
+        if all_matches.is_empty() {
+            return false;
+        }
+        let current = match self.selected_entry {
+            Some(Entry::Match { file, index }) => all_matches
+                .iter()
+                .position(|candidate| *candidate == (file, index)),
+            _ => None,
+        };
+        let next = match (current, direction) {
+            (None, Direction::Next) => 0,
+            (None, Direction::Previous) => all_matches.len() - 1,
+            (Some(current), Direction::Next) => (current + 1) % all_matches.len(),
+            (Some(current), Direction::Previous) => {
+                (current + all_matches.len() - 1) % all_matches.len()
+            }
+        };
+        let Some((file, index)) = all_matches.get(next).copied() else {
+            return false;
+        };
+        if let Some(buffer_id) = self.files.get(file).map(|file| file.buffer_id)
+            && self.collapsed_files.remove(&buffer_id)
+        {
+            self.rebuild_entries();
+        }
+        let entry = Entry::Match { file, index };
+        if let Some(position) = self
+            .entries
+            .iter()
+            .position(|candidate| *candidate == entry)
+        {
+            self.list_state.scroll_to_reveal_item(position);
+        }
+        self.open_match(file, index, false, true, window, cx);
+        true
+    }
+
+    fn dismiss_match(&mut self, file_index: usize, match_index: usize, cx: &mut Context<Self>) {
+        let Some(range) = self
+            .files
+            .get(file_index)
+            .and_then(|file| file.matches.get(match_index))
+            .cloned()
+        else {
+            return;
+        };
+        self.clear_match_highlights(cx);
+        self.search.update(cx, |search, cx| {
+            search.match_ranges.retain(|candidate| *candidate != range);
+            cx.notify();
+        });
     }
 
     fn tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
@@ -737,8 +1044,74 @@ impl SearchPanel {
             self.pending_replace_all = self.search.read(cx).pending_search.is_some();
             return;
         }
+        if self.files.is_empty() {
+            return;
+        }
+        if search_panel_scene::replace_needs_confirmation(self.files.len()) {
+            self.confirm_replace = Some(ReplaceSize {
+                matches: self.match_count(),
+                files: self.files.len(),
+            });
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+        self.replace_all_now(window, cx);
+    }
+
+    fn replace_all_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let size = ReplaceSize {
+            matches: self.match_count(),
+            files: self.files.len(),
+        };
         let match_ranges = self.search.read(cx).match_ranges.clone();
-        self.replace_matches(match_ranges, AfterReplace::SearchAgain, window, cx);
+        if !self.replace_matches(match_ranges, AfterReplace::SearchAgain, window, cx) {
+            return;
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let panel = cx.entity().downgrade();
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_toast(
+                Toast::new(
+                    NotificationId::unique::<ReplaceAllToast>(),
+                    search_panel_scene::replaced_toast_text(size.matches, size.files),
+                )
+                .on_click(ui_text::text!("Undo").to_string(), move |window, cx| {
+                    panel
+                        .update(cx, |panel, cx| panel.undo_replace(&UndoReplace, window, cx))
+                        .ok();
+                })
+                .autohide(),
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    fn undo_replace(&mut self, _: &UndoReplace, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(undo) = self.replace_undo_stack.pop() else {
+            cx.propagate();
+            return;
+        };
+        let mut buffers = HashSet::default();
+        for (buffer, transaction_id) in undo.transactions {
+            let undone =
+                buffer.update(cx, |buffer, cx| buffer.undo_transaction(transaction_id, cx));
+            if undone {
+                buffers.insert(buffer);
+            }
+        }
+        let save = self
+            .project
+            .update(cx, |project, cx| project.save_buffers(buffers, cx));
+        cx.spawn(async move |this, cx| {
+            save.await?;
+            this.update(cx, |this, cx| this.search(SearchMode::Refresh, cx))?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn replace_next(&mut self, _: &ReplaceNext, window: &mut Window, cx: &mut Context<Self>) {
@@ -777,20 +1150,21 @@ impl SearchPanel {
     /// Applies the replacement to the underlying buffers, then saves the ones
     /// that were clean before the edit so the change lands on disk like it does
     /// in VS Code. Buffers that already had unsaved edits stay unsaved.
+    /// Returns whether anything was replaced.
     fn replace_matches(
         &mut self,
         ranges: Vec<Range<Anchor>>,
         after_replace: AfterReplace,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if ranges.is_empty() {
-            return;
+            return false;
         }
         let search_again = after_replace == AfterReplace::SearchAgain
             || self.search.read(cx).pending_search.is_some();
         let Some(query) = self.search.read(cx).active_query.clone() else {
-            return;
+            return false;
         };
         let query = query.with_replacement(self.replacement_editor.read(cx).text(cx));
         let excerpts = self.search.read(cx).excerpts.clone();
@@ -798,6 +1172,23 @@ impl SearchPanel {
             .iter()
             .filter_map(|range| excerpts.read(cx).buffer(range.start.buffer_id()?))
             .filter(|buffer| !buffer.read(cx).is_dirty())
+            .collect();
+        let touched_buffers: Vec<Entity<Buffer>> = ranges
+            .iter()
+            .filter_map(|range| excerpts.read(cx).buffer(range.start.buffer_id()?))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        // Finalizing keeps the replacement out of the user's last typing group, so Undo
+        // reverts exactly this replacement.
+        for buffer in &touched_buffers {
+            buffer.update(cx, |buffer, _| {
+                buffer.finalize_last_transaction();
+            });
+        }
+        let last_transactions: Vec<Option<TransactionId>> = touched_buffers
+            .iter()
+            .map(|buffer| last_transaction_id(buffer, cx))
             .collect();
         let replace_editor = cx.new(|cx| Editor::for_multibuffer(excerpts, None, window, cx));
         replace_editor.update(cx, |editor, cx| {
@@ -809,6 +1200,26 @@ impl SearchPanel {
                 cx,
             );
         });
+        let transactions: Vec<(Entity<Buffer>, TransactionId)> = touched_buffers
+            .iter()
+            .zip(last_transactions)
+            .filter_map(|(buffer, before)| {
+                let after = last_transaction_id(buffer, cx)?;
+                (Some(after) != before).then(|| (buffer.clone(), after))
+            })
+            .collect();
+        for buffer in &touched_buffers {
+            buffer.update(cx, |buffer, _| {
+                buffer.finalize_last_transaction();
+            });
+        }
+        if transactions.is_empty() {
+            return false;
+        }
+        if self.replace_undo_stack.len() == REPLACE_UNDO_LIMIT {
+            self.replace_undo_stack.remove(0);
+        }
+        self.replace_undo_stack.push(ReplaceUndo { transactions });
         let save = self
             .project
             .update(cx, |project, cx| project.save_buffers(clean_buffers, cx));
@@ -830,6 +1241,7 @@ impl SearchPanel {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
+        true
     }
 
     fn open_in_editor(&mut self, _: &OpenInEditor, window: &mut Window, cx: &mut Context<Self>) {
@@ -977,424 +1389,76 @@ impl SearchPanel {
         context
     }
 
-    fn render_input(
-        &self,
-        editor: &Entity<Editor>,
-        trailing: Option<AnyElement>,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let colors = cx.theme().colors();
-        let focus_handle = editor.focus_handle(cx);
-        let border_color = if focus_handle.is_focused(window) {
-            colors.border_focused
-        } else {
-            colors.border_variant
-        };
-        h_flex()
-            .id(SharedString::from(format!(
-                "search-panel-input-{}",
-                editor.entity_id()
-            )))
-            .flex_1()
-            .min_w_0()
-            .h_7()
-            .pl_2()
-            .pr_0p5()
-            .gap_1()
-            .border_1()
-            .border_color(border_color)
-            .rounded_md()
-            .bg(colors.editor_background)
-            .cursor_text()
-            .on_click(move |_, window, cx| window.focus(&focus_handle, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(render_text_input(editor, None, cx)),
-            )
-            .children(trailing)
-    }
-
-    fn render_inputs(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
-        let colors = cx.theme().colors();
-        let query_focus_handle = self.query_editor.focus_handle(cx);
-        let option_buttons = h_flex()
-            .flex_none()
-            .child(SearchOption::CaseSensitive.as_button(
-                self.search_options,
-                SearchSource::Panel(cx),
-                query_focus_handle.clone(),
-            ))
-            .child(SearchOption::WholeWord.as_button(
-                self.search_options,
-                SearchSource::Panel(cx),
-                query_focus_handle.clone(),
-            ))
-            .child(SearchOption::Regex.as_button(
-                self.search_options,
-                SearchSource::Panel(cx),
-                query_focus_handle.clone(),
-            ))
-            .into_any_element();
-        let replace_toggle = div()
-            .id("search-panel-toggle-replace")
-            .flex_none()
-            .w_4()
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_sm()
-            .cursor_pointer()
-            .hover(|style| style.bg(colors.ghost_element_hover))
-            .when(self.replace_enabled, |this| {
-                this.bg(colors.ghost_element_selected)
-            })
-            .tooltip({
-                let focus_handle = query_focus_handle.clone();
-                move |_, cx| {
-                    Tooltip::for_action_in(
-                        ui_text::text!("Toggle Replace"),
-                        &ToggleReplace,
-                        &focus_handle,
-                        cx,
-                    )
-                }
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_replace(&ToggleReplace, window, cx);
-            }))
-            .child(
-                Icon::new(if self.replace_enabled {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                })
-                .size(IconSize::Small)
-                .color(Color::Muted),
-            );
-        let replace_all_button = IconButton::new("search-panel-replace-all", IconName::ReplaceAll)
-            .shape(IconButtonShape::Square)
-            .disabled(self.files.is_empty())
-            .tooltip({
-                let focus_handle = query_focus_handle.clone();
-                move |_, cx| {
-                    Tooltip::for_action_in(
-                        ui_text::text!("Replace All"),
-                        &ReplaceAll,
-                        &focus_handle,
-                        cx,
-                    )
-                }
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.replace_all(&ReplaceAll, window, cx);
-            }))
-            .into_any_element();
-        let include_ignored_button = SearchOption::IncludeIgnored
-            .as_button(
-                self.search_options,
-                SearchSource::Panel(cx),
-                query_focus_handle,
-            )
-            .into_any_element();
-        let filter_label = |text: SharedString| {
-            Label::new(text)
-                .size(LabelSize::XSmall)
-                .color(Color::Muted)
-                .mt_1()
-        };
-
-        v_flex()
-            .px_2()
-            .pt_2()
-            .pb_1()
-            .gap_1()
-            .child(
-                h_flex()
-                    .gap_1()
-                    .items_stretch()
-                    .child(replace_toggle)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(self.render_input(
-                                &self.query_editor,
-                                Some(option_buttons),
-                                window,
-                                cx,
-                            ))
-                            .when(self.replace_enabled, |this| {
-                                this.child(self.render_input(
-                                    &self.replacement_editor,
-                                    Some(replace_all_button),
-                                    window,
-                                    cx,
-                                ))
-                            }),
-                    ),
-            )
-            .when(self.filters_enabled, |this| {
-                this.child(
-                    v_flex()
-                        .pl_5()
-                        .child(filter_label(ui_text::text!("files to include")))
-                        .child(self.render_input(
-                            &self.included_files_editor,
-                            Some(include_ignored_button),
-                            window,
-                            cx,
-                        ))
-                        .child(filter_label(ui_text::text!("files to exclude")))
-                        .child(self.render_input(&self.excluded_files_editor, None, window, cx)),
-                )
-            })
-            .when_some(self.error.clone(), |this, error| {
-                this.child(
-                    Label::new(error)
-                        .size(LabelSize::Small)
-                        .color(Color::Error)
-                        .ml_5(),
-                )
-            })
-    }
-
-    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn search_progress(&self, cx: &App) -> SearchProgress {
         let search = self.search.read(cx);
-        let state = search.search_state();
-        let has_query = !self.query_text(cx).is_empty();
-        let match_count = self.match_count();
-        let summary: Option<SharedString> = if search.pending_search.is_some() && match_count == 0 {
-            Some(ui_text::text!("Searching…"))
-        } else if match_count > 0 {
-            let results = if match_count == 1 {
-                ui_text::text!("1 result")
-            } else {
-                ui_text::text!("{count} results", count = match_count)
-            };
-            let files = match self.files.len() {
-                1 => ui_text::text!("1 file"),
-                count => ui_text::text!("{count} files", count = count),
-            };
-            if state.limit_reached() {
-                Some(ui_text::text!(
-                    "{results} in {files}, limit reached",
-                    results = results,
-                    files = files
-                ))
-            } else {
-                Some(ui_text::text!(
-                    "{results} in {files}",
-                    results = results,
-                    files = files
-                ))
-            }
-        } else if has_query && state.no_results_so_far() {
-            Some(ui_text::text!(
-                id = "empty.search.no_results.title",
-                "Nothing in this part of the sky."
-            ))
-        } else {
-            None
-        };
-        let query_focus_handle = self.query_editor.focus_handle(cx);
-        let action_button = |id: &'static str,
-                             icon: IconName,
-                             label: &'static str,
-                             action: &'static dyn Action,
-                             enabled: bool| {
-            IconButton::new(id, icon)
-                .shape(IconButtonShape::Square)
-                .icon_size(IconSize::Small)
-                .disabled(!enabled)
-                .tooltip({
-                    let focus_handle = query_focus_handle.clone();
-                    move |_, cx| {
-                        Tooltip::for_action_in(
-                            ui_text::SharedString::new_static(label),
-                            action,
-                            &focus_handle,
-                            cx,
-                        )
-                    }
-                })
-                .on_click({
-                    let focus_handle = query_focus_handle.clone();
-                    move |_, window, cx| focus_handle.dispatch_action(action, window, cx)
-                })
-        };
-        let has_results = !self.files.is_empty();
-        h_flex()
-            .h_7()
-            .pl_2()
-            .pr_1()
-            .gap_2()
-            .justify_between()
-            .border_b_1()
-            .border_color(cx.theme().colors().border_variant)
-            .child(
-                div().min_w_0().overflow_hidden().child(
-                    Label::new(summary.unwrap_or_default())
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .single_line()
-                        .truncate(),
-                ),
-            )
-            .child(
-                h_flex()
-                    .flex_none()
-                    .child(action_button(
-                        "search-panel-refresh",
-                        IconName::ArrowCircle,
-                        "Refresh",
-                        &RefreshResults,
-                        has_query,
-                    ))
-                    .child(action_button(
-                        "search-panel-clear",
-                        IconName::Eraser,
-                        "Clear Search Results",
-                        &ClearResults,
-                        has_query || has_results,
-                    ))
-                    .child(action_button(
-                        "search-panel-collapse-all",
-                        IconName::ListCollapse,
-                        "Collapse All",
-                        &CollapseAllEntries,
-                        has_results,
-                    ))
-                    .child(action_button(
-                        "search-panel-open-in-editor",
-                        IconName::FileDiff,
-                        "Open in Editor",
-                        &OpenInEditor,
-                        has_results,
-                    ))
-                    .child(
-                        IconButton::new("search-panel-toggle-filters", IconName::Ellipsis)
-                            .shape(IconButtonShape::Square)
-                            .icon_size(IconSize::Small)
-                            .toggle_state(self.filters_enabled)
-                            .tooltip({
-                                let focus_handle = query_focus_handle.clone();
-                                move |_, cx| {
-                                    Tooltip::for_action_in(
-                                        ui_text::text!("Toggle Search Details"),
-                                        &ToggleFilters,
-                                        &focus_handle,
-                                        cx,
-                                    )
-                                }
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_filters(&ToggleFilters, window, cx);
-                            })),
-                    ),
-            )
+        if search.pending_search.is_none() {
+            return SearchProgress::Idle;
+        }
+        match search.search_state() {
+            SearchState::Running {
+                activity: SearchActivity::WaitingForScan,
+                ..
+            } => SearchProgress::WaitingForScan,
+            _ => SearchProgress::Streaming,
+        }
     }
 
-    fn render_row(
-        &self,
-        id: impl Into<ElementId>,
-        entry: Entry,
-        item: ListItem,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let is_selected = self.selected_entry == Some(entry);
-        let colors = cx.theme().colors();
-        let focused = is_selected && self.focus_handle.is_focused(window);
+    fn total_files(&self, cx: &App) -> usize {
+        self.project
+            .read(cx)
+            .visible_worktrees(cx)
+            .map(|worktree| worktree.read(cx).file_count())
+            .sum()
+    }
+
+    fn render_input(&self, editor: &Entity<Editor>, cx: &Context<Self>) -> AnyElement {
         div()
-            .id(id)
-            .text_ui(cx)
-            .border_l_2()
-            .border_color(if focused {
-                colors.panel_focused_border
-            } else {
-                gpui::transparent_black()
-            })
-            .child(item.toggle_state(is_selected))
+            .w_full()
+            .child(render_text_input(editor, None, cx))
             .into_any_element()
+    }
+
+    fn is_focused(&self, editor: &Entity<Editor>, window: &Window, cx: &App) -> bool {
+        editor.focus_handle(cx).is_focused(window)
+    }
+
+    fn render_entry(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let element = match self.entries.get(index).copied() {
+            Some(Entry::File(file)) => self.render_file(file, window, cx),
+            Some(Entry::Match { file, index }) => self.render_match(file, index, window, cx),
+            None => None,
+        };
+        element.unwrap_or_else(|| div().into_any_element())
     }
 
     fn render_file(
         &self,
         file_index: usize,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let file = self.files.get(file_index)?;
-        let is_expanded = !self.collapsed_files.contains(&file.buffer_id);
-        let icon =
-            file_icons::FileIcons::get_icon(file.project_path.path.as_std_path(), cx).map(|icon| {
-                Icon::from_path(icon)
-                    .color(Color::Muted)
-                    .size(IconSize::Small)
-            });
-        let count = file.matches.len();
-        let colors = cx.theme().colors();
-        let replace_button = self.replace_enabled.then(|| {
-            IconButton::new(
-                ("search-panel-replace-file", file_index),
-                IconName::ReplaceAll,
+        let view = FileRowView {
+            file_name: file.file_name.clone(),
+            directory: file.directory.clone(),
+            icon: file_icons::FileIcons::get_icon(file.project_path.path.as_std_path(), cx),
+            match_count: file.matches.len(),
+            expanded: !self.collapsed_files.contains(&file.buffer_id),
+        };
+        let selected = self.selected_entry == Some(Entry::File(file_index));
+        Some(
+            search_panel_scene::file_row(
+                ("search-panel-file", file_index),
+                &view,
+                selected,
+                self.focus_handle.is_focused(window),
+                cx,
             )
-            .shape(IconButtonShape::Square)
-            .icon_size(IconSize::Small)
-            .tooltip(Tooltip::text(ui_text::text!("Replace All in File")))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.replace_file(file_index, window, cx);
-            }))
-        });
-        let item = ListItem::new(("search-panel-file", file_index))
-            .toggle(is_expanded)
-            .on_toggle(cx.listener(move |this, _, _, cx| this.toggle_file(file_index, cx)))
-            .when_some(icon, |this, icon| this.start_slot(icon))
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .gap_1p5()
-                    .items_baseline()
-                    .child(Label::new(file.file_name.clone()).single_line())
-                    .when(!file.directory.is_empty(), |this| {
-                        this.child(
-                            div().min_w_0().overflow_hidden().child(
-                                Label::new(file.directory.clone())
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
-                                    .single_line()
-                                    .truncate(),
-                            ),
-                        )
-                    }),
+            .on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_file(file_index, cx)),
             )
-            .end_slot(
-                h_flex().flex_none().gap_1().children(replace_button).child(
-                    div()
-                        .px_1p5()
-                        .rounded_full()
-                        .bg(colors.element_background)
-                        .child(
-                            Label::new(count.to_string())
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted),
-                        ),
-                ),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_file(file_index, cx)));
-        Some(self.render_row(
-            ("search-panel-file-row", file_index),
-            Entry::File(file_index),
-            item,
-            window,
-            cx,
-        ))
+            .into_any_element(),
+        )
     }
 
     fn render_match(
@@ -1402,7 +1466,7 @@ impl SearchPanel {
         file_index: usize,
         match_index: usize,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let file = self.files.get(file_index)?;
         let range = file.matches.get(match_index)?;
@@ -1410,7 +1474,6 @@ impl SearchPanel {
         let snapshot = search.excerpts.read(cx).snapshot(cx);
         let buffer = snapshot.buffer_for_id(file.buffer_id)?;
         let line = match_line(buffer, range);
-        let colors = cx.theme().colors();
         let replacement = self
             .replace_enabled
             .then(|| self.replacement_editor.read(cx).text(cx))
@@ -1421,128 +1484,250 @@ impl SearchPanel {
                     .replacement_for(&line.text, line.match_range.clone())
                     .map(|replacement| replacement.into_owned())
             });
-        let mut text_style = window.text_style();
-        text_style.font_size = ui::TextSize::Small.rems(cx).into();
-        let (text, highlights) = match replacement {
-            Some(replacement) => {
-                let (before, rest) = line.text.split_at(line.match_range.start);
-                let (matched, after) = rest.split_at(line.match_range.end - line.match_range.start);
-                let matched_range = before.len()..before.len() + matched.len();
-                let replacement_range = matched_range.end..matched_range.end + replacement.len();
-                (
-                    format!("{before}{matched}{replacement}{after}"),
-                    vec![
-                        (
-                            matched_range,
-                            HighlightStyle {
-                                background_color: Some(colors.version_control_deleted.opacity(0.2)),
-                                strikethrough: Some(StrikethroughStyle {
-                                    thickness: px(1.),
-                                    color: Some(colors.text_muted),
-                                }),
-                                ..HighlightStyle::default()
-                            },
-                        ),
-                        (
-                            replacement_range,
-                            HighlightStyle {
-                                background_color: Some(colors.version_control_added.opacity(0.2)),
-                                ..HighlightStyle::default()
-                            },
-                        ),
-                    ],
-                )
-            }
-            None => (
-                line.text,
-                vec![(
-                    line.match_range,
-                    HighlightStyle {
-                        background_color: Some(colors.search_match_background),
-                        ..HighlightStyle::default()
-                    },
-                )],
-            ),
+        let row = MatchRowView {
+            line_number: line.row + 1,
+            text: line.text,
+            match_range: line.match_range,
+            replacement,
         };
-        let label = StyledText::new(text).with_default_highlights(&text_style, highlights);
-        let replace_button = self.replace_enabled.then(|| {
-            IconButton::new(
-                SharedString::from(format!("search-panel-replace-{file_index}-{match_index}")),
-                IconName::Replace,
-            )
-            .shape(IconButtonShape::Square)
-            .icon_size(IconSize::Small)
-            .tooltip(Tooltip::text(ui_text::text!("Replace")))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.replace_match(file_index, match_index, window, cx);
-            }))
-        });
-        let item = ListItem::new(SharedString::from(format!(
-            "search-panel-match-{file_index}-{match_index}"
-        )))
-        .indent_level(1)
-        .indent_step_size(INDENT_STEP)
-        .child(
-            div()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(label),
-        )
-        .when_some(replace_button, |this, button| {
-            this.end_slot_on_hover(button)
-        })
-        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-            let focus_editor = event.click_count() > 1;
-            if !this.focus_handle.is_focused(window) {
-                window.focus(&this.focus_handle, cx);
-            }
-            this.open_match(
-                file_index,
-                match_index,
-                focus_editor,
-                !focus_editor,
+        let entry = Entry::Match {
+            file: file_index,
+            index: match_index,
+        };
+        let on_replace: search_panel_scene::ClickHandler =
+            Rc::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if this.replace_enabled {
+                    this.replace_match(file_index, match_index, window, cx);
+                } else {
+                    this.selected_entry = Some(entry);
+                    this.toggle_replace(&ToggleReplace, window, cx);
+                }
+            }));
+        let on_dismiss: search_panel_scene::ClickHandler =
+            Rc::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.dismiss_match(file_index, match_index, cx);
+            }));
+        Some(
+            search_panel_scene::match_row(
+                SharedString::from(format!("search-panel-match-{file_index}-{match_index}")),
+                &row,
+                self.selected_entry == Some(entry),
+                self.focus_handle.is_focused(window),
+                false,
+                MatchRowActions {
+                    on_replace: Some(on_replace),
+                    on_dismiss: Some(on_dismiss),
+                    always_visible: false,
+                },
                 window,
                 cx,
-            );
-        }));
-        Some(self.render_row(
-            SharedString::from(format!("search-panel-match-row-{file_index}-{match_index}")),
-            Entry::Match {
-                file: file_index,
-                index: match_index,
-            },
-            item,
-            window,
-            cx,
-        ))
+            )
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                let focus_editor = event.click_count() > 1;
+                if !this.focus_handle.is_focused(window) {
+                    window.focus(&this.focus_handle, cx);
+                }
+                this.open_match(
+                    file_index,
+                    match_index,
+                    focus_editor,
+                    !focus_editor,
+                    window,
+                    cx,
+                );
+            }))
+            .into_any_element(),
+        )
     }
 
-    fn render_results(&self, cx: &Context<Self>) -> impl IntoElement {
-        let entry_count = self.entries.len();
-        div().flex_1().min_h_0().pt_0p5().child(
-            uniform_list(
-                "search-panel-results",
-                entry_count,
-                cx.processor(|this, range: Range<usize>, window, cx| {
-                    let entries = this.entries.get(range).map(<[Entry]>::to_vec);
-                    entries
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|entry| match entry {
-                            Entry::File(file) => this.render_file(file, window, cx),
-                            Entry::Match { file, index } => {
-                                this.render_match(file, index, window, cx)
-                            }
-                        })
-                        .collect()
-                }),
+    fn render_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let target = ActionTarget::new(self.focus_handle.clone());
+        let query = self.query_text(cx);
+        let progress = self.search_progress(cx);
+        let search_state = self.search.read(cx).search_state();
+        let limit_reached = search_state.limit_reached();
+        let has_results = !self.files.is_empty();
+        let total_files = self.total_files(cx);
+        let header_mode = if query.is_empty() && !has_results {
+            HeaderMode::EmptyQuery
+        } else if progress.is_running() {
+            HeaderMode::Searching
+        } else {
+            HeaderMode::Results {
+                all_collapsed: has_results
+                    && self
+                        .files
+                        .iter()
+                        .all(|file| self.collapsed_files.contains(&file.buffer_id)),
+            }
+        };
+        let filter_count = if self.filters_enabled {
+            0
+        } else {
+            self.active_filter_count(cx)
+        };
+
+        let mut sections: Vec<AnyElement> = vec![
+            search_panel_scene::search_header(header_mode, self.filters_enabled, &target)
+                .into_any_element(),
+        ];
+        if let Some(scope) = self.scope.clone() {
+            sections.push(search_panel_scene::scope_chip(scope, &target, cx).into_any_element());
+        }
+        sections.push(
+            search_panel_scene::query_row(
+                self.render_input(&self.query_editor, cx),
+                QueryFieldState {
+                    focused: self.is_focused(&self.query_editor, window, cx),
+                    error: self.error.is_some(),
+                    loading: progress.is_running().then_some(None),
+                },
+                self.search_options,
+                self.replace_enabled,
+                filter_count,
+                &target,
+                cx,
             )
-            .track_scroll(&self.scroll_handle)
-            .size_full(),
-        )
+            .into_any_element(),
+        );
+        if self.replace_enabled {
+            sections.push(
+                search_panel_scene::replace_row(
+                    self.render_input(&self.replacement_editor, cx),
+                    self.is_focused(&self.replacement_editor, window, cx),
+                    has_results,
+                    &target,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        if self.filters_enabled {
+            sections.push(
+                search_panel_scene::filters_block(
+                    self.render_input(&self.included_files_editor, cx),
+                    self.is_focused(&self.included_files_editor, window, cx),
+                    self.render_input(&self.excluded_files_editor, cx),
+                    self.is_focused(&self.excluded_files_editor, window, cx),
+                    FilterChips {
+                        include_ignored: self
+                            .search_options
+                            .contains(SearchOptions::INCLUDE_IGNORED),
+                        open_files_only: self.open_files_only,
+                    },
+                    &target,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        if let Some(error) = self.error.clone() {
+            sections.push(search_panel_scene::query_error(error, cx).into_any_element());
+        }
+
+        let mut body: Option<AnyElement> = None;
+        let mut footer: Option<AnyElement> = None;
+        if query.is_empty() && !has_results {
+            let panel = cx.entity().downgrade();
+            let on_select: Rc<dyn Fn(SharedString, &mut Window, &mut App)> =
+                Rc::new(move |query, window, cx| {
+                    panel
+                        .update(cx, |panel, cx| panel.select_recent_query(query, window, cx))
+                        .ok();
+                });
+            sections.push(
+                search_panel_scene::empty_query_state(
+                    total_files,
+                    &self.recent_queries(cx),
+                    Some(on_select),
+                    cx,
+                )
+                .into_any_element(),
+            );
+        } else {
+            if progress == SearchProgress::WaitingForScan {
+                sections.push(search_panel_scene::index_banner(None).into_any_element());
+            }
+            if limit_reached && has_results {
+                sections.push(search_panel_scene::too_many_banner(&target).into_any_element());
+            }
+            if !has_results
+                && !progress.is_running()
+                && self.error.is_none()
+                && search_state.no_results_so_far()
+            {
+                sections.push(
+                    search_panel_scene::no_results_state(
+                        &query,
+                        total_files,
+                        self.search_options.contains(SearchOptions::INCLUDE_IGNORED),
+                        &target,
+                    )
+                    .into_any_element(),
+                );
+            } else if has_results {
+                let summary = search_panel_scene::results_summary(
+                    self.match_count(),
+                    self.files.len(),
+                    progress,
+                    limit_reached,
+                    self.replace_enabled,
+                );
+                let results = v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .when(self.error.is_some(), |this| this.opacity(0.4))
+                    .child(search_panel_scene::meta_line(
+                        summary.into(),
+                        self.error.is_none(),
+                        &target,
+                        cx,
+                    ))
+                    .child(
+                        list(
+                            self.list_state.clone(),
+                            cx.processor(|this, index: usize, window, cx| {
+                                this.render_entry(index, window, cx)
+                            }),
+                        )
+                        .flex_1()
+                        .size_full(),
+                    )
+                    .when(self.replace_enabled, |this| {
+                        this.child(search_panel_scene::replace_actions(true, &target, cx))
+                    });
+                body = Some(results.into_any_element());
+            }
+            footer = if progress.is_running() {
+                Some(
+                    search_panel_scene::searching_footer(None, total_files, &target)
+                        .into_any_element(),
+                )
+            } else if has_results {
+                Some(search_panel_scene::results_footer().into_any_element())
+            } else {
+                None
+            };
+        }
+
+        search_panel_scene::panel_surface(cx)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .children(sections)
+                    .children(body),
+            )
+            .children(footer)
+            .when_some(self.confirm_replace, |this, size| {
+                this.child(search_panel_scene::replace_confirm_dialog(
+                    size.matches,
+                    size.files,
+                    &target,
+                    cx,
+                ))
+            })
+            .into_any_element()
     }
 }
 
@@ -1554,14 +1739,24 @@ fn single_line_editor(placeholder: &str, window: &mut Window, cx: &mut App) -> E
     })
 }
 
-fn parse_path_matches(text: &str, path_style: PathStyle) -> Result<PathMatcher> {
-    let patterns = split_glob_patterns(text)
+fn last_transaction_id(buffer: &Entity<Buffer>, cx: &App) -> Option<TransactionId> {
+    buffer
+        .read(cx)
+        .peek_undo_stack()
+        .map(|entry| entry.transaction_id())
+}
+
+fn glob_patterns(text: &str) -> Vec<String> {
+    split_glob_patterns(text)
         .into_iter()
         .map(str::trim)
         .filter(|pattern| !pattern.is_empty())
         .map(str::to_owned)
-        .collect::<Vec<_>>();
-    Ok(PathMatcher::new(&patterns, path_style)?)
+        .collect()
+}
+
+fn parse_path_matches(text: &str, path_style: PathStyle) -> Result<PathMatcher> {
+    Ok(PathMatcher::new(&glob_patterns(text), path_style)?)
 }
 
 fn match_line(buffer: &BufferSnapshot, range: &Range<Anchor>) -> MatchLine {
@@ -1615,7 +1810,11 @@ fn match_line_between(buffer: &text::BufferSnapshot, start: Point, end: Point) -
             text.push('…');
         }
     }
-    MatchLine { text, match_range }
+    MatchLine {
+        row,
+        text,
+        match_range,
+    }
 }
 
 fn split_at_char(text: &str, char_count: usize) -> (&str, &str) {
@@ -1641,7 +1840,6 @@ impl Render for SearchPanel {
             .key_context(self.dispatch_context(window))
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(cx.theme().colors().panel_background)
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::tab))
@@ -1673,9 +1871,18 @@ impl Render for SearchPanel {
             .on_action(cx.listener(|this, _: &ToggleIncludeIgnored, _, cx| {
                 this.toggle_search_option(SearchOptions::INCLUDE_IGNORED, cx)
             }))
-            .child(self.render_inputs(window, cx))
-            .child(self.render_toolbar(cx))
-            .child(self.render_results(cx))
+            .on_action(cx.listener(Self::stop_search))
+            .on_action(cx.listener(Self::clear_scope))
+            .on_action(cx.listener(Self::toggle_open_files_only))
+            .on_action(cx.listener(Self::open_filters))
+            .on_action(cx.listener(Self::undo_replace))
+            .on_action(cx.listener(|this, _: &NextMatch, window, cx| {
+                this.step_match(Direction::Next, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviousMatch, window, cx| {
+                this.step_match(Direction::Previous, window, cx);
+            }))
+            .child(self.render_panel(window, cx))
     }
 }
 
@@ -2156,7 +2363,7 @@ mod tests {
         cx.run_until_parked();
 
         let collapse_all = cx
-            .debug_bounds("ICON-ListCollapse")
+            .debug_bounds("ICON-ChevronUpDown")
             .expect("the Collapse All button should be visible");
         cx.simulate_click(collapse_all.center(), gpui::Modifiers::none());
         cx.run_until_parked();
@@ -2352,5 +2559,225 @@ mod tests {
             "…".len() + LEFT_CONTEXT_CHARS * 3
                 ..("…".len() + (LEFT_CONTEXT_CHARS + MAX_MATCH_CHARS) * 3)
         );
+    }
+
+    fn set_query(panel: &Entity<SearchPanel>, query: &str, cx: &mut VisualTestContext) {
+        panel.update_in(cx, |panel, window, cx| {
+            panel
+                .query_editor
+                .update(cx, |editor, cx| editor.set_text(query, window, cx));
+            panel.search(SearchMode::Manual, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_replace_all_then_undo(cx: &mut TestAppContext) {
+        let (fs, _, panel, mut cx) = setup(cx).await;
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.replace_enabled = true;
+            panel.search_options = SearchOptions::CASE_SENSITIVE;
+            panel
+                .replacement_editor
+                .update(cx, |editor, cx| editor.set_text("UNO", window, cx));
+        });
+        set_query(&panel, "ONE", &mut cx);
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.replace_all(&ReplaceAll, window, cx);
+            assert!(
+                panel.confirm_replace.is_none(),
+                "three files replace without asking"
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            fs.load(path!("/dir/one.rs").as_ref()).await.unwrap(),
+            "const UNO: usize = 1;"
+        );
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.undo_replace(&UndoReplace, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            fs.load(path!("/dir/one.rs").as_ref()).await.unwrap(),
+            "const ONE: usize = 1;"
+        );
+        assert_eq!(
+            fs.load(path!("/dir/two.rs").as_ref()).await.unwrap(),
+            "const TWO: usize = one::ONE + one::ONE;"
+        );
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(panel.match_count(), 4, "the search runs again after undo");
+            assert!(panel.replace_undo_stack.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_replace_all_over_fifty_files_asks_first(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let files: serde_json::Map<String, serde_json::Value> = (0..51)
+            .map(|index| (format!("file_{index}.rs"), json!("let backoff = 1;")))
+            .collect();
+        fs.insert_tree(path!("/many"), serde_json::Value::Object(files))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/many").as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = SearchPanel::new(workspace, window, cx);
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.replace_enabled = true;
+            panel
+                .replacement_editor
+                .update(cx, |editor, cx| editor.set_text("retry_delay", window, cx));
+        });
+        set_query(&panel, "backoff", &mut cx);
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.replace_all(&ReplaceAll, window, cx);
+            assert_eq!(
+                panel.confirm_replace,
+                Some(ReplaceSize {
+                    matches: 51,
+                    files: 51
+                })
+            );
+            panel.cancel(&Cancel, window, cx);
+            assert!(panel.confirm_replace.is_none());
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            fs.load(path!("/many/file_0.rs").as_ref()).await.unwrap(),
+            "let backoff = 1;",
+            "Cancel replaces nothing"
+        );
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.replace_all(&ReplaceAll, window, cx);
+            panel.confirm(&Confirm, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            fs.load(path!("/many/file_50.rs").as_ref()).await.unwrap(),
+            "let retry_delay = 1;"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_scope_limits_the_search_to_a_folder(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/scoped"),
+            json!({
+                "src": {
+                    "http": { "client.rs": "const TIMEOUT: u64 = 30;" },
+                    "agent": { "retry.rs": "const TIMEOUT: u64 = 5;" },
+                },
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/scoped").as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = SearchPanel::new(workspace, window, cx);
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            SearchPanel::deploy_in_directory(workspace, "src/http".to_string(), window, cx);
+        });
+        set_query(&panel, "TIMEOUT", &mut cx);
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(panel.scope.as_deref(), Some("src/http"));
+            assert_eq!(file_names(panel), vec!["client.rs"]);
+        });
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.clear_scope(&ClearScope, window, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| {
+            assert!(panel.scope.is_none());
+            assert_eq!(panel.files.len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_invalid_regex_keeps_results_and_names_the_position(cx: &mut TestAppContext) {
+        let (_, _, panel, mut cx) = setup(cx).await;
+        set_query(&panel, "ONE", &mut cx);
+        panel.update_in(&mut cx, |panel, _, cx| {
+            panel.toggle_search_option(SearchOptions::REGEX, cx);
+        });
+        set_query(&panel, "O(NE", &mut cx);
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(
+                panel.error.as_deref(),
+                Some("Unclosed group at position 1: O(NE")
+            );
+            assert!(!panel.files.is_empty(), "the previous results stay, dimmed");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_dismiss_and_step_through_matches(cx: &mut TestAppContext) {
+        let (_, workspace, panel, mut cx) = setup(cx).await;
+        panel.update_in(&mut cx, |panel, _, _| {
+            panel.search_options = SearchOptions::CASE_SENSITIVE;
+        });
+        set_query(&panel, "TWO", &mut cx);
+        panel.read_with(&cx, |panel, _| assert_eq!(panel.match_count(), 2));
+
+        panel.update_in(&mut cx, |panel, _, cx| panel.dismiss_match(0, 0, cx));
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| assert_eq!(panel.match_count(), 1));
+
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            step_through_matches(workspace, Direction::Next, window, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| {
+            assert!(matches!(panel.selected_entry, Some(Entry::Match { .. })));
+        });
+        workspace.read_with(&cx, |workspace, cx| {
+            assert!(workspace.active_item(cx).is_some(), "the match opened");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_every_card_cell_renders(cx: &mut TestAppContext) {
+        struct CellHost(&'static str);
+        impl Render for CellHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                crate::search_panel_scene::search_panel_cell(self.0, window, cx)
+                    .unwrap_or_else(|| div().child("missing cell").into_any_element())
+            }
+        }
+        let (_, _, _, mut cx) = setup(cx).await;
+        for (id, width, height) in crate::search_panel_scene::SEARCH_PANEL_CELLS {
+            let host = cx.update(|_, cx| cx.new(|_| CellHost(id)));
+            cx.draw(
+                gpui::point(px(0.), px(0.)),
+                gpui::size(px(*width), px(*height)),
+                |_, _| div().size_full().child(host.clone()),
+            );
+        }
+        cx.update(|window, cx| {
+            assert!(crate::search_panel_scene::search_panel_cell("missing", window, cx).is_none());
+        });
     }
 }

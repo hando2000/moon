@@ -4243,7 +4243,7 @@ async fn test_collapse_selected_entry_scrolls_into_view(cx: &mut TestAppContext)
                 "f.rs": "",
             }
         }),
-        size(px(800.), px(160.)),
+        size(px(800.), px(260.)),
         cx,
     )
     .await;
@@ -4374,7 +4374,7 @@ async fn test_collapse_opened_file_scrolls_to_parent(cx: &mut TestAppContext) {
                 "h.rs": "",
             }
         }),
-        size(px(800.), px(160.)),
+        size(px(800.), px(260.)),
         cx,
     )
     .await;
@@ -4476,7 +4476,7 @@ async fn test_collapse_selected_entry_does_not_scroll_visible_parent(cx: &mut Te
                 "f.rs": "",
             }
         }),
-        size(px(800.), px(160.)),
+        size(px(800.), px(260.)),
         cx,
     )
     .await;

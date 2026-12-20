@@ -10,6 +10,7 @@ pub use moon_actions::search::{
 use moon_kernel::{KernelError, Plugin, PluginContext, PluginId, PluginManifest};
 use project::search::SearchQuery;
 pub use project_search::ProjectSearchView;
+pub use search_panel_scene::{SEARCH_PANEL_CELLS, search_panel_cell};
 use ui::{IconButtonShape, Tooltip, prelude::*};
 use util::ResultExt as _;
 use util::paths::PathMatcher;
@@ -23,6 +24,7 @@ pub mod buffer_search;
 pub mod project_search;
 pub(crate) mod search_bar;
 pub mod search_panel;
+pub mod search_panel_scene;
 pub mod text_finder;
 
 struct SearchPaneBarPlugin;

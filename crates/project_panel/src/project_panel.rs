@@ -1,4 +1,6 @@
 mod file_info_modal;
+pub mod project_panel_chrome;
+pub mod project_panel_scene;
 pub mod project_panel_settings;
 mod undo;
 mod utils;
@@ -10,7 +12,7 @@ use editor::{
     Editor, EditorEvent, MultiBufferOffset,
     items::{
         entry_diagnostic_aware_icon_decoration_and_color,
-        entry_diagnostic_aware_icon_name_and_color, entry_git_aware_label_color,
+        entry_diagnostic_aware_icon_name_and_color,
     },
 };
 use file_icons::FileIcons;
@@ -64,9 +66,9 @@ use std::{
 };
 use theme_settings::ThemeSettings;
 use ui::{
-    ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
-    IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, ProjectEmptyState,
-    ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
+    ContextMenu, DecoratedIcon, HighlightedLabel, IconDecoration, IconDecorationKind,
+    IndentGuideColors, IndentGuideLayout, KeyBinding, ListItem, ListItemSpacing, ScrollAxes,
+    ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
 };
 use util::{
     ResultExt, TakeUntilExt, TryFutureExt,
@@ -86,12 +88,105 @@ use workspace::{
 use worktree::CreatedEntry;
 
 use crate::{
+    project_panel_chrome::{
+        FilterScope, FooterState, PanelView, RootConnection, RootSummary, ScopeCounts,
+    },
     project_panel_settings::ProjectPanelScrollbarProxy,
     undo::{Change, UndoManager},
 };
 
 const PROJECT_PANEL_KEY: &str = "ProjectPanel";
 const NEW_ENTRY_ID: ProjectEntryId = ProjectEntryId::MAX;
+
+/// What the always-visible filter, the scope chips and the Changed view keep (spec 11 §2.2–2.3).
+struct EntryFilter {
+    query: String,
+    scope: FilterScope,
+    changed_view: bool,
+    problem_paths: HashSet<(WorktreeId, Arc<RelPath>)>,
+}
+
+struct FilteredEntries {
+    entries: Vec<GitEntry>,
+    matches: usize,
+    counts: ScopeCounts,
+}
+
+impl EntryFilter {
+    fn is_active(&self) -> bool {
+        !self.query.is_empty() || self.scope != FilterScope::All || self.changed_view
+    }
+
+    fn name_matches(&self, entry: &GitEntry) -> bool {
+        self.query.is_empty()
+            || entry
+                .path
+                .file_name()
+                .is_some_and(|name| project_panel_chrome::filter_matches(name, &self.query))
+    }
+
+    /// Keeps matching files (and folders whose own name matches) plus every ancestor, so the
+    /// tree still reads as a tree. Roots always stay, to say "no matches" under them.
+    fn apply(
+        &self,
+        worktree_id: WorktreeId,
+        entries: Vec<GitEntry>,
+        hide_root: bool,
+    ) -> FilteredEntries {
+        let mut counts = ScopeCounts::default();
+        let mut matches = 0;
+        let mut kept_paths: HashSet<Arc<RelPath>> = HashSet::default();
+        for entry in &entries {
+            if entry.path.is_empty() || !self.name_matches(entry) {
+                continue;
+            }
+            if entry.is_dir() && self.query.is_empty() {
+                continue;
+            }
+            let changed = project_panel_chrome::git_is_changed(entry.git_summary);
+            let has_problems = self
+                .problem_paths
+                .contains(&(worktree_id, entry.path.clone()));
+            if entry.is_file() {
+                counts.changed += usize::from(changed);
+                counts.problems += usize::from(has_problems);
+            }
+            let in_scope = match self.scope {
+                FilterScope::All => true,
+                FilterScope::Changed => changed,
+                FilterScope::Problems => has_problems,
+                // Nothing reports agent-touched files to the panel yet.
+                FilterScope::Agent => false,
+            };
+            if !in_scope || (self.changed_view && !changed) {
+                continue;
+            }
+            if entry.is_file() {
+                matches += 1;
+            }
+            for ancestor in entry.path.ancestors() {
+                if !kept_paths.insert(Arc::from(ancestor)) {
+                    break;
+                }
+            }
+        }
+        let entries = entries
+            .into_iter()
+            .filter(|entry| {
+                if entry.path.is_empty() {
+                    !hide_root
+                } else {
+                    kept_paths.contains(&entry.path)
+                }
+            })
+            .collect();
+        FilteredEntries {
+            entries,
+            matches,
+            counts,
+        }
+    }
+}
 
 struct VisibleEntriesForWorktree {
     worktree_id: WorktreeId,
@@ -113,6 +208,11 @@ struct State {
     expanded_dir_ids: HashMap<WorktreeId, Vec<ProjectEntryId>>,
     /// The "Empty" rows shown under open folders with nothing in them, keyed to their folder.
     empty_folder_rows: HashMap<ProjectEntryId, ProjectEntryId>,
+    /// A name filter, a scope or the Changed view is on: every kept folder shows open.
+    filter_active: bool,
+    /// Files kept by the current filter (folders kept only as ancestors are not counted).
+    filter_matches: usize,
+    scope_counts: ScopeCounts,
 }
 
 impl State {
@@ -134,6 +234,9 @@ impl State {
             unfolded_dir_ids: old.unfolded_dir_ids.clone(),
             expanded_dir_ids: old.expanded_dir_ids.clone(),
             empty_folder_rows: Default::default(),
+            filter_active: false,
+            filter_matches: 0,
+            scope_counts: ScopeCounts::default(),
         }
     }
 
@@ -179,6 +282,10 @@ pub struct ProjectPanel {
     update_visible_entries_task: UpdateVisibleEntriesTask,
     undo_manager: UndoManager,
     state: State,
+    filter_editor: Entity<Editor>,
+    filter_scope: FilterScope,
+    view: PanelView,
+    focused_root: Option<WorktreeId>,
 }
 
 struct UpdateVisibleEntriesTask {
@@ -279,24 +386,6 @@ enum ClipboardEntry {
 struct DiagnosticCount {
     error_count: usize,
     warning_count: usize,
-}
-
-impl DiagnosticCount {
-    fn capped_error_count(&self) -> String {
-        Self::capped_count(self.error_count)
-    }
-
-    fn capped_warning_count(&self) -> String {
-        Self::capped_count(self.warning_count)
-    }
-
-    fn capped_count(count: usize) -> String {
-        if count > 99 {
-            "99+".to_string()
-        } else {
-            count.to_string()
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -433,6 +522,10 @@ actions!(
         ToggleHideGitIgnore,
         /// Toggles visibility of hidden files.
         ToggleHideHidden,
+        /// Toggles folding chains of single-child folders into one row ("src / http").
+        ToggleCompactFolders,
+        /// Toggles revealing the active editor's file in the tree.
+        ToggleAutoReveal,
         /// Starts a new search in the selected directory.
         NewSearchInDirectory,
         /// Unfolds the selected directory.
@@ -471,6 +564,16 @@ actions!(
         GetInfo,
         /// Opens the context menu for the selected entry.
         OpenContextMenu,
+        /// Moves focus to the file filter at the top of the panel.
+        FocusFilter,
+        /// Shows one root at a time, cycling through the workspace's roots.
+        FocusNextRoot,
+        /// Leaves a focused root and shows every root again.
+        ShowAllRoots,
+        /// Shows only files with git changes, grouped by root.
+        ShowChangedView,
+        /// Shows the full tree.
+        ShowTreeView,
     ]
 );
 
@@ -548,6 +651,25 @@ pub fn init(cx: &mut App) {
                         .hide_gitignore
                         .unwrap_or(false),
                 );
+            })
+        });
+
+        workspace.register_action(|workspace, _: &ToggleCompactFolders, _, cx| {
+            let fs = workspace.app_state().fs.clone();
+            let enabled = ProjectPanelSettings::get_global(cx).auto_fold_dirs;
+            update_settings_file(fs, cx, move |setting, _| {
+                setting.project_panel.get_or_insert_default().auto_fold_dirs = Some(!enabled);
+            })
+        });
+
+        workspace.register_action(|workspace, _: &ToggleAutoReveal, _, cx| {
+            let fs = workspace.app_state().fs.clone();
+            let enabled = ProjectPanelSettings::get_global(cx).auto_reveal_entries;
+            update_settings_file(fs, cx, move |setting, _| {
+                setting
+                    .project_panel
+                    .get_or_insert_default()
+                    .auto_reveal_entries = Some(!enabled);
             })
         });
 
@@ -849,6 +971,25 @@ impl ProjectPanel {
             .detach();
 
             let filename_editor = cx.new(|cx| Editor::single_line(window, cx));
+            let filter_editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text(&ui_text::text!("Filter files"), window, cx);
+                editor
+            });
+            cx.subscribe_in(
+                &filter_editor,
+                window,
+                |project_panel, _, editor_event, window, cx| {
+                    if matches!(editor_event, EditorEvent::BufferEdited) {
+                        if project_panel.filter_query(cx).is_empty() {
+                            project_panel.filter_scope = FilterScope::All;
+                        }
+                        project_panel.update_visible_entries(None, false, false, window, cx);
+                        cx.notify();
+                    }
+                },
+            )
+            .detach();
 
             cx.subscribe_in(
                 &filename_editor,
@@ -957,9 +1098,16 @@ impl ProjectPanel {
                     expanded_dir_ids: Default::default(),
                     unfolded_dir_ids: Default::default(),
                     empty_folder_rows: Default::default(),
+                    filter_active: false,
+                    filter_matches: 0,
+                    scope_counts: ScopeCounts::default(),
                 },
                 update_visible_entries_task: Default::default(),
                 undo_manager: UndoManager::new(workspace.weak_handle(), weak_project_panel, &cx),
+                filter_editor,
+                filter_scope: FilterScope::All,
+                view: PanelView::Tree,
+                focused_root: None,
             };
             this.update_visible_entries(None, false, false, window, cx);
 
@@ -4894,12 +5042,56 @@ impl ProjectPanel {
             .collect();
         let hide_root = settings.hide_root && visible_worktrees.len() == 1;
         let hide_hidden = settings.hide_hidden;
+        let filter = EntryFilter {
+            query: self.filter_query(cx),
+            scope: self.filter_scope,
+            changed_view: self.view == PanelView::Changed,
+            problem_paths: project
+                .diagnostic_summaries(false, cx)
+                .filter(|(_, _, summary)| summary.error_count > 0 || summary.warning_count > 0)
+                .map(|(project_path, _, _)| (project_path.worktree_id, project_path.path))
+                .collect(),
+        };
+        let focused_root = self.focused_root.filter(|worktree_id| {
+            visible_worktrees
+                .iter()
+                .any(|snapshot| snapshot.id() == *worktree_id)
+        });
 
         let visible_entries_task = cx.spawn_in(window, async move |this, cx| {
             let new_state = cx
                 .background_spawn(async move {
+                    new_state.filter_active = filter.is_active();
                     for worktree_snapshot in visible_worktrees {
                         let worktree_id = worktree_snapshot.id();
+                        if focused_root.is_some_and(|focused| focused != worktree_id) {
+                            continue;
+                        }
+                        if filter.is_active() {
+                            let mut all_entries = Vec::new();
+                            let mut entry_iter = GitTraversal::new(
+                                &repo_snapshots,
+                                worktree_snapshot.entries(!hide_gitignore, 0),
+                            );
+                            while let Some(entry) = entry_iter.entry() {
+                                if !hide_hidden || !entry.is_hidden {
+                                    all_entries.push(entry.to_owned());
+                                }
+                                entry_iter.advance();
+                            }
+                            let filtered = filter.apply(worktree_id, all_entries, hide_root);
+                            new_state.filter_matches += filtered.matches;
+                            new_state.scope_counts.changed += filtered.counts.changed;
+                            new_state.scope_counts.problems += filtered.counts.problems;
+                            let mut entries = filtered.entries;
+                            par_sort_worktree_entries(&mut entries, sort_mode, sort_order);
+                            new_state.visible_entries.push(VisibleEntriesForWorktree {
+                                worktree_id,
+                                entries,
+                                index: OnceCell::new(),
+                            });
+                            continue;
+                        }
 
                         let mut new_entry_parent_id = None;
                         let mut new_entry_kind = EntryKind::Dir;
@@ -6541,10 +6733,28 @@ impl ProjectPanel {
                 false
             }
         };
-        let git_indicator = settings
-            .git_status_indicator
-            .then(|| git_status_indicator(details.git_status))
-            .flatten();
+        let is_root_row = details.path.is_empty() && kind.is_dir();
+        let filter_query = self.filter_query(cx);
+        let (shown_decorations, _) =
+            project_panel_chrome::pick_decorations(project_panel_chrome::row_decorations(
+                details.git_status,
+                kind.is_dir(),
+                details.is_expanded,
+                diagnostic_count.map_or(0, |count| count.error_count),
+                diagnostic_count.map_or(0, |count| count.warning_count),
+            ));
+        let root_summary = if is_root_row {
+            self.root_summary(worktree_id, details.git_status, cx)
+        } else {
+            RootSummary::default()
+        };
+        let root_branch = if is_root_row {
+            self.root_branch(worktree_id, cx)
+        } else {
+            None
+        };
+        let is_deleted =
+            details.git_status.worktree.deleted > 0 || details.git_status.index.deleted > 0;
 
         let id: ElementId = if is_sticky {
             SharedString::from(format!("project_panel_sticky_item_{}", entry_id.to_usize())).into()
@@ -6964,71 +7174,55 @@ impl ProjectPanel {
                         ProjectPanelEntrySpacing::Standard => ListItemSpacing::ExtraDense,
                     })
                     .selectable(false)
-                    .when(
-                        canonical_path.is_some()
-                            || diagnostic_count.is_some()
-                            || git_indicator.is_some(),
-                        |this| {
-                            let symlink_element = canonical_path.map(|path| {
-                                div()
-                                    .id("symlink_icon")
-                                    .tooltip(move |_window, cx| {
-                                        Tooltip::with_meta(
-                                            path.to_string_lossy().into_owned(),
-                                            None,
-                                            ui_text::text!("Symbolic Link"),
-                                            cx,
-                                        )
-                                    })
-                                    .child(
-                                        Icon::new(IconName::ArrowUpRight)
-                                            .size(IconSize::Indicator)
-                                            .color(filename_text_color),
+                    .map(|this| {
+                        let symlink_element = canonical_path.map(|path| {
+                            div()
+                                .id("symlink_icon")
+                                .tooltip(move |_window, cx| {
+                                    Tooltip::with_meta(
+                                        path.to_string_lossy().into_owned(),
+                                        None,
+                                        ui_text::text!("Symbolic Link"),
+                                        cx,
                                     )
-                            });
-                            this.end_slot::<AnyElement>(
-                                h_flex()
-                                    .gap_1()
-                                    .flex_none()
-                                    .pr_3()
-                                    .when_some(diagnostic_count, |this, count| {
-                                        this.when(count.error_count > 0, |this| {
-                                            this.child(
-                                                Label::new(count.capped_error_count())
-                                                    .size(LabelSize::Small)
-                                                    .color(Color::Error),
-                                            )
-                                        })
-                                        .when(
-                                            count.warning_count > 0,
-                                            |this| {
-                                                this.child(
-                                                    Label::new(count.capped_warning_count())
-                                                        .size(LabelSize::Small)
-                                                        .color(Color::Warning),
-                                                )
-                                            },
-                                        )
-                                    })
-                                    .when_some(git_indicator, |this, (label, color)| {
-                                        let git_indicator = if kind.is_dir() {
-                                            Indicator::dot()
-                                                .color(Color::Custom(color.color(cx).opacity(0.5)))
-                                                .into_any_element()
-                                        } else {
-                                            Label::new(label)
-                                                .size(LabelSize::Small)
-                                                .color(color)
-                                                .into_any_element()
-                                        };
-
-                                        this.child(git_indicator)
-                                    })
-                                    .when_some(symlink_element, |this, el| this.child(el))
+                                })
+                                .child(
+                                    Icon::new(IconName::ArrowUpRight)
+                                        .size(IconSize::Indicator)
+                                        .color(filename_text_color),
+                                )
+                        });
+                        let end = if is_root_row {
+                            Some(
+                                project_panel_chrome::root_summary_pills(&root_summary, cx)
                                     .into_any_element(),
                             )
-                        },
-                    )
+                        } else if !shown_decorations.is_empty() || symlink_element.is_some() {
+                            Some(
+                                h_flex()
+                                    .gap(px(6.0))
+                                    .child(project_panel_chrome::decoration_column(
+                                        &shown_decorations,
+                                        None,
+                                        cx,
+                                    ))
+                                    .children(symlink_element)
+                                    .into_any_element(),
+                            )
+                        } else {
+                            None
+                        };
+                        match end {
+                            Some(end) => this.end_slot::<AnyElement>(
+                                h_flex()
+                                    .flex_none()
+                                    .pr(px(10.0))
+                                    .child(end)
+                                    .into_any_element(),
+                            ),
+                            None => this,
+                        }
+                    })
                     .map(|this| {
                         let decoration_color =
                             entry_diagnostic_aware_icon_decoration_and_color(diagnostic_severity)
@@ -7136,15 +7330,30 @@ impl ProjectPanel {
                                     ))
                                 }
 
+                                None if is_root_row => this.child(
+                                    project_panel_chrome::root_header_label(
+                                        SharedString::from(file_name),
+                                        root_branch,
+                                        false,
+                                        cx,
+                                    )
+                                    .into_any_element(),
+                                ),
                                 None => this.child(
-                                    Label::new(file_name)
-                                        .single_line()
-                                        .color(filename_text_color)
-                                        .when(
-                                            settings.bold_folder_labels && kind.is_dir(),
-                                            |this| this.weight(FontWeight::SEMIBOLD),
-                                        )
-                                        .into_any_element(),
+                                    HighlightedLabel::new(
+                                        file_name.clone(),
+                                        project_panel_chrome::filter_highlight(
+                                            &file_name,
+                                            &filter_query,
+                                        ),
+                                    )
+                                    .single_line()
+                                    .color(filename_text_color)
+                                    .when(is_deleted && kind.is_file(), |this| this.strikethrough())
+                                    .when(settings.bold_folder_labels && kind.is_dir(), |this| {
+                                        this.weight(FontWeight::SEMIBOLD)
+                                    })
+                                    .into_any_element(),
                                 ),
                             })
                     })
@@ -7445,7 +7654,8 @@ impl ProjectPanel {
             .get(&worktree_id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let is_expanded = expanded_entry_ids.binary_search(&entry.id).is_ok();
+        let is_expanded = (self.state.filter_active && entry.is_dir())
+            || expanded_entry_ids.binary_search(&entry.id).is_ok();
 
         let (chevron, icon) = match entry.kind {
             EntryKind::File => {
@@ -7528,8 +7738,14 @@ impl ProjectPanel {
         let reserves_chevron_slot =
             chevron.is_none() && folder_indicator.shows_chevron() && folder_indicator.shows_icon();
 
-        let filename_text_color =
-            entry_git_aware_label_color(git_status, entry.is_ignored, is_marked);
+        // Git shows as a letter, never as the name's colour; only errors tint the name.
+        let filename_text_color = if diagnostic_severity == Some(DiagnosticSeverity::ERROR) {
+            Color::Error
+        } else if entry.is_ignored {
+            Color::Disabled
+        } else {
+            Color::Default
+        };
 
         let is_cut = self
             .clipboard
@@ -7569,7 +7785,9 @@ impl ProjectPanel {
         dispatch_context.add("ProjectPanel");
         dispatch_context.add("menu");
 
-        let identifier = if self.filename_editor.focus_handle(cx).is_focused(window) {
+        let identifier = if self.filename_editor.focus_handle(cx).is_focused(window)
+            || self.filter_editor.focus_handle(cx).is_focused(window)
+        {
             "editing"
         } else {
             "not_editing"
@@ -7872,6 +8090,9 @@ impl Render for ProjectPanel {
 
         let is_local = project.is_local();
         let is_read_only = project.is_read_only(cx);
+        let show_no_match = self.state.filter_active
+            && self.state.filter_matches == 0
+            && !self.filter_query(cx).is_empty();
 
         if has_worktree {
             let item_count = self
@@ -7998,6 +8219,11 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::remove_from_project))
                 .on_action(cx.listener(Self::compare_marked_files))
                 .on_action(cx.listener(Self::open_context_menu))
+                .on_action(cx.listener(Self::focus_filter))
+                .on_action(cx.listener(Self::focus_next_root))
+                .on_action(cx.listener(Self::show_all_roots))
+                .on_action(cx.listener(Self::show_changed_view))
+                .on_action(cx.listener(Self::show_tree_view))
                 .when(!is_read_only, |el| {
                     el.on_action(cx.listener(Self::new_file))
                         .on_action(cx.listener(Self::new_directory))
@@ -8029,7 +8255,11 @@ impl Render for ProjectPanel {
                 })
                 .track_focus(&self.focus_handle(cx))
                 .child(self.render_header(true, is_read_only, cx))
-                .child(
+                .child(self.render_filter(window, cx))
+                .children(self.render_focused_root_crumb(cx))
+                .when(show_no_match, |this| this.child(self.render_no_match(cx)))
+                .when(!show_no_match, |this| {
+                    this.child(
                     h_flex()
                         .flex_1()
                         .min_h_0()
@@ -8471,6 +8701,8 @@ impl Render for ProjectPanel {
                             cx,
                         ),
                 )
+                })
+                .child(self.render_footer(cx))
                 .children(self.context_menu.as_ref().map(|context_menu| {
                     deferred(
                         anchored()
@@ -8492,34 +8724,44 @@ impl Render for ProjectPanel {
                 .size_full()
                 .child(self.render_header(false, is_read_only, cx))
                 .child(
-                    div().flex_1().min_h_0().w_full().child(
-                        ProjectEmptyState::new(
-                            ui_text::text!("Project Panel"),
-                            focus_handle.clone(),
-                            KeyBinding::for_action_in(
-                                &workspace::Open::default(),
-                                &focus_handle,
-                                cx,
-                            ),
-                        )
-                        .on_open_project(move |_, window, cx| {
-                            workspace
-                                .update(cx, |_, cx| {
-                                    window.dispatch_action(
-                                        workspace::Open::default().boxed_clone(),
-                                        cx,
-                                    );
-                                })
-                                .log_err();
-                        })
-                        .on_clone_repo(move |_, window, cx| {
-                            workspace_clone
-                                .update(cx, |_, cx| {
-                                    window.dispatch_action(git::Clone.boxed_clone(), cx);
-                                })
-                                .log_err();
-                        }),
-                    ),
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(project_panel_chrome::no_folder_empty_state(
+                            Button::new("project-panel-open-folder", ui_text::text!("Open folder"))
+                                .style(ButtonStyle::Filled)
+                                .key_binding(KeyBinding::for_action_in(
+                                    &workspace::Open::default(),
+                                    &focus_handle,
+                                    cx,
+                                ))
+                                .on_click(move |_, window, cx| {
+                                    workspace
+                                        .update(cx, |_, cx| {
+                                            window.dispatch_action(
+                                                workspace::Open::default().boxed_clone(),
+                                                cx,
+                                            );
+                                        })
+                                        .log_err();
+                                }),
+                            Button::new(
+                                "project-panel-clone-repository",
+                                ui_text::text!("Clone repository"),
+                            )
+                            .style(ButtonStyle::Subtle)
+                            .on_click(move |_, window, cx| {
+                                workspace_clone
+                                    .update(cx, |_, cx| {
+                                        window.dispatch_action(git::Clone.boxed_clone(), cx);
+                                    })
+                                    .log_err();
+                            }),
+                        )),
                 )
                 .when(is_local, |div| {
                     div.when(drag_and_drop, |div| {
@@ -8553,6 +8795,175 @@ impl Render for ProjectPanel {
 }
 
 impl ProjectPanel {
+    fn filter_query(&self, cx: &App) -> String {
+        self.filter_editor.read(cx).text(cx).trim().to_string()
+    }
+
+    fn focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_editor.update(cx, |editor, cx| {
+            editor.select_all(&editor::actions::SelectAll, window, cx);
+            window.focus(&editor.focus_handle(cx), cx);
+        });
+    }
+
+    /// ↵ in the filter opens the first matching file and moves focus to the tree.
+    fn open_first_filter_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.filter_query(cx);
+        let first_match = self
+            .state
+            .visible_entries
+            .iter()
+            .find_map(|worktree_entries| {
+                worktree_entries
+                    .entries
+                    .iter()
+                    .find(|entry| {
+                        entry.is_file()
+                            && entry.path.file_name().is_some_and(|name| {
+                                query.is_empty()
+                                    || project_panel_chrome::filter_matches(name, &query)
+                            })
+                    })
+                    .map(|entry| SelectedEntry {
+                        worktree_id: worktree_entries.worktree_id,
+                        entry_id: entry.id,
+                    })
+            });
+        let Some(selection) = first_match else {
+            return;
+        };
+        self.selection = Some(selection);
+        self.focus_handle.focus(window, cx);
+        self.open(&Open, window, cx);
+    }
+
+    fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.filter_query(cx).is_empty() {
+            self.focus_handle.focus(window, cx);
+            return;
+        }
+        self.filter_editor
+            .update(cx, |editor, cx| editor.set_text("", window, cx));
+    }
+
+    fn set_filter_scope(
+        &mut self,
+        scope: FilterScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.filter_scope = scope;
+        self.update_visible_entries(None, false, false, window, cx);
+        cx.notify();
+    }
+
+    fn set_view(&mut self, view: PanelView, window: &mut Window, cx: &mut Context<Self>) {
+        self.view = view;
+        self.update_visible_entries(None, false, false, window, cx);
+        cx.notify();
+    }
+
+    fn show_changed_view(
+        &mut self,
+        _: &ShowChangedView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_view(PanelView::Changed, window, cx);
+    }
+
+    fn show_tree_view(&mut self, _: &ShowTreeView, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_view(PanelView::Tree, window, cx);
+    }
+
+    fn visible_worktree_ids(&self, cx: &App) -> Vec<WorktreeId> {
+        self.project
+            .read(cx)
+            .visible_worktrees(cx)
+            .map(|worktree| worktree.read(cx).id())
+            .collect()
+    }
+
+    fn focus_next_root(&mut self, _: &FocusNextRoot, window: &mut Window, cx: &mut Context<Self>) {
+        let roots = self.visible_worktree_ids(cx);
+        if roots.len() < 2 {
+            return;
+        }
+        let next = match self.focused_root {
+            None => roots.first().copied(),
+            Some(current) => roots
+                .iter()
+                .position(|id| *id == current)
+                .and_then(|index| roots.get(index + 1).copied()),
+        };
+        self.focus_root(next, window, cx);
+    }
+
+    fn show_all_roots(&mut self, _: &ShowAllRoots, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_root(None, window, cx);
+    }
+
+    fn focus_root(
+        &mut self,
+        root: Option<WorktreeId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focused_root = root;
+        self.update_visible_entries(None, false, false, window, cx);
+        cx.notify();
+    }
+
+    fn root_repository(
+        &self,
+        worktree_id: WorktreeId,
+        cx: &App,
+    ) -> Option<Entity<project::git_store::Repository>> {
+        let project = self.project.read(cx);
+        let worktree = project.worktree_for_id(worktree_id, cx)?;
+        let root_path = worktree.read(cx).abs_path();
+        project
+            .git_store()
+            .read(cx)
+            .repositories()
+            .values()
+            .find(|repository| root_path.starts_with(&*repository.read(cx).work_directory_abs_path))
+            .cloned()
+    }
+
+    fn root_branch(&self, worktree_id: WorktreeId, cx: &App) -> Option<SharedString> {
+        let repository = self.root_repository(worktree_id, cx)?;
+        let branch = repository.read(cx).branch.as_ref()?;
+        Some(SharedString::from(branch.name().to_string()))
+    }
+
+    fn root_summary(
+        &self,
+        worktree_id: WorktreeId,
+        git_status: GitSummary,
+        cx: &App,
+    ) -> RootSummary {
+        let errors = self
+            .diagnostic_counts
+            .iter()
+            .filter(|((id, path), _)| *id == worktree_id && !path.is_empty())
+            .map(|(_, count)| count.error_count)
+            .sum::<usize>();
+        let is_git_repository = self.root_repository(worktree_id, cx).is_some();
+        let mut summary = RootSummary::from_git(git_status, errors, is_git_repository);
+        if self.project.read(cx).is_disconnected(cx) {
+            summary.connection = RootConnection::Offline;
+        }
+        summary
+    }
+
+    fn root_name(&self, worktree_id: WorktreeId, cx: &App) -> Option<SharedString> {
+        let worktree = self.project.read(cx).worktree_for_id(worktree_id, cx)?;
+        Some(SharedString::from(
+            worktree.read(cx).root_name_str().to_string(),
+        ))
+    }
+
     fn render_header(
         &self,
         has_worktree: bool,
@@ -8563,82 +8974,377 @@ impl ProjectPanel {
         let new_file_focus = focus_handle.clone();
         let new_directory_focus = focus_handle.clone();
         let collapse_focus = focus_handle;
-        let colors = cx.theme().colors();
+        let roots = self.visible_worktree_ids(cx);
+        let marked = self.marked_entries.len();
 
-        h_flex()
-            .w_full()
-            .h(px(32.))
-            .flex_none()
-            .px_3()
-            .justify_between()
-            .items_center()
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(
-                Label::new(ui_text::text!("Files"))
-                    .size(LabelSize::Small)
-                    .weight(FontWeight::MEDIUM)
-                    .color(Color::Muted),
-            )
-            .when(has_worktree, |this| {
-                this.child(
-                    h_flex()
-                        .gap_0p5()
-                        .when(!is_read_only, |this| {
-                            this.child(
-                                IconButton::new("project-panel-new-file", IconName::File)
-                                    .icon_size(IconSize::Small)
-                                    .icon_color(Color::Muted)
-                                    .aria_label(ui_text::text!("New File"))
-                                    .tooltip(move |_window, cx| {
-                                        Tooltip::for_action_in(
-                                            ui_text::text!("New File"),
-                                            &NewFile,
-                                            &new_file_focus,
-                                            cx,
-                                        )
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.new_file(&NewFile, window, cx);
-                                    })),
-                            )
-                            .child(
-                                IconButton::new("project-panel-new-directory", IconName::Folder)
-                                    .icon_size(IconSize::Small)
-                                    .icon_color(Color::Muted)
-                                    .aria_label(ui_text::text!("New Folder"))
-                                    .tooltip(move |_window, cx| {
-                                        Tooltip::for_action_in(
-                                            ui_text::text!("New Folder"),
-                                            &NewDirectory,
-                                            &new_directory_focus,
-                                            cx,
-                                        )
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.new_directory(&NewDirectory, window, cx);
-                                    })),
-                            )
-                        })
-                        .child(
-                            IconButton::new("project-panel-collapse-all", IconName::ListCollapse)
-                                .icon_size(IconSize::Small)
-                                .icon_color(Color::Muted)
-                                .aria_label(ui_text::text!("Collapse All"))
-                                .tooltip(move |_window, cx| {
-                                    Tooltip::for_action_in(
-                                        ui_text::text!("Collapse All"),
-                                        &CollapseAllEntries,
-                                        &collapse_focus,
-                                        cx,
-                                    )
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.collapse_all_entries(&CollapseAllEntries, window, cx);
-                                })),
-                        ),
+        let title = if marked > 1 {
+            h_flex()
+                .gap(px(8.0))
+                .child(project_panel_chrome::selected_count_title(marked, cx))
+                .into_any_element()
+        } else {
+            let name = roots
+                .first()
+                .and_then(|worktree_id| self.root_name(*worktree_id, cx))
+                .unwrap_or_else(|| SharedString::from(ui_text::text!("Files").to_string()));
+            div()
+                .id("project-panel-workspace-switcher")
+                .cursor_pointer()
+                .rounded(px(4.0))
+                .px(px(4.0))
+                .hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
+                .child(project_panel_chrome::switcher_title(
+                    name,
+                    roots.len(),
+                    "roots",
+                    cx,
+                ))
+                .tooltip(Tooltip::text(ui_text::text!("Switch root")))
+                .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                    this.deploy_root_menu(event.position(), window, cx);
+                }))
+                .into_any_element()
+        };
+
+        let icon_button = |id: &'static str, icon: IconName| {
+            IconButton::new(id, icon)
+                .icon_size(IconSize::Small)
+                .icon_color(Color::Muted)
+        };
+
+        ui::SidebarPanelHeader::new()
+            .start_slot(title)
+            .when(marked > 1, |this| {
+                this.end_slot(
+                    icon_button("project-panel-clear-selection", IconName::Close)
+                        .aria_label(ui_text::text!("Clear selection"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.marked_entries.clear();
+                            cx.notify();
+                        })),
                 )
             })
+            .when(has_worktree && marked <= 1, |this| {
+                this.when(!is_read_only, |this| {
+                    this.end_slot(
+                        icon_button("project-panel-new-file", IconName::File)
+                            .aria_label(ui_text::text!("New File"))
+                            .tooltip(move |_window, cx| {
+                                Tooltip::for_action_in(
+                                    ui_text::text!("New File"),
+                                    &NewFile,
+                                    &new_file_focus,
+                                    cx,
+                                )
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_file(&NewFile, window, cx);
+                            })),
+                    )
+                    .end_slot(
+                        icon_button("project-panel-new-directory", IconName::Folder)
+                            .aria_label(ui_text::text!("New Folder"))
+                            .tooltip(move |_window, cx| {
+                                Tooltip::for_action_in(
+                                    ui_text::text!("New Folder"),
+                                    &NewDirectory,
+                                    &new_directory_focus,
+                                    cx,
+                                )
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_directory(&NewDirectory, window, cx);
+                            })),
+                    )
+                })
+                .end_slot(
+                    icon_button("project-panel-collapse-all", IconName::ListCollapse)
+                        .aria_label(ui_text::text!("Collapse All"))
+                        .tooltip(move |_window, cx| {
+                            Tooltip::for_action_in(
+                                ui_text::text!("Collapse All"),
+                                &CollapseAllEntries,
+                                &collapse_focus,
+                                cx,
+                            )
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.collapse_all_entries(&CollapseAllEntries, window, cx);
+                        })),
+                )
+                .end_slot(
+                    icon_button("project-panel-more", IconName::Ellipsis)
+                        .aria_label(ui_text::text!("More"))
+                        .tooltip(Tooltip::text(ui_text::text!("View options")))
+                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                            this.deploy_view_menu(event.position(), window, cx);
+                        })),
+                )
+            })
+    }
+
+    fn deploy_menu(
+        &mut self,
+        position: Point<Pixels>,
+        menu: Entity<ContextMenu>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&menu.focus_handle(cx), cx);
+        let subscription = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.context_menu.take();
+            cx.notify();
+        });
+        self.context_menu = Some(DeployedContextMenu {
+            menu,
+            position,
+            anchor: None,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    fn deploy_root_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let roots: Vec<(WorktreeId, SharedString)> = self
+            .visible_worktree_ids(cx)
+            .into_iter()
+            .filter_map(|worktree_id| Some((worktree_id, self.root_name(worktree_id, cx)?)))
+            .collect();
+        let focused_root = self.focused_root;
+        let this = cx.entity().downgrade();
+        let menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
+            menu = menu.header(ui_text::text!("Roots"));
+            let all_roots_entity = this.clone();
+            menu = menu.toggleable_entry(
+                ui_text::text!("All roots"),
+                focused_root.is_none(),
+                IconPosition::Start,
+                Some(Box::new(ShowAllRoots)),
+                move |window, cx| {
+                    all_roots_entity
+                        .update(cx, |this, cx| this.focus_root(None, window, cx))
+                        .log_err();
+                },
+            );
+            for (worktree_id, name) in roots {
+                let entity = this.clone();
+                menu = menu.toggleable_entry(
+                    name,
+                    focused_root == Some(worktree_id),
+                    IconPosition::Start,
+                    None,
+                    move |window, cx| {
+                        entity
+                            .update(cx, |this, cx| {
+                                this.focus_root(Some(worktree_id), window, cx)
+                            })
+                            .log_err();
+                    },
+                );
+            }
+            menu.separator().action(
+                ui_text::text!("Add folder to workspace…"),
+                Box::new(workspace::AddFolderToProject),
+            )
+        });
+        self.deploy_menu(position, menu, window, cx);
+    }
+
+    fn deploy_view_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.view;
+        let settings = ProjectPanelSettings::get_global(cx);
+        let (hide_gitignore, compact_folders, auto_reveal) = (
+            settings.hide_gitignore,
+            settings.auto_fold_dirs,
+            settings.auto_reveal_entries,
+        );
+        let this = cx.entity().downgrade();
+        let menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
+            menu = menu.header(ui_text::text!("View"));
+            for (option, action) in [
+                (PanelView::Tree, Box::new(ShowTreeView) as Box<dyn Action>),
+                (PanelView::Changed, Box::new(ShowChangedView)),
+            ] {
+                let entity = this.clone();
+                menu = menu.toggleable_entry(
+                    option.label(),
+                    view == option,
+                    IconPosition::Start,
+                    Some(action),
+                    move |window, cx| {
+                        entity
+                            .update(cx, |this, cx| this.set_view(option, window, cx))
+                            .log_err();
+                    },
+                );
+            }
+            menu.separator()
+                .toggleable_entry(
+                    ui_text::text!("Show ignored"),
+                    !hide_gitignore,
+                    IconPosition::Start,
+                    Some(Box::new(ToggleHideGitIgnore)),
+                    |window, cx| window.dispatch_action(Box::new(ToggleHideGitIgnore), cx),
+                )
+                .toggleable_entry(
+                    ui_text::text!("Compact folders"),
+                    compact_folders,
+                    IconPosition::Start,
+                    Some(Box::new(ToggleCompactFolders)),
+                    |window, cx| window.dispatch_action(Box::new(ToggleCompactFolders), cx),
+                )
+                .toggleable_entry(
+                    ui_text::text!("Auto-reveal"),
+                    auto_reveal,
+                    IconPosition::Start,
+                    Some(Box::new(ToggleAutoReveal)),
+                    |window, cx| window.dispatch_action(Box::new(ToggleAutoReveal), cx),
+                )
+        });
+        self.deploy_menu(position, menu, window, cx);
+    }
+
+    fn render_filter(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.filter_query(cx);
+        let focused = self.filter_editor.focus_handle(cx).is_focused(window);
+        let shortcut = Some(
+            KeyBinding::for_action_in(&FocusFilter, &self.focus_handle, cx)
+                .size(rems_from_px(11.0_f32))
+                .into_any_element(),
+        );
+        let entity = cx.entity().downgrade();
+        v_flex()
+            .px(px(8.0))
+            .pb(px(6.0))
+            .gap(px(6.0))
+            .child(
+                div()
+                    .capture_action(
+                        cx.listener(|this, _: &editor::actions::Cancel, window, cx| {
+                            this.clear_filter(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .capture_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
+                        this.clear_filter(window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .capture_action(cx.listener(|this, _: &Rename, window, cx| {
+                        this.open_first_filter_match(window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(project_panel_chrome::filter_field(
+                        self.filter_editor.clone().into_any_element(),
+                        focused,
+                        !query.is_empty(),
+                        shortcut,
+                        false,
+                        cx,
+                    )),
+            )
+            .when(!query.is_empty(), |this| {
+                this.child(project_panel_chrome::scope_chips(
+                    self.filter_scope,
+                    self.state.scope_counts,
+                    move |scope, window, cx| {
+                        entity
+                            .update(cx, |this, cx| this.set_filter_scope(scope, window, cx))
+                            .log_err();
+                    },
+                ))
+            })
+    }
+
+    fn render_focused_root_crumb(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let root = self.focused_root?;
+        let name = self.root_name(root, cx)?;
+        let back = h_flex()
+            .id("project-panel-all-roots")
+            .gap(px(4.0))
+            .cursor_pointer()
+            .text_color(cx.theme().moon().accent_human_text)
+            .child(
+                Icon::new(IconName::ChevronLeft)
+                    .size(IconSize::XSmall)
+                    .color(Color::Accent),
+            )
+            .child(ui_text::text!("All roots"))
+            .on_click(cx.listener(|this, _, window, cx| this.focus_root(None, window, cx)));
+        Some(project_panel_chrome::focused_root_crumb(name, back, cx))
+    }
+
+    fn footer_state(&self, cx: &App) -> FooterState {
+        let query = self.filter_query(cx);
+        if self.state.filter_active && !query.is_empty() {
+            return FooterState::Filtered {
+                matches: self.state.filter_matches,
+                scope: self.filter_scope,
+            };
+        }
+        if self.focused_root.is_some() {
+            return FooterState::FocusedRoot {
+                roots: self.visible_worktree_ids(cx).len(),
+            };
+        }
+        let project = self.project.read(cx);
+        let mut files = 0;
+        let mut scanning = false;
+        let mut roots = 0;
+        for worktree in project.visible_worktrees(cx) {
+            let worktree = worktree.read(cx);
+            files += worktree.file_count();
+            roots += 1;
+            scanning |= worktree.scan_id() != worktree.completed_scan_id();
+        }
+        if scanning {
+            FooterState::Scanning { files }
+        } else {
+            FooterState::Indexed { files, roots }
+        }
+    }
+
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = self.footer_state(cx);
+        let footer = ui::SidebarFooter::new(state.start_text());
+        let footer = if state.is_loading() {
+            footer.loading("project-panel-scan", None)
+        } else {
+            footer
+        };
+        footer.when_some(state.end_text(), |footer, end| footer.end(end))
+    }
+
+    fn render_no_match(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.filter_query(cx);
+        let search = Button::new(
+            "project-panel-search-contents",
+            ui_text::text!("Search contents"),
+        )
+        .style(ButtonStyle::Outlined)
+        .key_binding(KeyBinding::for_action(
+            &workspace::DeploySearch::default(),
+            cx,
+        ))
+        .on_click(move |_, window, cx| {
+            window.dispatch_action(Box::new(workspace::DeploySearch::default()), cx);
+        });
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(project_panel_chrome::no_match_state(&query, search))
     }
 }
 
@@ -8828,31 +9534,6 @@ pub fn par_sort_worktree_entries(
     order: settings::ProjectPanelSortOrder,
 ) {
     entries.par_sort_by(|lhs, rhs| cmp_worktree_entries(lhs, rhs, &mode, &order));
-}
-
-fn git_status_indicator(git_status: GitSummary) -> Option<(&'static str, Color)> {
-    if git_status.conflict > 0 {
-        return Some(("!", Color::Conflict));
-    }
-    if git_status.untracked > 0 {
-        return Some(("U", Color::Created));
-    }
-    if git_status.worktree.deleted > 0 {
-        return Some(("D", Color::Deleted));
-    }
-    if git_status.worktree.modified > 0 {
-        return Some(("M", Color::Modified));
-    }
-    if git_status.index.deleted > 0 {
-        return Some(("D", Color::Deleted));
-    }
-    if git_status.index.modified > 0 {
-        return Some(("M", Color::Modified));
-    }
-    if git_status.index.added > 0 {
-        return Some(("A", Color::Created));
-    }
-    None
 }
 
 #[cfg(test)]
