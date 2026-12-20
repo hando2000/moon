@@ -76,9 +76,9 @@ impl Animation {
 ///
 /// Animations rendered through this trait automatically respect
 /// [`App::reduce_motion`](crate::App::reduce_motion): when it is set,
-/// the element is rendered in a static state (the end state for oneshot
-/// animations, the start state for repeating ones) and no animation frames are
-/// scheduled.
+/// repeating animations render their start state and schedule no frames, and
+/// oneshot animations render their end state and crossfade it in over
+/// [`REDUCED_MOTION_CROSSFADE`], with no movement or scaling.
 pub trait AnimationExt {
     /// Render this component or element with an animation
     fn with_animation(
@@ -231,8 +231,20 @@ impl<E: IntoElement + 'static> IntoElement for AnimationElement<E> {
     }
 }
 
+/// How long a oneshot animation's end state takes to fade in when
+/// [`App::reduce_motion`](crate::App::reduce_motion) is set. Matches Moon's
+/// `duration.reduce-crossfade` token.
+pub const REDUCED_MOTION_CROSSFADE: Duration = Duration::from_millis(120);
+
+/// Opacity of a reduced-motion crossfade `elapsed` after the element appeared.
+fn reduced_motion_crossfade_opacity(elapsed: Duration) -> f32 {
+    (elapsed.as_secs_f32() / REDUCED_MOTION_CROSSFADE.as_secs_f32()).clamp(0.0, 1.0)
+}
+
 struct AnimationState {
     start: Instant,
+    /// When the reduced-motion crossfade began. Read from the executor clock so tests can drive it.
+    reduced_crossfade_start: Option<Instant>,
     animation_ix: usize,
     /// Whether a throttled re-render (see [`Animation::with_max_fps`]) is
     /// already scheduled, so overlapping renders don't stack extra timers.
@@ -379,8 +391,15 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
     }
 }
 
+/// Layout state of an [`AnimationElement`].
+pub struct AnimationLayoutState {
+    element: AnyElement,
+    /// Set while a reduced-motion crossfade is still fading the end state in.
+    crossfade_opacity: Option<f32>,
+}
+
 impl<E: IntoElement + 'static> Element for AnimationElement<E> {
-    type RequestLayoutState = AnyElement;
+    type RequestLayoutState = AnimationLayoutState;
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -401,17 +420,26 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
         window.with_element_state(global_id.unwrap(), |state, window| {
             let mut state = state.unwrap_or_else(|| AnimationState {
                 start: Instant::now(),
+                reduced_crossfade_start: None,
                 animation_ix: 0,
                 delayed_frame_pending: Rc::new(Cell::new(false)),
             });
+            let mut crossfade_opacity = None;
             let (animation_ix, delta, done) = if cx.reduce_motion() {
                 let animation_ix = self.animations.len() - 1;
-                let delta = if self.animations[animation_ix].oneshot {
-                    1.0
+                if self.animations[animation_ix].oneshot {
+                    let now = cx.background_executor().now();
+                    let started = *state.reduced_crossfade_start.get_or_insert(now);
+                    let opacity =
+                        reduced_motion_crossfade_opacity(now.saturating_duration_since(started));
+                    let faded_in = opacity >= 1.0;
+                    if !faded_in {
+                        crossfade_opacity = Some(opacity);
+                    }
+                    (animation_ix, 1.0, faded_in)
                 } else {
-                    0.0
-                };
-                (animation_ix, delta, true)
+                    (animation_ix, 0.0, true)
+                }
             } else {
                 let animation_ix = state.animation_ix;
                 let duration = self.animations[animation_ix].duration;
@@ -469,7 +497,17 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 }
             }
 
-            ((element.request_layout(window, cx), element), state)
+            let layout_id = element.request_layout(window, cx);
+            (
+                (
+                    layout_id,
+                    AnimationLayoutState {
+                        element,
+                        crossfade_opacity,
+                    },
+                ),
+                state,
+            )
         })
     }
 
@@ -478,11 +516,13 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         _bounds: crate::Bounds<crate::Pixels>,
-        element: &mut Self::RequestLayoutState,
+        layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        element.prepaint(window, cx);
+        window.with_element_opacity(layout.crossfade_opacity, |window| {
+            layout.element.prepaint(window, cx)
+        });
     }
 
     fn paint(
@@ -490,12 +530,14 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         _bounds: crate::Bounds<crate::Pixels>,
-        element: &mut Self::RequestLayoutState,
+        layout: &mut Self::RequestLayoutState,
         _: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        element.paint(window, cx);
+        window.with_element_opacity(layout.crossfade_opacity, |window| {
+            layout.element.paint(window, cx)
+        });
     }
 }
 
@@ -587,7 +629,7 @@ mod tests {
 
     use crate::{
         Animation, Context, InteractiveElement, Pixels, Render, SpringAnimation, SpringConfig,
-        TestAppContext, WindowHandle, div, prelude::*, px, size,
+        TestAppContext, WindowHandle, canvas, div, prelude::*, px, size,
     };
 
     use super::*;
@@ -1049,6 +1091,73 @@ mod tests {
             .advance_clock(Duration::from_secs(300 * 24 * 60 * 60) + Duration::from_millis(500));
         simulate_next_frame(&window, cx);
         assert_eq!(*first_deltas.borrow().last().unwrap(), 0.25);
+    }
+
+    struct OneshotCrossfadeTestView {
+        rendered_deltas: Rc<RefCell<Vec<f32>>>,
+        painted_opacities: Rc<RefCell<Vec<f32>>>,
+    }
+
+    impl Render for OneshotCrossfadeTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let rendered_deltas = self.rendered_deltas.clone();
+            let painted_opacities = self.painted_opacities.clone();
+            div().size_full().child(
+                div()
+                    .size_full()
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |_, _, window, _| {
+                                painted_opacities
+                                    .borrow_mut()
+                                    .push(window.element_opacity());
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .with_animation(
+                        "oneshot-animation",
+                        Animation::new(Duration::from_millis(400)),
+                        move |this, delta| {
+                            rendered_deltas.borrow_mut().push(delta);
+                            this
+                        },
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_reduce_motion_crossfades_oneshot_end_state(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let rendered_deltas = Rc::new(RefCell::new(Vec::new()));
+        let painted_opacities = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.open_window(size(px(100.), px(100.)), {
+            let rendered_deltas = rendered_deltas.clone();
+            let painted_opacities = painted_opacities.clone();
+            move |_, _| OneshotCrossfadeTestView {
+                rendered_deltas,
+                painted_opacities,
+            }
+        });
+        cx.run_until_parked();
+
+        // The end state is drawn from the first frame, fully transparent.
+        assert_eq!(*rendered_deltas.borrow(), vec![1.0]);
+        assert_eq!(*painted_opacities.borrow(), vec![0.0]);
+
+        cx.executor().advance_clock(Duration::from_millis(60));
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        assert_eq!(*rendered_deltas.borrow().last().unwrap(), 1.0);
+        assert!((painted_opacities.borrow().last().unwrap() - 0.5).abs() < 1e-3);
+
+        cx.executor().advance_clock(REDUCED_MOTION_CROSSFADE);
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        assert_eq!(*painted_opacities.borrow().last().unwrap(), 1.0);
+
+        // Once faded in, no more frames are scheduled.
+        assert_eq!(simulate_next_frame(&window, cx), 0);
     }
 
     #[gpui::test]

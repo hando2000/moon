@@ -12422,6 +12422,77 @@ async fn test_focus_follows_mouse_into_blank_area(cx: &mut gpui::TestAppContext)
     });
 }
 
+/// A project of `folders` × `files_per_folder` empty files, for the phase 7 scale budgets.
+fn large_tree(folders: usize, files_per_folder: usize) -> serde_json::Value {
+    let mut root = serde_json::Map::new();
+    for folder in 0..folders {
+        let mut files = serde_json::Map::new();
+        for file in 0..files_per_folder {
+            files.insert(format!("file_{file:04}.rs"), json!(""));
+        }
+        root.insert(
+            format!("folder_{folder:02}"),
+            serde_json::Value::Object(files),
+        );
+    }
+    serde_json::Value::Object(root)
+}
+
+/// Phase 7: opening the panel on a 50,000-file project takes under 100ms once the worktree is
+/// scanned, and expanding every folder stays under the same budget. The deterministic executor
+/// runs on one thread, so this times the panel's own work. Debug builds are several times
+/// slower, so the budget holds only with optimizations on (`cargo perf-test` or `--release`).
+#[gpui::test]
+async fn test_opening_panel_on_50k_files_stays_within_budget(cx: &mut gpui::TestAppContext) {
+    const OPEN_BUDGET: Duration = Duration::from_millis(100);
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/big", large_tree(50, 1_000)).await;
+    let project = Project::test(fs.clone(), ["/big".as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let file_count = project.read_with(cx, |project, cx| {
+        project
+            .worktrees(cx)
+            .map(|worktree| worktree.read(cx).file_count())
+            .sum::<usize>()
+    });
+    assert_eq!(file_count, 50_000);
+
+    let started = std::time::Instant::now();
+    let panel = workspace.update_in(cx, ProjectPanel::new);
+    cx.run_until_parked();
+    let open = started.elapsed();
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..3, cx),
+        &["v big", "    > folder_00", "    > folder_01"]
+    );
+
+    let started = std::time::Instant::now();
+    panel.update_in(cx, |panel, window, cx| {
+        panel.expand_all_entries(&ExpandAllEntries, window, cx)
+    });
+    cx.run_until_parked();
+    let expand_all = started.elapsed();
+    assert_eq!(
+        visible_entries_as_strings(&panel, 1..3, cx),
+        &["    v folder_00", "          file_0000.rs"]
+    );
+
+    println!("50k files: open {open:?}, expand all {expand_all:?} (budget {OPEN_BUDGET:?})");
+    if !cfg!(debug_assertions) {
+        assert!(open < OPEN_BUDGET, "opening took {open:?}");
+        assert!(
+            expand_all < OPEN_BUDGET,
+            "expanding all took {expand_all:?}"
+        );
+    }
+}
+
 pub(crate) fn init_test(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let settings_store = SettingsStore::test(cx);

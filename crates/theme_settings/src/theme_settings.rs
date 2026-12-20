@@ -174,8 +174,11 @@ fn set_reduce_motion(mode: ::settings::ReduceMotionMode, cx: &mut App) {
     cx.set_reduce_motion_override(value);
 }
 
+const HIGH_CONTRAST_BORDER_WIDTH: Pixels = px(1.5);
+
 /// Applies macOS Increase Contrast seam rules (Q21): keeps the selected theme active
-/// while upgrading pane/dock seams to `moon.border.control` when enabled.
+/// while upgrading pane/dock seams to `moon.border.control` when enabled. Borders and
+/// seams thicken to Eclipse's 1.5px and the focus glow becomes a plain ring (05 §A rule 66).
 pub fn apply_increase_contrast(theme: Arc<Theme>, increase_contrast: bool) -> Arc<Theme> {
     if !increase_contrast {
         return theme;
@@ -183,6 +186,12 @@ pub fn apply_increase_contrast(theme: Arc<Theme>, increase_contrast: bool) -> Ar
 
     let mut adjusted = (*theme).clone();
     adjusted.styles.moon_tokens.high_contrast = true;
+    adjusted.styles.moon_tokens.border_width = adjusted
+        .styles
+        .moon_tokens
+        .border_width
+        .max(HIGH_CONTRAST_BORDER_WIDTH);
+    adjusted.styles.moon_tokens.focus_glow_blur = px(0.0);
     adjusted.styles.colors.pane_group_border = adjusted.styles.moon.border_control;
     Arc::new(adjusted)
 }
@@ -662,6 +671,8 @@ fn increase_contrast_upgrades_seam_to_border_control_without_switching_to_eclips
         let enabled = apply_increase_contrast(original.clone(), true);
         assert_eq!(enabled.name, original.name);
         assert!(enabled.moon_tokens().high_contrast);
+        assert_eq!(enabled.moon_tokens().border_width, px(1.5));
+        assert_eq!(enabled.moon_tokens().focus_glow_blur, px(0.0));
         assert_eq!(
             enabled.colors().pane_group_border,
             original.moon().border_control

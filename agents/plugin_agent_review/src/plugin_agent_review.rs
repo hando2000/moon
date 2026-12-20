@@ -280,7 +280,8 @@ impl Plugin for ReviewPlugin {
             let hunks = tracker
                 .read(cx)
                 .hunks(agent_changes::HunkFilter::Path(path.clone()), cx);
-            marker_for(&hunks)
+            let registry = agent_spi::agent_registry(cx);
+            marker_for(&hunks, |provider| registry.display_name(provider))
         });
 
         let editors = cx.observe_new::<Editor>(|editor, _, cx| install_editor(editor, cx));
@@ -773,7 +774,7 @@ mod tests {
                     anyhow::ensure!(
                         markers.iter().any(|marker| matches!(
                             marker,
-                            workspace_spi::FileMarker::AgentUnreviewed { count: 1 }
+                            workspace_spi::FileMarker::AgentUnreviewed { count: 1, .. }
                         )),
                         "expected an unreviewed marker, got {markers:?}"
                     );

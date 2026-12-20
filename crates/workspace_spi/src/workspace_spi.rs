@@ -1081,14 +1081,22 @@ mod v1_contract_tests {
                 worktree_id: settings::WorktreeId::from_usize(1),
                 path: util::rel_path::RelPath::empty_arc(),
             };
-            register_file_marker_provider(&mut scope, cx, |_, _| Some(FileMarker::AgentConflicted));
+            register_file_marker_provider(&mut scope, cx, |_, _| {
+                Some(FileMarker::AgentConflicted {
+                    agent: Some("Claude Code".into()),
+                })
+            });
             assert_eq!(
                 file_markers(&path, cx).as_slice(),
-                &[FileMarker::AgentConflicted]
+                &[FileMarker::AgentConflicted {
+                    agent: Some("Claude Code".into())
+                }]
             );
             assert_eq!(
                 workspace::markers::file_markers(&path, cx).as_slice(),
-                &[workspace::markers::FileMarker::AgentConflicted]
+                &[workspace::markers::FileMarker::AgentConflicted {
+                    agent: Some("Claude Code".into())
+                }]
             );
             notify_file_markers_changed(vec![path.clone()], cx);
             assert_eq!(file_marker_changes(cx).read(cx).0, vec![path.clone()]);
@@ -1104,8 +1112,14 @@ pub use moon_actions::moon_bar::MoonBarMode;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FileMarker {
-    AgentUnreviewed { count: u32 },
-    AgentConflicted,
+    /// `agent` is the display name of the agent behind the edits, when one agent made them all.
+    AgentUnreviewed {
+        count: u32,
+        agent: Option<SharedString>,
+    },
+    AgentConflicted {
+        agent: Option<SharedString>,
+    },
 }
 
 pub struct GuardBlock {
@@ -1314,10 +1328,12 @@ pub fn register_file_marker_provider(
     let ws_provider = provider.clone();
     let ws_sub = workspace::markers::register_file_marker_provider(cx, move |path, cx| {
         ws_provider(path, cx).map(|marker| match marker {
-            FileMarker::AgentUnreviewed { count } => {
-                workspace::markers::FileMarker::AgentUnreviewed { count }
+            FileMarker::AgentUnreviewed { count, agent } => {
+                workspace::markers::FileMarker::AgentUnreviewed { count, agent }
             }
-            FileMarker::AgentConflicted => workspace::markers::FileMarker::AgentConflicted,
+            FileMarker::AgentConflicted { agent } => {
+                workspace::markers::FileMarker::AgentConflicted { agent }
+            }
         })
     });
     effects.effect(|cx| workspace::markers::notify_file_markers_changed(Vec::new(), cx));

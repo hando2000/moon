@@ -214,6 +214,35 @@ impl RowDecoration {
     }
 }
 
+/// What VoiceOver reads for a tree row: the name, then every decoration in priority order, with
+/// the agent named when one is known ("retry.rs, added, changed by Claude Code, not reviewed,
+/// 2 errors"). Hidden decorations are read too, so the label never depends on the column width.
+pub fn row_accessibility_label(
+    name: &str,
+    decorations: &[RowDecoration],
+    agent: Option<&str>,
+) -> String {
+    let mut decorations = decorations.to_vec();
+    // Git status reads before agent and diagnostics, the order 11 §8 gives for the spoken row.
+    decorations.sort_by_key(|decoration| match decoration {
+        RowDecoration::Git(_) | RowDecoration::RollUp => 0,
+        RowDecoration::AgentWriting | RowDecoration::AgentUnreviewed => 1,
+        RowDecoration::Diagnostics { .. } => 2,
+        RowDecoration::Extension { .. } => 3,
+    });
+    let mut parts = vec![name.to_string()];
+    for decoration in &decorations {
+        parts.push(match (decoration, agent) {
+            (RowDecoration::AgentUnreviewed, Some(agent)) => {
+                format!("changed by {agent}, not reviewed")
+            }
+            (RowDecoration::AgentWriting, Some(agent)) => format!("{agent} is writing"),
+            _ => decoration.spoken(),
+        });
+    }
+    parts.join(", ")
+}
+
 /// Keeps the two most important decorations; returns them plus the ones moved to the tooltip.
 pub fn pick_decorations(
     mut decorations: Vec<RowDecoration>,
@@ -927,6 +956,27 @@ mod tests {
             connection: RootConnection::Local,
         };
         assert_eq!(busy.spoken(), "4 modified, 2 changed by agents, 1 error");
+    }
+
+    #[test]
+    fn row_label_reads_git_then_agent_then_problems() {
+        let decorations = vec![
+            RowDecoration::Diagnostics {
+                errors: 2,
+                warnings: 0,
+            },
+            RowDecoration::AgentUnreviewed,
+            RowDecoration::Git(GitLetter::Added),
+        ];
+        assert_eq!(
+            row_accessibility_label("retry.rs", &decorations, Some("Claude Code")),
+            "retry.rs, added, changed by Claude Code, not reviewed, 2 errors"
+        );
+        assert_eq!(
+            row_accessibility_label("retry.rs", &decorations, None),
+            "retry.rs, added, changed by an agent, not reviewed, 2 errors"
+        );
+        assert_eq!(row_accessibility_label("main.rs", &[], None), "main.rs");
     }
 
     #[test]

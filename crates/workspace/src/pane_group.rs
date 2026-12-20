@@ -1189,8 +1189,10 @@ mod element {
             axis: Axis,
             pane_bounds: Bounds<Pixels>,
             window: &mut Window,
-            _cx: &mut App,
+            cx: &mut App,
         ) -> PaneAxisHandleLayout {
+            // Eclipse and Increase Contrast draw 1.5px seams.
+            let divider_size = cx.theme().moon_tokens().border_width.max(px(DIVIDER_SIZE));
             let handle_bounds = Bounds {
                 origin: pane_bounds.origin.apply_along(axis, |origin| {
                     origin + pane_bounds.size.along(axis) - px(HANDLE_HITBOX_SIZE / 2.)
@@ -1203,7 +1205,7 @@ mod element {
                 origin: pane_bounds
                     .origin
                     .apply_along(axis, |origin| origin + pane_bounds.size.along(axis)),
-                size: pane_bounds.size.apply_along(axis, |_| px(DIVIDER_SIZE)),
+                size: pane_bounds.size.apply_along(axis, |_| divider_size),
             };
 
             PaneAxisHandleLayout {

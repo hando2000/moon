@@ -21,7 +21,7 @@ CARD ?=
 RUN_FLAGS = --profile $(PROFILE) $(if $(strip $(DATA_DIR)),--user-data-dir "$(DATA_DIR)",) $(ARGS) $(if $(strip $(PROJECT)),"$(PROJECT)",)
 
 .DEFAULT_GOAL := help
-.PHONY: help build run run-minimal run-creator install-cli uninstall-cli bundle-mac bundle-mac-install check test plugin-lints visual
+.PHONY: help build run run-minimal run-creator install-cli uninstall-cli bundle-mac bundle-mac-install check test plugin-lints visual perf
 
 help:
 	@printf '%s\n' \
@@ -38,6 +38,7 @@ help:
 	  '  make test                Run core, cli, bootstrap, and 7-crate unit/GPUI test suites' \
 	  '  make plugin-lints        Run cargo xtask plugin-lints' \
 	  '  make visual [CARD=Name]  Run visual golden tests (macOS only), all cards or one card' \
+	  '  make perf                Check the phase 7 speed budgets in an optimized build' \
 	  '' \
 	  'Examples:' \
 	  '  make run PROJECT=.' \
@@ -90,6 +91,12 @@ test:
 
 plugin-lints:
 	CARGO_INCREMENTAL=0 cargo xtask plugin-lints
+
+# Budgets hold only with optimizations on; debug test runs just print the timings.
+perf:
+	CARGO_INCREMENTAL=0 cargo test --locked --profile release-fast -p project_panel --lib test_opening_panel_on_50k_files_stays_within_budget -- --nocapture
+	CARGO_INCREMENTAL=0 cargo test --locked --profile release-fast -p workspace --lib test_tab_underline_slide_stays_within_a_120hz_frame -- --nocapture
+	CARGO_INCREMENTAL=0 cargo test --locked --profile release-fast -p search --lib test_first_search_result_on_50k_files_stays_within_budget -- --nocapture
 
 visual:
 ifeq ($(UNAME_S),Darwin)

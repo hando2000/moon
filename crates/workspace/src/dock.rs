@@ -1764,10 +1764,14 @@ impl Render for Dock {
                     Axis::Horizontal => this.w_full().h_full().flex_row(),
                     Axis::Vertical => this.h_full().w_full().flex_col(),
                 })
-                .map(|this| match self.position() {
-                    DockPosition::Left => this.border_r_1(),
-                    DockPosition::Right => this.border_l_1(),
-                    DockPosition::Bottom => this.border_t_1(),
+                .map(|this| {
+                    // Eclipse and Increase Contrast draw 1.5px seams.
+                    let seam = cx.theme().moon_tokens().border_width.max(px(1.0));
+                    match self.position() {
+                        DockPosition::Left => this.border_r(seam),
+                        DockPosition::Right => this.border_l(seam),
+                        DockPosition::Bottom => this.border_t(seam),
+                    }
                 })
                 .map(|this| {
                     let panel = entry
