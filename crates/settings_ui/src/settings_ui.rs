@@ -3032,7 +3032,14 @@ impl SettingsWindow {
             .w(SIDEBAR_WIDTH)
             .h_full()
             .px(px(8.))
-            .py(px(16.))
+            // macOS draws the traffic lights over this sidebar (the window has
+            // no title bar there), so keep the search field below them.
+            .pt(if cfg!(target_os = "macos") {
+                px(40.)
+            } else {
+                px(16.)
+            })
+            .pb(px(16.))
             .flex_none()
             .bg(cx.theme().moon().surface_panel)
             .child(self.render_search(window, cx))
