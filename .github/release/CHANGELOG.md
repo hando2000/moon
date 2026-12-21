@@ -4,6 +4,8 @@ Moon's desktop manifest starts at version 0.1.0. See [NOTICE](../../NOTICE) for 
 
 ## Unreleased
 
+- Fixed the Settings window on macOS, where the close, minimize and zoom buttons covered the Search settings field.
+
 ## 0.3.0 - 2026-12-20
 
 - Improved accessibility: with Reduce Motion on, every animation becomes a 120ms crossfade into its final state; VoiceOver reads the Files tree as a tree with rows such as "retry.rs, added, changed by Claude Code, not reviewed, 2 errors", names the agent editing a tab, and reads agent avatars as "Claude Code, working"; with Increase Contrast or the Eclipse theme, borders and pane and dock seams are 1.5px and focus glows are replaced by solid rings.
