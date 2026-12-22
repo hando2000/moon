@@ -592,6 +592,84 @@ impl Ledger {
         })
     }
 
+    /// A person saved a file that the live `turn` has a checkpoint of. Before the turn's first
+    /// write, their text is what the write starts from, and the state it replaces is returned.
+    /// Afterwards the file holds text of both.
+    pub(crate) fn follow_person_save(
+        &self,
+        turn: u64,
+        path: &Path,
+        content: &str,
+    ) -> Result<Option<FileState>> {
+        let Some(checkpoint) = self.checkpoint_of(turn, path)? else {
+            return Ok(None);
+        };
+        if checkpoint.not_captured.is_some() {
+            return Ok(None);
+        }
+        let mode = checkpoint.before_mode;
+        let before = if checkpoint.before_hash == MISSING {
+            FileState::Missing
+        } else {
+            FileState::Text {
+                text: self.text_blob(&BlobKey(checkpoint.before_hash))?,
+                mode,
+            }
+        };
+        if checkpoint.left_hash.is_none() && before.text() == Some(content) {
+            return Ok(None);
+        }
+        if checkpoint.left_hash.is_some()
+            || checkpoint.unreported
+            || checkpoint.mixed_with.is_some()
+        {
+            self.mark_mixed(turn, path, &Outsider::Person)?;
+            return Ok(None);
+        }
+        let saved = if content.len() as u64 > SHADOW_FILE_LIMIT {
+            FileState::Uncaptured(NotCapturedReason::TooLarge)
+        } else {
+            FileState::Text {
+                text: content.to_owned(),
+                mode: fs::metadata(path)
+                    .ok()
+                    .and_then(|metadata| mode_of(&metadata))
+                    .or(mode),
+            }
+        };
+        self.replace_before(turn, path, &saved)?;
+        Ok(Some(before))
+    }
+
+    pub(crate) fn replace_before(&self, turn: u64, path: &Path, before: &FileState) -> Result<()> {
+        self.ensure_checkpoints()?;
+        let _gate = self.blob_gate.read();
+        let blob = self.store_state(before)?;
+        let connection = self.connection.lock();
+        connection.with_savepoint("replace_before", || {
+            let path = path_text(path)?;
+            let row = connection.select_row_bound::<(u64, &str), (String, bool)>(
+                "SELECT session_id, unreported FROM turn_files
+                     WHERE turn_id = ? AND abs_path = ? AND left_hash IS NULL",
+            )?((turn, &path))?;
+            let Some((session_id, unreported)) = row else {
+                return Ok(());
+            };
+            connection.exec_bound::<(u64, &str)>(
+                "DELETE FROM turn_files WHERE turn_id = ? AND abs_path = ?",
+            )?((turn, &path))?;
+            insert_before(
+                &connection,
+                turn,
+                &session_id,
+                &path,
+                before,
+                blob.as_ref(),
+                unreported,
+            )
+        })
+    }
+
     pub(crate) fn mark_mixed(&self, turn: u64, path: &Path, outsider: &Outsider) -> Result<()> {
         self.ensure_checkpoints()?;
         let mixed_with = match outsider {
@@ -643,7 +721,7 @@ impl Ledger {
             // that was taken back leaves the same text.
             connection.exec_bound::<u64>(
                 "DELETE FROM turn_files
-                 WHERE turn_id = ? AND captured = 1
+                 WHERE turn_id = ? AND captured = 1 AND mixed_with IS NULL
                    AND (after_hash IS NULL OR after_hash = COALESCE(before_blob, ''))",
             )?(turn)?;
             connection.exec_bound::<(bool, u64)>("UPDATE turns SET settled = ? WHERE id = ?")?((
@@ -1124,9 +1202,26 @@ impl Ledger {
 
     /// Forget a reviewed session's layers, and its checkpoints when `force` is set. The session
     /// itself goes too unless its turns still hold measurements or checkpoints. Returns whether
-    /// anything was dropped.
+    /// anything was dropped. A session that a new turn reopened in the meantime stays.
     pub(crate) fn drop_reviewed_session(&self, session_id: &str, force: bool) -> Result<bool> {
         let connection = self.connection.lock();
+        connection.with_savepoint("drop_reviewed_session", || {
+            self.drop_reviewed_session_with(&connection, session_id, force)
+        })
+    }
+
+    fn drop_reviewed_session_with(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+        force: bool,
+    ) -> Result<bool> {
+        let ended = connection.select_row_bound::<&str, bool>(
+            "SELECT ended_at IS NOT NULL FROM sessions WHERE id = ?",
+        )?(session_id)?;
+        if ended != Some(true) {
+            return Ok(false);
+        }
         if self.checkpoints_error.is_none() {
             let count = |query: &str| -> Result<u64> {
                 Ok(connection.select_row_bound::<&str, u64>(query)?(session_id)?.unwrap_or(0))
@@ -1140,12 +1235,15 @@ impl Ledger {
                     session_id,
                 )?;
                 if force && checkpoints > 0 {
-                    drop_checkpoints(&connection, session_id)?;
+                    drop_checkpoints(connection, session_id)?;
                 }
                 return Ok(layers > 0 || (force && checkpoints > 0));
             }
         }
-        connection.exec_bound::<&str>("DELETE FROM sessions WHERE id = ?")?(session_id)?;
+        connection
+            .exec_bound::<&str>("DELETE FROM sessions WHERE id = ? AND ended_at IS NOT NULL")?(
+            session_id,
+        )?;
         Ok(true)
     }
 }

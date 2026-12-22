@@ -389,6 +389,9 @@ dependencies = [
  "libc",
  "log",
  "paths",
+ "proc-macro2",
+ "sha2 0.10.9",
+ "syn 2.0.117",
  "tempfile",
  "toml 0.8.23",
 ]
@@ -9841,6 +9844,7 @@ name = "plugin_agent_review"
 version = "0.1.0"
 dependencies = [
  "agent_changes",
+ "agent_sandbox",
  "agent_spi",
  "agent_symbols",
  "anyhow",

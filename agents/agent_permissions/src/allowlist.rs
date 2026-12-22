@@ -43,6 +43,14 @@ pub fn project_rules(
         .collect())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleMatch {
+    None,
+    Active,
+    /// Only rules match that wait for the person to approve a command they cover.
+    Suspended,
+}
+
 pub struct AllowlistStore {
     connection: Mutex<Connection>,
 }
@@ -72,7 +80,8 @@ impl AllowlistStore {
         if !connection.can_write() {
             bail!("Allowlist database is not writable");
         }
-        connection.migrate("agent_allowlist", &["CREATE TABLE agent_allowlist (project_root TEXT NOT NULL, argv_prefix TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), created_by_session TEXT NOT NULL, classifier_version INTEGER NOT NULL, UNIQUE(project_root, argv_prefix));"], &mut |_, _, _| false)?;
+        connection.migrate("agent_allowlist", &["CREATE TABLE agent_allowlist (project_root TEXT NOT NULL, argv_prefix TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), created_by_session TEXT NOT NULL, classifier_version INTEGER NOT NULL, UNIQUE(project_root, argv_prefix));",
+            "ALTER TABLE agent_allowlist ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0;"], &mut |_, _, _| false)?;
         Ok(Self {
             connection: Mutex::new(connection),
         })
@@ -113,20 +122,67 @@ impl AllowlistStore {
     }
 
     pub fn matches(&self, project_root: &Path, command: &str) -> Result<bool> {
+        Ok(self.find(project_root, command)? == RuleMatch::Active)
+    }
+
+    pub fn find(&self, project_root: &Path, command: &str) -> Result<RuleMatch> {
+        let rules = self.matching(project_root, command)?;
+        Ok(if rules.iter().any(|(_, suspended)| !suspended) {
+            RuleMatch::Active
+        } else if rules.is_empty() {
+            RuleMatch::None
+        } else {
+            RuleMatch::Suspended
+        })
+    }
+
+    /// Pauses the project's rules, because a change to a protected path can change what the
+    /// commands they allow run. It is saved with the rules, so it holds in later turns, in other
+    /// chats about the project and after a restart. [`Self::resume`] ends it for each rule.
+    pub fn suspend(&self, project_root: &Path) -> Result<()> {
         let root = project_root
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("Project root is not UTF-8"))?;
-        let connection = self.connection.lock();
-        let rows = connection.select_bound::<&str, String>(
-            "SELECT argv_prefix FROM agent_allowlist WHERE project_root = ?",
-        )?(root)?;
-        for row in rows {
+        self.connection
+            .lock()
+            .exec_bound::<&str>("UPDATE agent_allowlist SET suspended = 1 WHERE project_root = ?")?(
+            root,
+        )
+    }
+
+    /// Ends the pause for the rules that cover a command the person has just approved. The others
+    /// stay paused: approving one command says nothing about what another one now runs.
+    pub fn resume(&self, project_root: &Path, command: &str) -> Result<()> {
+        let root = project_root
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("Project root is not UTF-8"))?;
+        for (prefix, _) in self.matching(project_root, command)? {
+            self.connection.lock().exec_bound::<(&str, &str)>(
+                "UPDATE agent_allowlist SET suspended = 0 WHERE project_root = ? AND argv_prefix = ?",
+            )?((root, &prefix))?;
+        }
+        Ok(())
+    }
+
+    /// The stored prefix of each rule that covers the command, and whether it is suspended.
+    fn matching(&self, project_root: &Path, command: &str) -> Result<Vec<(String, bool)>> {
+        let root = project_root
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("Project root is not UTF-8"))?;
+        let rows = self
+            .connection
+            .lock()
+            .select_bound::<&str, (String, bool)>(
+                "SELECT argv_prefix, suspended FROM agent_allowlist WHERE project_root = ?",
+            )?(root)?;
+        let mut matching = Vec::new();
+        for (row, suspended) in rows {
             let prefix: Vec<String> = serde_json::from_str(&row)?;
             if crate::classifier::matches_prefix(command, &prefix) {
-                return Ok(true);
+                matching.push((row, suspended));
             }
         }
-        Ok(false)
+        Ok(matching)
     }
 }
 
@@ -166,13 +222,13 @@ mod tests {
                 .expect("unsafe command")
         );
         assert!(store.list(&first).expect("list rules").contains(&pattern));
-        assert_eq!(store.list(&second).expect("list rules"), [pattern.clone()]);
+        assert_eq!(
+            store.list(&second).expect("list rules"),
+            std::slice::from_ref(&pattern)
+        );
 
         store.remove(&first, &pattern).expect("remove rule");
-        assert_eq!(
-            store.list(&first).expect("list rules"),
-            [retained_pattern.clone()]
-        );
+        assert_eq!(store.list(&first).expect("list rules"), [retained_pattern]);
         assert_eq!(store.list(&second).expect("list rules"), [pattern]);
         assert!(store.matches(&second, "cargo test").expect("other project"));
         assert!(

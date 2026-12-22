@@ -229,24 +229,28 @@ fn set_pieces(pieces: &[(&str, &str, bool)], cx: &mut App) {
 async fn settings_choose_pieces_and_a_project_can_only_turn_them_off(cx: &mut TestAppContext) {
     let (_, project) = project_with(serde_json::json!({"a.rs": ""}), cx).await;
     let folder = tempfile::tempdir().expect("project folder");
-    let enabled = |model: &str, cx: &mut TestAppContext| {
-        cx.update(|cx| {
-            let turn = TurnPieces::for_turn(&project, folder.path(), Some(model), cx);
-            let pieces = turn
-                .pieces
-                .iter()
-                .map(|piece| piece.id())
-                .collect::<Vec<PieceId>>();
-            (pieces, turn.tools.len())
-        })
+    let enabled = async |model: &str, cx: &mut TestAppContext| {
+        let turn = cx
+            .update(|cx| TurnPieces::for_turn(&project, folder.path(), Some(model), cx))
+            .await;
+        let pieces = turn
+            .pieces
+            .iter()
+            .map(|piece| piece.id())
+            .collect::<Vec<PieceId>>();
+        (pieces, turn.tools.len())
     };
     assert_eq!(
-        enabled("m", cx),
+        enabled("m", cx).await,
         (vec![], 0),
         "nothing runs before the plugin starts"
     );
     cx.update(|cx| init(cx).expect("pieces plugin"));
-    assert_eq!(enabled("m", cx), (vec![], 0), "every piece starts off");
+    assert_eq!(
+        enabled("m", cx).await,
+        (vec![], 0),
+        "every piece starts off"
+    );
 
     let settings_folder = folder.path().join(".moon");
     std::fs::create_dir(&settings_folder).expect("settings folder");
@@ -255,7 +259,7 @@ async fn settings_choose_pieces_and_a_project_can_only_turn_them_off(cx: &mut Te
     };
     write(r#"{"native_agent":{"harness":{"pieces":{"*":{"read_symbol":true}}}}}"#);
     assert_eq!(
-        enabled("m", cx),
+        enabled("m", cx).await,
         (vec![], 0),
         "a project cannot turn one on"
     );
@@ -270,9 +274,9 @@ async fn settings_choose_pieces_and_a_project_can_only_turn_them_off(cx: &mut Te
             cx,
         )
     });
-    assert_eq!(enabled("m", cx), (vec![READ_SYMBOL.into()], 1));
+    assert_eq!(enabled("m", cx).await, (vec![READ_SYMBOL.into()], 1));
     assert_eq!(
-        enabled("other", cx),
+        enabled("other", cx).await,
         (vec![ENCLOSING_SYMBOLS.into(), READ_SYMBOL.into()], 1)
     );
 
@@ -280,9 +284,17 @@ async fn settings_choose_pieces_and_a_project_can_only_turn_them_off(cx: &mut Te
     write(
         "{\n// off here\n\"native_agent\":{\"harness\":{\"pieces\":{\"*\":{\"read_symbol\":false}}}}}",
     );
-    assert_eq!(enabled("other", cx), (vec![ENCLOSING_SYMBOLS.into()], 0));
+    assert_eq!(
+        enabled("other", cx).await,
+        (vec![ENCLOSING_SYMBOLS.into()], 0)
+    );
     write("not json");
-    assert_eq!(enabled("m", cx), (vec![READ_SYMBOL.into()], 1));
+    assert_eq!(enabled("m", cx).await, (vec![READ_SYMBOL.into()], 1));
+
+    // The caller is the main thread, so nothing is read before it lets go.
+    let turn = cx.update(|cx| TurnPieces::for_turn(&project, folder.path(), Some("m"), cx));
+    write(r#"{"native_agent":{"harness":{"pieces":{"*":{"read_symbol":false}}}}}"#);
+    assert!(turn.await.tools.is_empty());
 }
 
 #[test]

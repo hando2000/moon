@@ -164,6 +164,10 @@ fn file_line(file: &RewindFile, roots: &[PathBuf]) -> SharedString {
             None => text!("brought back"),
         },
     };
+    if file.includes_unreported_changes {
+        let source = text!("command or other program");
+        return format!("{path} · {change} · {source}").into();
+    }
     format!("{path} · {change}").into()
 }
 
@@ -209,6 +213,17 @@ fn limits(plan: Option<&RewindPlan>) -> SharedString {
     let Some(plan) = plan else {
         return parts.remove(0);
     };
+    let unreported = plan
+        .restore
+        .iter()
+        .filter(|file| file.includes_unreported_changes)
+        .count();
+    if unreported > 0 {
+        parts.push(text!(
+            "A command or another program also changed {count} of these files, and those changes are undone too.",
+            count = unreported
+        ));
+    }
     let (large, other): (Vec<_>, Vec<_>) = plan
         .not_captured
         .iter()
@@ -609,6 +624,11 @@ impl RewindDialog {
             .flat_map(|plan| &plan.restore)
             .map(|file| file_line(file, &self.request.roots))
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limits_for_test(&self) -> SharedString {
+        limits(self.plan.as_ref())
     }
 
     #[cfg(test)]

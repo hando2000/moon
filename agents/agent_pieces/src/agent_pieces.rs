@@ -18,7 +18,7 @@ use agent_spi::{
 };
 use agent_symbols::{SymbolResolver, SymbolSession};
 use anyhow::Result;
-use gpui::{App, Entity, SharedString};
+use gpui::{App, AppContext as _, Entity, SharedString, Task};
 use moon_kernel::{
     KernelError, Plugin, PluginContext, PluginId, PluginManifest, PluginRegistry, SharedServiceKey,
 };
@@ -140,17 +140,18 @@ pub struct TurnPieces {
 }
 
 impl TurnPieces {
-    /// `model` is the chat's own choice, if it made one.
+    /// `model` is the chat's own choice, if it made one. The project's settings are read off the
+    /// main thread.
     pub fn for_turn(
         project: &Entity<Project>,
         working_directory: &Path,
         model: Option<&str>,
-        cx: &App,
-    ) -> Self {
+        cx: &mut App,
+    ) -> Task<Self> {
         let Some(registry) = PluginRegistry::try_global(cx)
             .and_then(|kernel| kernel.try_shared(&PIECE_REGISTRY_SERVICE))
         else {
-            return Self::default();
+            return Task::ready(Self::default());
         };
         let content = NativeAgentSettingsContent::get(cx)
             .cloned()
@@ -163,13 +164,39 @@ impl TurnPieces {
             .harness
             .and_then(|harness| harness.pieces)
             .unwrap_or_default();
-        let project_choices = project_roots(project, working_directory, cx)
-            .iter()
-            .map(|root| native_agent_settings::project_choices(root))
-            .collect::<Vec<_>>();
-        let enabled = registry.enabled(|piece| {
-            native_agent_settings::resolve_choice(&user, &project_choices, &model, piece)
-        });
+        // A project can only turn pieces off, so without these there is nothing to read.
+        let wanted =
+            registry.enabled(|piece| native_agent_settings::piece_choice(&user, &model, piece));
+        if wanted.is_empty() {
+            return Task::ready(Self::default());
+        }
+        let roots = project_roots(project, working_directory, cx);
+        let project = project.clone();
+        cx.spawn(async move |cx| {
+            let choices: Vec<PieceChoices> = cx
+                .background_spawn({
+                    let roots = roots.clone();
+                    async move {
+                        roots
+                            .iter()
+                            .map(|root| native_agent_settings::project_choices(root))
+                            .collect()
+                    }
+                })
+                .await;
+            let enabled = registry.enabled(|piece| {
+                native_agent_settings::resolve_choice(&user, &choices, &model, piece)
+            });
+            cx.update(|cx| Self::bind(enabled, &project, roots, cx))
+        })
+    }
+
+    fn bind(
+        enabled: Vec<Arc<dyn ResultTransform>>,
+        project: &Entity<Project>,
+        roots: Vec<PathBuf>,
+        cx: &mut App,
+    ) -> Self {
         if enabled.is_empty() {
             return Self::default();
         }
@@ -189,7 +216,7 @@ impl TurnPieces {
             .into_iter()
             .map(|piece| match &*piece.id().0 {
                 REJECT_NOTES => Arc::new(reject_notes::RejectNotes {
-                    source: NoteSource::new(project_roots(project, working_directory, cx), cx),
+                    source: NoteSource::new(roots.clone(), cx),
                 }) as Arc<dyn ResultTransform>,
                 id => builtin(id, Some(resolver.clone())).unwrap_or(piece),
             })

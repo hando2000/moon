@@ -3,6 +3,8 @@
 
 pub mod protected_paths;
 
+mod agent_target;
+mod build_code;
 mod denials;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod supervise;
@@ -17,10 +19,14 @@ mod platform;
 mod seatbelt;
 
 use std::{
+    collections::HashMap,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     sync::OnceLock,
     time::Duration,
 };
+
+pub use agent_target::{AgentTargets, mentions_agent_target};
 
 use agent_spi::{CancellationToken, SandboxCapabilities, SandboxCommand, SandboxOutput};
 use anyhow::{Context as _, Result, ensure};
@@ -29,7 +35,8 @@ use anyhow::{Context as _, Result, ensure};
 /// because toolchains live in too many places to list. When paths nest, the innermost one wins.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SandboxPolicy {
-    /// A missing directory is created only when it sits next to a `Cargo.toml`, otherwise ignored.
+    /// Real paths of directories that exist. Following a link here would hand the command write
+    /// access somewhere else, so a path that turns out to be one makes the command fail.
     pub writable: Vec<PathBuf>,
     /// Paths that stay read-only when `writable` contains them. Linux cannot protect a path that
     /// does not exist, so there a missing one makes the command fail instead of running.
@@ -38,85 +45,215 @@ pub struct SandboxPolicy {
     /// Paths to keep readable even when they are inside an unreadable or temporary directory, such
     /// as a worktree that Moon keeps in its data directory.
     pub readable: Vec<PathBuf>,
+    /// Where Cargo puts its output, whatever its configuration says.
+    pub cargo_target: Option<PathBuf>,
     pub network: bool,
 }
 
-impl SandboxPolicy {
-    /// The policy for a command that runs without asking.
-    ///
-    /// Only `target/` is writable, not the whole project. Edits have their own tool, which asks
-    /// for protected paths and records a baseline for rewind; a command that could write source
-    /// files would bypass both. It also means a protected path that does not exist yet, such as
-    /// `.cargo/config.toml`, cannot be created. The cost is that Cargo fails when `Cargo.lock` is
-    /// missing or out of date. Widening `writable` gives up all of that, so do it
-    /// only for a command the person has approved.
-    pub fn for_project(root: &Path) -> Result<Self> {
-        let home = dirs::home_dir().context("Cannot find the home directory")?;
-        Self::for_project_with_home(root, &home)
+/// What a policy takes from the computer rather than from the project.
+#[derive(Clone, Debug)]
+pub struct Surroundings {
+    pub home: PathBuf,
+    pub targets: AgentTargets,
+    pub variables: HashMap<OsString, OsString>,
+}
+
+impl Surroundings {
+    pub fn current() -> Result<Self> {
+        Ok(Self {
+            home: dirs::home_dir().context("Cannot find the home directory")?,
+            targets: AgentTargets::default(),
+            variables: std::env::vars_os().collect(),
+        })
     }
 
-    pub fn for_project_with_home(root: &Path, home: &Path) -> Result<Self> {
-        let root = root
-            .canonicalize()
-            .with_context(|| format!("Cannot open {}", root.display()))?;
-        let target = root.join("target");
-        if std::fs::symlink_metadata(&target).is_ok() {
-            // Following the link would hand the command write access somewhere else.
-            ensure!(
-                target.canonicalize()?.starts_with(&root),
-                "{} links outside the project",
-                target.display()
-            );
+    /// The absolute paths in a variable, which some tools let hold several.
+    fn paths(&self, variable: &str) -> Vec<PathBuf> {
+        self.variables
+            .get(OsStr::new(variable))
+            .map(|value| {
+                std::env::split_paths(value)
+                    // `HISTFILE=/dev/null` is common, and commands need the device.
+                    .filter(|path| path.is_absolute() && !path.starts_with("/dev"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn directory(&self, variable: &str, default: &str) -> PathBuf {
+        self.paths(variable)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| self.home.join(default))
+    }
+
+    fn unreadable(&self) -> Vec<PathBuf> {
+        let mut unreadable = Vec::new();
+        for path in PRIVATE_PATHS {
+            unreadable.push(self.home.join(path));
+            for (directory, variable) in [
+                (".config/", "XDG_CONFIG_HOME"),
+                (".local/share/", "XDG_DATA_HOME"),
+            ] {
+                if let Some(path) = path.strip_prefix(directory) {
+                    unreadable.extend(
+                        self.paths(variable)
+                            .into_iter()
+                            .map(|directory| directory.join(path)),
+                    );
+                }
+            }
         }
-        let toolchain_directory = |variable: &str, default: &str| {
-            std::env::var_os(variable)
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .unwrap_or_else(|| home.join(default))
-        };
-        let cargo_home = toolchain_directory("CARGO_HOME", ".cargo");
-        let mut unreadable = [
-            ".ssh",
-            ".aws",
-            ".azure",
-            ".gnupg",
-            ".kube",
-            ".docker",
-            ".netrc",
-            ".npmrc",
-            ".pypirc",
-            ".git-credentials",
-            ".vault-token",
-            ".password-store",
-            ".claude",
-            ".claude.json",
-            ".codex",
-            ".config/gh",
-            ".config/hub",
-            ".config/op",
-            ".config/gcloud",
-            ".config/git/credentials",
-            ".local/share/keyrings",
-            "Library/Keychains",
-            "Library/Cookies",
-        ]
-        .map(|path| home.join(path))
-        .to_vec();
-        for directory in [home.join(".cargo"), cargo_home.clone()] {
+        for variable in PRIVATE_VARIABLES {
+            unreadable.extend(self.paths(variable));
+        }
+        for directory in [
+            self.home.join(".cargo"),
+            self.directory("CARGO_HOME", ".cargo"),
+        ] {
             unreadable.push(directory.join("credentials"));
             unreadable.push(directory.join("credentials.toml"));
         }
         unreadable.push(paths::data_dir().clone());
         unreadable.push(paths::config_dir().clone());
+        unreadable
+    }
+}
+
+/// Credentials, browser profiles and histories, under the home directory.
+const PRIVATE_PATHS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".azure",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".pgpass",
+    ".git-credentials",
+    ".vault-token",
+    ".password-store",
+    ".terraform.d",
+    ".terraformrc",
+    ".m2/settings.xml",
+    ".m2/settings-security.xml",
+    ".gradle/gradle.properties",
+    ".claude",
+    ".claude.json",
+    ".codex",
+    ".gemini",
+    ".config/gh",
+    ".config/hub",
+    ".config/op",
+    ".config/gcloud",
+    ".config/git/credentials",
+    ".config/rclone",
+    ".config/containers/auth.json",
+    ".local/share/keyrings",
+    ".local/share/opencode/auth.json",
+    "Library/Keychains",
+    "Library/Cookies",
+    // Browser profiles.
+    ".mozilla",
+    ".config/mozilla",
+    ".config/google-chrome",
+    ".config/google-chrome-beta",
+    ".config/chromium",
+    ".config/BraveSoftware",
+    ".config/microsoft-edge",
+    ".config/vivaldi",
+    ".config/opera",
+    ".librewolf",
+    ".zen",
+    "snap/firefox",
+    "snap/chromium",
+    ".var/app/org.mozilla.firefox",
+    ".var/app/com.google.Chrome",
+    ".var/app/org.chromium.Chromium",
+    ".var/app/com.brave.Browser",
+    ".var/app/com.microsoft.Edge",
+    "Library/Safari",
+    "Library/Containers/com.apple.Safari",
+    "Library/Application Support/Firefox",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Google/Chrome Beta",
+    "Library/Application Support/Chromium",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/Vivaldi",
+    "Library/Application Support/com.operasoftware.Opera",
+    "Library/Application Support/Arc",
+    "Library/Application Support/zen",
+    // Histories, which hold whatever was typed or pasted.
+    ".bash_history",
+    ".bash_sessions",
+    ".zsh_history",
+    ".zsh_sessions",
+    ".zhistory",
+    ".histfile",
+    ".sh_history",
+    ".local/share/fish",
+    ".python_history",
+    ".node_repl_history",
+    ".psql_history",
+    ".mysql_history",
+    ".sqlite_history",
+    ".rediscli_history",
+    ".lesshst",
+    ".viminfo",
+];
+
+/// Variables that move one of `PRIVATE_PATHS` somewhere else.
+const PRIVATE_VARIABLES: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "GH_CONFIG_DIR",
+    "AWS_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AZURE_CONFIG_DIR",
+    "CLOUDSDK_CONFIG",
+    "DOCKER_CONFIG",
+    "GNUPGHOME",
+    "HISTFILE",
+    "KUBECONFIG",
+    "NPM_CONFIG_USERCONFIG",
+    "PGPASSFILE",
+    "RCLONE_CONFIG",
+    "REGISTRY_AUTH_FILE",
+];
+
+impl SandboxPolicy {
+    /// The policy for a command that runs without asking.
+    ///
+    /// Only the project's directory in [`AgentTargets`] is writable, and nothing in the project.
+    /// Edits have their own tool, which asks for protected paths and records a baseline for
+    /// rewind; a command that could write source files would bypass both. The project's own
+    /// `target/` holds programs that the person's next build runs without a sandbox. The cost is
+    /// that Cargo fails when `Cargo.lock` is missing or out of date. Widening `writable` gives up
+    /// all of that, so do it only for a command the person has approved.
+    pub fn for_project(root: &Path) -> Result<Self> {
+        Self::for_project_in(root, &Surroundings::current()?)
+    }
+
+    pub fn for_project_in(root: &Path, surroundings: &Surroundings) -> Result<Self> {
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("Cannot open {}", root.display()))?;
+        let target = surroundings.targets.open(&root)?;
+        let mut unreadable = surroundings.unreadable();
+        unreadable.retain(|path| *path != root);
         Ok(Self {
-            writable: vec![target],
+            writable: vec![target.clone()],
             read_only_within_writable: protected_paths::protected_entries(&root),
             unreadable,
             readable: vec![
                 root,
-                cargo_home,
-                toolchain_directory("RUSTUP_HOME", ".rustup"),
+                surroundings.directory("CARGO_HOME", ".cargo"),
+                surroundings.directory("RUSTUP_HOME", ".rustup"),
             ],
+            cargo_target: Some(target),
             network: false,
         })
     }
@@ -208,7 +345,6 @@ fn run_blocking(
     let mut process = platform::command(command, &working_directory, &rules, policy, &staging)?;
     process.env_clear().envs(environment(
         policy,
-        &rules,
         &platform::temporary_directory(&staging),
     ));
     let output = supervise::supervise(process, &staging, stop, limits)?;
@@ -319,27 +455,27 @@ fn resolve(policy: &SandboxPolicy) -> Result<Vec<Rule>> {
             access: Access::Read,
         });
     }
-    let mut writable = Vec::new();
     for path in &policy.writable {
-        if std::fs::symlink_metadata(path).is_err()
-            && path
-                .parent()
-                .is_some_and(|parent| parent.join("Cargo.toml").is_file())
-        {
-            std::fs::create_dir(path)
-                .with_context(|| format!("Cannot create {}", path.display()))?;
-        }
-        if let Ok(path) = path.canonicalize() {
-            writable.push(path.clone());
-            rules.push(Rule {
-                path,
-                access: Access::Write,
-            });
-        }
+        let resolved = path
+            .canonicalize()
+            .with_context(|| format!("Cannot open {}", path.display()))?;
+        ensure!(
+            resolved == *path && resolved.is_dir(),
+            "{} must be a directory, not a link",
+            path.display()
+        );
+        rules.push(Rule {
+            path: resolved,
+            access: Access::Write,
+        });
     }
     for path in &policy.read_only_within_writable {
         let path = resolve_path(path);
-        if writable.iter().any(|writable| path.starts_with(writable)) {
+        if policy
+            .writable
+            .iter()
+            .any(|writable| path.starts_with(writable))
+        {
             rules.push(Rule {
                 path,
                 access: Access::ReadOnly,
@@ -411,12 +547,8 @@ const ENVIRONMENT: &[&str] = &[
 ];
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn environment(
-    policy: &SandboxPolicy,
-    rules: &[Rule],
-    temporary: &Path,
-) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-    let mut environment: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+fn environment(policy: &SandboxPolicy, temporary: &Path) -> Vec<(OsString, OsString)> {
+    let mut environment: Vec<(OsString, OsString)> = std::env::vars_os()
         .filter(|(name, _)| {
             name.to_str()
                 .is_some_and(|name| ENVIRONMENT.contains(&name) || name.starts_with("LC_"))
@@ -431,12 +563,10 @@ fn environment(
     if !policy.network {
         environment.push(("CARGO_NET_OFFLINE".into(), "true".into()));
     }
-    // Configuration or a nested workspace could otherwise put the target directory somewhere
-    // read-only.
-    if let Some(target) = rules.iter().find(|rule| {
-        rule.access == Access::Write && rule.path.file_name().is_some_and(|name| name == "target")
-    }) {
-        environment.push(("CARGO_TARGET_DIR".into(), target.path.clone().into()));
+    // Configuration or a nested workspace could otherwise put them somewhere read-only.
+    if let Some(target) = &policy.cargo_target {
+        environment.push(("CARGO_TARGET_DIR".into(), target.into()));
+        environment.push(("CARGO_BUILD_BUILD_DIR".into(), target.into()));
     }
     environment
 }
@@ -519,12 +649,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_project_policy_writes_only_to_target() {
+    fn a_project_policy_writes_only_to_the_agents_target() {
         let project = tempfile::tempdir().expect("project");
+        let cache = tempfile::tempdir().expect("cache");
         let root = project.path().canonicalize().expect("root");
-        let policy =
-            SandboxPolicy::for_project_with_home(&root, Path::new("/home/person")).expect("policy");
-        assert_eq!(policy.writable, [root.join("target")]);
+        let surroundings = Surroundings {
+            home: "/home/person".into(),
+            targets: AgentTargets::new(cache.path()),
+            variables: [
+                ("CODEX_HOME", "/elsewhere/codex"),
+                ("XDG_CONFIG_HOME", "/elsewhere/config"),
+                ("KUBECONFIG", "/elsewhere/a:/elsewhere/b"),
+                ("HISTFILE", "/dev/null"),
+                ("GH_CONFIG_DIR", "relative"),
+            ]
+            .map(|(name, value)| (name.into(), value.into()))
+            .into(),
+        };
+        let policy = SandboxPolicy::for_project_in(&root, &surroundings).expect("policy");
+        let [target] = policy.writable.as_slice() else {
+            panic!("{:?}", policy.writable);
+        };
+        assert!(!target.starts_with(&root) && target.is_dir());
+        assert!(target.starts_with(cache.path().canonicalize().expect("cache")));
+        assert_eq!(policy.cargo_target.as_ref(), Some(target));
+        assert!(!root.join("target").exists());
         assert!(!policy.network);
         for path in [".git", ".cargo", ".moon", "build.rs", "Cargo.toml"] {
             let path = root.join(path);
@@ -532,30 +681,20 @@ mod tests {
             assert!(protected_paths::classify_path(&root, &path).is_some());
         }
         for path in [
-            ".ssh",
-            ".aws",
-            ".gnupg",
-            ".config/gh",
-            ".netrc",
-            ".docker",
-            ".kube",
+            "/home/person/.ssh",
+            "/home/person/.config/gh",
+            "/home/person/.codex",
+            "/home/person/.bash_history",
+            "/elsewhere/codex",
+            "/elsewhere/config/gh",
+            "/elsewhere/a",
+            "/elsewhere/b",
         ] {
-            assert!(
-                policy
-                    .unreadable
-                    .contains(&Path::new("/home/person").join(path)),
-                "{path}"
-            );
+            assert!(policy.unreadable.contains(&path.into()), "{path}");
         }
         assert!(policy.unreadable.contains(paths::data_dir()));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_target_that_links_out_of_the_project_is_refused() {
-        let project = tempfile::tempdir().expect("project");
-        let outside = tempfile::tempdir().expect("outside");
-        std::os::unix::fs::symlink(outside.path(), project.path().join("target")).expect("link");
-        assert!(SandboxPolicy::for_project(project.path()).is_err());
+        for path in ["/dev/null", "relative"] {
+            assert!(!policy.unreadable.contains(&path.into()), "{path}");
+        }
     }
 }

@@ -1,5 +1,6 @@
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
+    os::unix::{ffi::OsStrExt as _, fs::FileTypeExt as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -76,7 +77,7 @@ pub(crate) fn command(
 
     let mut rules = rules.to_vec();
     rules.extend(
-        unix_sockets()
+        unix_sockets()?
             .into_iter()
             .filter(|path| is_visible(path, &rules))
             .map(|path| Rule {
@@ -163,19 +164,22 @@ fn is_visible(path: &Path, rules: &[Rule]) -> bool {
 
 /// Listening sockets elsewhere, such as Docker's in the home directory. One created after the
 /// command starts is not covered.
-fn unix_sockets() -> Vec<PathBuf> {
-    use std::os::unix::fs::FileTypeExt as _;
-    let Ok(table) = std::fs::read_to_string("/proc/net/unix") else {
-        return Vec::new();
-    };
-    table
-        .lines()
-        .filter_map(|line| line.get(line.find(" /")? + 1..))
-        .filter_map(|path| Path::new(path).canonicalize().ok())
+fn unix_sockets() -> Result<Vec<PathBuf>> {
+    let table = std::fs::read("/proc/net/unix").context("Cannot list Unix sockets to hide")?;
+    Ok(socket_paths(&table)
+        .filter_map(|path| path.canonicalize().ok())
         .filter(|path| {
             std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
         })
-        .collect()
+        .collect())
+}
+
+/// A socket's name can hold any bytes, so the table is not always text.
+fn socket_paths(table: &[u8]) -> impl Iterator<Item = &Path> {
+    table.split(|byte| *byte == b'\n').filter_map(|line| {
+        let start = line.windows(2).position(|pair| pair == b" /")? + 1;
+        Some(Path::new(OsStr::from_bytes(line.get(start..)?)))
+    })
 }
 
 pub(crate) fn kill_descendants(_: &Staging) {

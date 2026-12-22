@@ -195,8 +195,8 @@ fn write_comparisons(out: &mut String, comparisons: &[Comparison]) -> Result<()>
         if comparison.pairs_without_usage > 0 {
             writeln!(
                 out,
-                "▲ {}: {} pairs are left out of the token metric, because the provider did not report all their usage.\n",
-                comparison.branch, comparison.pairs_without_usage
+                "▲ {}: {} of {} pairs are left out of the token metric, because the provider did not report all their usage. What is left can be a biased part, so the metric does not count as improved.\n",
+                comparison.branch, comparison.pairs_without_usage, comparison.paired_runs
             )?;
         }
     }

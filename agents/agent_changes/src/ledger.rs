@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use futures::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest as _, Sha256};
 use sqlez::connection::Connection;
@@ -208,7 +209,7 @@ pub struct LedgerSnapshot {
     pub files: Vec<StoredFile>,
 }
 
-/// What [`Ledger::collect_garbage`] removed.
+/// What garbage collection removed.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Collected {
     pub sessions: Vec<String>,
@@ -366,7 +367,10 @@ impl Ledger {
     }
 
     pub fn record_session(&self, session: &StoredSession) -> Result<()> {
-        let connection = self.connection.lock();
+        self.record_session_with(&self.connection.lock(), session)
+    }
+
+    fn record_session_with(&self, connection: &Connection, session: &StoredSession) -> Result<()> {
         connection.exec_bound::<(&str, &str, &str, i64)>(
             "INSERT INTO sessions (id, provider, label, started_at) VALUES (?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET provider = excluded.provider, label = excluded.label",
@@ -386,7 +390,20 @@ impl Ledger {
     }
 
     pub fn begin_turn(&self, session_id: &str, at: i64) -> Result<u64> {
+        self.begin_turn_with(&self.connection.lock(), session_id, at)
+    }
+
+    /// Record the session and begin its turn in one step, so that garbage collection cannot drop
+    /// the session in between.
+    pub(crate) fn start_turn(&self, session: &StoredSession, at: i64) -> Result<u64> {
         let connection = self.connection.lock();
+        connection.with_savepoint("start_turn", || {
+            self.record_session_with(&connection, session)?;
+            self.begin_turn_with(&connection, &session.id, at)
+        })
+    }
+
+    fn begin_turn_with(&self, connection: &Connection, session_id: &str, at: i64) -> Result<u64> {
         // A new turn reopens a session that an earlier turn ended.
         connection.exec_bound::<&str>(
             "UPDATE sessions SET ended_at = NULL, end_status = NULL WHERE id = ?",
@@ -469,20 +486,41 @@ impl Ledger {
         captured: Option<&BlobKey>,
     ) -> Result<LayerId> {
         let connection = self.connection.lock();
-        let id = connection
-            .select_row_bound::<(&str, &str, &str, bool, Option<&str>), u64>(
-                "INSERT INTO file_layers (session_id, abs_path, baseline_source, created, captured_blob)
-                 VALUES (?, ?, ?, ?, ?)
-                 RETURNING id",
+        connection.with_savepoint("insert_layer", || {
+            // SQLite hands the id of a deleted last row out again, while other layers' origins and
+            // decisions in memory can still name it. The highest id ever used is kept in the
+            // database header, which needs no migration that could fail.
+            let id = connection.select_row::<u64>(
+                "SELECT MAX(COALESCE((SELECT MAX(id) FROM file_layers), 0),
+                            (SELECT user_version FROM pragma_user_version)) + 1",
+            )?()?
+            .context("choosing a file layer id returned nothing")?;
+            connection.exec_bound::<((u64, &str, &str), (&str, bool, Option<&str>))>(
+                "INSERT INTO file_layers
+                     (id, session_id, abs_path, baseline_source, created, captured_blob)
+                 VALUES (?, ?, ?, ?, ?, ?)",
             )?((
-                session_id,
-                path,
-                source_name(source),
-                created,
-                captured.map(|key| key.0.as_str()),
-            ))?
-            .context("inserting a file layer returned no id")?;
-        Ok(LayerId(id))
+                (id, session_id, path),
+                (
+                    source_name(source),
+                    created,
+                    captured.map(|key| key.0.as_str()),
+                ),
+            ))?;
+            connection.exec(&format!("PRAGMA user_version = {id}"))?()?;
+            Ok(LayerId(id))
+        })
+    }
+
+    /// A person saved the file after its baseline was captured and before the agent's write was
+    /// recorded, so their text is the baseline.
+    pub(crate) fn replace_captured(&self, layer: LayerId, content: &str) -> Result<()> {
+        let _gate = self.blob_gate.read();
+        let blob = self.store_blob(content.as_bytes())?;
+        self.connection.lock().exec_bound::<(&str, u64)>(
+            "UPDATE file_layers SET captured_blob = ?, created = 0
+             WHERE id = ? AND baseline_blob IS NULL",
+        )?((&blob.0, layer.0))
     }
 
     /// Record a decision before its files are written. `load` finishes or drops it by comparing
@@ -597,9 +635,15 @@ impl Ledger {
         })
     }
 
+    /// Finish what a crash left behind, then read everything. Only for a ledger that nothing
+    /// uses yet: a baseline being captured and a decision being written look like a crash too.
     pub fn load(&self) -> Result<LedgerSnapshot> {
         self.replay_intents()?;
         self.recover_decisions()?;
+        self.snapshot()
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<LedgerSnapshot> {
         let connection = self.connection.lock();
         let sessions = connection
             .select::<(String, String, String, i64, Option<i64>, Option<String>)>(
@@ -897,21 +941,20 @@ impl Ledger {
     /// Drop sessions that ended more than `keep_for_seconds` before `now` and have nothing left
     /// to review, then the oldest such sessions of any age while the blobs take more than
     /// `max_blob_bytes`, then every blob nothing refers to (Q11). A session with a pending or
-    /// conflicted hunk is never dropped.
-    pub fn collect_garbage(
+    /// conflicted hunk is never dropped. `drop_session` does what
+    /// [`Ledger::drop_reviewed_session`] does, or refuses by returning false.
+    pub(crate) async fn collect_garbage_with(
         &self,
         now: i64,
         keep_for_seconds: i64,
         max_blob_bytes: u64,
-        trash: &dyn Fn(&Path) -> Result<()>,
+        trash: &(dyn Fn(&Path) -> Result<()> + Send + Sync),
+        drop_session: &(dyn Fn(String, bool) -> BoxFuture<'static, Result<bool>> + Send + Sync),
     ) -> Result<Collected> {
         let mut collected = Collected::default();
         self.drop_expired_measurements(now)?;
-        // Before reload. An applying decision, and a baseline that only has an intent file,
-        // name blobs no `file_layers` row points at yet. Sweeping them after `load` is too
-        // late: `load` is what needs those blobs.
         collected.blobs += self.remove_unreferenced_blobs()?;
-        let snapshot = self.load()?;
+        let snapshot = self.snapshot()?;
         let mut reviewed: Vec<&StoredSession> = snapshot
             .sessions
             .iter()
@@ -935,7 +978,7 @@ impl Ledger {
             if !expired && blob_bytes <= max_blob_bytes {
                 continue;
             }
-            if !self.drop_reviewed_session(&session.id, blob_bytes > max_blob_bytes)? {
+            if !drop_session(session.id.clone(), blob_bytes > max_blob_bytes).await? {
                 continue;
             }
             collected.sessions.push(session.id.clone());
@@ -945,6 +988,28 @@ impl Ledger {
         self.trash_expired_kept_files(now, keep_for_seconds, trash, &mut collected)?;
         collected.blobs += self.remove_unreferenced_blobs()?;
         Ok(collected)
+    }
+
+    /// [`Ledger::collect_garbage_with`] for a ledger that no tracker has open.
+    #[cfg(test)]
+    pub(crate) fn collect_garbage(
+        self: &Arc<Self>,
+        now: i64,
+        keep_for_seconds: i64,
+        max_blob_bytes: u64,
+        trash: &(dyn Fn(&Path) -> Result<()> + Send + Sync),
+    ) -> Result<Collected> {
+        let ledger = self.clone();
+        futures::executor::block_on(self.collect_garbage_with(
+            now,
+            keep_for_seconds,
+            max_blob_bytes,
+            trash,
+            &move |session, force| {
+                let dropped = ledger.drop_reviewed_session(&session, force);
+                Box::pin(async move { dropped })
+            },
+        ))
     }
 
     pub(crate) fn remove_unreferenced_blobs(&self) -> Result<usize> {

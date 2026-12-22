@@ -757,3 +757,38 @@ fn a_change_is_found_in_its_file_and_named_after_its_symbol() {
         "impl Client"
     );
 }
+
+#[gpui::test]
+async fn changes_no_agent_edit_explains_are_named(cx: &mut TestAppContext) {
+    let mut review = review(cx).await;
+    let tracker = review
+        .cx
+        .update(|_, cx| agent_changes(cx).expect("tracker"));
+    let turn = tracker
+        .update(review.cx, |tracker, cx| {
+            tracker.begin_turn(session(), &[], cx)
+        })
+        .await
+        .expect("turn");
+    review.backend.set_file(CLIENT, Some("formatted\n"));
+    tracker.update(review.cx, |tracker, cx| {
+        tracker.end_turn(turn, TurnEnd::Done, cx)
+    });
+    review.cx.run_until_parked();
+    review.press("[ [");
+    let dialog = review.open_dialog();
+    dialog.read_with(review.cx, |dialog, _| {
+        assert_eq!(
+            dialog.files_for_test(),
+            [
+                "client.rs · turn 4 · command or other program",
+                "tests.rs · removed, created in turn 3"
+            ]
+        );
+        let limits = dialog.limits_for_test();
+        assert!(
+            limits.contains("A command or another program also changed 1 of these files"),
+            "{limits}"
+        );
+    });
+}

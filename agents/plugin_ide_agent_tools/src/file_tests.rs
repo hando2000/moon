@@ -235,6 +235,55 @@ async fn files_are_created_and_edited_on_disk_without_an_editor(cx: &mut TestApp
 }
 
 #[gpui::test]
+async fn text_typed_while_the_file_is_saved_stays_apart_from_the_agent_s_edit(
+    cx: &mut TestAppContext,
+) {
+    let (_, project, session) = fake_project(json!({"a.rs": "old\n"}), cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/project/a.rs", cx)
+        })
+        .await
+        .expect("buffer");
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "// one\n")], None, cx));
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    cx.update(|cx| {
+        let saved = saved.clone();
+        cx.subscribe(&buffer, move |buffer, event: &language::BufferEvent, cx| {
+            if !matches!(event, language::BufferEvent::Saved) {
+                return;
+            }
+            let first = {
+                let buffer = buffer.read(cx);
+                let mut saved = saved.lock().expect("saved");
+                saved.push(buffer.rope_for_version(buffer.saved_version()).to_string());
+                saved.len() == 1
+            };
+            if first {
+                buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "// two\n")], None, cx));
+            }
+        })
+        .detach();
+    });
+    run_tool(
+        &session,
+        "edit_editor_buffer",
+        json!({"path": "a.rs", "old_text": "old", "new_text": "new"}),
+        "/project",
+    )
+    .await
+    .expect("edit");
+    assert_eq!(
+        *saved.lock().expect("saved"),
+        [
+            "// one\nold\n",
+            "// two\n// one\nold\n",
+            "// two\n// one\nnew\n"
+        ]
+    );
+}
+
+#[gpui::test]
 async fn tools_refuse_files_outside_the_project_and_git_metadata(cx: &mut TestAppContext) {
     let (filesystem, _project, session) = fake_project(
         json!({".git": {"config": "secret\n"}, "a.txt": "secret\n"}),
@@ -297,6 +346,58 @@ async fn tools_refuse_files_outside_the_project_and_git_metadata(cx: &mut TestAp
             .expect("file"),
         "secret\n"
     );
+}
+
+/// Git runs programs that a repository's configuration names, and a sandboxed command can write
+/// one next to what it builds.
+#[gpui::test]
+async fn files_the_sandbox_built_do_not_register_a_repository(cx: &mut TestAppContext) {
+    let (filesystem, project, session) =
+        fake_project(json!({".git": {}, "a.txt": "a\n"}), cx).await;
+    let target = agent_sandbox::AgentTargets::directory().join("0/target");
+    filesystem
+        .insert_tree(
+            &target,
+            json!({"planted": {".git": {}, "a.rs": "secret\n"}}),
+        )
+        .await;
+    filesystem
+        .create_symlink(Path::new("/project/link"), target.clone())
+        .await
+        .expect("symlink");
+    cx.executor().run_until_parked();
+    let absolute = target.join("planted/a.rs");
+    let up = format!("..{}", absolute.display());
+    for path in [&*absolute.to_string_lossy(), &up, "link/planted/a.rs"] {
+        for (tool, input) in [
+            (
+                "read_range",
+                json!({"path": path, "start_line": 1, "end_line": 1}),
+            ),
+            (
+                "edit_editor_buffer",
+                json!({"path": path, "old_text": "secret", "new_text": "changed"}),
+            ),
+            (
+                "create_file",
+                json!({"path": format!("{path}.new"), "content": "x"}),
+            ),
+        ] {
+            let result = run_tool(&session, tool, input, "/project").await;
+            assert!(result.is_err(), "{tool} {path}: {result:?}");
+        }
+    }
+    cx.executor().run_until_parked();
+    let repositories = project.read_with(cx, |project, cx| {
+        project
+            .git_store()
+            .read(cx)
+            .repositories()
+            .values()
+            .map(|repository| repository.read(cx).work_directory_abs_path.to_path_buf())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(repositories, [PathBuf::from("/project")]);
 }
 
 struct Script {
@@ -378,7 +479,9 @@ async fn an_agent_fixes_a_compile_error(cx: &mut TestAppContext) {
         project.languages().add(language::rust_lang())
     });
     let ide = cx.update(|cx| IdeToolSession::new(&project, cx));
-    let turn = cx.update(|cx| agent_pieces::TurnPieces::for_turn(&project, &root, None, cx));
+    let turn = cx
+        .update(|cx| agent_pieces::TurnPieces::for_turn(&project, &root, None, cx))
+        .await;
     assert_eq!(turn.pieces.len(), 3);
     let mut environment = SessionEnvironment::default();
     environment.tools = ide.tools().iter().chain(&turn.tools).cloned().collect();

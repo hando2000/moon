@@ -1,8 +1,10 @@
 use super::{AgentSession, AgentStore, phase::PhaseEvent};
-use agent_permissions::{PendingApproval, PermissionBroker};
+use agent_permissions::{
+    PendingApproval, PermissionBroker, capability::ApprovalReason, protected_paths::ProtectedPath,
+};
 use agent_spi::{PermissionDecision, PermissionKind, SessionHandle};
 use futures::StreamExt;
-use gpui::{App, Context};
+use gpui::{App, Context, SharedString};
 use std::sync::Arc;
 
 pub(crate) struct Approval {
@@ -29,12 +31,79 @@ impl Approval {
             _ => "Unknown tool".to_owned(),
         }
     }
+    /// What the person should know before they answer. The second value marks what needs care.
+    pub fn reasons(&self) -> Vec<(SharedString, bool)> {
+        let outside = self.pending.outside_sandbox.then(|| {
+            (
+                ui_text::text!("Runs outside the sandbox, with your full access."),
+                true,
+            )
+        });
+        let why = self
+            .pending
+            .why
+            .map(|why| approval_reason(why, self.pending.protected));
+        outside.into_iter().chain(why).collect()
+    }
     pub fn tool(&self) -> String {
         self.pending
             .request
             .tool_use_id
             .clone()
             .unwrap_or_else(|| self.pending.request.request_id.clone())
+    }
+}
+
+/// What approving would do, in literal words. The second value marks what cannot be undone.
+fn approval_reason(why: ApprovalReason, protected: Option<ProtectedPath>) -> (SharedString, bool) {
+    match why {
+        ApprovalReason::ProtectedPath => (
+            match protected {
+                Some(ProtectedPath::Git) => ui_text::text!(
+                    "Protected path. Git runs hooks and reads its configuration from here, so edits ask every time."
+                ),
+                Some(ProtectedPath::Automation) => ui_text::text!(
+                    "Protected file. Git hooks or CI run it, so edits ask every time."
+                ),
+                Some(ProtectedPath::AgentSettings) => ui_text::text!(
+                    "Protected path. Editors and agents take their settings from here, so edits ask every time."
+                ),
+                Some(ProtectedPath::Build) | None => ui_text::text!(
+                    "Protected file. Build tools run or read it on the next build or check, so edits ask every time."
+                ),
+            },
+            false,
+        ),
+        ApprovalReason::ProtectedPathEdited => (
+            ui_text::text!(
+                "A protected file changed since you allowed this command, so it may run something new."
+            ),
+            false,
+        ),
+        ApprovalReason::NeedsNetwork => (
+            ui_text::text!("This needs the network. Data it sends can't be taken back."),
+            true,
+        ),
+        ApprovalReason::Destructive => (
+            ui_text::text!("This deletes or overwrites files or processes. It can't be undone."),
+            true,
+        ),
+        ApprovalReason::NotContainable => (
+            ui_text::text!(
+                "Moon can't tell what this command does, so it doesn't run without asking."
+            ),
+            false,
+        ),
+        ApprovalReason::OutsideSandbox => (
+            ui_text::text!("The agent says this command can't work in the sandbox."),
+            true,
+        ),
+        ApprovalReason::SandboxUnavailable => (
+            ui_text::text!(
+                "This runs with your full access. Build scripts and proc macros in this project run too."
+            ),
+            false,
+        ),
     }
 }
 
@@ -72,7 +141,17 @@ pub(crate) fn decorate(notice: &mut moon_notify::Notice, session_id: &str, tool:
     else {
         return;
     };
-    notice.body = Some(approval.description().into());
+    let mut lines = approval
+        .reasons()
+        .into_iter()
+        .map(|(reason, _)| reason.to_string())
+        .collect::<Vec<_>>();
+    // A toast shows two lines, so a long command must not push out that nothing confines it.
+    lines.insert(
+        usize::from(approval.pending.outside_sandbox),
+        approval.description(),
+    );
+    notice.body = Some(lines.join("\n").into());
     for (label, allow, style) in [
         ("Allow", true, moon_notify::NoticeActionStyle::PrimaryHuman),
         ("Deny", false, moon_notify::NoticeActionStyle::Ghost),
