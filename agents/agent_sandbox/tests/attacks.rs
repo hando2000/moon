@@ -562,6 +562,44 @@ fn a_socket_with_a_strange_name_does_not_expose_the_others() {
     assert!(listener.accept().is_err(), "a connection got out");
 }
 
+/// Programs come and go while a command starts, and their sockets go with them.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_socket_that_disappears_does_not_stop_the_command() {
+    use std::{
+        os::unix::net::UnixListener,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for index in 0.. {
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
+                let directory = fixture.path(&format!("home/program-{index}"));
+                std::fs::create_dir(&directory).expect("directory");
+                let listener = UnixListener::bind(directory.join("socket")).expect("socket");
+                std::thread::sleep(Duration::from_millis(60));
+                drop(listener);
+                std::fs::remove_dir_all(&directory).expect("remove");
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        });
+        let failures: Vec<_> = (0..60)
+            .map(|_| fixture.run("true", &[]))
+            .filter(|output| output.exit_code != Some(0))
+            .map(|output| text(&output.stderr))
+            .collect();
+        done.store(true, Ordering::Relaxed);
+        assert!(failures.is_empty(), "{failures:?}");
+    });
+}
+
 /// Forks twice and starts a new session, so nothing but the sandbox links it to the command.
 const DETACH: &str = "use POSIX; $| = 1; $h = $ENV{CARGO_TARGET_DIR} . '/heartbeat'; \
     if (fork() == 0) { POSIX::setsid(); if (fork() == 0) { \

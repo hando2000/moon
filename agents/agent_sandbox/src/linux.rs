@@ -5,7 +5,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use agent_spi::SandboxCommand;
+use agent_spi::{SandboxCommand, SandboxOutput};
 use anyhow::{Context as _, Result, ensure};
 
 use crate::{Access, Rule, SandboxPolicy, Staging};
@@ -75,18 +75,6 @@ pub(crate) fn command(
         mount("--ro-bind", &resolver, &resolver);
     }
 
-    let mut rules = rules.to_vec();
-    rules.extend(
-        unix_sockets()?
-            .into_iter()
-            .filter(|path| is_visible(path, &rules))
-            .map(|path| Rule {
-                path,
-                access: Access::Hidden,
-            })
-            .collect::<Vec<_>>(),
-    );
-    crate::sort_rules(&mut rules);
     for (index, rule) in rules.iter().enumerate() {
         let outer = rules.get(..index).unwrap_or_default();
         match rule.access {
@@ -131,6 +119,36 @@ pub(crate) fn command(
     let mut process = Command::new(program);
     process.args(arguments).current_dir("/");
     Ok(process)
+}
+
+/// Adds a rule for every listening socket the command could reach, and returns those sockets.
+pub(crate) fn hide_sockets(rules: &mut Vec<Rule>) -> Result<Vec<PathBuf>> {
+    let sockets: Vec<_> = unix_sockets()?
+        .into_iter()
+        .filter(|path| is_visible(path, rules))
+        .collect();
+    rules.extend(sockets.iter().map(|path| Rule {
+        path: path.clone(),
+        access: Access::Hidden,
+    }));
+    crate::sort_rules(rules);
+    Ok(sockets)
+}
+
+/// Whether bubblewrap gave up because another program removed its socket after it was listed. The
+/// command has not run in that case, so it is safe to start over.
+pub(crate) fn lost_a_socket(output: &SandboxOutput, sockets: &[PathBuf]) -> bool {
+    output.exit_code == Some(1)
+        && output.stdout.is_empty()
+        && output.stderr.starts_with(b"bwrap: Can't ")
+        && sockets.iter().any(|socket| {
+            let socket_path = socket.as_os_str().as_bytes();
+            !socket.exists()
+                && output
+                    .stderr
+                    .windows(socket_path.len())
+                    .any(|window| window == socket_path)
+        })
 }
 
 /// Mounts an empty directory rather than a tmpfs, so a deeper rule can still mount inside it.

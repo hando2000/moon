@@ -329,6 +329,10 @@ fn probe() -> SandboxCapabilities {
     SandboxCapabilities::Unavailable
 }
 
+/// Other programs can remove a socket between Moon listing it and the sandbox hiding it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const START_ATTEMPTS: usize = 5;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_blocking(
     command: &SandboxCommand,
@@ -336,18 +340,26 @@ fn run_blocking(
     stop: &CancellationToken,
     limits: SandboxLimits,
 ) -> Result<SandboxOutput> {
-    let staging = Staging::new()?;
-    let rules = resolve(policy)?;
     let working_directory = command
         .working_directory
         .canonicalize()
         .with_context(|| format!("Cannot open {}", command.working_directory.display()))?;
-    let mut process = platform::command(command, &working_directory, &rules, policy, &staging)?;
-    process.env_clear().envs(environment(
-        policy,
-        &platform::temporary_directory(&staging),
-    ));
-    let output = supervise::supervise(process, &staging, stop, limits)?;
+    let mut attempt = 1;
+    let output = loop {
+        let staging = Staging::new()?;
+        let mut rules = resolve(policy)?;
+        let sockets = platform::hide_sockets(&mut rules)?;
+        let mut process = platform::command(command, &working_directory, &rules, policy, &staging)?;
+        process.env_clear().envs(environment(
+            policy,
+            &platform::temporary_directory(&staging),
+        ));
+        let output = supervise::supervise(process, &staging, stop, limits)?;
+        if attempt == START_ATTEMPTS || !platform::lost_a_socket(&output, &sockets) {
+            break output;
+        }
+        attempt += 1;
+    };
     if output.exit_code != Some(0) {
         for denial in denials::find(&output.stderr) {
             log::info!(
