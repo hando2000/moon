@@ -174,6 +174,16 @@ fn measured_line(measurements: &Measurements, piece: &PieceId) -> (SharedString,
     } else {
         ui_text::text!("· {turns} turns", turns = stats.turns)
     };
+    if stats.applied == 0 && stats.timed_out > 0 {
+        return (
+            ui_text::text!(
+                "Too slow for {timed_out} of {runs} results, so nothing was added",
+                timed_out = stats.timed_out,
+                runs = stats.runs
+            ),
+            turns,
+        );
+    }
     if stats.applied == 0 {
         return (ui_text::text!("Nothing added yet"), turns);
     }
