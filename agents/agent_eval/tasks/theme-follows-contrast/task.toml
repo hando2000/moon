@@ -1,0 +1,12 @@
+base = "73cff72cc62a0ee5b2059a2135c6a969d0a66ef3"
+fix = "db3dfe2a7e3c8944338b0901af65bf462ed45e6c"
+prompt = """
+A user whose theme follows the system's light and dark mode should also get more contrast when the system asks for it, and be able to turn that off. Add `follow_increase_contrast: bool` to the `Dynamic` variant of `ThemeSelection` in the `settings_content` crate. It is true when a settings file leaves it out, and in the default selection. Update the code that builds or matches this variant.
+"""
+check = "cargo test -p settings_content --lib eval_check"
+warm = "cargo test -p settings_content --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/settings_content/src/theme.rs"
+mode = "append"

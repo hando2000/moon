@@ -1,0 +1,12 @@
+base = "81f0bcd7810df9221cc8f756f1d7106520411db8"
+fix = "9995f56fd5ad661844d77774686e32159d628334"
+prompt = """
+Components that animate have to choose the shorter crossfade themselves when motion is reduced. Add these helpers to `crates/ui/src/styles/motion.rs`: `pub fn reduced(cx: &App) -> bool`, which tells whether motion is reduced, and `pub fn motion_duration(duration: Duration, cx: &App) -> Duration`, which returns `duration`, or the 120 ms crossfade when motion is reduced. Also add the constants `MoonDuration::MOONRISE`, 480 ms, and `MoonDuration::REDUCED`, the same as `REDUCED_CROSSFADE`.
+"""
+check = "cargo test -p ui --lib eval_check"
+warm = "cargo test -p ui --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/ui/src/styles/motion.rs"
+mode = "append"

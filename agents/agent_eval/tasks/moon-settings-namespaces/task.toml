@@ -1,0 +1,17 @@
+base = "9e64083a5b8d8f52eaedbb354bb8f6c0896d4244"
+fix = "2a4c00a7c4ce9f9e066db8d16e7d1b1705410bb8"
+prompt = """
+Moon needs four new top-level settings. Declare them in the `settings_content` crate with `settings_namespace!`, with every field optional, and add their defaults, given here in brackets, to the default settings:
+
+- `agent_review`: `retention_days` (7), `max_storage_mb` (500) and `non_git_shadow_limit_mb` (200), all whole numbers, and `format_on_save_pending`, which is `skip` or `format_as_human_edit` (`skip`).
+- `notifications`: `toast_limit`, a number that fits in 8 bits (3), and `system_when_inactive`, true or false (true).
+- `sound`: `policy`, which is `off`, `agent_only` or `all` (`agent_only`), and `long_run_seconds`, a whole number (20).
+- `ui_language`: `system`, `en` or `vi` (`system`).
+"""
+check = "cargo test -p settings_content --lib eval_check"
+warm = "cargo test -p settings_content --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/settings_content/src/settings_content.rs"
+mode = "append"

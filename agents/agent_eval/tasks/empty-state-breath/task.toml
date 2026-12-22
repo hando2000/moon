@@ -1,0 +1,12 @@
+base = "349cc9cef00ea53e5ba5fee1387890e7c0e60f38"
+fix = "777d3fb72de5d2e4761f9594a1222b2f6f91884d"
+prompt = """
+The picture of an empty state should breathe slowly. In `crates/ui/src/components/empty_state.rs`, add `pub fn empty_state_breath_opacity(elapsed: Duration) -> f32`. Over a cycle of 4 seconds, the opacity goes from 1 to 0.7 and back, in both directions with the easing `MoonEasing::Tide`, and then repeats. Use it for the picture in `EmptyState`. The loop must hold a lease of `LoopBudget` for `LoopKind::EmptyStateBreath`, and the picture stays fully opaque without a lease and when motion is reduced.
+"""
+check = "cargo test -p ui --lib eval_check"
+warm = "cargo test -p ui --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/ui/src/components/empty_state.rs"
+mode = "append"

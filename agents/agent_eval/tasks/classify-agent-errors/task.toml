@@ -1,0 +1,19 @@
+base = "06881be04a4c5e644b0566a110023ed85aa77c2b"
+fix = "5c8f079a94d860d7147e2cf78ce01b43b65bd8ed"
+prompt = """
+The interface has to explain why an agent stopped. In the `agent_harness` crate, add a public module `error_classify` with `pub fn classify(error: &HarnessError) -> HarnessErrorKind`:
+
+- A program that is missing, also as an I/O error of kind `NotFound` or as text such as "command not found": `MissingExecutable`.
+- "rate limit", "too many requests" or the status code 429 in the text: `RateLimited`. `until` is the time when the text names one, as an RFC 3339 time ("resets at 2026-12-16T14:30:00Z.") or as seconds since 1970 ("resetsAt: 1786985400"), and `None` otherwise.
+- A rejected sign-in, for example "401 unauthorized" or "Sign in required": `AuthRequired`, also when the process exited because of it.
+- A connection that could not be made, as an I/O error or as text such as "dns error" or "connection refused": `Offline`.
+- A process that ended unexpectedly: `Crashed`, with the exit code if the text has one ("exited with code 42", "exited unexpectedly (exit code 1)") and `None` if not ("killed by signal 9").
+- Everything else: `Other`. Digits inside another word or number are not a status code: "request 14290 failed" is `Other`.
+"""
+check = "cargo test -p agent_harness --lib eval_check"
+warm = "cargo test -p agent_harness --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "agents/agent_harness/src/agent_harness.rs"
+mode = "append"

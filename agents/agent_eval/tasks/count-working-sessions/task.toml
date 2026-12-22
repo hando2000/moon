@@ -1,0 +1,12 @@
+base = "cc4c7a92c23f349f007e20b23745ab9736a04bbc"
+fix = "865cb5c888d23fc9639b438b0473260a4f3f416e"
+prompt = """
+Before Moon quits, it needs to know how many agent sessions would be stopped. Add `fn working_session_count(&self, cx: &App) -> usize` with a default implementation to the `AgentSessionDirectory` trait in `agent_spi`. It counts the sessions whose phase is `Working` or `WarmingUp`. For tests, also add `FakeSessionDirectory::with_working_sessions(count: usize) -> Rc<Self>`, which makes a directory that already has that many sessions in the `Working` phase.
+"""
+check = "cargo test -p agent_spi --lib eval_check"
+warm = "cargo test -p agent_spi --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "agents/agent_spi/src/fakes.rs"
+mode = "append"

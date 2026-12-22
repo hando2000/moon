@@ -1,0 +1,17 @@
+base = "865cb5c888d23fc9639b438b0473260a4f3f416e"
+fix = "6ac62eab0b7800ebd7aa3eed556f50654fe31336"
+prompt = """
+Moon cannot tell when a language server stops on its own, for example after a crash. Add to `LanguageServer`:
+
+- `pub async fn exited(&self)`, which completes when the server closes its output.
+- `pub fn exit_receiver(&self) -> async_channel::Receiver<()>`, whose channel closes at the same moment. Any number of receivers and calls to `exited` can wait at once.
+
+For tests, add `FakeLanguageServer::close_stdout(&self)`, which closes the output that the client reads as if the process had ended.
+"""
+check = "cargo test -p lsp --lib eval_check"
+warm = "cargo test -p lsp --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/lsp/src/lsp.rs"
+mode = "append"

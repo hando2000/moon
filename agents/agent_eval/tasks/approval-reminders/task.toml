@@ -1,0 +1,17 @@
+base = "6ac62eab0b7800ebd7aa3eed556f50654fe31336"
+fix = "536bdcb0cbb9956fdf9277625e3fce297cbd7c4b"
+prompt = """
+An agent that waits for an approval should remind the person once after a while. In the `moon_notify` crate, add and export `ApprovalReminders`, an entity that implements `Default`, with two methods:
+
+- `requested(&mut self, key: String, delay: Duration, cx: &mut Context<Self>, callback: impl FnOnce(&mut App) + 'static)` calls `callback` once after `delay`. Asking again with the same key replaces the earlier reminder.
+- `resolved(&mut self, key: &str)` cancels the reminder with that key.
+
+Use the timers of GPUI's executor, so that tests can control the time.
+"""
+check = "cargo test -p moon_notify --lib eval_check"
+warm = "cargo test -p moon_notify --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/moon_notify/src/moon_notify.rs"
+mode = "append"

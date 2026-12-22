@@ -17,6 +17,7 @@ members = [
     "agents/agent_spi",
     "agents/agent_symbols",
     "agents/agent_changes",
+    "agents/agent_eval",
     "agents/agent_ui",
     "crates/askpass",
     "crates/assets",
