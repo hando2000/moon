@@ -19,6 +19,8 @@ use futures::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
 };
 
+use crate::native_agent_settings::LiveSettings;
+
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
 
@@ -32,11 +34,20 @@ pub struct WorktreeJailedSandbox {
 /// Keeps files inside the worktree and runs commands confined by the operating system.
 pub struct OsSandbox {
     root: PathBuf,
+    live: Arc<LiveSettings>,
 }
 
 impl OsSandbox {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            live: Arc::default(),
+        }
+    }
+
+    pub(crate) fn with_live_settings(mut self, live: Arc<LiveSettings>) -> Self {
+        self.live = live;
+        self
     }
 }
 
@@ -47,7 +58,12 @@ impl SandboxProvider for OsSandbox {
     }
 
     fn capabilities(&self) -> SandboxCapabilities {
-        agent_sandbox::capabilities()
+        // Reporting no confinement is what makes every command need a decision.
+        if self.live.sandboxes_commands() {
+            agent_sandbox::capabilities()
+        } else {
+            SandboxCapabilities::Unavailable
+        }
     }
 
     fn unconfined(&self) -> Option<Arc<dyn SandboxProvider>> {

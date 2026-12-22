@@ -1,4 +1,5 @@
 mod contract_tests;
+mod conversation_tests;
 mod persistence_tests;
 mod phase_and_directory_tests;
 mod queue_and_fork_tests;

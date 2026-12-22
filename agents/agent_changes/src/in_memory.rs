@@ -177,7 +177,7 @@ use crate::{
     AgentChangeTracker, AgentHunk, BaselineSource, ChangeEvent, ChangeTrackerBackend, HunkFilter,
     HunkId, HunkStatus, HunkText, NewNote, NoteId, OverlayNote, PieceStats, Resolution,
     RewindFailed, RewindOutcome, RewindPlan, SessionKey, StoredTurnRecord, TurnEnd, TurnId,
-    TurnSummary,
+    TurnPrompt, TurnSummary,
     checkpoints::{
         Checkpoint, FileState, RewindInput, clean_note_text, line_changes, plan_rewind,
         summarize_pieces,
@@ -187,7 +187,7 @@ use crate::{
 use agent_spi::{TurnOutcome, TurnRecord};
 use gpui::{App, Context, Task};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
@@ -220,6 +220,8 @@ struct MemoryTurn {
     files: BTreeMap<PathBuf, Checkpoint>,
     outcome: Option<TurnOutcome>,
     record: Option<TurnRecord>,
+    prompt: Option<TurnPrompt>,
+    checkpoints_lost: bool,
 }
 
 #[derive(Clone, Default)]
@@ -244,6 +246,7 @@ struct BackendState {
 pub struct InMemoryBackend {
     state: RefCell<BackendState>,
     person_saves: RefCell<Vec<(PathBuf, String)>>,
+    checkpoints_refused: Cell<Option<&'static str>>,
 }
 
 impl InMemoryBackend {
@@ -316,6 +319,12 @@ impl BackendState {
             turns.first().map(|turn| turn.turn_no) == Some(to_before_turn_no),
             "the session has no turn {to_before_turn_no}"
         );
+        if let Some(turn) = turns.iter().find(|turn| turn.checkpoints_lost) {
+            return Err(anyhow!(
+                "the checkpoints of turn {} are no longer kept",
+                turn.turn_no
+            ));
+        }
         let mut files: BTreeMap<PathBuf, Vec<Checkpoint>> = BTreeMap::new();
         for turn in &turns {
             for (path, checkpoint) in &turn.files {
@@ -409,6 +418,24 @@ impl InMemoryBackend {
             Some(content) => state.files.insert(path.into(), content.to_owned()),
             None => state.files.remove(&path.into()),
         };
+    }
+
+    /// Act as if the turn's checkpoints had expired.
+    pub fn lose_checkpoints(&self, turn: TurnId) {
+        if let Some(turn) = self
+            .state
+            .borrow_mut()
+            .history
+            .iter_mut()
+            .find(|entry| entry.id == turn)
+        {
+            turn.checkpoints_lost = true;
+        }
+    }
+
+    /// Act as if the ledger could not keep checkpoints.
+    pub fn refuse_checkpoints(&self, reason: &'static str) {
+        self.checkpoints_refused.set(Some(reason));
     }
 
     pub fn file(&self, path: &Path) -> Option<String> {
@@ -649,6 +676,8 @@ impl ChangeTrackerBackend for InMemoryBackend {
             files: BTreeMap::new(),
             outcome: None,
             record: None,
+            prompt: None,
+            checkpoints_lost: false,
         });
         state.turns.insert(id, session);
         Task::ready(Ok(id))
@@ -756,10 +785,11 @@ impl ChangeTrackerBackend for InMemoryBackend {
                 .collect::<std::collections::HashSet<_>>()
                 .len();
             cx.emit(ChangeEvent::SessionSummary {
-                session,
+                session: session.clone(),
                 pending: hunks.len(),
                 files,
             });
+            cx.emit(ChangeEvent::TurnsChanged { session });
         }
     }
     fn hunks(&self, filter: HunkFilter, _cx: &App) -> Vec<AgentHunk> {
@@ -880,7 +910,7 @@ impl ChangeTrackerBackend for InMemoryBackend {
     }
 
     fn checkpoints_unavailable(&self, _cx: &App) -> Option<gpui::SharedString> {
-        None
+        self.checkpoints_refused.get().map(Into::into)
     }
 
     fn rewind_plan(
@@ -988,7 +1018,7 @@ impl ChangeTrackerBackend for InMemoryBackend {
         &self,
         turn: TurnId,
         record: TurnRecord,
-        _cx: &mut Context<AgentChangeTracker>,
+        cx: &mut Context<AgentChangeTracker>,
     ) -> Task<Result<()>> {
         let mut state = self.state.borrow_mut();
         let Some(turn) = state.history.iter_mut().find(|entry| entry.id == turn) else {
@@ -996,6 +1026,26 @@ impl ChangeTrackerBackend for InMemoryBackend {
         };
         turn.outcome = Some(record.outcome);
         turn.record = Some(record);
+        cx.emit(ChangeEvent::TurnsChanged {
+            session: turn.session.clone(),
+        });
+        Task::ready(Ok(()))
+    }
+
+    fn describe_turn(
+        &self,
+        turn: TurnId,
+        prompt: TurnPrompt,
+        cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<()>> {
+        let mut state = self.state.borrow_mut();
+        let Some(turn) = state.history.iter_mut().find(|entry| entry.id == turn) else {
+            return Task::ready(Err(anyhow!("the turn was never started")));
+        };
+        turn.prompt = Some(prompt);
+        cx.emit(ChangeEvent::TurnsChanged {
+            session: turn.session.clone(),
+        });
         Task::ready(Ok(()))
     }
 
@@ -1048,6 +1098,8 @@ impl ChangeTrackerBackend for InMemoryBackend {
                     additions,
                     deletions,
                     check_passed: turn.record.as_ref().and_then(|record| record.check_passed),
+                    checkpointed: !turn.checkpoints_lost,
+                    prompt: turn.prompt.clone(),
                 }
             })
             .collect()))

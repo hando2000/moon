@@ -241,6 +241,17 @@ impl std::fmt::Display for RewindFailed {
 
 impl std::error::Error for RewindFailed {}
 
+/// The message that started a turn.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TurnPrompt {
+    /// The message, shortened to one line.
+    pub title: String,
+    /// Where the message is in the chat's saved transcript, counted from 0.
+    pub transcript_entry: u32,
+    /// Unix time in seconds. Tells the message from another one that took its place in the chat.
+    pub sent_at: i64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TurnSummary {
     /// Counts from 1 within the session.
@@ -254,6 +265,10 @@ pub struct TurnSummary {
     pub additions: u32,
     pub deletions: u32,
     pub check_passed: Option<bool>,
+    /// Whether the turn's checkpoints are kept, so that its files can go back.
+    pub checkpointed: bool,
+    /// `None` for turns from before Moon recorded it.
+    pub prompt: Option<TurnPrompt>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -931,6 +946,13 @@ impl Ledger {
         })
     }
 
+    pub fn describe_turn(&self, turn: u64, prompt: &TurnPrompt) -> Result<()> {
+        self.ensure_checkpoints()?;
+        self.connection.lock().exec_bound::<(&str, u32, i64, u64)>(
+            "UPDATE turns SET prompt_title = ?, transcript_entry = ?, prompt_sent_at = ? WHERE id = ?",
+        )?((&prompt.title, prompt.transcript_entry, prompt.sent_at, turn))
+    }
+
     /// Every measured turn of a session, oldest first. `tools` is empty once its rows expired.
     pub fn turn_records(&self, session_id: &str) -> Result<Vec<StoredTurnRecord>> {
         self.ensure_checkpoints()?;
@@ -1007,11 +1029,13 @@ impl Ledger {
         type Row = (
             (u32, u64, i64, Option<String>),
             (u32, u32, u32, Option<bool>),
+            (bool, Option<String>, Option<u32>, Option<i64>),
         );
         let rows = self.connection.lock().select_bound::<&str, Row>(
             "SELECT turn_no, id, COALESCE(measured_started_at, started_at * 1000), outcome,
                     COUNT(turn_files.abs_path), COALESCE(SUM(additions), 0),
-                    COALESCE(SUM(deletions), 0), check_passed
+                    COALESCE(SUM(deletions), 0), check_passed,
+                    checkpointed, prompt_title, transcript_entry, prompt_sent_at
              FROM turns LEFT JOIN turn_files ON turn_files.turn_id = turns.id
              WHERE turns.session_id = ? GROUP BY turns.id ORDER BY turn_no",
         )?(session_id)?;
@@ -1021,6 +1045,7 @@ impl Ledger {
                 |(
                     (turn_no, id, started_at, outcome),
                     (files, additions, deletions, check_passed),
+                    (checkpointed, prompt_title, transcript_entry, prompt_sent_at),
                 )| TurnSummary {
                     turn_no,
                     turn_id: TurnId(id),
@@ -1030,6 +1055,14 @@ impl Ledger {
                     additions,
                     deletions,
                     check_passed,
+                    checkpointed,
+                    prompt: prompt_title.zip(transcript_entry).zip(prompt_sent_at).map(
+                        |((title, transcript_entry), sent_at)| TurnPrompt {
+                            title,
+                            transcript_entry,
+                            sent_at,
+                        },
+                    ),
                 },
             )
             .collect())

@@ -2,6 +2,7 @@ mod editor_hunks;
 mod markers;
 mod review_panel;
 pub mod review_scene;
+mod rewind_dialog;
 
 use std::{
     cell::RefCell,
@@ -39,6 +40,18 @@ use workspace_spi::{
 };
 
 use crate::markers::marker_for;
+
+gpui::actions!(
+    agent_review,
+    [
+        /// Shows the changes of the turn before this one.
+        PrevTurn,
+        /// Shows the changes of the turn after this one.
+        NextTurn,
+        /// Takes the last rewind back.
+        UndoRewind,
+    ]
+);
 
 pub const HUNK_LATENCY_SPAN: &str = "agent.hunk_latency";
 /// The ledger keeps no copies of larger files.
@@ -89,6 +102,7 @@ pub(crate) struct ReviewState {
     installs: Vec<Subscription>,
     background: Vec<Task<()>>,
     last_reject: Option<LastReject>,
+    pub(crate) last_rewind: Option<rewind_dialog::LastRewind>,
     #[cfg(test)]
     samples: Vec<Duration>,
     #[cfg(test)]
@@ -173,15 +187,18 @@ impl Plugin for ReviewPlugin {
         let retained = state.clone();
         context.effects().effect(move |cx| {
             set_hunk_presented_hook(None);
-            let notice = {
+            let notices = {
                 let mut state = retained.borrow_mut();
-                let notice = state.last_reject.take().map(|last| last.notice);
+                let notices = [
+                    state.last_reject.take().map(|last| last.notice),
+                    state.last_rewind.take().map(|last| last.notice),
+                ];
                 state.background.clear();
                 state.installs.clear();
                 state.editors.clear();
-                notice
+                notices
             };
-            if let Some(notice) = notice {
+            for notice in notices.into_iter().flatten() {
                 workspace_spi::retract_notice(cx, notice);
             }
             set_review(None);
@@ -242,6 +259,7 @@ impl Plugin for ReviewPlugin {
             }
             ChangeEvent::DecisionApplied { .. }
             | ChangeEvent::SessionSummary { .. }
+            | ChangeEvent::TurnsChanged { .. }
             | ChangeEvent::SaveFailed { .. }
             | ChangeEvent::KeptFileNeedsAttention { .. } => {}
         });
@@ -588,6 +606,7 @@ fn install_actions(cx: &mut App) {
     cx.on_action(|_: &NextHunk, cx| act_move(true, cx));
     cx.on_action(|_: &PrevHunk, cx| act_move(false, cx));
     cx.on_action(|_: &UndoDecision, cx| undo_rejected_hunk(cx));
+    cx.on_action(|_: &UndoRewind, cx| rewind_dialog::undo_last_rewind(cx));
 }
 
 fn act_one(accept: bool, cx: &mut App) {

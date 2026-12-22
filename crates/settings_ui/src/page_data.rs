@@ -8213,6 +8213,7 @@ fn agent_chat_page() -> SettingsPage {
             ],
             general_section(),
             agents_section(),
+            crate::harness_settings::items(),
             chat_section(),
             new_chats_section(),
             context_section(),

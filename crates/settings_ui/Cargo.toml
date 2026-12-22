@@ -16,8 +16,12 @@ default = []
 test-support = []
 
 [dependencies]
+agent_changes.workspace = true
 agent_chat_settings_content.workspace = true
 agent_permissions.workspace = true
+agent_pieces.workspace = true
+agent_sandbox.workspace = true
+agent_spi.workspace = true
 anyhow.workspace = true
 component.workspace = true
 dap.workspace = true

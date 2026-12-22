@@ -47,7 +47,7 @@ pub(super) fn heading(title: &'static str, cx: &App) -> Div {
         "Editor" => ui_text::text!("Configure editing, languages, search and debugging."),
         "Keymap" => ui_text::text!("Choose your keymap and customize keyboard shortcuts."),
         "Agents" => ui_text::text!(
-            "Which agents can work in this project, and how they ask you for permission."
+            "Which agents can work in this project, how they ask you for permission, and what Moon adds around them."
         ),
         "Terminal" => {
             ui_text::text!("Configure the shell and how terminal sessions look and behave.")

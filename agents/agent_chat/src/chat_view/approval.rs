@@ -237,6 +237,8 @@ impl ChatView {
             command_label = None;
         }
         let sandbox_unavailable = why == Some(ApprovalReason::SandboxUnavailable);
+        let sandbox_turned_off = agent_pieces::NativeAgentSettingsContent::get(cx)
+            .is_some_and(|settings| !settings.sandboxes_commands());
         Some(
             v_flex()
                 .w_full()
@@ -247,7 +249,11 @@ impl ChatView {
                         scene::ProviderCallout::new(
                             "agent-sandbox-unavailable",
                             scene::CalloutTone::Warning,
-                            ui_text::text!("The sandbox isn't available on this computer."),
+                            if sandbox_turned_off {
+                                ui_text::text!("The sandbox is turned off in Settings.")
+                            } else {
+                                ui_text::text!("The sandbox isn't available on this computer.")
+                            },
                             ui_text::text!(
                                 "Commands run with your full access, so Moon asks every time. Your saved \"always allow\" rules are paused."
                             ),

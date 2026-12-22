@@ -1183,3 +1183,54 @@ async fn the_in_memory_backend_rewinds_and_keeps_notes(cx: &mut TestAppContext) 
         .expect("notes");
     assert!(notes[0].stale && notes[0].id == id);
 }
+
+#[gpui::test]
+async fn a_turn_remembers_its_message_and_announces_its_changes(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("main.rs", "\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    let announced = Rc::new(std::cell::Cell::new(0));
+    let _subscription = cx.update(|cx| {
+        let announced = announced.clone();
+        let claude = claude.clone();
+        cx.subscribe(&harness.tracker, move |_, event, _| {
+            if matches!(event, crate::ChangeEvent::TurnsChanged { session } if *session == claude) {
+                announced.set(announced.get() + 1);
+            }
+        })
+    });
+    let turn = harness.begin_turn(&claude, cx).await;
+    let prompt = crate::TurnPrompt {
+        title: "Handle errors in the stream".into(),
+        transcript_entry: 4,
+        sent_at: 1_700_000_000,
+    };
+    harness
+        .tracker
+        .update(cx, |tracker, cx| {
+            tracker.describe_turn(turn, prompt.clone(), cx)
+        })
+        .await
+        .expect("describe the turn");
+    assert_eq!(announced.get(), 1);
+    harness
+        .gated_write(&claude, "main.rs", "fn main() {}\n", cx)
+        .await;
+    harness.finish(turn, cx).await;
+    cx.run_until_parked();
+    assert_eq!(
+        announced.get(),
+        2,
+        "the turn's files are known once it settled"
+    );
+
+    let turns = harness
+        .tracker
+        .read_with(cx, |tracker, cx| tracker.turns(&claude, cx))
+        .await
+        .expect("turns");
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].prompt, Some(prompt));
+    assert!(turns[0].checkpointed);
+}

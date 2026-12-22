@@ -285,6 +285,33 @@ async fn settings_choose_pieces_and_a_project_can_only_turn_them_off(cx: &mut Te
     assert_eq!(enabled("m", cx), (vec![READ_SYMBOL.into()], 1));
 }
 
+#[test]
+fn a_switch_changes_one_piece_of_one_model() {
+    let mut content = NativeAgentSettingsContent::default();
+    assert_eq!(content.piece_choices(), None);
+    content.set_piece("a", &ENCLOSING_SYMBOLS.into(), true);
+    content.set_piece("b", &READ_SYMBOL.into(), true);
+    content.set_piece("a", &FAILURE_PACKET.into(), false);
+    assert_eq!(
+        serde_json::to_value(content.piece_choices()).expect("choices"),
+        serde_json::json!({
+            "a": {"enclosing_symbols": true, "failure_packet": false},
+            "b": {"read_symbol": true},
+        })
+    );
+}
+
+#[test]
+fn the_check_limit_stays_in_range() {
+    for (setting, limit) in [(None, 3), (Some(0), 1), (Some(7), 7), (Some(99), 20)] {
+        let content = NativeAgentSettingsContent {
+            max_failed_checks: setting,
+            ..Default::default()
+        };
+        assert_eq!(content.validated_max_failed_checks(), limit);
+    }
+}
+
 #[gpui::test]
 fn the_registry_is_reversible(cx: &mut TestAppContext) {
     let kernel = cx.update(moon_kernel::init);

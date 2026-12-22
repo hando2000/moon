@@ -818,6 +818,31 @@ impl DiskBackend {
         cx.background_spawn(async move { query(&ledger) })
     }
 
+    /// Tell the review that a turn's row changed, once it did.
+    fn announce_turn(
+        &self,
+        turn: TurnId,
+        saved: Task<Result<()>>,
+        cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<()>> {
+        let session = {
+            let state = self.state.borrow();
+            state
+                .turns
+                .get(&turn)
+                .map(|(session, _)| session)
+                .or_else(|| state.turn_files.get(&turn).map(|(session, _)| session))
+                .cloned()
+        };
+        cx.spawn(async move |this, cx| {
+            saved.await?;
+            if let Some(session) = session {
+                this.update(cx, |_, cx| cx.emit(ChangeEvent::TurnsChanged { session }))?;
+            }
+            Ok(())
+        })
+    }
+
     fn undo_files(&self, id: DecisionId) -> Result<Vec<PlannedFile>> {
         let state = self.state.borrow();
         let decision = state
@@ -1824,7 +1849,7 @@ impl ChangeTrackerBackend for DiskBackend {
         self.queue(
             {
                 let session = session.clone();
-                async move |_, cx| {
+                async move |this, cx| {
                     let (baselines, seen, person_text) = {
                         let mut state = state.borrow_mut();
                         state.turns.remove(&turn);
@@ -1870,7 +1895,10 @@ impl ChangeTrackerBackend for DiskBackend {
                             .await
                             .log_err();
                         if let Some(files) = files {
-                            state.borrow_mut().turn_files.insert(turn, (session, files));
+                            state
+                                .borrow_mut()
+                                .turn_files
+                                .insert(turn, (session.clone(), files));
                         }
                     }
                     writes.unbounded_send(LedgerWrite::EndTurn {
@@ -1878,6 +1906,7 @@ impl ChangeTrackerBackend for DiskBackend {
                         session: session_name,
                         status,
                     })?;
+                    this.update(cx, |_, cx| cx.emit(ChangeEvent::TurnsChanged { session }))?;
                     Ok(())
                 }
             },
@@ -2145,7 +2174,18 @@ impl ChangeTrackerBackend for DiskBackend {
         record: agent_spi::TurnRecord,
         cx: &mut Context<AgentChangeTracker>,
     ) -> Task<Result<()>> {
-        self.query(cx, move |ledger| ledger.record_turn(turn.0, &record))
+        let saved = self.query(cx, move |ledger| ledger.record_turn(turn.0, &record));
+        self.announce_turn(turn, saved, cx)
+    }
+
+    fn describe_turn(
+        &self,
+        turn: TurnId,
+        prompt: crate::TurnPrompt,
+        cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<()>> {
+        let saved = self.query(cx, move |ledger| ledger.describe_turn(turn.0, &prompt));
+        self.announce_turn(turn, saved, cx)
     }
 
     fn turn_records(&self, session: &SessionKey, cx: &App) -> Task<Result<Vec<StoredTurnRecord>>> {

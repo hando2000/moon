@@ -568,6 +568,54 @@ async fn three_failed_checks_in_a_row_stop_the_turn(cx: &gpui::TestAppContext) {
     assert_eq!(results(&messages).len(), 7);
 }
 
+#[gpui::test]
+async fn an_open_chat_follows_the_self_fix_setting(cx: &gpui::TestAppContext) {
+    cx.executor().allow_parking();
+    let check = || {
+        call(
+            "check",
+            "echo",
+            json!({"command": "cargo check", "fails": true, "output": "result"}),
+        )
+    };
+    let script = Script::new([say("Hello"), check(), say("Not reached")]);
+    let live = Arc::new(LiveSettings::default());
+    let agent = echo_loop(&script).with_live_settings(live.clone());
+    Turn::default().run(&agent, "hello").await;
+    live.apply(&NativeAgentSettingsContent {
+        max_failed_checks: Some(1),
+        ..Default::default()
+    });
+    let events = Turn::default().run(&agent, "fix it").await;
+    assert_eq!(ending(&events).0.outcome, TurnOutcome::Stopped);
+    assert_eq!(script.count(), 2);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::TextDelta { text } if text.contains("because a check failed")
+    )));
+    assert!(
+        format!("{:?}", script.sent(1)).contains("Hello"),
+        "the chat keeps its history"
+    );
+}
+
+#[test]
+fn turning_the_sandbox_off_reports_no_confinement_at_once() {
+    let live = Arc::new(LiveSettings::default());
+    let sandbox = OsSandbox::new("/project".into()).with_live_settings(live.clone());
+    let set = |enabled| {
+        live.apply(&NativeAgentSettingsContent {
+            sandbox_commands: enabled,
+            ..Default::default()
+        })
+    };
+    assert_eq!(sandbox.capabilities(), agent_sandbox::capabilities());
+    set(Some(false));
+    assert_eq!(sandbox.capabilities(), SandboxCapabilities::Unavailable);
+    set(None);
+    assert_eq!(sandbox.capabilities(), agent_sandbox::capabilities());
+}
+
 /// Reports which of its two forms ran a command.
 struct TestSandbox {
     contained: bool,

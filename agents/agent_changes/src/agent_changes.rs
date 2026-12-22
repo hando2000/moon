@@ -19,6 +19,7 @@ mod checkpoints;
 mod checkpoints_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod contract_tests;
+mod conversation;
 pub mod disk_backend;
 #[cfg(test)]
 mod disk_backend_tests;
@@ -37,7 +38,11 @@ pub use checkpoints::{
     CHECKPOINT_RETENTION_SECONDS, KeptInRewind, KeptReason, NOTE_LENGTH_LIMIT, NewNote,
     NotCapturedReason, NoteId, NoteKind, OverlayNote, PieceStats, RewindAction, RewindFailed,
     RewindFile, RewindOutcome, RewindPlan, StoredTurnRecord, TOOL_EVENT_RETENTION_SECONDS,
-    TurnSummary, content_hash,
+    TurnPrompt, TurnSummary, content_hash,
+};
+pub use conversation::{
+    CheckRun, RejectReason, SESSION_CONVERSATIONS, SessionConversations,
+    SessionConversationsBackend, TurnAccount, session_conversations,
 };
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -135,6 +140,10 @@ pub enum ChangeEvent {
         session: SessionKey,
         pending: usize,
         files: usize,
+    },
+    /// A turn of the session began or ended, or more is known about one.
+    TurnsChanged {
+        session: SessionKey,
     },
     /// The review state of a file could not be saved, so a restart could lose it. Decisions on
     /// the file are refused until a save works again.
@@ -264,6 +273,14 @@ pub trait ChangeTrackerBackend: 'static {
         &self,
         _turn: TurnId,
         _record: TurnRecord,
+        _cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<()>> {
+        no_checkpoints()
+    }
+    fn describe_turn(
+        &self,
+        _turn: TurnId,
+        _prompt: TurnPrompt,
         _cx: &mut Context<AgentChangeTracker>,
     ) -> Task<Result<()>> {
         no_checkpoints()
@@ -432,6 +449,15 @@ impl AgentChangeTracker {
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         self.0.record_turn(turn, record, cx)
+    }
+    /// Remember what the person asked for in a turn, and where in the chat they asked.
+    pub fn describe_turn(
+        &mut self,
+        turn: TurnId,
+        prompt: TurnPrompt,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.0.describe_turn(turn, prompt, cx)
     }
     pub fn turn_records(
         &self,

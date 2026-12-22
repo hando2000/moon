@@ -21,8 +21,8 @@ use moon_kernel::{KernelError, Plugin, PluginId};
 use util::redact::{redact_command, redact_secrets};
 
 use native_agent_settings::{
-    ConfiguredNativeAgentPlugin, NATIVE_AGENT_SETTINGS_PLUGIN_ID, NativeAgentSettingsPlugin,
-    process_environment,
+    ConfiguredNativeAgentPlugin, LiveSettings, NATIVE_AGENT_SETTINGS_PLUGIN_ID,
+    NativeAgentSettingsPlugin, process_environment,
 };
 pub use native_agent_settings::{
     NativeAgentProvider, NativeAgentSettingsContent, NativeAgentToolLoop,
@@ -69,14 +69,17 @@ pub fn init(cx: &mut App) -> Result<()> {
         .detach();
     let environment = process_environment();
     let credential_store = Arc::new(moon_credentials::KeychainStore);
+    let live = Arc::new(LiveSettings::default());
     for plugin in [
         Arc::new(ConfiguredNativeAgentPlugin {
             environment: environment.clone(),
             credential_store: credential_store.clone(),
+            live: live.clone(),
         }) as Arc<dyn Plugin>,
         Arc::new(NativeAgentSettingsPlugin {
             environment,
             credential_store,
+            live,
         }),
     ] {
         match kernel.register_arc(plugin) {
@@ -89,7 +92,6 @@ pub fn init(cx: &mut App) -> Result<()> {
 }
 
 const MAX_TOOLS_PER_STEP: usize = 32;
-const MAX_FAILED_CHECKS: u32 = 3;
 const PIECE_DEADLINE: Duration = Duration::from_millis(150);
 /// How long to wait for a usage report once the model has finished.
 const USAGE_GRACE: Duration = Duration::from_secs(5);
@@ -134,6 +136,7 @@ struct NativeLoopCore {
     history: Arc<tokio::sync::Mutex<Vec<ModelMessage>>>,
     max_steps: u32,
     default_model: Option<String>,
+    live: Arc<LiveSettings>,
 }
 
 #[derive(Clone)]
@@ -166,6 +169,10 @@ impl NativeReactLoop {
     pub fn with_default_model(self, model: String) -> Self {
         Self(self.0.with_default_model(model))
     }
+
+    pub(crate) fn with_live_settings(self, live: Arc<LiveSettings>) -> Self {
+        Self(self.0.with_live_settings(live))
+    }
 }
 
 impl NativeAgentLoop for NativeReactLoop {
@@ -181,7 +188,7 @@ impl AgentLoop for NativeReactLoop {
     }
 
     fn default_sandbox(&self, working_directory: &Path) -> Option<Arc<dyn SandboxProvider>> {
-        Some(Arc::new(OsSandbox::new(working_directory.to_path_buf())))
+        Some(self.0.default_sandbox(working_directory))
     }
 
     fn capabilities(&self) -> LoopCapabilities {
@@ -229,6 +236,7 @@ impl NativeLoopCore {
             history: Arc::default(),
             max_steps: agent_pieces::DEFAULT_MAX_STEPS,
             default_model: None,
+            live: Arc::default(),
         })
     }
 
@@ -240,7 +248,19 @@ impl NativeLoopCore {
             history: Arc::default(),
             max_steps: self.max_steps,
             default_model: self.default_model.clone(),
+            live: self.live.clone(),
         }
+    }
+
+    fn with_live_settings(mut self, live: Arc<LiveSettings>) -> Self {
+        self.live = live;
+        self
+    }
+
+    fn default_sandbox(&self, working_directory: &Path) -> Arc<dyn SandboxProvider> {
+        Arc::new(
+            OsSandbox::new(working_directory.to_path_buf()).with_live_settings(self.live.clone()),
+        )
     }
 
     fn with_max_steps(mut self, max_steps: u32) -> Self {
@@ -310,6 +330,7 @@ impl NativeLoopCore {
             history: self.history.clone(),
             turn: TurnState::new(self.default_model.clone()),
             max_steps: self.max_steps,
+            live: self.live.clone(),
             environment,
             controls,
             output,
@@ -380,6 +401,7 @@ struct TurnRunner {
     controls: RunControls,
     output: mpsc::Sender<Result<AgentEvent, HarnessError>>,
     max_steps: u32,
+    live: Arc<LiveSettings>,
     turn: TurnState,
 }
 
@@ -771,9 +793,15 @@ impl TurnRunner {
                     content: result.model_view(),
                     is_error: result.is_error(),
                 });
-                if self.turn.failed_checks >= MAX_FAILED_CHECKS {
+                let failed_checks = self.turn.failed_checks;
+                if failed_checks >= self.live.max_failed_checks() {
+                    let failures = if failed_checks == 1 {
+                        "a check failed".to_string()
+                    } else {
+                        format!("{failed_checks} checks in a row failed")
+                    };
                     let text = format!(
-                        "Moon stopped this turn because {MAX_FAILED_CHECKS} checks in a row failed. The file changes and the chat history are kept."
+                        "Moon stopped this turn because {failures}. The file changes and the chat history are kept."
                     );
                     self.emit(AgentEvent::TextDelta { text: text.clone() })
                         .await?;

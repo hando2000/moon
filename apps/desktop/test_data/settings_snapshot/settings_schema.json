@@ -10782,6 +10782,22 @@
           "minimum": 0,
           "description": "How many steps the native agent takes in one turn before it stops and waits. The chat\nkeeps its history, so the next message continues the work. Between 1 and 500.\n\nDefault: 40"
         },
+        "max_failed_checks": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "How many cargo checks in a row may fail in one turn before Moon stops the native agent.\nBetween 1 and 20.\n\nDefault: 3"
+        },
+        "sandbox_commands": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Run the native agent's commands in a sandbox without network access that can only write\nto `target/`. When off, commands run with your full access and Moon asks before each one,\nunless the chat has full access.\n\nDefault: true"
+        },
         "harness": {
           "anyOf": [
             {

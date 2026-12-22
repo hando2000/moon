@@ -9800,12 +9800,14 @@ version = "0.1.0"
 dependencies = [
  "agent_changes",
  "agent_spi",
+ "agent_symbols",
  "anyhow",
  "assets",
  "editor",
  "gpui",
  "language",
  "log",
+ "menu",
  "moon_actions",
  "moon_kernel",
  "moon_metrics",
@@ -12085,8 +12087,12 @@ dependencies = [
 name = "settings_ui"
 version = "0.1.0"
 dependencies = [
+ "agent_changes",
  "agent_chat_settings_content",
  "agent_permissions",
+ "agent_pieces",
+ "agent_sandbox",
+ "agent_spi",
  "anyhow",
  "component",
  "dap",

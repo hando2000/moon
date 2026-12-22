@@ -12,7 +12,9 @@ use std::{
     sync::Arc,
 };
 
-use agent_spi::{AgentTool, PieceRegistry, PieceStage, RegisteredPiece, ResultTransform};
+use agent_spi::{
+    AgentProfileId, AgentTool, PieceRegistry, PieceStage, RegisteredPiece, ResultTransform,
+};
 use agent_symbols::{SymbolResolver, SymbolSession};
 use anyhow::Result;
 use gpui::{App, Entity, SharedString};
@@ -25,10 +27,14 @@ pub use cargo_command::{CargoCommand, cargo_failed};
 pub use enclosing_symbols::ENCLOSING_SYMBOLS;
 pub use failure_packet::{FAILURE_PACKET, MAX_PACKET_TOKENS};
 pub use native_agent_settings::{
-    DEFAULT_MAX_STEPS, DEFAULT_NATIVE_MODEL, NativeAgentHarnessContent, NativeAgentProvider,
-    NativeAgentSettingsContent, NativeAgentToolLoop, PieceChoices,
+    DEFAULT_MAX_FAILED_CHECKS, DEFAULT_MAX_STEPS, DEFAULT_NATIVE_MODEL, NativeAgentHarnessContent,
+    NativeAgentProvider, NativeAgentSettingsContent, NativeAgentToolLoop, PieceChoices,
+    piece_choice, project_choices,
 };
 pub use read_symbol::READ_SYMBOL;
+
+/// The id the native agent registers itself under.
+pub const NATIVE_AGENT_PROFILE_ID: AgentProfileId = AgentProfileId::new_static("dsh-native");
 
 pub const PIECE_REGISTRY_SERVICE: SharedServiceKey<PieceRegistry> =
     SharedServiceKey::new("moon.agent.pieces");
@@ -104,6 +110,14 @@ pub fn init(cx: &mut App) -> Result<()> {
     }
     kernel.activate_plugin(&AGENT_PIECES_PLUGIN_ID, cx)?;
     Ok(())
+}
+
+/// Every piece Moon knows, or none before [`init`].
+pub fn registered_pieces(cx: &App) -> Vec<RegisteredPiece> {
+    PluginRegistry::try_global(cx)
+        .and_then(|kernel| kernel.try_shared(&PIECE_REGISTRY_SERVICE))
+        .map(|registry| registry.pieces())
+        .unwrap_or_default()
 }
 
 /// The pieces that are on for one turn, bound to its project.

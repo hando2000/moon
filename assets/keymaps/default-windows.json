@@ -1293,6 +1293,21 @@
     },
   },
   {
+    "context": "ReviewTab",
+    "bindings": {
+      "[": "agent_review::PrevTurn",
+      "]": "agent_review::NextTurn",
+    },
+  },
+  {
+    // A comment or a reject reason is typed in an editor inside the tab.
+    "context": "ReviewTab > Editor",
+    "bindings": {
+      "[": null,
+      "]": null,
+    },
+  },
+  {
     "context": "ToolRow && approval",
     "bindings": {
       "ctrl-enter": "agent::AllowOnce",

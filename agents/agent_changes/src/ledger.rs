@@ -147,6 +147,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX overlay_notes_by_symbol ON overlay_notes(project_root, symbol_path);
     "#,
+    r#"
+    ALTER TABLE turns ADD COLUMN prompt_title TEXT;
+    ALTER TABLE turns ADD COLUMN transcript_entry INTEGER;
+    ALTER TABLE turns ADD COLUMN prompt_sent_at INTEGER;
+    "#,
 ];
 
 /// The review itself needs only these. A failure in a later migration leaves them as they were,
