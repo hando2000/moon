@@ -193,11 +193,7 @@ impl AgentSession {
             None => broker,
         };
         if let Some(tracker) = agent_changes::agent_changes(cx) {
-            let session = agent_changes::SessionKey {
-                session_id: self.metadata.id.clone().into(),
-                provider: self.metadata.kind.clone(),
-                label: self.metadata.title.clone().into(),
-            };
+            let session = self.change_session_key();
             agent_permissions::run_baseline_bridge(
                 captures,
                 tracker,

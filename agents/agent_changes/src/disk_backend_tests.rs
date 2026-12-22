@@ -357,6 +357,31 @@ async fn a_pre_write_capture_is_the_baseline(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn a_chat_that_got_a_new_name_keeps_its_baselines(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = plain_directory(&[("a.txt", "before\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let chat = session("claude");
+    harness.begin_turn(&chat, cx).await;
+    let renamed = SessionKey {
+        label: "Fix the total".into(),
+        ..chat.clone()
+    };
+    let path = harness.path("a.txt");
+    harness
+        .tracker
+        .update(cx, |tracker, cx| {
+            tracker.capture_baseline(&renamed, &path, cx)
+        })
+        .await
+        .expect("capture");
+    harness.agent_writes(&chat, "a.txt", "agent\n", cx).await;
+
+    harness.reject_all(&chat, cx).await.expect("reject");
+    assert_eq!(harness.read("a.txt").as_deref(), Some("before\n"));
+}
+
+#[gpui::test]
 async fn a_plain_directory_uses_turn_start_shadows(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (directory, root) = plain_directory(&[("a.txt", "one\n")]);
