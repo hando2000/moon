@@ -36,5 +36,14 @@ pub trait AgentTool: Send + Sync + 'static {
     fn definition(&self) -> ModelToolDefinition;
     fn required_permission(&self) -> ToolPermissionRequirement;
     fn describe(&self, input: &Value) -> ToolCall;
+    /// Whether every process this tool starts goes through `context.open_sandbox()`. The loop
+    /// then decides where the command runs: confined, or, once a person allowed it, unconfined.
+    fn runs_commands_in_sandbox(&self) -> bool {
+        false
+    }
+    /// Whether this call asks to run outside the sandbox, which always needs a decision.
+    fn requests_unconfined(&self, _input: &Value) -> bool {
+        false
+    }
     async fn execute(&self, input: Value, context: &ToolExecutionContext) -> Result<String>;
 }

@@ -4,6 +4,7 @@ Moon's desktop manifest starts at version 0.1.0. See [NOTICE](../../NOTICE) for 
 
 ## Unreleased
 
+- Fixed an approval gap where an agent could edit a file that runs code later, such as `build.rs` or a Git hook, and then have it run by an allowed command without asking. Allowed commands now run in a sandbox, and editing protected files asks first.
 - Fixed the Settings window on macOS, where the close, minimize and zoom buttons covered the Search settings field.
 
 ## 0.3.0 - 2026-12-20

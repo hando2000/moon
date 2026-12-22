@@ -527,6 +527,20 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<ToolDiff>,
     },
+    /// What pieces added to a tool's result, sent right after that `ToolResult`.
+    #[serde(rename_all = "camelCase")]
+    ToolAnnotated {
+        id: String,
+        annotations: Vec<crate::Annotation>,
+    },
+    /// The turn used all its steps and stopped with its history intact. `Done` follows.
+    StepBudgetReached {
+        steps: u32,
+    },
+    /// Sent once per turn, just before `Done`.
+    TurnRecorded {
+        record: crate::TurnRecord,
+    },
     /// Missing fields keep the previous measurement; zero tokens is valid.
     #[serde(rename_all = "camelCase")]
     ContextUsage {

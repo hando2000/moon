@@ -1,4 +1,6 @@
 use super::*;
+use crate::agent_panel::open_agent_chat_settings;
+use agent_permissions::{capability::ApprovalReason, protected_paths::ProtectedPath};
 use agent_spi::PermissionKind;
 
 const APPROVAL_EXPAND_KEY: &str = "approval-description";
@@ -57,6 +59,61 @@ pub(super) fn approval_title(kind: &PermissionKind) -> (IconName, SharedString, 
             IconName::Code,
             ui_text::text!("Unknown tool"),
             String::new(),
+        ),
+    }
+}
+
+/// What approving would do, in literal words. The second value marks what cannot be undone.
+pub(super) fn approval_reason(
+    why: ApprovalReason,
+    protected: Option<ProtectedPath>,
+) -> (SharedString, bool) {
+    match why {
+        ApprovalReason::ProtectedPath => (
+            match protected {
+                Some(ProtectedPath::Git) => ui_text::text!(
+                    "Protected path. Git runs hooks and reads its configuration from here, so edits ask every time."
+                ),
+                Some(ProtectedPath::AgentSettings) => ui_text::text!(
+                    "Protected path. Editors and agents take their settings from here, so edits ask every time."
+                ),
+                Some(ProtectedPath::Build) | None => ui_text::text!(
+                    "Protected file. Build tools run or read it on the next build or check, so edits ask every time."
+                ),
+            },
+            false,
+        ),
+        ApprovalReason::ProtectedPathEdited => (
+            ui_text::text!(
+                "A protected file changed since you allowed this command, so it may run something new."
+            ),
+            false,
+        ),
+        ApprovalReason::NeedsNetwork => (
+            ui_text::text!("This needs the network. Data it sends can't be taken back."),
+            true,
+        ),
+        ApprovalReason::Destructive => (
+            ui_text::text!("This deletes or overwrites files or processes. It can't be undone."),
+            true,
+        ),
+        ApprovalReason::NotContainable => (
+            ui_text::text!(
+                "Moon can't tell what this command does, so it doesn't run without asking."
+            ),
+            false,
+        ),
+        ApprovalReason::OutsideSandbox => (
+            ui_text::text!(
+                "The agent asked to run this outside the sandbox, with your full access."
+            ),
+            true,
+        ),
+        ApprovalReason::SandboxUnavailable => (
+            ui_text::text!(
+                "This runs with your full access. Build scripts and proc macros in this project run too."
+            ),
+            false,
         ),
     }
 }
@@ -173,10 +230,38 @@ impl ChatView {
             body
         };
         let view = cx.entity().downgrade();
+        let why = approval.pending.why;
+        let mut command_label = command_label;
+        // A rule for these would never apply, so it is not offered.
+        if why.is_some_and(|why| why != ApprovalReason::ProtectedPathEdited) {
+            command_label = None;
+        }
+        let sandbox_unavailable = why == Some(ApprovalReason::SandboxUnavailable);
         Some(
-            div()
+            v_flex()
                 .w_full()
                 .mb(px(8.))
+                .gap(px(8.))
+                .when(sandbox_unavailable, |this| {
+                    this.child(
+                        scene::ProviderCallout::new(
+                            "agent-sandbox-unavailable",
+                            scene::CalloutTone::Warning,
+                            ui_text::text!("The sandbox isn't available on this computer."),
+                            ui_text::text!(
+                                "Commands run with your full access, so Moon asks every time. Your saved \"always allow\" rules are paused."
+                            ),
+                        )
+                        .action(scene::CalloutAction {
+                            id: "open-sandbox-settings",
+                            label: ui_text::text!("Open settings"),
+                            style: scene::SceneButtonStyle::Secondary,
+                            on_click: Some(std::rc::Rc::new(|window, cx| {
+                                open_agent_chat_settings(window, cx);
+                            })),
+                        }),
+                    )
+                })
                 .child(
                     scene::ApprovalRow::new(
                         SharedString::from(approval.id.clone()),
@@ -186,6 +271,11 @@ impl ChatView {
                     )
                     .target(target)
                     .detail(detail)
+                    .when_some(why, |this, why| {
+                        let (reason, irreversible) =
+                            approval_reason(why, approval.pending.protected);
+                        this.reason(reason, irreversible)
+                    })
                     .disabled_reason(disabled_reason)
                     .on_choice(move |choice, _window, cx| {
                         view.update(cx, |this, cx| this.respond_to_approval(choice, cx))

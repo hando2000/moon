@@ -109,6 +109,10 @@ impl AgentSession {
                 PermissionBroker::with_baseline_bridge()
             }
         };
+        let broker = match &self.native_sandbox {
+            Some(sandbox) => broker.with_command_sandbox(sandbox.clone()),
+            None => broker,
+        };
         if let Some(tracker) = agent_changes::agent_changes(cx) {
             let session = agent_changes::SessionKey {
                 session_id: self.metadata.id.clone().into(),

@@ -12,6 +12,7 @@ members = [
     "agents/agent_chat_settings_content",
     "agents/agent_harness",
     "agents/agent_permissions",
+    "agents/agent_sandbox",
     "agents/agent_spi",
     "agents/agent_changes",
     "agents/agent_ui",
@@ -271,6 +272,7 @@ env_var = { path = "crates/env_var" }
 extension = { path = "crates/extension" }
 extension_host = { path = "crates/extension_host" }
 agent_permissions = { path = "agents/agent_permissions" }
+agent_sandbox = { path = "agents/agent_sandbox" }
 extensions_ui = { path = "crates/extensions_ui" }
 file_finder = { path = "crates/file_finder" }
 file_icons = { path = "crates/file_icons" }

@@ -414,6 +414,7 @@ impl TurnRunner {
                         }
                         calls.push(call);
                     }
+                    ModelStreamChunk::Usage(_) => {}
                     ModelStreamChunk::Finished(reason) => break reason,
                 }
             };

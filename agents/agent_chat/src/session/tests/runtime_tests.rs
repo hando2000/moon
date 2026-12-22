@@ -1826,6 +1826,57 @@ fn phase_tracks_agent_input_events(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_turn_stopped_by_its_step_limit_can_continue(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    let session = open_claude(&store, directory.path(), cx);
+    let annotation = agent_spi::Annotation {
+        piece: "failure_packet".into(),
+        title: "Failure context".into(),
+        text: "fn broken() {}".into(),
+        added_tokens: 4,
+    };
+    session.update(cx, |session, _| session.working = true);
+    feed_events(
+        &session,
+        vec![
+            AgentEvent::ToolCall {
+                id: "check".into(),
+                call: ToolCall::Exec {
+                    command: "cargo check".into(),
+                },
+            },
+            AgentEvent::ToolResult {
+                id: "check".into(),
+                is_error: true,
+                output: Some("error[E0382]".into()),
+                diff: None,
+            },
+            AgentEvent::ToolAnnotated {
+                id: "check".into(),
+                annotations: vec![annotation.clone()],
+            },
+            AgentEvent::StepBudgetReached { steps: 40 },
+        ],
+        cx,
+    );
+    session.read_with(cx, |session, _| {
+        let tool = session.tool_entry("check").expect("tool");
+        assert_eq!(tool.output.as_deref(), Some("error[E0382]"));
+        assert_eq!(tool.annotations, [annotation]);
+        assert!(matches!(
+            session.entries().last(),
+            Some(Entry::Notice { text, is_error: false }) if text.contains("40 steps")
+        ));
+        assert!(!session.can_continue_after_step_budget(), "still working");
+    });
+    session.update(cx, |session, _| session.working = false);
+    session.read_with(cx, |session, _| {
+        assert!(session.can_continue_after_step_budget())
+    });
+}
+
+#[gpui::test]
 fn rate_limit_error_updates_phase(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().expect("temporary directory");
     let store = new_store(directory.path(), cx);

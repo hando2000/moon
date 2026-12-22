@@ -237,12 +237,12 @@ mod agent_loop;
 mod agent_sandbox;
 mod agent_tool;
 #[cfg(any(test, feature = "test-support"))]
-pub mod contracts;
-#[cfg(any(test, feature = "test-support"))]
 pub mod contract_tests;
 #[cfg(any(test, feature = "test-support"))]
-mod fakes;
+pub mod contracts;
 mod contributions;
+#[cfg(any(test, feature = "test-support"))]
+mod fakes;
 mod model_provider;
 mod permission;
 mod protocol;
@@ -250,15 +250,17 @@ mod provider_status;
 mod session_directory;
 mod session_phase;
 mod session_storage;
+mod tool_result;
+mod turn_record;
 
 pub use agent_loop::*;
 pub use agent_sandbox::*;
 pub use agent_tool::*;
 #[cfg(any(test, feature = "test-support"))]
 pub use contracts::*;
+pub use contributions::*;
 #[cfg(any(test, feature = "test-support"))]
 pub use fakes::*;
-pub use contributions::*;
 pub use model_provider::*;
 pub use permission::*;
 pub use protocol::*;
@@ -266,6 +268,8 @@ pub use provider_status::*;
 pub use session_directory::*;
 pub use session_phase::*;
 pub use session_storage::*;
+pub use tool_result::*;
+pub use turn_record::*;
 
 #[derive(Default)]
 struct RegistryState {

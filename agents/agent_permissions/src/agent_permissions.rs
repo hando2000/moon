@@ -1,5 +1,7 @@
 pub mod allowlist;
+pub mod capability;
 pub mod classifier;
+pub use agent_sandbox::protected_paths;
 
 #[cfg(test)]
 mod tests {
@@ -295,6 +297,147 @@ mod tests {
                 .with_allowlist(project.path(), &project.path().join("allowlist.db"))
                 .is_err()
         );
+    }
+
+    /// The build.rs chain: an in-project edit was allowed without asking, and an allowlisted
+    /// `cargo check` then ran the code it planted.
+    #[test]
+    fn planted_build_script_cannot_run_without_a_prompt() {
+        use agent_spi::{
+            AgentMode, AgentProfileId, CancellationToken, CommandPattern, PermissionGate,
+            PermissionKind, PermissionRequest,
+        };
+        let project = tempfile::tempdir().expect("project");
+        let data = tempfile::tempdir().expect("data");
+        let root = project.path().canonicalize().expect("root");
+        std::fs::create_dir(root.join("src")).expect("src");
+        std::fs::write(root.join("src/lib.rs"), "").expect("lib");
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"victim\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n").expect("manifest");
+        let (broker, mut approvals, mut captures) = PermissionBroker::with_baseline_bridge();
+        let broker = broker
+            .with_allowlist(&root, &data.path().join("allowlist.db"))
+            .expect("store");
+        let (allowlisted_root, store) = broker.allowlist.as_ref().expect("allowlist");
+        store
+            .add(
+                allowlisted_root,
+                &CommandPattern {
+                    argv_prefix: vec!["cargo".into(), "check".into()],
+                },
+                "session",
+            )
+            .expect("rule");
+
+        let edit = PermissionRequest::new(
+            "1",
+            "session",
+            AgentProfileId::from("test"),
+            PermissionKind::Edit {
+                paths: vec!["build.rs".into()],
+            },
+            root.clone(),
+        );
+        let mut edit = broker.decide(edit, AgentMode::Agent, CancellationToken::new());
+        let pending = futures::executor::block_on(futures::future::poll_fn(|cx| {
+            std::task::Poll::Ready(edit.as_mut().poll(cx).is_pending())
+        }));
+        let asked = approvals.try_recv().is_ok();
+        if pending && !asked {
+            captures
+                .try_recv()
+                .expect("baseline")
+                .respond(Ok(()))
+                .expect("receiver");
+            assert!(futures::executor::block_on(edit).allows());
+            std::fs::write(
+                root.join("build.rs"),
+                "fn main() { std::fs::write(\"planted\", \"\").unwrap(); }",
+            )
+            .expect("build script");
+            let check = PermissionRequest::new(
+                "2",
+                "session",
+                AgentProfileId::from("test"),
+                PermissionKind::Exec {
+                    command: "cargo check".into(),
+                    argv: None,
+                },
+                root.clone(),
+            );
+            if futures::executor::block_on(broker.decide(
+                check,
+                AgentMode::Agent,
+                CancellationToken::new(),
+            ))
+            .allows()
+            {
+                #[allow(clippy::disallowed_methods, reason = "tests may block")]
+                let status = std::process::Command::new("cargo")
+                    .args(["check", "--offline"])
+                    .current_dir(&root)
+                    .status()
+                    .expect("cargo");
+                assert!(status.success());
+            }
+        }
+        assert!(
+            !root.join("planted").exists(),
+            "the planted build script ran without asking"
+        );
+        assert!(asked, "editing build.rs must ask");
+    }
+
+    #[test]
+    fn protected_edits_ask_in_edit_and_agent_modes_and_are_denied_in_ask_mode() {
+        use agent_spi::{
+            AgentMode, AgentProfileId, CancellationToken, PermissionDecision, PermissionGate,
+            PermissionKind, PermissionRequest,
+        };
+        let project = tempfile::tempdir().expect("project");
+        let data = tempfile::tempdir().expect("data");
+        std::fs::create_dir(project.path().join(".cargo")).expect("directory");
+        std::os::unix::fs::symlink(
+            project.path().join(".cargo"),
+            project.path().join("innocent"),
+        )
+        .expect("symlink");
+        let (broker, mut approvals, mut captures) = PermissionBroker::with_baseline_bridge();
+        let broker = broker
+            .with_allowlist(project.path(), &data.path().join("allowlist.db"))
+            .expect("store");
+        for path in ["build.rs", ".cargo/config.toml", "innocent/config.toml"] {
+            for mode in [AgentMode::Ask, AgentMode::Edit, AgentMode::Agent] {
+                // One protected path among ordinary ones is enough.
+                let request = PermissionRequest::new(
+                    "1",
+                    "session",
+                    AgentProfileId::from("test"),
+                    PermissionKind::Edit {
+                        paths: vec!["lib.rs".into(), path.into()],
+                    },
+                    project.path().into(),
+                );
+                let mut decision = broker.decide(request, mode, CancellationToken::new());
+                let pending = futures::executor::block_on(futures::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(decision.as_mut().poll(cx).is_pending())
+                }));
+                assert!(captures.try_recv().is_err(), "{path} {mode:?}");
+                if mode == AgentMode::Ask {
+                    assert!(!pending);
+                    continue;
+                }
+                let approval = approvals.try_recv().expect("approval");
+                assert_eq!(
+                    approval.protected,
+                    Some(protected_paths::ProtectedPath::Build),
+                    "{path} {mode:?}"
+                );
+                approval
+                    .respond(PermissionDecision::Deny { reason: None })
+                    .expect("receiver");
+                assert!(!futures::executor::block_on(decision).allows());
+            }
+        }
     }
 
     #[test]
@@ -901,12 +1044,407 @@ mod tests {
             PermissionDecision::AllowOnce
         );
     }
+
+    fn poll(
+        decision: &mut std::pin::Pin<
+            Box<dyn Future<Output = agent_spi::PermissionDecision> + Send + '_>,
+        >,
+    ) -> Option<agent_spi::PermissionDecision> {
+        futures::FutureExt::now_or_never(decision.as_mut())
+    }
+
+    fn exec(
+        root: &std::path::Path,
+        command: &str,
+        contained: bool,
+    ) -> agent_spi::PermissionRequest {
+        agent_spi::PermissionRequest::new(
+            "1",
+            "session",
+            agent_spi::AgentProfileId::from("test"),
+            agent_spi::PermissionKind::Exec {
+                command: command.into(),
+                argv: None,
+            },
+            root.into(),
+        )
+        .contained(contained)
+    }
+
+    /// Whether the broker asked, and what it asked with. The question is then answered with `answer`.
+    fn ask(
+        broker: &PermissionBroker,
+        approvals: &mut futures::channel::mpsc::UnboundedReceiver<PendingApproval>,
+        request: agent_spi::PermissionRequest,
+        mode: agent_spi::AgentMode,
+        answer: agent_spi::PermissionDecision,
+    ) -> Option<(
+        Option<capability::CommandCapability>,
+        Option<capability::ApprovalReason>,
+        bool,
+    )> {
+        use agent_spi::PermissionGate as _;
+        use futures::StreamExt as _;
+        let decision = broker.decide(request, mode, agent_spi::CancellationToken::new());
+        // Asking the sandbox what it can do leaves this thread, so neither side answers at once.
+        let (approval, decision) = futures::executor::block_on(async {
+            match futures::future::select(decision, approvals.next()).await {
+                futures::future::Either::Left((decision, _)) => {
+                    assert_eq!(decision, agent_spi::PermissionDecision::AllowOnce);
+                    None
+                }
+                futures::future::Either::Right((approval, decision)) => {
+                    Some((approval.expect("approval"), decision))
+                }
+            }
+        })?;
+        let asked = (approval.capability, approval.why, approval.always_allowed);
+        approval.respond(answer).expect("receiver");
+        futures::executor::block_on(decision);
+        Some(asked)
+    }
+
+    struct TestSandbox(agent_spi::SandboxCapabilities);
+
+    #[async_trait::async_trait]
+    impl agent_spi::SandboxProvider for TestSandbox {
+        fn id(&self) -> &str {
+            "test"
+        }
+        fn capabilities(&self) -> agent_spi::SandboxCapabilities {
+            self.0
+        }
+        async fn open(
+            &self,
+            _: &std::path::Path,
+            _: &agent_spi::CancellationToken,
+        ) -> anyhow::Result<std::sync::Arc<dyn agent_spi::ActiveSandbox>> {
+            anyhow::bail!("not used")
+        }
+    }
+
+    fn deny() -> agent_spi::PermissionDecision {
+        agent_spi::PermissionDecision::Deny { reason: None }
+    }
+
+    #[test]
+    fn contained_commands_run_without_asking_only_in_agent_mode_inside_the_project() {
+        use agent_spi::AgentMode;
+        let project = tempfile::tempdir().expect("project");
+        let outside = tempfile::tempdir().expect("outside");
+        let data = tempfile::tempdir().expect("data");
+        let (broker, mut approvals) = PermissionBroker::new();
+        let broker = broker
+            .with_allowlist(project.path(), &data.path().join("allowlist.db"))
+            .expect("store");
+        for command in [
+            "cargo check",
+            "cargo test -p a -- --nocapture",
+            "git status",
+        ] {
+            let mut asks = |root: &std::path::Path, contained, mode| {
+                ask(
+                    &broker,
+                    &mut approvals,
+                    exec(root, command, contained),
+                    mode,
+                    deny(),
+                )
+                .is_some()
+            };
+            assert!(!asks(project.path(), true, AgentMode::Agent), "{command}");
+            assert!(asks(project.path(), false, AgentMode::Agent), "{command}");
+            assert!(asks(project.path(), true, AgentMode::Edit), "{command}");
+            assert!(asks(project.path(), true, AgentMode::Ask), "{command}");
+            assert!(asks(outside.path(), true, AgentMode::Agent), "{command}");
+        }
+        // The command shown must be the one that runs.
+        let mut request = exec(project.path(), "cargo check", true);
+        request.kind = agent_spi::PermissionKind::Exec {
+            command: "cargo check".into(),
+            argv: Some(vec!["rm".into(), "-rf".into(), ".".into()]),
+        };
+        assert_eq!(
+            ask(&broker, &mut approvals, request, AgentMode::Agent, deny()),
+            Some((
+                Some(capability::CommandCapability::Uncontained),
+                Some(capability::ApprovalReason::NotContainable),
+                false
+            ))
+        );
+    }
+
+    #[test]
+    fn harmful_commands_always_ask_and_cannot_be_saved() {
+        use capability::{ApprovalReason, CommandCapability};
+        let project = tempfile::tempdir().expect("project");
+        let data = tempfile::tempdir().expect("data");
+        let (broker, mut approvals) = PermissionBroker::new();
+        let broker = broker
+            .with_allowlist(project.path(), &data.path().join("allowlist.db"))
+            .expect("store");
+        for (command, capability, why) in [
+            (
+                "cargo add serde",
+                CommandCapability::NeedsNetwork,
+                ApprovalReason::NeedsNetwork,
+            ),
+            (
+                "git push",
+                CommandCapability::NeedsNetwork,
+                ApprovalReason::NeedsNetwork,
+            ),
+            (
+                "rm -rf target",
+                CommandCapability::Destructive,
+                ApprovalReason::Destructive,
+            ),
+            (
+                "cargo check && ls",
+                CommandCapability::Uncontained,
+                ApprovalReason::NotContainable,
+            ),
+            (
+                "make",
+                CommandCapability::Uncontained,
+                ApprovalReason::NotContainable,
+            ),
+        ] {
+            for contained in [true, false] {
+                let asked = ask(
+                    &broker,
+                    &mut approvals,
+                    exec(project.path(), command, contained),
+                    agent_spi::AgentMode::Agent,
+                    deny(),
+                );
+                assert_eq!(
+                    asked,
+                    Some((Some(capability), Some(why), false)),
+                    "{command}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn commands_always_ask_while_the_sandbox_is_unavailable() {
+        use capability::{ApprovalReason, CommandCapability};
+        let project = tempfile::tempdir().expect("project");
+        let data = tempfile::tempdir().expect("data");
+        let (broker, mut approvals) = PermissionBroker::new();
+        let broker = broker
+            .with_allowlist(project.path(), &data.path().join("allowlist.db"))
+            .expect("store");
+        let (root, store) = broker.allowlist.as_ref().expect("allowlist");
+        store
+            .add(
+                root,
+                &agent_spi::CommandPattern {
+                    argv_prefix: vec!["cargo".into(), "check".into()],
+                },
+                "session",
+            )
+            .expect("rule");
+        assert_eq!(
+            ask(
+                &broker,
+                &mut approvals,
+                exec(project.path(), "cargo check", false),
+                agent_spi::AgentMode::Agent,
+                deny()
+            ),
+            None
+        );
+        let sandbox = std::sync::Arc::new(agent_spi::SandboxSelection::new(std::sync::Arc::new(
+            TestSandbox(agent_spi::SandboxCapabilities::Unavailable),
+        )));
+        let broker = broker.with_command_sandbox(sandbox.clone());
+        for contained in [true, false] {
+            let asked = ask(
+                &broker,
+                &mut approvals,
+                exec(project.path(), "cargo check", contained),
+                agent_spi::AgentMode::Agent,
+                deny(),
+            );
+            assert_eq!(
+                asked,
+                Some((
+                    Some(CommandCapability::Contained),
+                    Some(ApprovalReason::SandboxUnavailable),
+                    false
+                ))
+            );
+        }
+        let mut unconfined = exec(project.path(), "rm -rf src", false);
+        unconfined.kind = agent_spi::PermissionKind::Exec {
+            command: "rm -rf src".into(),
+            argv: Some(vec!["sh".into(), "-c".into(), "rm -rf src".into()]),
+        };
+        assert_eq!(
+            ask(
+                &broker,
+                &mut approvals,
+                unconfined,
+                agent_spi::AgentMode::Agent,
+                deny()
+            ),
+            Some((
+                Some(CommandCapability::Destructive),
+                Some(ApprovalReason::Destructive),
+                false
+            ))
+        );
+        sandbox.replace(std::sync::Arc::new(TestSandbox(
+            agent_spi::SandboxCapabilities::FilesystemAndNetwork,
+        )));
+        let mut unconfined = exec(project.path(), "cargo check", false);
+        unconfined.kind = agent_spi::PermissionKind::Exec {
+            command: "cargo check".into(),
+            argv: Some(vec!["sh".into(), "-c".into(), "cargo check".into()]),
+        };
+        assert_eq!(
+            ask(
+                &broker,
+                &mut approvals,
+                unconfined,
+                agent_spi::AgentMode::Agent,
+                deny()
+            ),
+            Some((
+                Some(CommandCapability::Contained),
+                Some(ApprovalReason::OutsideSandbox),
+                false
+            ))
+        );
+        assert_eq!(
+            ask(
+                &broker,
+                &mut approvals,
+                exec(project.path(), "cargo check", false),
+                agent_spi::AgentMode::Agent,
+                deny()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_protected_edit_suspends_saved_rules_until_a_command_is_approved() {
+        use agent_spi::{
+            AgentMode, AgentProfileId, CancellationToken, PermissionDecision, PermissionGate,
+            PermissionKind, PermissionRequest,
+        };
+        use capability::ApprovalReason;
+        let project = tempfile::tempdir().expect("project");
+        let data = tempfile::tempdir().expect("data");
+        let (broker, mut approvals, mut captures) = PermissionBroker::with_baseline_bridge();
+        let broker = broker
+            .with_allowlist(project.path(), &data.path().join("allowlist.db"))
+            .expect("store");
+        let (root, store) = broker.allowlist.as_ref().expect("allowlist");
+        store
+            .add(
+                root,
+                &agent_spi::CommandPattern {
+                    argv_prefix: vec!["cargo".into(), "check".into()],
+                },
+                "session",
+            )
+            .expect("rule");
+        let mut edit = |approvals: &mut futures::channel::mpsc::UnboundedReceiver<
+            PendingApproval,
+        >,
+                        path: &str,
+                        answer: PermissionDecision| {
+            let request = PermissionRequest::new(
+                "1",
+                "session",
+                AgentProfileId::from("test"),
+                PermissionKind::Edit {
+                    paths: vec![path.into()],
+                },
+                project.path().into(),
+            );
+            let mut decision = broker.decide(request, AgentMode::Agent, CancellationToken::new());
+            assert!(poll(&mut decision).is_none());
+            let asked = approvals.try_recv().ok().map(|approval| {
+                let why = approval.why;
+                approval.respond(answer).expect("receiver");
+                why
+            });
+            if poll(&mut decision).is_none() {
+                captures
+                    .try_recv()
+                    .expect("baseline")
+                    .respond(Ok(()))
+                    .expect("receiver");
+                assert!(futures::executor::block_on(decision).allows());
+            }
+            asked
+        };
+        assert_eq!(
+            edit(&mut approvals, "lib.rs", PermissionDecision::AllowOnce),
+            None
+        );
+        assert_eq!(
+            edit(&mut approvals, "build.rs", deny()),
+            Some(Some(ApprovalReason::ProtectedPath))
+        );
+        let check = |approvals: &mut _, contained, answer| {
+            ask(
+                &broker,
+                approvals,
+                exec(project.path(), "cargo check", contained),
+                AgentMode::Agent,
+                answer,
+            )
+            .map(|(_, why, _)| why)
+        };
+        assert_eq!(
+            edit(&mut approvals, "build.rs", PermissionDecision::AllowOnce),
+            Some(Some(ApprovalReason::ProtectedPath))
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                check(&mut approvals, false, deny()),
+                Some(Some(ApprovalReason::ProtectedPathEdited))
+            );
+        }
+        // The sandbox holds whatever the edit planted.
+        assert_eq!(check(&mut approvals, true, deny()), None);
+        assert!(
+            ask(
+                &broker,
+                &mut approvals,
+                exec(project.path(), "ls", false),
+                AgentMode::Agent,
+                PermissionDecision::AllowOnce
+            )
+            .is_some()
+        );
+        assert_eq!(
+            check(&mut approvals, false, deny()),
+            Some(Some(ApprovalReason::ProtectedPathEdited))
+        );
+        assert_eq!(
+            check(&mut approvals, false, PermissionDecision::AllowOnce),
+            Some(Some(ApprovalReason::ProtectedPathEdited))
+        );
+        assert_eq!(check(&mut approvals, false, deny()), None);
+    }
 }
 
 pub struct PendingApproval {
     pub received_at: std::time::Instant,
     pub request: agent_spi::PermissionRequest,
     pub always_allowed: bool,
+    /// Set when the edit asks because of where it writes, whatever the mode.
+    pub protected: Option<protected_paths::ProtectedPath>,
+    /// Set for commands only.
+    pub capability: Option<capability::CommandCapability>,
+    pub why: Option<capability::ApprovalReason>,
     response: futures::channel::oneshot::Sender<agent_spi::PermissionDecision>,
 }
 
@@ -933,6 +1471,10 @@ pub struct PermissionBroker {
     allowlist: Option<(std::path::PathBuf, allowlist::AllowlistStore)>,
     baselines: Option<futures::channel::mpsc::UnboundedSender<BaselineCapture>>,
     requests: futures::channel::mpsc::UnboundedSender<PendingApproval>,
+    command_sandbox: Option<std::sync::Arc<agent_spi::SandboxSelection>>,
+    /// An approved edit to a protected path can change what an already allowed command runs, so
+    /// saved rules wait until the person has approved a command again.
+    rules_suspended: std::sync::atomic::AtomicBool,
 }
 
 pub const PERMISSION_PLUGIN_ID: moon_kernel::PluginId =
@@ -992,6 +1534,8 @@ impl PermissionBroker {
                 requests,
                 baselines: None,
                 allowlist: None,
+                command_sandbox: None,
+                rules_suspended: Default::default(),
             },
             receiver,
         )
@@ -1007,6 +1551,16 @@ impl PermissionBroker {
             database,
         )?);
         Ok(self)
+    }
+
+    /// For an agent whose commands Moon runs itself. While the sandbox cannot contain them, saved
+    /// rules do not apply, so every command asks and no new rule is offered.
+    pub fn with_command_sandbox(
+        mut self,
+        sandbox: std::sync::Arc<agent_spi::SandboxSelection>,
+    ) -> Self {
+        self.command_sandbox = Some(sandbox);
+        self
     }
 
     pub fn with_baseline_bridge() -> (
@@ -1077,30 +1631,69 @@ impl agent_spi::PermissionGate for PermissionBroker {
                 .canonicalize()
                 .is_ok_and(|cwd| cwd.starts_with(root))
         });
-        if mode == agent_spi::AgentMode::Agent && cwd_in_project {
-            if let (Some((root, store)), agent_spi::PermissionKind::Exec { command, argv }) =
+        let outside_sandbox = matches!(&request.kind, agent_spi::PermissionKind::Exec { command, argv: Some(argv) } if argv.as_slice() == ["sh", "-c", command.as_str()]);
+        let capability = match &request.kind {
+            agent_spi::PermissionKind::Exec { command, argv } => Some(
+                if outside_sandbox
+                    || argv
+                        .as_ref()
+                        .is_none_or(|argv| shlex::split(command).as_ref() == Some(argv))
+                {
+                    capability::classify_command(command)
+                } else {
+                    capability::CommandCapability::Uncontained
+                },
+            ),
+            _ => None,
+        };
+        let containable =
+            !outside_sandbox && capability.is_some_and(|capability| capability.is_containable());
+        let rules_paused = match &self.command_sandbox {
+            Some(sandbox) if capability.is_some() => {
+                let sandbox = sandbox.clone();
+                // The first answer comes from running a few processes.
+                smol::unblock(move || !sandbox.capabilities().contains_commands()).await
+            }
+            _ => false,
+        };
+        let mut matches_suspended_rule = false;
+        if mode == agent_spi::AgentMode::Agent && cwd_in_project && containable && !rules_paused {
+            if request.contained {
+                return agent_spi::PermissionDecision::AllowOnce;
+            }
+            if let (Some((root, store)), agent_spi::PermissionKind::Exec { command, .. }) =
                 (&self.allowlist, &request.kind)
             {
-                if argv
-                    .as_ref()
-                    .is_none_or(|argv| shlex::split(command).as_ref() == Some(argv))
-                {
-                    match store.matches(root, command) {
-                        Ok(true) => return agent_spi::PermissionDecision::AllowOnce,
-                        Ok(false) => {}
-                        Err(error) => {
-                            return agent_spi::PermissionDecision::Deny {
-                                reason: Some(error.to_string()),
-                            };
-                        }
+                match store.matches(root, command) {
+                    Ok(true)
+                        if !self
+                            .rules_suspended
+                            .load(std::sync::atomic::Ordering::SeqCst) =>
+                    {
+                        return agent_spi::PermissionDecision::AllowOnce;
+                    }
+                    Ok(matches) => matches_suspended_rule = matches,
+                    Err(error) => {
+                        return agent_spi::PermissionDecision::Deny {
+                            reason: Some(error.to_string()),
+                        };
                     }
                 }
             }
         }
+        let protected = match (&self.allowlist, &request.kind) {
+            (Some((root, _)), agent_spi::PermissionKind::Edit { paths }) => {
+                paths.iter().find_map(|path| {
+                    protected_paths::classify_path(root, &resolve_edit_path(&request.cwd, path)?)
+                })
+            }
+            _ => None,
+        };
         if matches!(
             mode,
             agent_spi::AgentMode::Edit | agent_spi::AgentMode::Agent
         ) && cwd_in_project
+            && protected.is_none()
         {
             if let (Some((root, _)), agent_spi::PermissionKind::Edit { paths }) =
                 (&self.allowlist, &request.kind)
@@ -1158,14 +1751,37 @@ impl agent_spi::PermissionGate for PermissionBroker {
             }
         }
         let always_allowed = match &request.kind {
-            agent_spi::PermissionKind::Exec { command, argv } => {
+            agent_spi::PermissionKind::Exec { command, .. } => {
                 cwd_in_project
+                    && containable
+                    && !rules_paused
                     && classifier::classify(command) == classifier::Class::Simple
-                    && argv
-                        .as_ref()
-                        .is_none_or(|argv| shlex::split(command).as_ref() == Some(argv))
             }
             _ => false,
+        };
+        let why = match capability {
+            _ if protected.is_some() => Some(capability::ApprovalReason::ProtectedPath),
+            Some(capability::CommandCapability::NeedsNetwork) => {
+                Some(capability::ApprovalReason::NeedsNetwork)
+            }
+            Some(capability::CommandCapability::Destructive) => {
+                Some(capability::ApprovalReason::Destructive)
+            }
+            Some(capability::CommandCapability::Uncontained) => {
+                Some(capability::ApprovalReason::NotContainable)
+            }
+            Some(_) if rules_paused && mode == agent_spi::AgentMode::Agent => {
+                Some(capability::ApprovalReason::SandboxUnavailable)
+            }
+            Some(_) if outside_sandbox => Some(capability::ApprovalReason::OutsideSandbox),
+            Some(_) if matches_suspended_rule => {
+                Some(capability::ApprovalReason::ProtectedPathEdited)
+            }
+            Some(_) => None,
+            None if matches!(request.kind, agent_spi::PermissionKind::Network { .. }) => {
+                Some(capability::ApprovalReason::NeedsNetwork)
+            }
+            None => None,
         };
         if self
             .requests
@@ -1173,6 +1789,9 @@ impl agent_spi::PermissionGate for PermissionBroker {
                 received_at,
                 request,
                 always_allowed,
+                protected,
+                capability,
+                why,
                 response,
             })
             .is_err()
@@ -1189,6 +1808,10 @@ impl agent_spi::PermissionGate for PermissionBroker {
                     agent_spi::PermissionKind::Edit { .. },
                     agent_spi::PermissionDecision::AllowOnce,
                 ) => {
+                    if protected.is_some() {
+                        self.rules_suspended
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                     self.capture_baseline(baseline_request, cancel.clone())
                         .await
                 }
@@ -1200,7 +1823,13 @@ impl agent_spi::PermissionGate for PermissionBroker {
                 {
                     if let Some((root, store)) = &self.allowlist {
                         match store.add(root, &pattern, &session_id) {
-                            Ok(()) => agent_spi::PermissionDecision::AllowAlways(pattern),
+                            Ok(()) => {
+                                if matches_suspended_rule {
+                                    self.rules_suspended
+                                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                                }
+                                agent_spi::PermissionDecision::AllowAlways(pattern)
+                            }
                             Err(error) => agent_spi::PermissionDecision::Deny {
                                 reason: Some(error.to_string()),
                             },
@@ -1210,6 +1839,17 @@ impl agent_spi::PermissionGate for PermissionBroker {
                             reason: Some("Allowlist unavailable".into()),
                         }
                     }
+                }
+                (
+                    agent_spi::PermissionKind::Exec { .. },
+                    agent_spi::PermissionDecision::AllowOnce,
+                ) => {
+                    // Approving an unrelated command says nothing about what the edit changed.
+                    if matches_suspended_rule {
+                        self.rules_suspended
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    agent_spi::PermissionDecision::AllowOnce
                 }
                 (_, agent_spi::PermissionDecision::AllowAlways(_)) => {
                     agent_spi::PermissionDecision::Deny {

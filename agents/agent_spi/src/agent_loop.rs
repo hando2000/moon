@@ -206,6 +206,8 @@ pub struct SessionEnvironment {
     pub middlewares: Vec<Arc<dyn AgentMiddleware>>,
     pub tools: Vec<Arc<dyn crate::AgentTool>>,
     pub sandbox_selection: Option<Arc<crate::SandboxSelection>>,
+    /// The pieces that are on for this turn, in the order they run.
+    pub pieces: Vec<Arc<dyn crate::ResultTransform>>,
 }
 
 impl SessionEnvironment {
@@ -214,6 +216,7 @@ impl SessionEnvironment {
             middlewares,
             tools: Vec::new(),
             sandbox_selection: None,
+            pieces: Vec::new(),
         }
     }
 
@@ -222,6 +225,7 @@ impl SessionEnvironment {
             middlewares: agent_middleware_registry(cx).middlewares(),
             tools: Vec::new(),
             sandbox_selection: None,
+            pieces: Vec::new(),
         }
     }
 }

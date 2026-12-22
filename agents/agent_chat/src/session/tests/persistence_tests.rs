@@ -196,6 +196,12 @@ async fn saved_chats_keep_their_file_format(cx: &mut TestAppContext) {
                 status: ToolStatus::Completed,
                 output: Some("ok".into()),
                 diff: None,
+                annotations: vec![agent_spi::Annotation {
+                    piece: "failure_packet".into(),
+                    title: "Failure context".into(),
+                    text: "fn main() {}".into(),
+                    added_tokens: 3,
+                }],
             }),
             Entry::Notice {
                 text: "note".into(),
@@ -224,7 +230,8 @@ async fn saved_chats_keep_their_file_format(cx: &mut TestAppContext) {
             r#"{"type":"thinking","text":"hm"},"#,
             r#"{"type":"assistant","text":"Hello","at":2},"#,
             r#"{"type":"tool","id":"t1","call":{"kind":"exec","command":"ls"},"#,
-            r#""status":"completed","output":"ok"},"#,
+            r#""status":"completed","output":"ok","annotations":[{"piece":"failure_packet","#,
+            r#""title":"Failure context","text":"fn main() {}","addedTokens":3}]},"#,
             r#"{"type":"notice","text":"note","is_error":true},"#,
             r#"{"type":"image","path":"/tmp/a.png"}],"#,
             r#""subagents":[{"id":"spawn-1","#,

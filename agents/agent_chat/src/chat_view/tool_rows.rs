@@ -481,6 +481,88 @@ impl ChatView {
                     }),
                 None => this,
             })
+            .children(
+                tool.annotations
+                    .iter()
+                    .map(|annotation| self.render_annotation(tool, annotation, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// What Moon added for the agent, kept apart from the tool's own output and labelled.
+    fn render_annotation(
+        &self,
+        tool: &ToolEntry,
+        annotation: &agent_spi::Annotation,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let max_lines = if self.full_output.contains(&tool.id) {
+            usize::MAX
+        } else {
+            OUTPUT_MAX_LINES
+        };
+        let text = clip_lines(&annotation.text, usize::MAX, max_lines);
+        let hidden = text.hidden;
+        let element_id = |name: &str| format!("{name}-{}-{}", annotation.piece.0, tool.id);
+        let raw_log = (tool.status == ToolStatus::Failed)
+            .then(|| tool.output.clone())
+            .flatten();
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .child(detail_separator())
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(10.))
+                    .rounded(px(scene::RADIUS_MD))
+                    .bg(cx.theme().moon().surface_sunken)
+                    .child(detail_lines(
+                        text.lines,
+                        hidden,
+                        cx.theme().colors().text_muted,
+                        code_font(cx),
+                    )),
+            )
+            .child(
+                h_flex()
+                    .min_h(px(24.))
+                    .gap(px(8.))
+                    .text_size(px(11.))
+                    .text_color(text_faint(cx))
+                    .child(div().flex_1().min_w_0().child(ui_text::text!(
+                        "{title}, added by Moon · {tokens} tokens",
+                        title = annotation.title,
+                        tokens = annotation.added_tokens
+                    )))
+                    .when(hidden > 0, |this| {
+                        this.child(self.render_show_full(
+                            element_id("agent-full-annotation"),
+                            ui_text::text!("Show all").to_string(),
+                            &tool.id,
+                            cx,
+                        ))
+                    })
+                    .when_some(raw_log, |this, log| {
+                        let view = self.this.clone();
+                        this.child(
+                            scene::SceneButton::new(
+                                SharedString::from(element_id("agent-raw-log")),
+                                ui_text::text!("Raw log"),
+                                scene::SceneButtonStyle::Ghost,
+                            )
+                            .on_click(Some(std::rc::Rc::new(
+                                move |window, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.open_text_in_tab(log.to_string(), window, cx)
+                                    })
+                                    .log_err();
+                                },
+                            ))),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 

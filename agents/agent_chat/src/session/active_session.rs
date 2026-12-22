@@ -115,7 +115,7 @@ pub struct AgentSession {
     pub(super) agent_loop: Arc<dyn AgentLoop>,
     project: Option<gpui::WeakEntity<project::Project>>,
     native_project: Option<gpui::WeakEntity<project::Project>>,
-    native_sandbox: Option<Arc<agent_spi::SandboxSelection>>,
+    pub(super) native_sandbox: Option<Arc<agent_spi::SandboxSelection>>,
     pub(super) capabilities: AgentCapabilities,
     pub(super) display_name: SharedString,
     pub(super) restart_on_next_send: bool,
@@ -153,6 +153,8 @@ pub struct AgentSession {
     pub(crate) approvals: Vec<super::approval::Approval>,
     pub(super) pending_questions: Vec<PendingQuestion>,
     pub(super) noticed_auto_unavailable: bool,
+    /// The last turn stopped at its step limit, and nothing was sent since.
+    pub(super) step_budget_reached: bool,
     pub(super) languages: Arc<LanguageRegistry>,
     pub(super) save_task: Task<()>,
     pub(super) pending_entries_save: Option<PendingSave>,
@@ -268,6 +270,7 @@ impl AgentSession {
             approvals: Vec::new(),
             pending_questions: Vec::new(),
             noticed_auto_unavailable: false,
+            step_budget_reached: false,
             languages,
             save_task: Task::ready(()),
             pending_entries_save: None,
@@ -653,6 +656,11 @@ impl AgentSession {
         std::iter::once(&self.transcript)
             .chain(self.subagents.values().map(|subagent| &subagent.transcript))
             .find_map(|transcript| transcript.tool(id))
+    }
+
+    /// Whether the agent can pick up where the step limit stopped it.
+    pub fn can_continue_after_step_budget(&self) -> bool {
+        self.step_budget_reached && !self.working && self.queue.is_empty()
     }
 
     pub fn is_compacting(&self) -> bool {
@@ -1304,6 +1312,7 @@ impl AgentSession {
         }
         self.restart_on_next_send = false;
         self.unsent_settings = false;
+        self.step_budget_reached = false;
         self.runs_started += 1;
         let run_number = self.runs_started;
         self.turn_prompts = 1;
@@ -1315,15 +1324,15 @@ impl AgentSession {
         let profile_id = self.metadata.kind.clone();
         let agent_loop = self.agent_loop.clone();
         let mut environment = SessionEnvironment::from_app(cx);
-        let ide_tools = self
+        let native_project = self
             .native_project
             .as_ref()
-            .and_then(gpui::WeakEntity::upgrade)
-            .and_then(|project| {
-                let tools = moon_kernel::PluginRegistry::try_global(cx)?
-                    .try_shared(&workspace_spi::PROJECT_AGENT_TOOLS)?;
-                Some(tools.bind(&project, cx))
-            });
+            .and_then(gpui::WeakEntity::upgrade);
+        let ide_tools = native_project.as_ref().and_then(|project| {
+            let tools = moon_kernel::PluginRegistry::try_global(cx)?
+                .try_shared(&workspace_spi::PROJECT_AGENT_TOOLS)?;
+            Some(tools.bind(project, cx))
+        });
         if let Some(tools) = &ide_tools {
             environment.tools.extend_from_slice(tools.tools());
         }

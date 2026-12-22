@@ -221,6 +221,8 @@ pub enum SerializedEntry {
         output: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<ToolDiff>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        annotations: Vec<crate::Annotation>,
     },
     Notice {
         text: String,

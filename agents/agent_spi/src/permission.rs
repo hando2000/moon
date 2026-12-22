@@ -10,9 +10,7 @@ use crate::{AgentProfileId, CancellationToken};
 
 /// The three modes the main UI offers (Q3). The CLI permission modes stay behind
 /// Settings › Agents › Advanced as [`crate::PermissionMode`].
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default, JsonSchema,
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentMode {
     Ask,
@@ -32,6 +30,10 @@ pub struct PermissionRequest {
     pub tool_use_id: Option<String>,
     pub kind: PermissionKind,
     pub cwd: PathBuf,
+    /// Moon will run this command itself, inside an OS sandbox that has no network and can only
+    /// write where the sandbox policy allows. Never set for a command an external CLI runs.
+    #[serde(default)]
+    pub contained: bool,
 }
 
 impl PermissionRequest {
@@ -49,7 +51,13 @@ impl PermissionRequest {
             tool_use_id: None,
             kind,
             cwd,
+            contained: false,
         }
+    }
+
+    pub fn contained(mut self, contained: bool) -> Self {
+        self.contained = contained;
+        self
     }
 
     pub fn with_tool_use_id(mut self, tool_use_id: impl Into<String>) -> Self {
@@ -67,12 +75,24 @@ pub enum PermissionKind {
         argv: Option<Vec<String>>,
     },
     /// The intent to write: the broker captures every path's baseline before allowing it (P3).
-    Edit { paths: Vec<PathBuf> },
-    Network { host: String },
-    Mcp { server: String, tool: String },
+    Edit {
+        paths: Vec<PathBuf>,
+    },
+    Network {
+        host: String,
+    },
+    Mcp {
+        server: String,
+        tool: String,
+    },
     /// Not a permission (UC-04 A2): the question moves to the composer.
-    Question { prompt: String },
-    Other { title: String, detail: String },
+    Question {
+        prompt: String,
+    },
+    Other {
+        title: String,
+        detail: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -102,6 +122,13 @@ pub struct CommandPattern {
 ///   out-of-workspace commands.
 /// - P3: for `Edit` in Edit or Agent mode, every path's baseline is durable before `AllowOnce`;
 ///   Ask mode denies edits.
+/// - P5: an edit to a path that other tools execute or take configuration from (build scripts,
+///   Cargo manifests and configuration, Git metadata, agent settings) always asks.
+/// - P7: a command runs without asking only in Agent mode, inside the project, when the sandbox can
+///   contain it and either the request is `contained` or an allowlist rule matches it. Commands
+///   that need the network, are destructive, compound or unknown always ask. Rules do not apply
+///   when the agent's commands should have been contained but the sandbox is unavailable, or after
+///   an approved P5 edit until the person approves a command the rule covers.
 /// - P6: with no gate, adapters deny `Exec`, `Edit`, `Network` and `Mcp` instead of allowing.
 #[async_trait]
 pub trait PermissionGate: Send + Sync + 'static {
