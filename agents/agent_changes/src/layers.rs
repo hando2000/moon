@@ -132,6 +132,36 @@ impl FileLayers {
         self.decide(layer, |review| review.resolve(index, how))
     }
 
+    /// Take the file back to text it held earlier. `layer` is the session being rewound, if it
+    /// reviews this file; to every other layer this is an outside edit. With `nothing_earlier`
+    /// the text is from before that session's first change, so its review starts over.
+    pub fn rewind(
+        &mut self,
+        layer: Option<LayerId>,
+        content: impl Into<String>,
+        nothing_earlier: bool,
+    ) -> FileDecision {
+        let before = self.clone();
+        let content = content.into();
+        for entry in &mut self.layers {
+            if Some(entry.id) == layer {
+                if nothing_earlier {
+                    entry.review = FileReview::new(content.clone());
+                } else {
+                    entry.review.rewind(content.clone());
+                }
+            } else {
+                let origin = layer.map_or(Origin::External, Origin::OtherSession);
+                entry.review.outside_edit(content.clone(), origin);
+            }
+        }
+        self.current = content;
+        FileDecision {
+            before,
+            after: self.clone(),
+        }
+    }
+
     pub fn undo(&mut self, decision: &FileDecision) -> Result<()> {
         ensure!(
             *self == decision.after,

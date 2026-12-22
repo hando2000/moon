@@ -23,11 +23,15 @@ use editor_hunks::{
     select_adjacent, with_focused_editor,
 };
 use gpui::{App, AppContext as _, Entity, Subscription, Task, WeakEntity};
+use language::{BufferEditSource, BufferEvent};
 use moon_actions::agent_review::{
     AcceptAll, AcceptHunk, NextHunk, OpenReview, PrevHunk, RejectAll, RejectHunk, UndoDecision,
 };
 use moon_kernel::{KernelError, Plugin, PluginContext, PluginId, PluginManifest};
-use project::ProjectPath;
+use project::{
+    ProjectPath,
+    buffer_store::{BufferStore, BufferStoreEvent},
+};
 use smallvec::SmallVec;
 use text::Anchor;
 use workspace_spi::{
@@ -37,6 +41,13 @@ use workspace_spi::{
 use crate::markers::marker_for;
 
 pub const HUNK_LATENCY_SPAN: &str = "agent.hunk_latency";
+/// The ledger keeps no copies of larger files.
+const PERSON_EDIT_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+/// How long decided sessions are kept, and how large the ledger's copies may grow (ADR Q11).
+#[cfg(not(test))]
+const KEEP_REVIEWED_SECONDS: i64 = 7 * 24 * 60 * 60;
+#[cfg(not(test))]
+const MAX_LEDGER_BYTES: u64 = 500 * 1024 * 1024;
 const REVIEW_PLUGIN_ID: PluginId = PluginId::new_static("moon.agent.review");
 use crate::review_scene::UNDO_WINDOW;
 
@@ -284,6 +295,15 @@ impl Plugin for ReviewPlugin {
             marker_for(&hunks, |provider| registry.display_name(provider))
         });
 
+        let buffers = cx.observe_new::<BufferStore>(|_, _, cx| {
+            cx.subscribe(&cx.entity(), |_, _, event, cx| {
+                if let BufferStoreEvent::BufferAdded(buffer) = event {
+                    watch_person_saves(buffer, cx);
+                }
+            })
+            .detach();
+        });
+        context.effects().retain_subscription(buffers);
         let editors = cx.observe_new::<Editor>(|editor, _, cx| install_editor(editor, cx));
         context.effects().retain_subscription(editors);
         install_actions(cx);
@@ -291,6 +311,46 @@ impl Plugin for ReviewPlugin {
         set_hunk_presented_hook(Some(Rc::new(|range| record_presented(range))));
         Ok(())
     }
+}
+
+fn watch_person_saves(buffer: &Entity<language::Buffer>, cx: &mut App) {
+    let mut edited_by_person = false;
+    cx.subscribe(buffer, move |buffer, event, cx| match event {
+        BufferEvent::Edited {
+            source: BufferEditSource::User,
+        } => edited_by_person = true,
+        BufferEvent::Reloaded => edited_by_person = false,
+        BufferEvent::Saved if std::mem::take(&mut edited_by_person) => {
+            note_person_saved(&buffer, cx)
+        }
+        _ => {}
+    })
+    .detach();
+}
+
+/// Tells the ledger about a person's own edit, so that neither review nor rewind takes it for
+/// the agent's.
+fn note_person_saved(buffer: &Entity<language::Buffer>, cx: &mut App) {
+    let Some(tracker) = agent_changes(cx) else {
+        return;
+    };
+    let (path, content) = {
+        let buffer = buffer.read(cx);
+        let Some(file) = buffer.file().and_then(|file| file.as_local()) else {
+            return;
+        };
+        if buffer.len() > PERSON_EDIT_LIMIT_BYTES || buffer.is_dirty() {
+            return;
+        }
+        let mut content = buffer.text();
+        if buffer.line_ending() == language::LineEnding::Windows {
+            content = content.replace('\n', "\r\n");
+        }
+        (file.abs_path(cx), content)
+    };
+    tracker.update(cx, |tracker, cx| {
+        tracker.note_person_saved(&path, content, cx)
+    });
 }
 
 fn unreviewed_hunks(paths: &[ProjectPath], cx: &App) -> Vec<AgentHunk> {
@@ -590,8 +650,42 @@ fn open_disk_tracker(cx: &mut App) -> Result<Entity<AgentChangeTracker>> {
     let ledger = Arc::new(Ledger::open(root)?);
     let restored = DiskBackend::load(&ledger)?;
     let resolver: Rc<dyn PathResolver> = project_paths();
-    let backend = DiskBackend::new(ledger, restored, resolver, cx)?;
-    Ok(cx.new(|_| AgentChangeTracker::new(Rc::new(backend))))
+    let backend = Rc::new(DiskBackend::new(ledger, restored, resolver, cx)?);
+    let tracker = cx.new(|_| AgentChangeTracker::new(backend.clone()));
+    clean_up_daily(Rc::downgrade(&backend), tracker.downgrade(), cx);
+    Ok(tracker)
+}
+
+/// Drops what the ledger no longer needs, first when startup is over and then once a day.
+#[cfg(not(test))]
+fn clean_up_daily(
+    backend: std::rc::Weak<agent_changes::disk_backend::DiskBackend>,
+    tracker: WeakEntity<AgentChangeTracker>,
+    cx: &App,
+) {
+    cx.spawn(async move |cx| {
+        let mut wait = Duration::from_secs(60);
+        loop {
+            cx.background_executor().timer(wait).await;
+            wait = Duration::from_secs(24 * 60 * 60);
+            let Some(backend) = backend.upgrade() else {
+                return;
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs() as i64);
+            let Ok(cleanup) = tracker.update(cx, |_, cx| {
+                backend.collect_garbage(now, KEEP_REVIEWED_SECONDS, MAX_LEDGER_BYTES, cx)
+            }) else {
+                return;
+            };
+            drop(backend);
+            if let Err(error) = cleanup.await {
+                log::error!("could not clean up the agent change ledger: {error:#}");
+            }
+        }
+    })
+    .detach();
 }
 
 #[cfg(not(test))]
@@ -1071,5 +1165,47 @@ mod tests {
                     .any(|hunk| matches!(hunk.status, HunkStatus::Accepted))
             );
         });
+    }
+
+    #[gpui::test]
+    async fn only_a_person_s_saves_are_noted(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            init(cx).expect("start review");
+        });
+        let backend = review_state()
+            .and_then(|state| state.borrow().test_backend.clone())
+            .expect("backend");
+        let files = project::FakeFs::new(cx.executor());
+        files
+            .insert_tree("/project", serde_json::json!({"a.txt": "one\r\ntwo\r\n"}))
+            .await;
+        let project = project::Project::test(files, ["/project".as_ref()], cx).await;
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer("/project/a.txt", cx)
+            })
+            .await
+            .expect("buffer");
+        for source in [BufferEditSource::Agent, BufferEditSource::User] {
+            buffer.update(cx, |buffer, cx| {
+                buffer.start_transaction();
+                buffer.edit([(0..0, "x")], None, cx);
+                buffer.end_transaction_with_source(source, cx);
+            });
+            project
+                .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+                .await
+                .expect("save");
+            cx.run_until_parked();
+            let expected = match source {
+                BufferEditSource::User => {
+                    vec![(PathBuf::from("/project/a.txt"), "xxone\r\ntwo\r\n".into())]
+                }
+                _ => Vec::new(),
+            };
+            assert_eq!(backend.person_saves(), expected, "{source:?}");
+        }
     }
 }

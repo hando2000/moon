@@ -37,15 +37,15 @@ impl PathResolver for Resolver {
     }
 }
 
-struct Harness {
-    root: PathBuf,
+pub(crate) struct Harness {
+    pub(crate) root: PathBuf,
     ledger_root: PathBuf,
-    backend: Rc<DiskBackend>,
-    tracker: Entity<AgentChangeTracker>,
+    pub(crate) backend: Rc<DiskBackend>,
+    pub(crate) tracker: Entity<AgentChangeTracker>,
     _directory: Option<tempfile::TempDir>,
 }
 
-fn session(name: &str) -> SessionKey {
+pub(crate) fn session(name: &str) -> SessionKey {
     SessionKey {
         session_id: name.to_owned().into(),
         provider: agent_spi::AgentProfileId("test".into()),
@@ -57,7 +57,7 @@ fn session(name: &str) -> SessionKey {
     clippy::disallowed_methods,
     reason = "test setup runs git to completion before anything else happens"
 )]
-fn git(root: &Path, args: &[&str]) {
+pub(crate) fn git(root: &Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
@@ -69,7 +69,7 @@ fn git(root: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed");
 }
 
-fn repository(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+pub(crate) fn repository(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
     let directory = tempfile::tempdir().expect("temporary directory");
     let root = directory
         .path()
@@ -87,7 +87,7 @@ fn repository(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
     (directory, root)
 }
 
-fn plain_directory(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+pub(crate) fn plain_directory(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
     let directory = tempfile::tempdir().expect("temporary directory");
     let root = directory.path().join("project");
     fs::create_dir_all(&root).expect("project directory");
@@ -99,7 +99,11 @@ fn plain_directory(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
 }
 
 impl Harness {
-    fn new(directory: tempfile::TempDir, root: PathBuf, cx: &mut TestAppContext) -> Self {
+    pub(crate) fn new(
+        directory: tempfile::TempDir,
+        root: PathBuf,
+        cx: &mut TestAppContext,
+    ) -> Self {
         let ledger_root = directory.path().join("ledger");
         let (backend, tracker) = Self::open(&ledger_root, &root, cx);
         Self {
@@ -142,18 +146,22 @@ impl Harness {
     }
 
     /// Drop the tracker and start another from the same ledger, as a restart would.
-    async fn restart(&mut self, cx: &mut TestAppContext) {
+    pub(crate) async fn restart(&mut self, cx: &mut TestAppContext) {
         self.backend.flushed().await;
         let (backend, tracker) = Self::open(&self.ledger_root, &self.root, cx);
         self.backend = backend;
         self.tracker = tracker;
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(crate) fn path(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }
 
-    async fn begin_turn(&self, session: &SessionKey, cx: &mut TestAppContext) -> crate::TurnId {
+    pub(crate) async fn begin_turn(
+        &self,
+        session: &SessionKey,
+        cx: &mut TestAppContext,
+    ) -> crate::TurnId {
         let worktrees: Vec<Arc<Path>> = vec![self.root.clone().into()];
         self.tracker
             .update(cx, |tracker, cx| {
@@ -163,7 +171,7 @@ impl Harness {
             .expect("begin turn")
     }
 
-    async fn agent_writes(
+    pub(crate) async fn agent_writes(
         &self,
         session: &SessionKey,
         name: &str,
@@ -178,21 +186,25 @@ impl Harness {
         self.backend.flushed().await;
     }
 
-    fn hunks(&self, filter: HunkFilter, cx: &mut TestAppContext) -> Vec<crate::AgentHunk> {
+    pub(crate) fn hunks(
+        &self,
+        filter: HunkFilter,
+        cx: &mut TestAppContext,
+    ) -> Vec<crate::AgentHunk> {
         self.tracker
             .read_with(cx, |tracker, cx| tracker.hunks(filter, cx))
     }
 
-    fn hunk_text(&self, id: crate::HunkId, cx: &mut TestAppContext) -> Option<HunkText> {
+    pub(crate) fn hunk_text(&self, id: crate::HunkId, cx: &mut TestAppContext) -> Option<HunkText> {
         self.tracker
             .read_with(cx, |tracker, cx| tracker.hunk_text(id, cx))
     }
 
-    fn read(&self, name: &str) -> Option<String> {
+    pub(crate) fn read(&self, name: &str) -> Option<String> {
         fs::read_to_string(self.path(name)).ok()
     }
 
-    async fn reject_all(
+    pub(crate) async fn reject_all(
         &self,
         session: &SessionKey,
         cx: &mut TestAppContext,
@@ -1272,7 +1284,7 @@ fn child_crash_root() -> Option<PathBuf> {
     std::env::var("MOON_G22_CRASH_ROOT").ok().map(PathBuf::from)
 }
 
-fn child_harness(cx: &mut TestAppContext) -> Harness {
+pub(crate) fn child_harness(cx: &mut TestAppContext) -> Harness {
     let root = child_crash_root().expect("crash root");
     let project = root.join("project");
     fs::create_dir_all(&project).expect("project directory");
@@ -1382,8 +1394,8 @@ fn child_baseline() {
     clippy::disallowed_methods,
     reason = "the parent has to spawn a child and then SIGKILL it"
 )]
-fn kill_child(point: &str, root: &Path) {
-    let test_name = format!("disk_backend_tests::child_{point}");
+pub(crate) fn kill_child(module: &str, point: &str, root: &Path) {
+    let test_name = format!("{module}::child_{point}");
     let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args(["--exact", &test_name, "--test-threads=1"])
         .env("MOON_G22_CRASH_POINT", point)
@@ -1462,7 +1474,7 @@ async fn restore_to_before(harness: &Harness, name: &str, before: &str, cx: &mut
     assert_eq!(harness.read(name).as_deref(), Some(before));
 }
 
-fn reopen_killed(root: &Path, cx: &mut TestAppContext) -> Harness {
+pub(crate) fn reopen_killed(root: &Path, cx: &mut TestAppContext) -> Harness {
     Harness::at(project_of(root), root.join("ledger"), cx)
 }
 
@@ -1470,7 +1482,7 @@ fn reopen_killed(root: &Path, cx: &mut TestAppContext) -> Harness {
 async fn kill_during_baseline_write_leaves_the_file_restorable(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let directory = tempfile::tempdir().expect("temporary directory");
-    kill_child("baseline", directory.path());
+    kill_child("disk_backend_tests", "baseline", directory.path());
     let project = project_of(directory.path());
     // The gate never returned, but the file can still be replaced. The baseline has to survive
     // that so the old text can be put back.
@@ -1483,7 +1495,7 @@ async fn kill_during_baseline_write_leaves_the_file_restorable(cx: &mut TestAppC
 async fn kill_during_reject_leaves_the_file_restorable(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let directory = tempfile::tempdir().expect("temporary directory");
-    kill_child("reject", directory.path());
+    kill_child("disk_backend_tests", "reject", directory.path());
     let harness = reopen_killed(directory.path(), cx);
     restore_to_before(&harness, "a.txt", BEFORE, cx).await;
 }
@@ -1492,7 +1504,7 @@ async fn kill_during_reject_leaves_the_file_restorable(cx: &mut TestAppContext) 
 async fn kill_during_undo_leaves_the_file_restorable(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let directory = tempfile::tempdir().expect("temporary directory");
-    kill_child("undo", directory.path());
+    kill_child("disk_backend_tests", "undo", directory.path());
     let harness = reopen_killed(directory.path(), cx);
     restore_to_before(&harness, "a.txt", BEFORE, cx).await;
 }
@@ -1582,7 +1594,7 @@ async fn an_undo_cut_between_two_files_keeps_the_baseline_rejectable(cx: &mut Te
             ));
         }
         ledger
-            .begin_applying(7, "undo", &decisions)
+            .begin_applying(7, "undo", &decisions, None)
             .expect("begin undo");
         fs::write(&prepared[0].path, AGENT).expect("first file undone");
     }
@@ -1627,7 +1639,7 @@ async fn a_reject_cut_between_two_files_finishes_or_stays_rejectable(cx: &mut Te
             decisions.push((file.path.clone(), decision));
         }
         ledger
-            .begin_applying(7, "reject", &decisions)
+            .begin_applying(7, "reject", &decisions, None)
             .expect("begin reject");
         fs::write(&prepared[0].path, BEFORE).expect("first file rejected");
     }
@@ -1733,7 +1745,7 @@ async fn a_reject_cut_before_a_created_file_removes_it(cx: &mut TestAppContext) 
             decisions.push((file.path.clone(), decision));
         }
         ledger
-            .begin_applying(7, "reject", &decisions)
+            .begin_applying(7, "reject", &decisions, None)
             .expect("begin reject");
         fs::write(&existing.path, BEFORE).expect("first file rejected");
     }
@@ -1771,7 +1783,7 @@ async fn an_undo_cut_with_an_unmatched_file_removes_the_created_file(cx: &mut Te
         fs::write(&existing.path, BEFORE).expect("rejected text");
         fs::remove_file(&created.path).expect("reject deleted the created file");
         ledger
-            .begin_applying(7, "undo", &decisions)
+            .begin_applying(7, "undo", &decisions, None)
             .expect("begin undo");
         fs::write(&created.path, AGENT).expect("created file restored");
         fs::write(&existing.path, "other\n").expect("matches neither side");

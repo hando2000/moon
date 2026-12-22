@@ -445,7 +445,7 @@ fn an_applying_reject_is_finished_when_the_file_already_matches() {
         let decision = rejected.reject(layer, &[0]).expect("reject");
         std::fs::write(&file_path, "before\n").expect("rejected text");
         ledger
-            .begin_applying(7, "reject", &[(file_path.clone(), decision)])
+            .begin_applying(7, "reject", &[(file_path.clone(), decision)], None)
             .expect("begin");
     }
 
@@ -487,7 +487,7 @@ fn an_applying_reject_is_dropped_when_the_file_was_not_written() {
         let mut rejected = file.clone();
         let decision = rejected.reject(layer, &[0]).expect("reject");
         ledger
-            .begin_applying(7, "reject", &[(file_path.clone(), decision)])
+            .begin_applying(7, "reject", &[(file_path.clone(), decision)], None)
             .expect("begin");
     }
 
@@ -753,7 +753,7 @@ fn garbage_collection_keeps_an_applying_decision_blob() {
     let mut rejected = file.clone();
     let decision = rejected.reject(layer, &[0]).expect("reject");
     ledger
-        .begin_applying(7, "reject", &[(file_path, decision)])
+        .begin_applying(7, "reject", &[(file_path, decision)], None)
         .expect("begin");
 
     // The row is still applying: this sweep runs before recovery.

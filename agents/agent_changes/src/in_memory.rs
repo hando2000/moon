@@ -175,11 +175,20 @@ impl crate::contract_tests::TrackerContract for MemoryTracker {
 
 use crate::{
     AgentChangeTracker, AgentHunk, BaselineSource, ChangeEvent, ChangeTrackerBackend, HunkFilter,
-    HunkId, HunkStatus, HunkText, Resolution, SessionKey, TurnEnd, TurnId,
+    HunkId, HunkStatus, HunkText, NewNote, NoteId, OverlayNote, PieceStats, Resolution,
+    RewindFailed, RewindOutcome, RewindPlan, SessionKey, StoredTurnRecord, TurnEnd, TurnId,
+    TurnSummary,
+    checkpoints::{
+        Checkpoint, FileState, RewindInput, clean_note_text, line_changes, plan_rewind,
+        summarize_pieces,
+    },
+    content_hash,
 };
+use agent_spi::{TurnOutcome, TurnRecord};
 use gpui::{App, Context, Task};
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -196,7 +205,21 @@ struct MemoryDecision {
     epoch: ReviewEpoch,
     before: Vec<MemoryHunk>,
     revisions: Vec<(HunkId, u64)>,
+    /// What a rewind wrote: path, text before, text after.
+    files: Vec<(PathBuf, Option<String>, Option<String>)>,
     undone: bool,
+}
+
+#[derive(Clone)]
+struct MemoryTurn {
+    id: TurnId,
+    session: SessionKey,
+    turn_no: u32,
+    /// Every file when the turn began.
+    start: HashMap<PathBuf, String>,
+    files: BTreeMap<PathBuf, Checkpoint>,
+    outcome: Option<TurnOutcome>,
+    record: Option<TurnRecord>,
 }
 
 #[derive(Clone, Default)]
@@ -207,6 +230,10 @@ struct BackendState {
     decisions: HashMap<DecisionId, MemoryDecision>,
     decision_order: Vec<DecisionId>,
     turns: HashMap<TurnId, SessionKey>,
+    files: HashMap<PathBuf, String>,
+    history: Vec<MemoryTurn>,
+    checkpoint_texts: HashMap<String, String>,
+    notes: Vec<(PathBuf, OverlayNote, String)>,
     next_epoch: u64,
     next_turn: u64,
     next_decision: u64,
@@ -216,9 +243,178 @@ struct BackendState {
 #[derive(Default)]
 pub struct InMemoryBackend {
     state: RefCell<BackendState>,
+    person_saves: RefCell<Vec<(PathBuf, String)>>,
 }
 
 impl InMemoryBackend {
+    pub fn person_saves(&self) -> Vec<(PathBuf, String)> {
+        self.person_saves.borrow().clone()
+    }
+}
+
+impl BackendState {
+    fn live_turn(&mut self, session: &SessionKey) -> Option<&mut MemoryTurn> {
+        let turns = &self.turns;
+        self.history
+            .iter_mut()
+            .rev()
+            .find(|turn| turn.session == *session && turns.contains_key(&turn.id))
+    }
+
+    fn checkpoint(&mut self, session: &SessionKey, path: &Path, before: Option<String>) {
+        let hash = before
+            .as_ref()
+            .map_or_else(String::new, |text| content_hash(text.as_bytes()));
+        let Some(turn) = self.live_turn(session) else {
+            return;
+        };
+        let turn_no = turn.turn_no;
+        turn.files
+            .entry(path.to_path_buf())
+            .or_insert_with(|| Checkpoint {
+                turn_no,
+                before_hash: hash.clone(),
+                ..Default::default()
+            });
+        if let Some(text) = before {
+            self.checkpoint_texts.insert(hash, text);
+        }
+    }
+
+    fn record_write(&mut self, session: &SessionKey, path: &Path, unreported: bool) {
+        let after = self.files.get(path).cloned();
+        let hash = after.map_or_else(String::new, |text| {
+            let hash = content_hash(text.as_bytes());
+            self.checkpoint_texts.insert(hash.clone(), text);
+            hash
+        });
+        let Some(turn) = self.live_turn(session) else {
+            return;
+        };
+        let before = turn.start.get(path).cloned();
+        self.checkpoint(session, path, before);
+        if let Some(checkpoint) = self
+            .live_turn(session)
+            .and_then(|turn| turn.files.get_mut(path))
+        {
+            checkpoint.left_hash = Some(hash);
+            checkpoint.unreported |= unreported;
+        }
+    }
+
+    fn plan_rewind(&self, session: &SessionKey, to_before_turn_no: u32) -> Result<RewindPlan> {
+        ensure!(
+            !self.turns.values().any(|live| live == session),
+            "the agent is still working; stop it before rewinding"
+        );
+        let turns: Vec<_> = self
+            .history
+            .iter()
+            .filter(|turn| turn.session == *session && turn.turn_no >= to_before_turn_no)
+            .collect();
+        ensure!(
+            turns.first().map(|turn| turn.turn_no) == Some(to_before_turn_no),
+            "the session has no turn {to_before_turn_no}"
+        );
+        let mut files: BTreeMap<PathBuf, Vec<Checkpoint>> = BTreeMap::new();
+        for turn in &turns {
+            for (path, checkpoint) in &turn.files {
+                files
+                    .entry(path.clone())
+                    .or_default()
+                    .push(checkpoint.clone());
+            }
+        }
+        let mut others: collections::HashMap<_, Vec<_>> = Default::default();
+        for turn in self.history.iter().rev() {
+            if turn.session == *session {
+                continue;
+            }
+            for (path, checkpoint) in &turn.files {
+                if let Some(left) = &checkpoint.left_hash {
+                    others.entry(path.clone()).or_default().push((
+                        crate::disk_backend::session_id(&turn.session),
+                        turn.session.clone(),
+                        left.clone(),
+                    ));
+                }
+            }
+        }
+        let input = RewindInput {
+            session: session.clone(),
+            to_before_turn_no,
+            turns: turns.iter().map(|turn| turn.turn_no).collect(),
+            incomplete_turns: Vec::new(),
+            changed_earlier: Some(
+                self.history
+                    .iter()
+                    .filter(|turn| turn.session == *session && turn.turn_no < to_before_turn_no)
+                    .flat_map(|turn| turn.files.keys().cloned())
+                    .collect(),
+            ),
+            files,
+            others,
+        };
+        Ok(plan_rewind(
+            input,
+            &|path| Ok(FileState::from_text(self.files.get(path).cloned())),
+            &|hash| {
+                self.checkpoint_texts
+                    .get(hash)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("missing checkpoint"))
+            },
+        ))
+    }
+
+    /// Write files as a decision does, and let the latest checkpoints follow it.
+    fn write_files(&mut self, files: &[(PathBuf, Option<String>, Option<String>)]) {
+        let hash = |text: &Option<String>| {
+            text.as_ref()
+                .map_or_else(String::new, |text| content_hash(text.as_bytes()))
+        };
+        for (path, before, after) in files {
+            match after {
+                Some(text) => self.files.insert(path.clone(), text.clone()),
+                None => self.files.remove(path),
+            };
+            let mut followed: Vec<SessionKey> = Vec::new();
+            for turn in self.history.iter_mut().rev() {
+                if followed.contains(&turn.session) {
+                    continue;
+                }
+                if let Some(checkpoint) = turn.files.get_mut(path) {
+                    followed.push(turn.session.clone());
+                    if checkpoint.left_hash == Some(hash(before)) {
+                        checkpoint.left_hash = Some(hash(after));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+impl InMemoryBackend {
+    /// Change a file of the pretend disk; `None` deletes it. Follow it with `record_agent_write`
+    /// to make it an agent's reported write.
+    pub fn set_file(&self, path: impl Into<PathBuf>, content: Option<&str>) {
+        let mut state = self.state.borrow_mut();
+        match content {
+            Some(content) => state.files.insert(path.into(), content.to_owned()),
+            None => state.files.remove(&path.into()),
+        };
+    }
+
+    pub fn file(&self, path: &Path) -> Option<String> {
+        self.state.borrow().files.get(path).cloned()
+    }
+
     pub fn insert_hunk(
         &self,
         path: PathBuf,
@@ -351,6 +547,7 @@ impl InMemoryBackend {
                 epoch,
                 before,
                 revisions,
+                files: Vec::new(),
                 undone: false,
             },
         );
@@ -392,7 +589,20 @@ impl InMemoryBackend {
                 "decision conflicts with later changes"
             );
         }
+        for (path, _, after) in &decision.files {
+            ensure!(
+                state.files.get(path) == after.as_ref(),
+                "{} changed after the decision",
+                path.display()
+            );
+        }
+        let files: Vec<_> = decision
+            .files
+            .iter()
+            .map(|(path, before, after)| (path.clone(), after.clone(), before.clone()))
+            .collect();
         let before = decision.before.clone();
+        state.write_files(&files);
         for entry in before {
             state.hunks.insert(entry.hunk.id, entry);
         }
@@ -406,6 +616,16 @@ impl InMemoryBackend {
 }
 
 impl ChangeTrackerBackend for InMemoryBackend {
+    fn note_person_saved(
+        &self,
+        path: &Path,
+        content: String,
+        _cx: &mut Context<AgentChangeTracker>,
+    ) {
+        self.person_saves
+            .borrow_mut()
+            .push((path.to_path_buf(), content));
+    }
     fn begin_turn(
         &self,
         session: SessionKey,
@@ -415,6 +635,21 @@ impl ChangeTrackerBackend for InMemoryBackend {
         let mut state = self.state.borrow_mut();
         let id = TurnId(state.next_turn);
         state.next_turn += 1;
+        let turn_no = 1 + state
+            .history
+            .iter()
+            .filter(|turn| turn.session == session)
+            .count() as u32;
+        let start = state.files.clone();
+        state.history.push(MemoryTurn {
+            id,
+            session: session.clone(),
+            turn_no,
+            start,
+            files: BTreeMap::new(),
+            outcome: None,
+            record: None,
+        });
         state.turns.insert(id, session);
         Task::ready(Ok(id))
     }
@@ -424,13 +659,18 @@ impl ChangeTrackerBackend for InMemoryBackend {
         path: &Path,
         _cx: &mut Context<AgentChangeTracker>,
     ) -> Task<Result<BaselineSource>> {
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
+        let before = state.files.get(path).cloned();
+        if state.live_turn(session).is_some() {
+            state.checkpoint(session, path, before.clone());
+        }
         Task::ready(
             state
                 .hunks
                 .values()
                 .find(|entry| &entry.hunk.session == session && entry.path == path)
                 .map(|entry| entry.hunk.baseline_source)
+                .or(before.map(|_| BaselineSource::PreWrite))
                 .ok_or_else(|| anyhow!("no in-memory hunk for path")),
         )
     }
@@ -441,6 +681,7 @@ impl ChangeTrackerBackend for InMemoryBackend {
         _tool_use_id: Option<&str>,
         cx: &mut Context<AgentChangeTracker>,
     ) {
+        self.state.borrow_mut().record_write(session, path, false);
         let state = self.state.borrow();
         if let Some(entry) = state
             .hunks
@@ -456,7 +697,42 @@ impl ChangeTrackerBackend for InMemoryBackend {
     }
     fn end_turn(&self, turn: TurnId, end: TurnEnd, cx: &mut Context<AgentChangeTracker>) {
         let mut state = self.state.borrow_mut();
-        if let Some(session) = state.turns.remove(&turn) {
+        if let Some(session) = state.turns.get(&turn).cloned() {
+            let start = state
+                .live_turn(&session)
+                .map(|turn| turn.start.clone())
+                .unwrap_or_default();
+            let mut paths: Vec<PathBuf> = start.keys().chain(state.files.keys()).cloned().collect();
+            paths.sort();
+            paths.dedup();
+            for path in paths {
+                let now = state.files.get(&path);
+                let left = now.map_or_else(String::new, |text| content_hash(text.as_bytes()));
+                let recorded = state
+                    .live_turn(&session)
+                    .and_then(|turn| turn.files.get(&path))
+                    .and_then(|checkpoint| checkpoint.left_hash.clone());
+                let changed = match recorded {
+                    Some(recorded) => recorded != left,
+                    None => state.files.get(&path) != start.get(&path),
+                };
+                if changed {
+                    state.record_write(&session, &path, true);
+                }
+            }
+            if let Some(turn) = state.live_turn(&session) {
+                turn.files.retain(|_, checkpoint| {
+                    checkpoint
+                        .left_hash
+                        .as_ref()
+                        .is_some_and(|left| *left != checkpoint.before_hash)
+                });
+                turn.outcome.get_or_insert(match end {
+                    TurnEnd::Done => TurnOutcome::Completed,
+                    TurnEnd::Interrupted | TurnEnd::Crashed { .. } => TurnOutcome::Stopped,
+                });
+            }
+            state.turns.remove(&turn);
             if !matches!(end, TurnEnd::Done) {
                 for entry in state
                     .hunks
@@ -487,8 +763,8 @@ impl ChangeTrackerBackend for InMemoryBackend {
         }
     }
     fn hunks(&self, filter: HunkFilter, _cx: &App) -> Vec<AgentHunk> {
-        self.state
-            .borrow()
+        let state = self.state.borrow();
+        state
             .hunks
             .values()
             .filter(|entry| match &filter {
@@ -496,6 +772,11 @@ impl ChangeTrackerBackend for InMemoryBackend {
                 HunkFilter::Path(path) => &entry.hunk.path == path,
                 HunkFilter::Project => true,
                 HunkFilter::PendingOnly => matches!(entry.hunk.status, HunkStatus::Pending),
+                HunkFilter::Turn(id) => state.history.iter().any(|turn| {
+                    turn.id == *id
+                        && turn.session == entry.hunk.session
+                        && turn.files.contains_key(&entry.path)
+                }),
             })
             .map(|entry| entry.hunk.clone())
             .collect()
@@ -596,6 +877,273 @@ impl ChangeTrackerBackend for InMemoryBackend {
             self.notify_decision(id, cx);
         }
         Task::ready(result)
+    }
+
+    fn checkpoints_unavailable(&self, _cx: &App) -> Option<gpui::SharedString> {
+        None
+    }
+
+    fn rewind_plan(
+        &self,
+        session: &SessionKey,
+        to_before_turn_no: u32,
+        _cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<RewindPlan>> {
+        Task::ready(self.state.borrow().plan_rewind(session, to_before_turn_no))
+    }
+
+    fn rewind(
+        &self,
+        plan: RewindPlan,
+        cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<RewindOutcome>> {
+        let result = (|| {
+            ensure!(!plan.restore.is_empty(), "there is no file to rewind");
+            let mut state = self.state.borrow_mut();
+            let now = state.plan_rewind(&plan.session, plan.to_before_turn_no)?;
+            ensure!(
+                now.turns == plan.turns,
+                "the session ran another turn since this rewind was planned"
+            );
+            let changed: Vec<_> = plan
+                .restore
+                .iter()
+                .filter(|file| !now.restore.contains(file))
+                .map(|file| {
+                    (
+                        file.abs_path.clone(),
+                        "changed since the rewind was planned".to_owned(),
+                    )
+                })
+                .collect();
+            if !changed.is_empty() {
+                return Err(RewindFailed { files: changed }.into());
+            }
+            let files: Vec<_> = plan
+                .restore
+                .iter()
+                .map(|file| {
+                    (
+                        file.abs_path.clone(),
+                        file.current.clone(),
+                        file.target.clone(),
+                    )
+                })
+                .collect();
+            state.write_files(&files);
+            let mut before = Vec::new();
+            let mut revisions = Vec::new();
+            for file in &plan.restore {
+                for entry in state.hunks.values_mut().filter(|entry| {
+                    entry.path == file.abs_path && entry.hunk.session == plan.session
+                }) {
+                    before.push(entry.clone());
+                    let target = file.target.clone().unwrap_or_default();
+                    if file.nothing_earlier {
+                        entry.document.baseline = target.clone();
+                    }
+                    entry.document.pending = entry.document.baseline != target;
+                    entry.hunk.status = if entry.document.pending {
+                        HunkStatus::Pending
+                    } else {
+                        HunkStatus::Rejected
+                    };
+                    entry.document.agent = target.clone();
+                    entry.document.current = target;
+                    entry.document.revision += 1;
+                    revisions.push((entry.hunk.id, entry.document.revision));
+                }
+            }
+            let epoch = ReviewEpoch(state.next_epoch);
+            state.next_epoch += 1;
+            state.epochs.insert(epoch, plan.session.clone());
+            let decision = DecisionId(state.next_decision);
+            state.next_decision += 1;
+            state.decisions.insert(
+                decision,
+                MemoryDecision {
+                    epoch,
+                    before,
+                    revisions,
+                    files,
+                    undone: false,
+                },
+            );
+            state.decision_order.push(decision);
+            Ok(RewindOutcome {
+                decision,
+                files: plan.restore.into_iter().map(|file| file.abs_path).collect(),
+            })
+        })();
+        if let Ok(outcome) = &result {
+            cx.emit(ChangeEvent::DecisionApplied {
+                id: outcome.decision,
+            });
+            self.notify_decision(outcome.decision, cx);
+        }
+        Task::ready(result)
+    }
+
+    fn record_turn(
+        &self,
+        turn: TurnId,
+        record: TurnRecord,
+        _cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<()>> {
+        let mut state = self.state.borrow_mut();
+        let Some(turn) = state.history.iter_mut().find(|entry| entry.id == turn) else {
+            return Task::ready(Err(anyhow!("the turn was never started")));
+        };
+        turn.outcome = Some(record.outcome);
+        turn.record = Some(record);
+        Task::ready(Ok(()))
+    }
+
+    fn turn_records(&self, session: &SessionKey, _cx: &App) -> Task<Result<Vec<StoredTurnRecord>>> {
+        let state = self.state.borrow();
+        Task::ready(Ok(state
+            .history
+            .iter()
+            .filter(|turn| turn.session == *session)
+            .filter_map(|turn| {
+                Some(StoredTurnRecord {
+                    turn_no: turn.turn_no,
+                    turn_id: turn.id,
+                    record: turn.record.clone()?,
+                })
+            })
+            .collect()))
+    }
+
+    fn turns(&self, session: &SessionKey, _cx: &App) -> Task<Result<Vec<TurnSummary>>> {
+        let state = self.state.borrow();
+        let text = |hash: &str| {
+            state
+                .checkpoint_texts
+                .get(hash)
+                .map(String::as_str)
+                .unwrap_or_default()
+        };
+        Task::ready(Ok(state
+            .history
+            .iter()
+            .filter(|turn| turn.session == *session)
+            .map(|turn| {
+                let (additions, deletions) = turn
+                    .files
+                    .values()
+                    .map(|file| {
+                        let left = file.left_hash.as_deref().unwrap_or(&file.before_hash);
+                        line_changes(text(&file.before_hash), text(left))
+                    })
+                    .fold((0, 0), |total, change| {
+                        (total.0 + change.0, total.1 + change.1)
+                    });
+                TurnSummary {
+                    turn_no: turn.turn_no,
+                    turn_id: turn.id,
+                    started_at: turn.record.as_ref().map_or(0, |record| record.started_at),
+                    outcome: turn.outcome,
+                    files: turn.files.len() as u32,
+                    additions,
+                    deletions,
+                    check_passed: turn.record.as_ref().and_then(|record| record.check_passed),
+                }
+            })
+            .collect()))
+    }
+
+    fn piece_stats(&self, model: Option<String>, _cx: &App) -> Task<Result<Vec<PieceStats>>> {
+        let state = self.state.borrow();
+        let events = state.history.iter().flat_map(|turn| {
+            turn.record
+                .iter()
+                .filter(|record| model.is_none() || record.model == model)
+                .flat_map(|record| &record.tools)
+                .map(|event| (turn.id.0, event.pieces.as_slice()))
+        });
+        Task::ready(Ok(summarize_pieces(events)))
+    }
+
+    fn add_note(&self, note: NewNote, _cx: &App) -> Task<Result<NoteId>> {
+        let mut state = self.state.borrow_mut();
+        let Some(hash) = state
+            .files
+            .get(&note.abs_path)
+            .map(|text| content_hash(text.as_bytes()))
+        else {
+            return Task::ready(Err(anyhow!("no in-memory file for the note")));
+        };
+        let body = clean_note_text(&note.body);
+        let symbol_path = clean_note_text(&note.symbol_path);
+        if body.is_empty() || symbol_path.is_empty() {
+            return Task::ready(Err(anyhow!("a note needs text and a symbol")));
+        }
+        let id = NoteId(state.notes.last().map_or(1, |(_, note, _)| note.id.0 + 1));
+        state.notes.push((
+            note.project_root,
+            OverlayNote {
+                id,
+                symbol_path,
+                abs_path: note.abs_path,
+                kind: note.kind,
+                body,
+                session: note
+                    .session
+                    .as_ref()
+                    .map(|session| crate::disk_backend::session_id(session).into()),
+                turn: note.turn,
+                created_at: unix_now(),
+                stale: false,
+            },
+            hash,
+        ));
+        Task::ready(Ok(id))
+    }
+
+    fn notes_for_symbol(
+        &self,
+        project_root: &Path,
+        symbol_path: &str,
+        current_file_hash: &str,
+        _cx: &App,
+    ) -> Task<Result<Vec<OverlayNote>>> {
+        let symbol_path = clean_note_text(symbol_path);
+        Task::ready(Ok(self
+            .state
+            .borrow()
+            .notes
+            .iter()
+            .filter(|(root, note, _)| root == project_root && note.symbol_path == symbol_path)
+            .map(|(_, note, hash)| OverlayNote {
+                stale: hash != current_file_hash,
+                ..note.clone()
+            })
+            .collect()))
+    }
+
+    fn notes_for_project(&self, project_root: &Path, _cx: &App) -> Task<Result<Vec<OverlayNote>>> {
+        let state = self.state.borrow();
+        Task::ready(Ok(state
+            .notes
+            .iter()
+            .filter(|(root, ..)| root == project_root)
+            .map(|(_, note, hash)| OverlayNote {
+                stale: state
+                    .files
+                    .get(&note.abs_path)
+                    .is_none_or(|text| content_hash(text.as_bytes()) != *hash),
+                ..note.clone()
+            })
+            .collect()))
+    }
+
+    fn forget_note(&self, id: NoteId, _cx: &App) -> Task<Result<()>> {
+        self.state
+            .borrow_mut()
+            .notes
+            .retain(|(_, note, _)| note.id != id);
+        Task::ready(Ok(()))
     }
 }
 
@@ -708,6 +1256,7 @@ mod contract_fixture {
             let snapshot = self.backend.state.borrow().clone();
             self.backend = InMemoryBackend {
                 state: RefCell::new(snapshot),
+                ..InMemoryBackend::default()
             };
         }
         fn baseline(&self) -> String {

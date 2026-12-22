@@ -15,16 +15,21 @@ use futures::{
     channel::{mpsc, oneshot},
     future::Shared,
 };
-use gpui::{App, AppContext as _, Context, Task};
+use gpui::{App, AppContext as _, Context, Task, TaskExt as _};
 use project::ProjectPath;
 use text::{Bias, BufferId, Point};
 use util::ResultExt as _;
 
 use crate::{
     AgentChangeTracker, AgentHunk, BaselineSource, ChangeEvent, ChangeTrackerBackend,
-    ConflictSource, DecisionId, HunkFilter, HunkId, HunkStatus, HunkText, KeptFileIssue,
-    Resolution, ReviewEpoch, SessionKey, TurnEnd, TurnId,
+    ConflictSource, DecisionId, HunkFilter, HunkId, HunkStatus, HunkText, KeptFileIssue, NewNote,
+    NoteId, OverlayNote, PieceStats, Resolution, ReviewEpoch, RewindFailed, RewindFile,
+    RewindOutcome, RewindPlan, SessionKey, StoredTurnRecord, TurnEnd, TurnId, TurnSummary,
     baseline::TurnBaselines,
+    checkpoints::{
+        COMMAND_FILE_LIMIT, FileState, MISSING, NotCapturedReason, Outsider, SettledFile,
+        content_hash, plan_rewind, read_state,
+    },
     layers::{FileDecision, FileLayers},
     ledger::{Ledger, LedgerSnapshot, StoredSession, crash_point},
     review::{LayerId, Origin, ReviewStatus},
@@ -63,9 +68,21 @@ struct Capture {
     created: bool,
 }
 
+/// A file a decision writes.
+#[derive(Clone)]
+struct PlannedFile {
+    path: PathBuf,
+    decision: FileDecision,
+    /// Whether the file exists before and after, for a rewind. A review decision leaves this out:
+    /// it deletes a file exactly when the agent created it and nothing of it is left.
+    existence: Option<(bool, bool)>,
+    /// Permissions for a file the decision brings back.
+    mode: Option<u32>,
+}
+
 struct Decision {
     epoch: ReviewEpoch,
-    files: Vec<(PathBuf, FileDecision)>,
+    files: Vec<PlannedFile>,
     /// The files this decision displaced, kept instead of unlinked.
     kept: Vec<(PathBuf, Kept)>,
     undone: bool,
@@ -76,20 +93,73 @@ struct State {
     files: BTreeMap<PathBuf, TrackedFile>,
     /// Baselines captured at a pre-write gate whose write has not been seen yet.
     captures: HashMap<(SessionKey, PathBuf), Capture>,
+    /// The turns in progress, each with the value of `observations` when it began.
     turns: HashMap<TurnId, (SessionKey, u64)>,
-    turn_baselines: HashMap<SessionKey, Arc<TurnBaselines>>,
+    turn_baselines: HashMap<SessionKey, (TurnId, Arc<TurnBaselines>)>,
+    /// The files each turn changed.
+    turn_files: HashMap<TurnId, (SessionKey, HashSet<PathBuf>)>,
+    /// When the tracker last learned a file's content, and whether the file existed then.
+    observed: HashMap<PathBuf, (u64, bool)>,
+    observations: u64,
+    /// The hash of the text a person last gave each file.
+    person_text: HashMap<PathBuf, String>,
     partial: HashSet<SessionKey>,
     epochs: HashMap<ReviewEpoch, SessionKey>,
     inline_epochs: HashMap<SessionKey, ReviewEpoch>,
     decisions: HashMap<DecisionId, Decision>,
     decision_order: Vec<DecisionId>,
-    next_turn: u64,
     next_epoch: u64,
     next_decision: u64,
     next_save: u64,
 }
 
 impl State {
+    fn live_turn(&self, session: &SessionKey) -> Option<TurnId> {
+        self.turns
+            .iter()
+            .filter(|(_, (owner, _))| owner == session)
+            .map(|(turn, _)| *turn)
+            .max_by_key(|turn| turn.0)
+    }
+
+    fn observe(&mut self, path: &Path, exists: bool) {
+        self.observations += 1;
+        self.observed
+            .insert(path.to_path_buf(), (self.observations, exists));
+    }
+
+    /// What the tracker knows the file to hold, if it learned that after `observations`.
+    fn seen_since(&self, path: &Path, observations: u64) -> Option<FileState> {
+        let (at, exists) = self.observed.get(path)?;
+        let file = self.files.get(path)?;
+        (*at > observations)
+            .then(|| FileState::from_text(exists.then(|| file.layers.current().to_owned())))
+    }
+
+    /// What a checkpoint of `path` needs from memory. `None` when the turn is over.
+    fn touch(&mut self, session: &SessionKey, turn: TurnId, path: &Path) -> Option<Touch> {
+        let observations = self
+            .turns
+            .get(&turn)
+            .map(|(_, observations)| *observations)?;
+        self.turn_files
+            .entry(turn)
+            .or_insert_with(|| (session.clone(), HashSet::default()))
+            .1
+            .insert(path.to_path_buf());
+        Some(Touch {
+            turn,
+            session_id: session_id(session),
+            path: path.to_path_buf(),
+            seen: self.seen_since(path, observations),
+            baselines: self
+                .turn_baselines
+                .get(session)
+                .map(|(_, baselines)| baselines.clone()),
+            person_text: self.person_text.get(path).cloned(),
+        })
+    }
+
     /// Save the files to the ledger now, in one transaction, so a decision can report a failed
     /// save to its caller. Blocks on the ledger's sync; decisions are rare and must not claim
     /// success unsaved.
@@ -128,15 +198,16 @@ impl State {
         &mut self,
         saver: &Saver,
         epoch: Option<ReviewEpoch>,
-        files: &[(PathBuf, FileDecision)],
+        files: &[PlannedFile],
         kept: Vec<(PathBuf, Kept)>,
         undo_of: Option<DecisionId>,
     ) -> Result<DecisionId> {
-        for (path, decision) in files {
-            let unchanged = self
-                .files
-                .get(path)
-                .is_some_and(|file| file.layers == decision.before);
+        for PlannedFile { path, decision, .. } in files {
+            let unchanged = match self.files.get(path) {
+                Some(file) => file.layers == decision.before,
+                // A rewind also writes files no session reviews.
+                None => decision.before.layers().is_empty(),
+            };
             ensure!(
                 unchanged,
                 "{} changed while the decision was being written",
@@ -147,16 +218,16 @@ impl State {
             undo_of.is_some() || epoch.is_some(),
             "a decision needs an epoch"
         );
-        let paths: Vec<&PathBuf> = files.iter().map(|(path, _)| path).collect();
+        let paths: Vec<&PathBuf> = files.iter().map(|file| &file.path).collect();
         self.ensure_saved(saver, &paths)?;
-        for (path, decision) in files {
+        for PlannedFile { path, decision, .. } in files {
             if let Some(file) = self.files.get_mut(path) {
                 file.layers = decision.after.clone();
             }
         }
         // One transaction: when it fails, the ledger still holds every file as it was before.
         if let Err(error) = self.save_now(saver, &paths) {
-            for (path, decision) in files {
+            for PlannedFile { path, decision, .. } in files {
                 if let Some(file) = self.files.get_mut(path) {
                     file.layers = decision.before.clone();
                 }
@@ -286,6 +357,7 @@ enum LedgerWrite {
 /// against the disk.
 pub struct Restored {
     snapshot: LedgerSnapshot,
+    turn_files: HashMap<u64, (String, HashSet<PathBuf>)>,
     disk: HashMap<PathBuf, Option<String>>,
 }
 
@@ -297,9 +369,9 @@ pub struct DiskBackend {
     resolver: Rc<dyn PathResolver>,
     state: Rc<RefCell<State>>,
     writes: mpsc::UnboundedSender<LedgerWrite>,
-    /// The latest recorded agent write. Each one waits for the one before, so two writes to a
-    /// file are never applied out of order.
-    last_agent_write: RefCell<Option<Shared<Task<()>>>>,
+    /// The latest recorded agent write, turn end or rewind. Each one waits for the one before,
+    /// so two writes to a file are never applied out of order.
+    last_agent_write: Rc<RefCell<Option<Shared<Task<()>>>>>,
     /// Lets tests write a file while a decision is being written to it.
     pub(crate) write_hooks: RefCell<Arc<WriteHooks>>,
     /// Where garbage collection sends expired kept files; tests swap the system trash out.
@@ -316,7 +388,13 @@ impl DiskBackend {
         for file in &snapshot.files {
             disk.insert(file.abs_path.clone(), read_text(&file.abs_path)?);
         }
-        Ok(Restored { snapshot, disk })
+        // The review does not depend on this, so it does not fail with it.
+        let turn_files = ledger.files_by_turn().log_err().unwrap_or_default();
+        Ok(Restored {
+            snapshot,
+            turn_files,
+            disk,
+        })
     }
 
     pub fn new(
@@ -335,6 +413,13 @@ impl DiskBackend {
         for session in &restored.snapshot.sessions {
             if session.end_status.as_deref() == Some("partial") {
                 state.partial.insert(session_key(session));
+            }
+        }
+        for (turn, (session, files)) in restored.turn_files {
+            if let Some(session) = sessions.get(&session) {
+                state
+                    .turn_files
+                    .insert(TurnId(turn), (session.clone(), files));
             }
         }
         for file in restored.snapshot.files {
@@ -426,7 +511,7 @@ impl DiskBackend {
             resolver,
             state: Rc::new(RefCell::new(state)),
             writes,
-            last_agent_write: RefCell::new(None),
+            last_agent_write: Rc::default(),
             write_hooks: RefCell::new(Arc::new(WriteHooks::default())),
             trash: Arc::new(crate::ledger::move_to_trash),
             _writer: writer,
@@ -460,7 +545,6 @@ impl DiskBackend {
         }
     }
 
-    /// A person changed a file (the plugin reports buffer edits and saves).
     /// Clean the ledger up (Q11) and tell the person about kept files that hold text written
     /// after a decision, which are never removed automatically.
     pub fn collect_garbage(
@@ -492,6 +576,7 @@ impl DiskBackend {
         })
     }
 
+    /// A person changed a file; `content` is what the file on disk now holds.
     pub fn note_human_edit(
         &self,
         abs_path: &Path,
@@ -522,19 +607,33 @@ impl DiskBackend {
         let changed = {
             let mut state = self.state.borrow_mut();
             if origin == Origin::Human {
-                let sessions: Vec<SessionKey> = state.turn_baselines.keys().cloned().collect();
-                for session in sessions {
-                    let untouched = state
+                state
+                    .person_text
+                    .insert(path.clone(), content_hash(content.as_bytes()));
+                let sessions: Vec<(SessionKey, TurnId)> = state
+                    .turn_baselines
+                    .iter()
+                    .map(|(session, (turn, _))| (session.clone(), *turn))
+                    .collect();
+                for (session, turn) in sessions {
+                    let unreviewed = state
                         .files
                         .get(&path)
                         .is_none_or(|file| !file.info.values().any(|info| info.session == session));
-                    if untouched && let Some(baselines) = state.turn_baselines.get_mut(&session) {
+                    let untouched = state
+                        .turn_files
+                        .get(&turn)
+                        .is_none_or(|(_, files)| !files.contains(&path));
+                    if (unreviewed || untouched)
+                        && let Some((_, baselines)) = state.turn_baselines.get_mut(&session)
+                    {
                         Arc::make_mut(baselines)
                             .follow_person_edit(&self.ledger, &path)
                             .log_err();
                     }
                 }
             }
+            state.observe(&path, std::fs::symlink_metadata(&path).is_ok());
             match state.files.get_mut(&path) {
                 Some(file) if file.layers.current() != content => {
                     match origin {
@@ -628,7 +727,7 @@ impl DiskBackend {
         &self,
         places: &[(PathBuf, LayerId, usize)],
         mut decide: impl FnMut(&mut FileLayers, LayerId, &[usize]) -> Result<FileDecision>,
-    ) -> Result<Vec<(PathBuf, FileDecision)>> {
+    ) -> Result<Vec<PlannedFile>> {
         let mut groups: BTreeMap<(PathBuf, LayerId), Vec<usize>> = BTreeMap::new();
         for (path, layer, index) in places {
             groups
@@ -650,7 +749,12 @@ impl DiskBackend {
         }
         Ok(planned
             .into_iter()
-            .map(|(path, (before, after))| (path, FileDecision { before, after }))
+            .map(|(path, (before, after))| PlannedFile {
+                path,
+                decision: FileDecision { before, after },
+                existence: None,
+                mode: None,
+            })
             .collect())
     }
 
@@ -672,154 +776,69 @@ impl DiskBackend {
         Ok(())
     }
 
-    /// Write every file whose text a decision changes, then commit the decision. Files are only
-    /// overwritten while they still hold what the tracker last saw.
-    fn apply(
-        &self,
-        epoch: Option<ReviewEpoch>,
-        files: Vec<(PathBuf, FileDecision)>,
-        undo_of: Option<DecisionId>,
-        kind: &'static str,
-        cx: &mut Context<AgentChangeTracker>,
-    ) -> Task<Result<DecisionId>> {
-        let writes: Vec<(PathBuf, String, Option<String>)> = {
-            let state = self.state.borrow();
-            files
-                .iter()
-                .filter(|(_, decision)| decision.before.current() != decision.after.current())
-                .map(|(path, decision)| {
-                    let delete = state.files.get(path).is_some_and(|file| {
-                        decision.after.current().is_empty()
-                            && decision.after.layers().iter().all(|layer| {
-                                file.info.get(&layer.id).is_some_and(|info| info.created)
-                                    && layer.review.baseline().is_empty()
-                            })
-                    });
-                    (
-                        path.clone(),
-                        decision.before.current().to_owned(),
-                        (!delete).then(|| decision.after.current().to_owned()),
-                    )
-                })
-                .collect()
-        };
-        {
-            let paths: Vec<&PathBuf> = files.iter().map(|(path, _)| path).collect();
-            if let Err(error) = self.state.borrow_mut().ensure_saved(&self.saver, &paths) {
-                return Task::ready(Err(error));
-            }
+    fn handles(&self) -> Handles {
+        Handles {
+            ledger: self.ledger.clone(),
+            saver: self.saver.clone(),
+            resolver: self.resolver.clone(),
+            state: self.state.clone(),
+            writes: self.writes.clone(),
+            hooks: self.write_hooks.borrow().clone(),
         }
-        let (session, epoch_number) = {
-            let state = self.state.borrow();
-            let epoch = epoch.or_else(|| {
-                undo_of.and_then(|id| state.decisions.get(&id).map(|decision| decision.epoch))
-            });
-            let session = epoch
-                .and_then(|epoch| state.epochs.get(&epoch))
-                .map(session_id)
-                .unwrap_or_default();
-            (session, epoch.map(|epoch| epoch.0).unwrap_or(0))
-        };
-        let keeper = Arc::new(Keeper::new(self.ledger.kept_directory(&session)));
-        let state = self.state.clone();
-        let saver = self.saver.clone();
-        let ledger = self.ledger.clone();
-        let resolver = self.resolver.clone();
-        let hooks = self.write_hooks.borrow().clone();
-        cx.spawn(async move |this, cx| {
-            let files_for_record = files.clone();
-            let (decision_row, written, result) = cx
-                .background_spawn({
-                    let keeper = keeper.clone();
-                    let ledger = ledger.clone();
-                    async move {
-                        // Durable before the swap, so a kill while the new text is being put in
-                        // place can still be finished or dropped from these two snapshots.
-                        let decision_row =
-                            ledger.begin_applying(epoch_number, kind, &files_for_record)?;
-                        let (written, result) = write_files(writes, &hooks, &keeper).await;
-                        if result.is_ok() {
-                            let point = match kind {
-                                "undo" => "undo",
-                                "reject" => "reject",
-                                _ => "",
-                            };
-                            if !point.is_empty() {
-                                crash_point(point);
-                            }
-                        }
-                        anyhow::Ok((decision_row, written, result))
-                    }
-                })
-                .await?;
-            let unrecorded = record_kept_files(&ledger, &session, &written.kept);
-            this.update(cx, |_, cx| {
-                report_kept_files(resolver.as_ref(), &written.kept, &unrecorded, cx)
-            })?;
-            if let Err(error) = result {
-                ledger.cancel_decision(decision_row).log_err();
-                return Err(error);
-            }
-            let committed =
-                state
-                    .borrow_mut()
-                    .commit(&saver, epoch, &files, written.kept.clone(), undo_of);
-            let id = match committed {
-                Ok(id) => {
-                    if let Err(error) = ledger.finish_decision(decision_row) {
-                        log::error!("marking decision {decision_row} applied failed: {error:#}");
-                    }
-                    id
-                }
-                Err(error) => {
-                    // The decision is not recorded, so its text must not stay on disk either.
-                    // Leave the applying row if the reverse fails: reopening compares the file
-                    // with the snapshots and finishes or drops it.
-                    let reverse = reverse_writes(written.written);
-                    let (reversed, result) = cx
-                        .background_spawn(async move {
-                            write_files(reverse, &WriteHooks::default(), &keeper).await
-                        })
-                        .await;
-                    let unrecorded = record_kept_files(&ledger, &session, &reversed.kept);
-                    this.update(cx, |_, cx| {
-                        report_kept_files(resolver.as_ref(), &reversed.kept, &unrecorded, cx)
-                    })?;
-                    if result.is_ok() {
-                        ledger.cancel_decision(decision_row).log_err();
-                    }
-                    result
-                        .context("undoing the disk writes of a decision that could not be saved")
-                        .log_err();
-                    return Err(error);
-                }
-            };
-            this.update(cx, |_, cx| {
-                let paths = files
-                    .iter()
-                    .filter_map(|(path, _)| resolver.project_path(path, cx))
-                    .collect();
-                cx.emit(ChangeEvent::DecisionApplied { id });
-                cx.emit(ChangeEvent::HunksChanged { paths });
-                cx.notify();
-            })?;
-            Ok(id)
-        })
     }
 
-    fn undo_files(&self, id: DecisionId) -> Result<Vec<(PathBuf, FileDecision)>> {
+    /// Run `work` after everything already queued behind [`DiskBackend::last_agent_write`], and
+    /// queue it there itself. It runs to its end even if the returned task is dropped.
+    fn queue<T: Send + 'static>(
+        &self,
+        work: impl AsyncFnOnce(gpui::WeakEntity<AgentChangeTracker>, &mut gpui::AsyncApp) -> Result<T>
+        + 'static,
+        cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<T>> {
+        let previous = self.last_agent_write.borrow().clone();
+        let (done, result) = oneshot::channel();
+        let task = cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            if done.send(work(this, cx).await).is_err() {
+                log::debug!("nobody waits for this change tracker step");
+            }
+        });
+        self.last_agent_write.replace(Some(task.shared()));
+        cx.background_spawn(async move { result.await.context("the change tracker closed")? })
+    }
+
+    fn query<T: Send + 'static>(
+        &self,
+        cx: &App,
+        query: impl FnOnce(&Ledger) -> Result<T> + Send + 'static,
+    ) -> Task<Result<T>> {
+        let ledger = self.ledger.clone();
+        cx.background_spawn(async move { query(&ledger) })
+    }
+
+    fn undo_files(&self, id: DecisionId) -> Result<Vec<PlannedFile>> {
         let state = self.state.borrow();
         let decision = state
             .decisions
             .get(&id)
             .ok_or_else(|| anyhow!("unknown decision"))?;
         ensure!(!decision.undone, "decision already undone");
-        for (path, file_decision) in &decision.files {
-            let current = state
-                .files
-                .get(path)
-                .map(|file| &file.layers)
-                .ok_or_else(|| anyhow!("{} is no longer tracked", path.display()))?;
+        for PlannedFile {
+            path,
+            decision: file_decision,
+            ..
+        } in &decision.files
+        {
+            let Some(current) = state.files.get(path).map(|file| &file.layers) else {
+                ensure!(
+                    file_decision.after.layers().is_empty(),
+                    "{} is no longer tracked",
+                    path.display()
+                );
+                continue;
+            };
             ensure!(
                 *current == file_decision.after,
                 "{} changed after the decision; undo would discard those changes",
@@ -832,28 +851,39 @@ impl DiskBackend {
         Ok(decision
             .files
             .iter()
-            .map(|(path, file_decision)| {
+            .map(|file| {
+                let PlannedFile {
+                    path,
+                    decision: file_decision,
+                    existence,
+                    ..
+                } = file;
                 let mut after = file_decision.before.clone();
-                let grown = decision
+                let kept = decision
                     .kept
                     .iter()
                     .find(|(kept_path, _)| kept_path == path)
-                    .and_then(|(_, kept)| {
-                        read_text(&kept.path)
-                            .log_err()
-                            .flatten()
-                            .filter(|text| *text != kept.read)
-                    });
+                    .map(|(_, kept)| kept);
+                let grown = kept.and_then(|kept| {
+                    read_text(&kept.path)
+                        .log_err()
+                        .flatten()
+                        .filter(|text| *text != kept.read)
+                });
                 if let Some(text) = grown {
                     after.human_edit(text);
                 }
-                (
-                    path.clone(),
-                    FileDecision {
+                PlannedFile {
+                    path: path.clone(),
+                    decision: FileDecision {
                         before: file_decision.after.clone(),
                         after,
                     },
-                )
+                    existence: existence.map(|(before, after)| (after, before)),
+                    mode: kept
+                        .and_then(|kept| std::fs::metadata(&kept.path).ok())
+                        .and_then(|metadata| crate::checkpoints::mode_of(&metadata)),
+                }
             })
             .collect())
     }
@@ -930,86 +960,12 @@ impl DiskBackend {
             .collect()
     }
 
-    fn session_summary(&self, session: &SessionKey, cx: &App) -> ChangeEvent {
-        let state = self.state.borrow();
-        let mut pending = 0;
-        let mut files = 0;
-        for (path, file) in &state.files {
-            let in_file: usize = file
-                .info
-                .iter()
-                .filter(|(_, info)| info.session == *session)
-                .map(|(layer, _)| {
-                    file.layers
-                        .hunks(*layer)
-                        .iter()
-                        .filter(|hunk| hunk.status == ReviewStatus::Pending)
-                        .count()
-                })
-                .sum();
-            if in_file > 0 && self.resolver.project_path(path, cx).is_some() {
-                pending += in_file;
-                files += 1;
-            }
-        }
-        ChangeEvent::SessionSummary {
-            session: session.clone(),
-            pending,
-            files,
-        }
-    }
-}
-
-impl ChangeTrackerBackend for DiskBackend {
-    fn begin_turn(
-        &self,
-        session: SessionKey,
-        worktrees: &[Arc<Path>],
-        cx: &mut Context<AgentChangeTracker>,
-    ) -> Task<Result<TurnId>> {
-        let ledger = self.ledger.clone();
-        let worktrees = worktrees.to_vec();
-        let stored = StoredSession {
-            id: session_id(&session),
-            provider: session.provider.0.to_string(),
-            label: session.label.to_string(),
-            started_at: unix_now(),
-            ended_at: None,
-            end_status: None,
-        };
-        let state = self.state.clone();
-        cx.spawn(async move |_, cx| {
-            let (ledger_turn, baselines) = cx
-                .background_spawn(async move {
-                    ledger.record_session(&stored)?;
-                    let turn = ledger.begin_turn(&stored.id, unix_now())?;
-                    let baselines = TurnBaselines::capture(&ledger, &worktrees).await?;
-                    anyhow::Ok((turn, baselines))
-                })
-                .await?;
-            if baselines.over_budget {
-                log::warn!(
-                    "agent session {}: shadow copies passed their size limit; some files have no baseline",
-                    session.label
-                );
-            }
-            let mut state = state.borrow_mut();
-            let id = TurnId(state.next_turn);
-            state.next_turn += 1;
-            state.turns.insert(id, (session.clone(), ledger_turn));
-            state.partial.remove(&session);
-            state.turn_baselines.insert(session, Arc::new(baselines));
-            Ok(id)
-        })
-    }
-
-    fn capture_baseline(
+    fn capture_review_baseline(
         &self,
         session: &SessionKey,
-        path: &Path,
+        path: PathBuf,
         cx: &mut Context<AgentChangeTracker>,
     ) -> Task<Result<BaselineSource>> {
-        let path = normalize(path);
         {
             let state = self.state.borrow();
             if let Some(capture) = state.captures.get(&(session.clone(), path.clone())) {
@@ -1055,6 +1011,614 @@ impl ChangeTrackerBackend for DiskBackend {
         })
     }
 
+    fn session_summary(&self, session: &SessionKey, cx: &App) -> ChangeEvent {
+        let state = self.state.borrow();
+        let mut pending = 0;
+        let mut files = 0;
+        for (path, file) in &state.files {
+            let in_file: usize = file
+                .info
+                .iter()
+                .filter(|(_, info)| info.session == *session)
+                .map(|(layer, _)| {
+                    file.layers
+                        .hunks(*layer)
+                        .iter()
+                        .filter(|hunk| hunk.status == ReviewStatus::Pending)
+                        .count()
+                })
+                .sum();
+            if in_file > 0 && self.resolver.project_path(path, cx).is_some() {
+                pending += in_file;
+                files += 1;
+            }
+        }
+        ChangeEvent::SessionSummary {
+            session: session.clone(),
+            pending,
+            files,
+        }
+    }
+}
+
+/// What a step that outlives the call that started it needs from the backend.
+#[derive(Clone)]
+struct Handles {
+    ledger: Arc<Ledger>,
+    saver: Arc<Saver>,
+    resolver: Rc<dyn PathResolver>,
+    state: Rc<RefCell<State>>,
+    writes: mpsc::UnboundedSender<LedgerWrite>,
+    hooks: Arc<WriteHooks>,
+}
+
+impl Handles {
+    /// Write every file whose text a decision changes, then commit the decision. Files are only
+    /// overwritten while they still hold what the tracker last saw.
+    fn apply(
+        self,
+        epoch: Option<ReviewEpoch>,
+        files: Vec<PlannedFile>,
+        undo_of: Option<DecisionId>,
+        kind: &'static str,
+        cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<DecisionId>> {
+        let Handles {
+            ledger,
+            saver,
+            resolver,
+            state: shared_state,
+            hooks,
+            ..
+        } = self;
+        let writes: Vec<(PathBuf, String, Option<String>)> = {
+            let state = shared_state.borrow();
+            files
+                .iter()
+                .filter(|file| {
+                    file.decision.before.current() != file.decision.after.current()
+                        || file
+                            .existence
+                            .is_some_and(|(before, after)| before != after)
+                })
+                .map(|file| {
+                    let PlannedFile {
+                        path,
+                        decision,
+                        existence,
+                        ..
+                    } = file;
+                    let delete = match existence {
+                        Some((_, exists_after)) => !exists_after,
+                        None => state.files.get(path).is_some_and(|file| {
+                            decision.after.current().is_empty()
+                                && decision.after.layers().iter().all(|layer| {
+                                    file.info.get(&layer.id).is_some_and(|info| info.created)
+                                        && layer.review.baseline().is_empty()
+                                })
+                        }),
+                    };
+                    (
+                        path.clone(),
+                        decision.before.current().to_owned(),
+                        (!delete).then(|| decision.after.current().to_owned()),
+                    )
+                })
+                .collect()
+        };
+        {
+            let paths: Vec<&PathBuf> = files.iter().map(|file| &file.path).collect();
+            let saved = shared_state.borrow_mut().ensure_saved(&saver, &paths);
+            if let Err(error) = saved {
+                return Task::ready(Err(error));
+            }
+        }
+        let (session, epoch_number) = {
+            let state = shared_state.borrow();
+            let epoch = epoch.or_else(|| {
+                undo_of.and_then(|id| state.decisions.get(&id).map(|decision| decision.epoch))
+            });
+            let session = epoch
+                .and_then(|epoch| state.epochs.get(&epoch))
+                .map(session_id)
+                .unwrap_or_default();
+            (session, epoch.map(|epoch| epoch.0).unwrap_or(0))
+        };
+        let keeper = Arc::new(Keeper::new(ledger.kept_directory(&session)));
+        let state = shared_state;
+        cx.spawn(async move |this, cx| {
+            let files_for_record: Vec<_> = files
+                .iter()
+                .map(|file| (file.path.clone(), file.decision.clone()))
+                .collect();
+            let existence: Option<Vec<_>> = files.iter().map(|file| file.existence).collect();
+            let modes: Vec<_> = files
+                .iter()
+                .filter_map(|file| Some((file.path.clone(), file.mode?)))
+                .collect();
+            let (decision_row, written, result) = cx
+                .background_spawn({
+                    let keeper = keeper.clone();
+                    let ledger = ledger.clone();
+                    async move {
+                        // Durable before the swap, so a kill while the new text is being put in
+                        // place can still be finished or dropped from these two snapshots.
+                        let decision_row = ledger.begin_applying(
+                            epoch_number,
+                            kind,
+                            &files_for_record,
+                            existence.as_deref(),
+                        )?;
+                        let (written, result) = write_files(writes, &hooks, &keeper).await;
+                        if result.is_ok() {
+                            restore_modes(&modes, &written.written);
+                            if matches!(kind, "undo" | "reject" | "rewind") {
+                                crash_point(kind);
+                            }
+                        }
+                        anyhow::Ok((decision_row, written, result))
+                    }
+                })
+                .await?;
+            let unrecorded = record_kept_files(&ledger, &session, &written.kept);
+            this.update(cx, |_, cx| {
+                report_kept_files(resolver.as_ref(), &written.kept, &unrecorded, cx)
+            })?;
+            if let Err(error) = result {
+                ledger.cancel_decision(decision_row).log_err();
+                if kind == "rewind" {
+                    return Err(RewindFailed {
+                        files: written.failed,
+                    }
+                    .into());
+                }
+                return Err(error);
+            }
+            let committed =
+                state
+                    .borrow_mut()
+                    .commit(&saver, epoch, &files, written.kept.clone(), undo_of);
+            let left: Vec<_> = written
+                .written
+                .iter()
+                .map(|file| {
+                    let hash = |text: &str| content_hash(text.as_bytes());
+                    (
+                        file.path.clone(),
+                        if file.existed {
+                            hash(&file.original)
+                        } else {
+                            MISSING.to_owned()
+                        },
+                        file.content
+                            .as_deref()
+                            .map_or_else(|| MISSING.to_owned(), hash),
+                    )
+                })
+                .collect();
+            let id = match committed {
+                Ok(id) => {
+                    if let Err(error) = ledger.finish_decision(decision_row) {
+                        log::error!("marking decision {decision_row} applied failed: {error:#}");
+                    }
+                    {
+                        let mut state = state.borrow_mut();
+                        for (path, _, after) in &left {
+                            state.observe(path, after != MISSING);
+                        }
+                    }
+                    // When this fails, a later rewind keeps these files instead of restoring them.
+                    cx.background_spawn({
+                        let ledger = ledger.clone();
+                        async move { ledger.follow_decision(&left) }
+                    })
+                    .await
+                    .log_err();
+                    id
+                }
+                Err(error) => {
+                    // The decision is not recorded, so its text must not stay on disk either.
+                    // Leave the applying row if the reverse fails: reopening compares the file
+                    // with the snapshots and finishes or drops it.
+                    let reverse = reverse_writes(written.written);
+                    let (reversed, result) = cx
+                        .background_spawn(async move {
+                            write_files(reverse, &WriteHooks::default(), &keeper).await
+                        })
+                        .await;
+                    let unrecorded = record_kept_files(&ledger, &session, &reversed.kept);
+                    this.update(cx, |_, cx| {
+                        report_kept_files(resolver.as_ref(), &reversed.kept, &unrecorded, cx)
+                    })?;
+                    if result.is_ok() {
+                        ledger.cancel_decision(decision_row).log_err();
+                    }
+                    result
+                        .context("undoing the disk writes of a decision that could not be saved")
+                        .log_err();
+                    return Err(error);
+                }
+            };
+            this.update(cx, |_, cx| {
+                let paths = files
+                    .iter()
+                    .filter_map(|file| resolver.project_path(&file.path, cx))
+                    .collect();
+                cx.emit(ChangeEvent::DecisionApplied { id });
+                cx.emit(ChangeEvent::HunksChanged { paths });
+                cx.notify();
+            })?;
+            Ok(id)
+        })
+    }
+
+    async fn plan_rewind(
+        &self,
+        session: &SessionKey,
+        to_before_turn_no: u32,
+        cx: &mut gpui::AsyncApp,
+    ) -> Result<RewindPlan> {
+        ensure!(
+            self.state.borrow().live_turn(session).is_none(),
+            "the agent is still working; stop it before rewinding"
+        );
+        let ledger = self.ledger.clone();
+        let session = session.clone();
+        cx.background_spawn(async move {
+            let id = session_id(&session);
+            let input = ledger.rewind_input(session, &id, to_before_turn_no, &session_key)?;
+            Ok(plan_rewind(input, &read_state, &|hash| {
+                ledger.text_blob(&crate::ledger::BlobKey(hash.to_owned()))
+            }))
+        })
+        .await
+    }
+
+    /// Turn a plan's files into a decision. A file that changed without the tracker hearing of it
+    /// is brought up to date first, as an outside edit.
+    fn rewind_decision(&self, session: &SessionKey, files: &[RewindFile]) -> Vec<PlannedFile> {
+        let mut state = self.state.borrow_mut();
+        let mut planned = Vec::with_capacity(files.len());
+        for file in files {
+            let path = &file.abs_path;
+            let current = file.current.clone().unwrap_or_default();
+            let stale = state
+                .files
+                .get(path)
+                .is_some_and(|tracked| tracked.layers.current() != current);
+            if stale {
+                state.observe(path, file.current.is_some());
+                if let Some(tracked) = state.files.get_mut(path) {
+                    tracked.layers.external_edit(current.clone());
+                }
+                // The decision saves the file again, and is refused when that fails.
+                drop(state.queue_save(&self.writes, path));
+            }
+            let tracked = state.files.get(path);
+            let layer = tracked.and_then(|tracked| {
+                tracked
+                    .layers
+                    .layers()
+                    .iter()
+                    .map(|layer| layer.id)
+                    .find(|layer| {
+                        tracked
+                            .info
+                            .get(layer)
+                            .is_some_and(|info| info.session == *session)
+                    })
+            });
+            let mut layers = tracked.map_or_else(
+                || FileLayers::new(current),
+                |tracked| tracked.layers.clone(),
+            );
+            planned.push(PlannedFile {
+                path: path.clone(),
+                decision: layers.rewind(
+                    layer,
+                    file.target.clone().unwrap_or_default(),
+                    file.nothing_earlier,
+                ),
+                existence: Some((file.current.is_some(), file.target.is_some())),
+                mode: file.mode.filter(|_| file.current.is_none()),
+            });
+        }
+        planned
+    }
+}
+
+/// What recording a turn's change to a file needs from memory.
+struct Touch {
+    turn: TurnId,
+    session_id: String,
+    path: PathBuf,
+    /// The file as the tracker last saw it, if that was during the turn.
+    seen: Option<FileState>,
+    baselines: Option<Arc<TurnBaselines>>,
+    person_text: Option<String>,
+}
+
+impl Touch {
+    /// Make sure the turn has a checkpoint of the file from before the write. `disk` is the file
+    /// right before the write, when the write went through a gate.
+    async fn before_write(&self, ledger: &Ledger, disk: Option<FileState>) -> Result<()> {
+        let turn = self.turn.0;
+        if let Some(checkpoint) = ledger.checkpoint_of(turn, &self.path)? {
+            let found = disk
+                .as_ref()
+                .or(self.seen.as_ref())
+                .and_then(FileState::hash);
+            let expected = checkpoint.left_hash.unwrap_or(checkpoint.before_hash);
+            if let Some(found) = found
+                && found != expected
+            {
+                let outsider = if self.person_text.as_ref() == Some(&found) {
+                    Some(Outsider::Person)
+                } else {
+                    ledger
+                        .left_by_other_session(turn, &self.session_id, &self.path, &found)?
+                        .map(Outsider::Session)
+                };
+                // Anything else is a command of the turn itself, such as a formatter.
+                if let Some(outsider) = outsider {
+                    ledger.mark_mixed(turn, &self.path, &outsider)?;
+                }
+            }
+            return Ok(());
+        }
+        let start = match (&self.seen, &self.baselines) {
+            (Some(seen), _) => seen.clone(),
+            (None, Some(baselines)) => baselines
+                .start_states(ledger, std::slice::from_ref(&self.path))
+                .await?
+                .remove(&self.path)
+                .unwrap_or(FileState::Uncaptured(NotCapturedReason::NoEarlierCopy)),
+            (None, None) => FileState::Uncaptured(NotCapturedReason::NoEarlierCopy),
+        };
+        let (before, unreported) = match (start, disk) {
+            (
+                FileState::Uncaptured(
+                    NotCapturedReason::NoEarlierCopy | NotCapturedReason::TurnLimit,
+                ),
+                Some(disk),
+            ) => (disk, false),
+            (start, Some(disk)) => {
+                let changed = start.hash() != disk.hash();
+                (start, changed)
+            }
+            (start, None) => (start, false),
+        };
+        ledger.checkpoint_before(turn, &self.session_id, &self.path, &before, unreported)
+    }
+
+    async fn after_write(&self, ledger: &Ledger) -> Result<()> {
+        self.before_write(ledger, None).await?;
+        let after = read_state(&self.path)?;
+        ledger.checkpoint_after(self.turn.0, &self.path, &after, false)
+    }
+}
+
+/// Finish the checkpoints of a turn that ended: find what its commands changed, and drop the
+/// files it did not change after all.
+async fn settle_turn(
+    ledger: &Ledger,
+    turn: TurnId,
+    session_id: &str,
+    baselines: Option<Arc<TurnBaselines>>,
+    seen: HashMap<PathBuf, FileState>,
+    person_text: HashMap<PathBuf, String>,
+) -> Result<HashSet<PathBuf>> {
+    let known = ledger.checkpoints_of(turn.0)?;
+    let (candidates, complete) = match &baselines {
+        Some(baselines) => match baselines.changed_candidates().await {
+            Ok(candidates) => (candidates, true),
+            Err(error) => {
+                log::error!("finding the files a turn's commands changed: {error:#}");
+                (Vec::new(), false)
+            }
+        },
+        None => (Vec::new(), false),
+    };
+    let left_by_someone_else = |path: &Path, hash: &str| -> Result<bool> {
+        Ok(person_text.get(path).is_some_and(|text| text == hash)
+            || ledger
+                .left_by_other_session(turn.0, session_id, path, hash)?
+                .is_some())
+    };
+
+    let mut settled = Vec::new();
+    for (path, checkpoint) in &known {
+        if checkpoint.not_captured.is_some() {
+            continue;
+        }
+        let after =
+            read_state(path).unwrap_or(FileState::Uncaptured(NotCapturedReason::Unreadable));
+        let hash = after.hash();
+        if hash.is_some() && hash == checkpoint.left_hash {
+            continue;
+        }
+        if let Some(hash) = &hash
+            && left_by_someone_else(path, hash)?
+        {
+            continue;
+        }
+        settled.push(SettledFile {
+            path: path.clone(),
+            before: None,
+            after,
+        });
+    }
+
+    let mut changed = Vec::new();
+    for path in candidates {
+        if known.contains_key(&path)
+            || baselines
+                .as_ref()
+                .is_some_and(|baselines| baselines.is_unchanged(&path))
+        {
+            continue;
+        }
+        if changed.len() >= COMMAND_FILE_LIMIT {
+            let over_limit = FileState::Uncaptured(NotCapturedReason::TurnLimit);
+            settled.push(SettledFile {
+                path,
+                before: Some(over_limit.clone()),
+                after: over_limit,
+            });
+            continue;
+        }
+        let after =
+            read_state(&path).unwrap_or(FileState::Uncaptured(NotCapturedReason::Unreadable));
+        if let Some(hash) = after.hash()
+            && left_by_someone_else(&path, &hash)?
+        {
+            continue;
+        }
+        changed.push((path, after));
+    }
+    let unseen: Vec<PathBuf> = changed
+        .iter()
+        .map(|(path, _)| path)
+        .filter(|path| !seen.contains_key(*path))
+        .cloned()
+        .collect();
+    let mut start_states = match &baselines {
+        Some(baselines) => baselines.start_states(ledger, &unseen).await?,
+        None => HashMap::default(),
+    };
+    start_states.extend(seen);
+    for (path, after) in changed {
+        let before = start_states
+            .remove(&path)
+            .unwrap_or(FileState::Uncaptured(NotCapturedReason::NoEarlierCopy));
+        let same = before.hash().is_some() && before.hash() == after.hash();
+        // Links and submodules that were there all along are listed as candidates too.
+        let never_a_file =
+            after == FileState::Uncaptured(NotCapturedReason::NotAFile) && before.text().is_none();
+        if !same && !never_a_file {
+            settled.push(SettledFile {
+                path,
+                before: Some(before),
+                after,
+            });
+        }
+    }
+    ledger.settle_turn(turn.0, session_id, &settled, complete)?;
+    Ok(ledger.checkpoints_of(turn.0)?.into_keys().collect())
+}
+
+fn restore_modes(modes: &[(PathBuf, u32)], written: &[Written]) {
+    #[cfg(unix)]
+    for (path, mode) in modes {
+        use std::os::unix::fs::PermissionsExt as _;
+        let recreated = written
+            .iter()
+            .any(|written| written.path == *path && !written.existed && written.content.is_some());
+        if recreated
+            && let Err(error) =
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode))
+        {
+            log::error!("restoring the permissions of {}: {error}", path.display());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (modes, written);
+    }
+}
+
+impl ChangeTrackerBackend for DiskBackend {
+    fn note_person_saved(
+        &self,
+        path: &Path,
+        content: String,
+        cx: &mut Context<AgentChangeTracker>,
+    ) {
+        self.note_human_edit(path, content, cx);
+    }
+    fn begin_turn(
+        &self,
+        session: SessionKey,
+        worktrees: &[Arc<Path>],
+        cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<TurnId>> {
+        let ledger = self.ledger.clone();
+        let worktrees = worktrees.to_vec();
+        let stored = StoredSession {
+            id: session_id(&session),
+            provider: session.provider.0.to_string(),
+            label: session.label.to_string(),
+            started_at: unix_now(),
+            ended_at: None,
+            end_status: None,
+        };
+        let state = self.state.clone();
+        let previous = self.last_agent_write.borrow().clone();
+        cx.spawn(async move |_, cx| {
+            // The session's last turn may still be looking for what its commands changed.
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let observations = state.borrow().observations;
+            let (ledger_turn, baselines) = cx
+                .background_spawn(async move {
+                    ledger.record_session(&stored)?;
+                    let turn = ledger.begin_turn(&stored.id, unix_now())?;
+                    let baselines = TurnBaselines::capture(&ledger, &worktrees).await?;
+                    anyhow::Ok((turn, baselines))
+                })
+                .await?;
+            if baselines.over_budget {
+                log::warn!(
+                    "agent session {}: shadow copies passed their size limit; some files have no baseline",
+                    session.label
+                );
+            }
+            let mut state = state.borrow_mut();
+            let id = TurnId(ledger_turn);
+            state.turns.insert(id, (session.clone(), observations));
+            state.partial.remove(&session);
+            state
+                .turn_baselines
+                .insert(session, (id, Arc::new(baselines)));
+            Ok(id)
+        })
+    }
+
+    fn capture_baseline(
+        &self,
+        session: &SessionKey,
+        path: &Path,
+        cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<BaselineSource>> {
+        let path = normalize(path);
+        let review = self.capture_review_baseline(session, path.clone(), cx);
+        let turn = self.state.borrow().live_turn(session);
+        let Some(turn) = turn.filter(|_| self.ledger.checkpoints_unavailable().is_none()) else {
+            return review;
+        };
+        let previous = self.last_agent_write.borrow().clone();
+        let state = self.state.clone();
+        let ledger = self.ledger.clone();
+        let session = session.clone();
+        cx.spawn(async move |_, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let touch = state.borrow_mut().touch(&session, turn, &path);
+            if let Some(touch) = touch {
+                cx.background_spawn(async move {
+                    let disk = read_state(&touch.path)?;
+                    touch.before_write(&ledger, Some(disk)).await
+                })
+                .await
+                // The agent may still write: the review baseline is what gates it.
+                .log_err();
+            }
+            review.await
+        })
+    }
+
     fn record_agent_write(
         &self,
         session: &SessionKey,
@@ -1068,189 +1632,258 @@ impl ChangeTrackerBackend for DiskBackend {
         let state = self.state.clone();
         let writes = self.writes.clone();
         let resolver = self.resolver.clone();
-        let previous = self.last_agent_write.borrow().clone();
-        let task = cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let (capture, has_layer, baselines, tracked_current) = {
-                let mut state = state.borrow_mut();
-                let capture = state.captures.remove(&(session.clone(), path.clone()));
-                let tracked_current = state
-                    .files
-                    .get(&path)
-                    .map(|file| file.layers.current().to_owned());
-                let has_layer = state.files.get(&path).is_some_and(|file| {
-                    file.layers.layers().iter().any(|layer| {
-                        file.info
-                            .get(&layer.id)
-                            .is_some_and(|info| info.session == session)
+        let turn = self
+            .state
+            .borrow()
+            .live_turn(&session)
+            .filter(|_| self.ledger.checkpoints_unavailable().is_none());
+        self.queue(
+            async move |this, cx| {
+                let touch = turn.and_then(|turn| state.borrow_mut().touch(&session, turn, &path));
+                if let Some(touch) = touch {
+                    cx.background_spawn({
+                        let ledger = ledger.clone();
+                        async move { touch.after_write(&ledger).await }
                     })
-                });
-                (
-                    capture,
-                    has_layer,
-                    state.turn_baselines.get(&session).cloned(),
-                    tracked_current,
-                )
-            };
-            let session_name = session_id(&session);
-            let written_path = path.clone();
-            let (written, capture) = cx
-                .background_spawn(async move {
-                    let written = read_text(&written_path)?.unwrap_or_default();
-                    let capture = match capture {
-                        Some(capture) => Some(capture),
-                        None if has_layer => None,
-                        None => {
-                            let fallback = match (tracked_current, baselines) {
-                                // Another session already wrote this file. This session's B is
-                                // the text the tracker holds, pending changes included (02a §1.5).
-                                (Some(current), _) => crate::baseline::Fallback {
-                                    source: BaselineSource::Shadow,
-                                    text: Some(current),
-                                    created: false,
-                                },
-                                (None, Some(baselines)) => {
-                                    baselines.fallback(&ledger, &written_path).await?
-                                }
-                                (None, None) => crate::baseline::Fallback {
-                                    source: BaselineSource::Unavailable,
-                                    text: None,
-                                    created: false,
-                                },
-                            };
-                            let layer = ledger.add_layer(
-                                &session_name,
-                                &written_path,
-                                fallback.text.as_deref().map(str::as_bytes),
-                                fallback.source,
-                                fallback.created,
-                            )?;
-                            Some(Capture {
-                                layer,
-                                baseline: fallback.text,
-                                source: fallback.source,
-                                created: fallback.created,
+                    .await
+                    .log_err();
+                }
+                let (capture, has_layer, baselines, tracked_current) = {
+                    let mut state = state.borrow_mut();
+                    let capture = state.captures.remove(&(session.clone(), path.clone()));
+                    let tracked_current = state
+                        .files
+                        .get(&path)
+                        .map(|file| file.layers.current().to_owned());
+                    let has_layer = state.files.get(&path).is_some_and(|file| {
+                        file.layers.layers().iter().any(|layer| {
+                            file.info
+                                .get(&layer.id)
+                                .is_some_and(|info| info.session == session)
+                        })
+                    });
+                    (
+                        capture,
+                        has_layer,
+                        state
+                            .turn_baselines
+                            .get(&session)
+                            .map(|(_, baselines)| baselines.clone()),
+                        tracked_current,
+                    )
+                };
+                let session_name = session_id(&session);
+                let written_path = path.clone();
+                let (written, exists, capture) = cx
+                    .background_spawn(async move {
+                        let written = read_text(&written_path)?;
+                        let exists = written.is_some();
+                        let written = written.unwrap_or_default();
+                        let capture = match capture {
+                            Some(capture) => Some(capture),
+                            None if has_layer => None,
+                            None => {
+                                let fallback = match (tracked_current, baselines) {
+                                    // Another session already wrote this file. This session's B is
+                                    // the text the tracker holds, pending changes included (02a §1.5).
+                                    (Some(current), _) => crate::baseline::Fallback {
+                                        source: BaselineSource::Shadow,
+                                        text: Some(current),
+                                        created: false,
+                                    },
+                                    (None, Some(baselines)) => {
+                                        baselines.fallback(&ledger, &written_path).await?
+                                    }
+                                    (None, None) => crate::baseline::Fallback {
+                                        source: BaselineSource::Unavailable,
+                                        text: None,
+                                        created: false,
+                                    },
+                                };
+                                let layer = ledger.add_layer(
+                                    &session_name,
+                                    &written_path,
+                                    fallback.text.as_deref().map(str::as_bytes),
+                                    fallback.source,
+                                    fallback.created,
+                                )?;
+                                Some(Capture {
+                                    layer,
+                                    baseline: fallback.text,
+                                    source: fallback.source,
+                                    created: fallback.created,
+                                })
+                            }
+                        };
+                        anyhow::Ok((written, exists, capture))
+                    })
+                    .await?;
+                let (saved, changed_row) = {
+                    let mut state = state.borrow_mut();
+                    let file = match state.files.entry(path.clone()) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let start = capture
+                                .as_ref()
+                                .and_then(|capture| capture.baseline.clone())
+                                .unwrap_or_default();
+                            entry.insert(TrackedFile {
+                                layers: FileLayers::new(start),
+                                info: HashMap::default(),
                             })
                         }
                     };
-                    anyhow::Ok((written, capture))
-                })
-                .await?;
-            let (saved, changed_row) = {
-                let mut state = state.borrow_mut();
-                let file = match state.files.entry(path.clone()) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        let start = capture
-                            .as_ref()
-                            .and_then(|capture| capture.baseline.clone())
-                            .unwrap_or_default();
-                        entry.insert(TrackedFile {
-                            layers: FileLayers::new(start),
-                            info: HashMap::default(),
-                        })
-                    }
-                };
-                let existing = file
-                    .layers
-                    .layers()
-                    .iter()
-                    .map(|layer| layer.id)
-                    .find(|layer| {
-                        file.info
-                            .get(layer)
-                            .is_some_and(|info| info.session == session)
-                    });
-                let layer = match (existing, capture) {
-                    (Some(layer), _) => layer,
-                    (None, Some(capture)) => {
-                        // B is what the file held right before this session's first write. If
-                        // the tracker last saw something else, that change came from outside.
-                        if let Some(baseline) = &capture.baseline
-                            && file.layers.current() != baseline
-                        {
-                            file.layers.external_edit(baseline.clone());
+                    let existing =
+                        file.layers
+                            .layers()
+                            .iter()
+                            .map(|layer| layer.id)
+                            .find(|layer| {
+                                file.info
+                                    .get(layer)
+                                    .is_some_and(|info| info.session == session)
+                            });
+                    let layer = match (existing, capture) {
+                        (Some(layer), _) => layer,
+                        (None, Some(capture)) => {
+                            // B is what the file held right before this session's first write. If
+                            // the tracker last saw something else, that change came from outside.
+                            if let Some(baseline) = &capture.baseline
+                                && file.layers.current() != baseline
+                            {
+                                file.layers.external_edit(baseline.clone());
+                            }
+                            file.info.insert(
+                                capture.layer,
+                                LayerInfo {
+                                    session: session.clone(),
+                                    source: capture.source,
+                                    created: capture.created,
+                                },
+                            );
+                            capture.layer
                         }
-                        file.info.insert(
-                            capture.layer,
-                            LayerInfo {
-                                session: session.clone(),
-                                source: capture.source,
-                                created: capture.created,
-                            },
-                        );
-                        capture.layer
-                    }
-                    (None, None) => bail!("session has no layer for {}", path.display()),
+                        (None, None) => bail!("session has no layer for {}", path.display()),
+                    };
+                    let changed_row = last_changed_row(file.layers.current(), &written);
+                    file.layers.agent_write(layer, written);
+                    state.observe(&path, exists);
+                    (state.queue_save(&writes, &path), changed_row)
                 };
-                let changed_row = last_changed_row(file.layers.current(), &written);
-                file.layers.agent_write(layer, written);
-                (state.queue_save(&writes, &path), changed_row)
-            };
-            let save_error = match saved.await {
-                Ok(Err(error)) => Some(error),
-                _ => None,
-            };
-            this.update(cx, |_, cx| {
-                if let Some(error) = &save_error {
-                    report_save_failure(resolver.as_ref(), &path, error, cx);
-                }
-                if let Some(project_path) = resolver.project_path(&path, cx) {
-                    let at = Instant::now();
-                    if let Some(row) = changed_row {
-                        cx.emit(crate::AgentWriteLocation {
+                let save_error = match saved.await {
+                    Ok(Err(error)) => Some(error),
+                    _ => None,
+                };
+                this.update(cx, |_, cx| {
+                    if let Some(error) = &save_error {
+                        report_save_failure(resolver.as_ref(), &path, error, cx);
+                    }
+                    if let Some(project_path) = resolver.project_path(&path, cx) {
+                        let at = Instant::now();
+                        if let Some(row) = changed_row {
+                            cx.emit(crate::AgentWriteLocation {
+                                path: project_path.clone(),
+                                session: session.clone(),
+                                row,
+                                at,
+                            });
+                        }
+                        cx.emit(ChangeEvent::WriteObserved {
                             path: project_path.clone(),
                             session: session.clone(),
-                            row,
                             at,
                         });
+                        cx.emit(ChangeEvent::HunksChanged {
+                            paths: vec![project_path],
+                        });
                     }
-                    cx.emit(ChangeEvent::WriteObserved {
-                        path: project_path.clone(),
-                        session: session.clone(),
-                        at,
-                    });
-                    cx.emit(ChangeEvent::HunksChanged {
-                        paths: vec![project_path],
-                    });
-                }
-                cx.notify();
-            })?;
-            anyhow::Ok(())
-        });
-        let task = cx.spawn(async move |_, _| {
-            task.await.log_err();
-        });
-        self.last_agent_write.replace(Some(task.shared()));
+                    cx.notify();
+                })?;
+                anyhow::Ok(())
+            },
+            cx,
+        )
+        .detach_and_log_err(cx);
     }
 
     fn end_turn(&self, turn: TurnId, end: TurnEnd, cx: &mut Context<AgentChangeTracker>) {
-        let Some((session, ledger_turn)) = self.state.borrow_mut().turns.remove(&turn) else {
+        let Some((session, observations)) = self.state.borrow().turns.get(&turn).cloned() else {
             return;
         };
         let status = match end {
             TurnEnd::Done => "done",
             TurnEnd::Interrupted | TurnEnd::Crashed { .. } => "partial",
         };
-        {
-            let mut state = self.state.borrow_mut();
-            if status == "partial" {
-                state.partial.insert(session.clone());
-            }
-            state.turn_baselines.remove(&session);
-            state
-                .captures
-                .retain(|(captured_session, _), _| *captured_session != session);
+        if status == "partial" {
+            self.state.borrow_mut().partial.insert(session.clone());
         }
-        self.writes
-            .unbounded_send(LedgerWrite::EndTurn {
-                turn: ledger_turn,
-                session: session_id(&session),
-                status,
-            })
-            .log_err();
+        let state = self.state.clone();
+        let ledger = self.ledger.clone();
+        let writes = self.writes.clone();
+        // Writes reported just before the turn ended are still queued and need its baselines.
+        self.queue(
+            {
+                let session = session.clone();
+                async move |_, cx| {
+                    let (baselines, seen, person_text) = {
+                        let mut state = state.borrow_mut();
+                        state.turns.remove(&turn);
+                        let current = state
+                            .turn_baselines
+                            .get(&session)
+                            .is_some_and(|(owner, _)| *owner == turn);
+                        let baselines = if current {
+                            state.captures.retain(|(owner, _), _| *owner != session);
+                            state
+                                .turn_baselines
+                                .remove(&session)
+                                .map(|(_, baselines)| baselines)
+                        } else {
+                            None
+                        };
+                        let seen: HashMap<PathBuf, FileState> = state
+                            .observed
+                            .keys()
+                            .filter_map(|path| {
+                                Some((path.clone(), state.seen_since(path, observations)?))
+                            })
+                            .collect();
+                        (baselines, seen, state.person_text.clone())
+                    };
+                    let session_name = session_id(&session);
+                    if ledger.checkpoints_unavailable().is_none() {
+                        let files = cx
+                            .background_spawn({
+                                let session_name = session_name.clone();
+                                async move {
+                                    settle_turn(
+                                        &ledger,
+                                        turn,
+                                        &session_name,
+                                        baselines,
+                                        seen,
+                                        person_text,
+                                    )
+                                    .await
+                                }
+                            })
+                            .await
+                            .log_err();
+                        if let Some(files) = files {
+                            state.borrow_mut().turn_files.insert(turn, (session, files));
+                        }
+                    }
+                    writes.unbounded_send(LedgerWrite::EndTurn {
+                        turn: turn.0,
+                        session: session_name,
+                        status,
+                    })?;
+                    Ok(())
+                }
+            },
+            cx,
+        )
+        .detach_and_log_err(cx);
         let summary = self.session_summary(&session, cx);
         cx.emit(summary);
         cx.notify();
@@ -1259,7 +1892,17 @@ impl ChangeTrackerBackend for DiskBackend {
     fn hunks(&self, filter: HunkFilter, cx: &App) -> Vec<AgentHunk> {
         let state = self.state.borrow();
         let mut hunks = Vec::new();
+        let turn = match &filter {
+            HunkFilter::Turn(turn) => match state.turn_files.get(turn) {
+                Some(turn) => Some(turn),
+                None => return hunks,
+            },
+            _ => None,
+        };
         for (path, file) in &state.files {
+            if turn.is_some_and(|(_, files)| !files.contains(path)) {
+                continue;
+            }
             for layer in file.layers.layers() {
                 hunks.extend(self.agent_hunk(path, file, layer.id, cx));
             }
@@ -1271,6 +1914,7 @@ impl ChangeTrackerBackend for DiskBackend {
                 HunkFilter::Path(path) => hunk.path == *path,
                 HunkFilter::Project => true,
                 HunkFilter::PendingOnly => matches!(hunk.status, HunkStatus::Pending),
+                HunkFilter::Turn(_) => turn.is_some_and(|(session, _)| hunk.session == *session),
             })
             .collect()
     }
@@ -1334,7 +1978,7 @@ impl ChangeTrackerBackend for DiskBackend {
                 .borrow_mut()
                 .commit(&self.saver, Some(epoch), &files, Vec::new(), None)?;
         cx.emit(ChangeEvent::DecisionApplied { id });
-        self.emit_changed(files.into_iter().map(|(path, _)| path).collect(), cx);
+        self.emit_changed(files.into_iter().map(|file| file.path).collect(), cx);
         Ok(id)
     }
 
@@ -1354,7 +1998,7 @@ impl ChangeTrackerBackend for DiskBackend {
             })
         })();
         match planned {
-            Ok(files) => self.apply(Some(epoch), files, None, "reject", cx),
+            Ok(files) => self.handles().apply(Some(epoch), files, None, "reject", cx),
             Err(error) => Task::ready(Err(error)),
         }
     }
@@ -1378,7 +2022,9 @@ impl ChangeTrackerBackend for DiskBackend {
             })
         })();
         match planned {
-            Ok(files) => self.apply(Some(epoch), files, None, "resolve", cx),
+            Ok(files) => self
+                .handles()
+                .apply(Some(epoch), files, None, "resolve", cx),
             Err(error) => Task::ready(Err(error)),
         }
     }
@@ -1386,7 +2032,7 @@ impl ChangeTrackerBackend for DiskBackend {
     fn undo(&self, id: DecisionId, cx: &mut Context<AgentChangeTracker>) -> Task<Result<()>> {
         match self.undo_files(id) {
             Ok(files) => {
-                let task = self.apply(None, files, Some(id), "undo", cx);
+                let task = self.handles().apply(None, files, Some(id), "undo", cx);
                 cx.background_spawn(async move { task.await.map(|_| ()) })
             }
             Err(error) => Task::ready(Err(error)),
@@ -1415,6 +2061,133 @@ impl ChangeTrackerBackend for DiskBackend {
         };
         let task = self.undo(id, cx);
         cx.background_spawn(async move { task.await.map(|()| Some(id)) })
+    }
+
+    fn checkpoints_unavailable(&self, _cx: &App) -> Option<gpui::SharedString> {
+        self.ledger
+            .checkpoints_unavailable()
+            .map(|error| error.to_owned().into())
+    }
+
+    fn ledger(&self) -> Option<Arc<Ledger>> {
+        Some(self.ledger.clone())
+    }
+
+    fn rewind_plan(
+        &self,
+        session: &SessionKey,
+        to_before_turn_no: u32,
+        cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<RewindPlan>> {
+        let handles = self.handles();
+        let session = session.clone();
+        self.queue(
+            async move |_, cx| handles.plan_rewind(&session, to_before_turn_no, cx).await,
+            cx,
+        )
+    }
+
+    fn rewind(
+        &self,
+        plan: RewindPlan,
+        cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<RewindOutcome>> {
+        let handles = self.handles();
+        self.queue(
+            async move |this, cx| {
+                ensure!(!plan.restore.is_empty(), "there is no file to rewind");
+                let now = handles
+                    .plan_rewind(&plan.session, plan.to_before_turn_no, cx)
+                    .await?;
+                ensure!(
+                    now.turns == plan.turns,
+                    "the session ran another turn since this rewind was planned"
+                );
+                let changed: Vec<_> = plan
+                    .restore
+                    .iter()
+                    .filter(|file| !now.restore.contains(file))
+                    .map(|file| {
+                        (
+                            file.abs_path.clone(),
+                            "changed since the rewind was planned".to_owned(),
+                        )
+                    })
+                    .collect();
+                if !changed.is_empty() {
+                    return Err(RewindFailed { files: changed }.into());
+                }
+                let decision = this
+                    .update(cx, |_, cx| {
+                        let epoch = {
+                            let mut state = handles.state.borrow_mut();
+                            let epoch = ReviewEpoch(state.next_epoch);
+                            state.next_epoch += 1;
+                            state.epochs.insert(epoch, plan.session.clone());
+                            epoch
+                        };
+                        let files = handles.rewind_decision(&plan.session, &plan.restore);
+                        handles.apply(Some(epoch), files, None, "rewind", cx)
+                    })?
+                    .await?;
+                Ok(RewindOutcome {
+                    decision,
+                    files: plan.restore.into_iter().map(|file| file.abs_path).collect(),
+                })
+            },
+            cx,
+        )
+    }
+
+    fn record_turn(
+        &self,
+        turn: TurnId,
+        record: agent_spi::TurnRecord,
+        cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<()>> {
+        self.query(cx, move |ledger| ledger.record_turn(turn.0, &record))
+    }
+
+    fn turn_records(&self, session: &SessionKey, cx: &App) -> Task<Result<Vec<StoredTurnRecord>>> {
+        let session = session_id(session);
+        self.query(cx, move |ledger| ledger.turn_records(&session))
+    }
+
+    fn turns(&self, session: &SessionKey, cx: &App) -> Task<Result<Vec<TurnSummary>>> {
+        let session = session_id(session);
+        self.query(cx, move |ledger| ledger.turns(&session))
+    }
+
+    fn piece_stats(&self, model: Option<String>, cx: &App) -> Task<Result<Vec<PieceStats>>> {
+        self.query(cx, move |ledger| ledger.piece_stats(model.as_deref()))
+    }
+
+    fn add_note(&self, note: NewNote, cx: &App) -> Task<Result<NoteId>> {
+        self.query(cx, move |ledger| ledger.add_note(&note, unix_now()))
+    }
+
+    fn notes_for_symbol(
+        &self,
+        project_root: &Path,
+        symbol_path: &str,
+        current_file_hash: &str,
+        cx: &App,
+    ) -> Task<Result<Vec<OverlayNote>>> {
+        let project_root = project_root.to_path_buf();
+        let symbol_path = symbol_path.to_owned();
+        let hash = current_file_hash.to_owned();
+        self.query(cx, move |ledger| {
+            ledger.notes_for_symbol(&project_root, &symbol_path, &hash)
+        })
+    }
+
+    fn notes_for_project(&self, project_root: &Path, cx: &App) -> Task<Result<Vec<OverlayNote>>> {
+        let project_root = project_root.to_path_buf();
+        self.query(cx, move |ledger| ledger.notes_for_project(&project_root))
+    }
+
+    fn forget_note(&self, id: NoteId, cx: &App) -> Task<Result<()>> {
+        self.query(cx, move |ledger| ledger.forget_note(id, unix_now()))
     }
 }
 
@@ -1540,6 +2313,8 @@ impl Keeper {
 pub(crate) struct Writes {
     pub written: Vec<Written>,
     pub kept: Vec<(PathBuf, Kept)>,
+    /// The file that stopped the decision, and any that could not be put back after it.
+    pub failed: Vec<(PathBuf, String)>,
 }
 
 /// Write each file only if it still holds `expected` (`None` content deletes it). On a failure,
@@ -1570,6 +2345,7 @@ pub(crate) async fn write_files(
                 });
             }
             Err(error) => {
+                done.failed.push((path, format!("{error:#}")));
                 let reverse = reverse_writes(std::mem::take(&mut done.written));
                 for (written, wrote, original) in reverse {
                     match replace_if_unchanged(
@@ -1581,7 +2357,11 @@ pub(crate) async fn write_files(
                     ) {
                         Ok(kept) => done.kept.extend(kept.map(|kept| (written, kept))),
                         Err(error) => {
-                            log::error!("putting back {}: {error:#}", written.display())
+                            log::error!("putting back {}: {error:#}", written.display());
+                            done.failed.push((
+                                written,
+                                format!("was already written and could not be put back: {error:#}"),
+                            ));
                         }
                     }
                 }
@@ -1937,7 +2717,7 @@ fn normalize(path: &Path) -> PathBuf {
     }
 }
 
-fn session_id(session: &SessionKey) -> String {
+pub(crate) fn session_id(session: &SessionKey) -> String {
     format!("{}/{}", session.provider.0, session.session_id)
 }
 

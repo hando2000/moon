@@ -135,8 +135,23 @@ impl FileReview {
     /// remove them (I1). Edits that touch an agent hunk stay only in C and make it `Conflicted`.
     pub fn outside_edit(&mut self, content: impl Into<String>, origin: Origin) {
         let content = content.into();
+        self.fold(&content);
+        self.set_current(content, origin);
+    }
+
+    /// Take the file back to text it held earlier in this session. Hunks from before that point
+    /// are pending again; what was accepted since leaves the baseline with the rest, so undoing
+    /// it does not look like a new change by the agent.
+    pub fn rewind(&mut self, content: impl Into<String>) {
+        let content = content.into();
+        self.fold(&content);
+        self.agent.clone_from(&content);
+        self.set_current(content, Origin::Baseline);
+    }
+
+    fn fold(&mut self, content: &str) {
         let old_current = lines(&self.current);
-        let new_current = lines(&content);
+        let new_current = lines(content);
         let base_view = lines(&self.baseline);
         let agent_view = lines(&self.agent);
         let agent_spans: Vec<Range<usize>> = changed_ranges(&base_view, &old_current)
@@ -165,9 +180,9 @@ impl FileReview {
                 baseline.splice(in_baseline, replacement.iter().copied());
             }
         }
-        self.baseline = baseline.concat();
-        self.agent = agent.concat();
-        self.set_current(content, origin);
+        let (baseline, agent) = (baseline.concat(), agent.concat());
+        self.baseline = baseline;
+        self.agent = agent;
     }
 
     pub fn hunks(&self) -> Vec<ReviewHunk> {

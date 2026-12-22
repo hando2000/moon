@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use agent_spi::AgentProfileId;
+use agent_spi::{AgentProfileId, TurnRecord};
 use anyhow::Result;
 use gpui::{App, Context, Entity, EventEmitter, SharedString, Task};
 use moon_kernel::ForegroundServiceKey;
@@ -14,6 +14,9 @@ use project::ProjectPath;
 use text::{Anchor, Point};
 
 pub mod baseline;
+mod checkpoints;
+#[cfg(test)]
+mod checkpoints_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod contract_tests;
 pub mod disk_backend;
@@ -29,6 +32,13 @@ mod ledger_tests;
 pub mod review;
 #[cfg(test)]
 mod review_tests;
+
+pub use checkpoints::{
+    CHECKPOINT_RETENTION_SECONDS, KeptInRewind, KeptReason, NOTE_LENGTH_LIMIT, NewNote,
+    NotCapturedReason, NoteId, NoteKind, OverlayNote, PieceStats, RewindAction, RewindFailed,
+    RewindFile, RewindOutcome, RewindPlan, StoredTurnRecord, TOOL_EVENT_RETENTION_SECONDS,
+    TurnSummary, content_hash,
+};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct SessionKey {
@@ -92,6 +102,9 @@ pub enum HunkFilter {
     Path(ProjectPath),
     Project,
     PendingOnly,
+    /// The turn's session's hunks in the files that turn changed. A hunk can also hold lines
+    /// from the session's other turns.
+    Turn(TurnId),
 }
 #[derive(Clone, Copy, Debug)]
 pub enum TurnEnd {
@@ -214,6 +227,84 @@ pub trait ChangeTrackerBackend: 'static {
         epoch: ReviewEpoch,
         cx: &mut Context<AgentChangeTracker>,
     ) -> Task<Result<Option<DecisionId>>>;
+
+    /// A person saved their own changes to a file, which now holds `content`.
+    fn note_person_saved(
+        &self,
+        _path: &Path,
+        _content: String,
+        _cx: &mut Context<AgentChangeTracker>,
+    ) {
+    }
+
+    /// Why rewinding, turn records and notes do not work, or `None` when they do.
+    fn checkpoints_unavailable(&self, _cx: &App) -> Option<SharedString> {
+        Some(NO_CHECKPOINTS.into())
+    }
+    /// The store behind the tracker, for reading notes and records away from the main thread.
+    fn ledger(&self) -> Option<Arc<ledger::Ledger>> {
+        None
+    }
+    fn rewind_plan(
+        &self,
+        _session: &SessionKey,
+        _to_before_turn_no: u32,
+        _cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<RewindPlan>> {
+        no_checkpoints()
+    }
+    fn rewind(
+        &self,
+        _plan: RewindPlan,
+        _cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<RewindOutcome>> {
+        no_checkpoints()
+    }
+    fn record_turn(
+        &self,
+        _turn: TurnId,
+        _record: TurnRecord,
+        _cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<()>> {
+        no_checkpoints()
+    }
+    fn turn_records(
+        &self,
+        _session: &SessionKey,
+        _cx: &App,
+    ) -> Task<Result<Vec<StoredTurnRecord>>> {
+        no_checkpoints()
+    }
+    fn turns(&self, _session: &SessionKey, _cx: &App) -> Task<Result<Vec<TurnSummary>>> {
+        no_checkpoints()
+    }
+    fn piece_stats(&self, _model: Option<String>, _cx: &App) -> Task<Result<Vec<PieceStats>>> {
+        no_checkpoints()
+    }
+    fn add_note(&self, _note: NewNote, _cx: &App) -> Task<Result<NoteId>> {
+        no_checkpoints()
+    }
+    fn notes_for_symbol(
+        &self,
+        _project_root: &Path,
+        _symbol_path: &str,
+        _current_file_hash: &str,
+        _cx: &App,
+    ) -> Task<Result<Vec<OverlayNote>>> {
+        no_checkpoints()
+    }
+    fn notes_for_project(&self, _project_root: &Path, _cx: &App) -> Task<Result<Vec<OverlayNote>>> {
+        no_checkpoints()
+    }
+    fn forget_note(&self, _id: NoteId, _cx: &App) -> Task<Result<()>> {
+        no_checkpoints()
+    }
+}
+
+const NO_CHECKPOINTS: &str = "this change tracker keeps no checkpoints";
+
+fn no_checkpoints<T: 'static>() -> Task<Result<T>> {
+    Task::ready(Err(anyhow::anyhow!(NO_CHECKPOINTS)))
 }
 
 pub struct AgentChangeTracker(Rc<dyn ChangeTrackerBackend>);
@@ -245,6 +336,9 @@ impl AgentChangeTracker {
         cx: &mut Context<Self>,
     ) {
         self.0.record_agent_write(session, path, tool_use_id, cx)
+    }
+    pub fn note_person_saved(&mut self, path: &Path, content: String, cx: &mut Context<Self>) {
+        self.0.note_person_saved(path, content, cx)
     }
     pub fn end_turn(&mut self, turn: TurnId, end: TurnEnd, cx: &mut Context<Self>) {
         self.0.end_turn(turn, end, cx)
@@ -305,6 +399,78 @@ impl AgentChangeTracker {
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<DecisionId>>> {
         self.0.undo_last(epoch, cx)
+    }
+    pub fn checkpoints_unavailable(&self, cx: &App) -> Option<SharedString> {
+        self.0.checkpoints_unavailable(cx)
+    }
+    pub fn ledger(&self) -> Option<Arc<ledger::Ledger>> {
+        self.0.ledger()
+    }
+    /// Work out what undoing the file changes of `to_before_turn_no` and every later turn of the
+    /// session would do. Fails while the session has a turn running.
+    pub fn rewind_plan(
+        &mut self,
+        session: &SessionKey,
+        to_before_turn_no: u32,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<RewindPlan>> {
+        self.0.rewind_plan(session, to_before_turn_no, cx)
+    }
+    /// Apply a plan to every file in its `restore` list, or to none. Fails with [`RewindFailed`]
+    /// when a file no longer matches the plan or cannot be written.
+    pub fn rewind(
+        &mut self,
+        plan: RewindPlan,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<RewindOutcome>> {
+        self.0.rewind(plan, cx)
+    }
+    pub fn record_turn(
+        &mut self,
+        turn: TurnId,
+        record: TurnRecord,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.0.record_turn(turn, record, cx)
+    }
+    pub fn turn_records(
+        &self,
+        session: &SessionKey,
+        cx: &App,
+    ) -> Task<Result<Vec<StoredTurnRecord>>> {
+        self.0.turn_records(session, cx)
+    }
+    pub fn turns(&self, session: &SessionKey, cx: &App) -> Task<Result<Vec<TurnSummary>>> {
+        self.0.turns(session, cx)
+    }
+    /// Statistics for one model, or for every model when `model` is `None`.
+    pub fn piece_stats(&self, model: Option<String>, cx: &App) -> Task<Result<Vec<PieceStats>>> {
+        self.0.piece_stats(model, cx)
+    }
+    pub fn add_note(&self, note: NewNote, cx: &App) -> Task<Result<NoteId>> {
+        self.0.add_note(note, cx)
+    }
+    /// For the person: stale notes are included and marked. For a model, read
+    /// [`ledger::Ledger::notes_for_model`] through [`AgentChangeTracker::ledger`].
+    pub fn notes_for_symbol(
+        &self,
+        project_root: &Path,
+        symbol_path: &str,
+        current_file_hash: &str,
+        cx: &App,
+    ) -> Task<Result<Vec<OverlayNote>>> {
+        self.0
+            .notes_for_symbol(project_root, symbol_path, current_file_hash, cx)
+    }
+    pub fn notes_for_project(
+        &self,
+        project_root: &Path,
+        cx: &App,
+    ) -> Task<Result<Vec<OverlayNote>>> {
+        self.0.notes_for_project(project_root, cx)
+    }
+    pub fn forget_note(&self, id: NoteId, cx: &App) -> Task<Result<()>> {
+        self.0.forget_note(id, cx)
     }
 }
 #[derive(Clone, Debug)]
