@@ -1,12 +1,15 @@
 use std::{
     io::Read as _,
     path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
     sync::Arc,
 };
 
+use agent_sandbox::{SandboxLimits, SandboxPolicy};
 use agent_spi::{
-    ActiveSandbox, AgentTool, CancellationToken, ModelToolDefinition, SandboxCommand,
-    SandboxOutput, SandboxProvider, ToolCall, ToolExecutionContext, ToolPermissionRequirement,
+    ActiveSandbox, AgentTool, CancellationToken, ModelToolDefinition, SandboxCapabilities,
+    SandboxCommand, SandboxOutput, SandboxProvider, ToolCall, ToolExecutionContext,
+    ToolPermissionRequirement,
 };
 use anyhow::{Result, bail, ensure};
 use async_trait::async_trait;
@@ -15,7 +18,6 @@ use futures::{
     FutureExt as _,
     io::{AsyncReadExt as _, AsyncWriteExt as _},
 };
-use smol::process::{Command, Stdio};
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -25,6 +27,54 @@ pub struct LocalHostSandbox;
 
 pub struct WorktreeJailedSandbox {
     root: PathBuf,
+}
+
+/// Keeps files inside the worktree and runs commands confined by the operating system.
+pub struct OsSandbox {
+    root: PathBuf,
+}
+
+impl OsSandbox {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+}
+
+#[async_trait]
+impl SandboxProvider for OsSandbox {
+    fn id(&self) -> &str {
+        "os-sandbox"
+    }
+
+    fn capabilities(&self) -> SandboxCapabilities {
+        agent_sandbox::capabilities()
+    }
+
+    fn unconfined(&self) -> Option<Arc<dyn SandboxProvider>> {
+        Some(Arc::new(LocalHostSandbox))
+    }
+
+    async fn open(
+        &self,
+        root: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Arc<dyn ActiveSandbox>> {
+        open_local(
+            root,
+            Some(self.root.clone()),
+            ProcessAccess::Confined {
+                project: self.root.clone(),
+            },
+            cancellation,
+        )
+        .await
+    }
+}
+
+enum ProcessAccess {
+    Unavailable,
+    Host,
+    Confined { project: PathBuf },
 }
 
 impl WorktreeJailedSandbox {
@@ -44,7 +94,7 @@ impl SandboxProvider for LocalHostSandbox {
         root: &Path,
         cancellation: &CancellationToken,
     ) -> Result<Arc<dyn ActiveSandbox>> {
-        open_local(root, None, true, cancellation).await
+        open_local(root, None, ProcessAccess::Host, cancellation).await
     }
 }
 
@@ -59,14 +109,20 @@ impl SandboxProvider for WorktreeJailedSandbox {
         root: &Path,
         cancellation: &CancellationToken,
     ) -> Result<Arc<dyn ActiveSandbox>> {
-        open_local(root, Some(self.root.clone()), false, cancellation).await
+        open_local(
+            root,
+            Some(self.root.clone()),
+            ProcessAccess::Unavailable,
+            cancellation,
+        )
+        .await
     }
 }
 
 async fn open_local(
     root: &Path,
     jail: Option<PathBuf>,
-    allow_processes: bool,
+    processes: ProcessAccess,
     cancellation: &CancellationToken,
 ) -> Result<Arc<dyn ActiveSandbox>> {
     ensure!(root.is_absolute(), "sandbox root must be absolute");
@@ -90,7 +146,7 @@ async fn open_local(
         Ok::<_, anyhow::Error>(LocalSandbox {
             root,
             directory: Arc::new(directory),
-            allow_processes,
+            processes,
         })
     })
     .await?;
@@ -101,7 +157,7 @@ async fn open_local(
 struct LocalSandbox {
     root: PathBuf,
     directory: Arc<Dir>,
-    allow_processes: bool,
+    processes: ProcessAccess,
 }
 
 fn relative_path(path: &Path) -> Result<PathBuf> {
@@ -166,41 +222,79 @@ impl ActiveSandbox for LocalSandbox {
         command: SandboxCommand,
         cancellation: &CancellationToken,
     ) -> Result<SandboxOutput> {
-        // A filesystem capability cannot confine a subprocess.
-        ensure!(
-            self.allow_processes,
-            "process execution is unavailable in a worktree jail"
-        );
         let working_directory = if command.working_directory.as_os_str().is_empty() {
             self.root.clone()
         } else {
             self.root.join(relative_path(&command.working_directory)?)
         };
         ensure!(!cancellation.is_cancelled(), "sandbox was cancelled");
-        let mut process = Command::new(command.program);
-        process
-            .args(command.arguments)
-            .current_dir(working_directory);
-        run_process(process, None, cancellation).await
+        match &self.processes {
+            // A filesystem capability cannot confine a subprocess.
+            ProcessAccess::Unavailable => {
+                bail!("process execution is unavailable in a worktree jail")
+            }
+            ProcessAccess::Host => {
+                let mut process = Command::new(command.program);
+                process
+                    .args(command.arguments)
+                    .current_dir(working_directory);
+                run_process(process, None, OutputLimit::KeepEnds, cancellation).await
+            }
+            ProcessAccess::Confined { project } => {
+                let project = project.clone();
+                let policy = smol::unblock(move || SandboxPolicy::for_project(&project)).await?;
+                agent_sandbox::run(
+                    SandboxCommand {
+                        working_directory,
+                        ..command
+                    },
+                    &policy,
+                    cancellation,
+                    SandboxLimits::default(),
+                )
+                .await
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OutputLimit {
+    /// For file contents, which are wrong when part of them is missing.
+    Fail,
+    /// For command output, where the first error and the last lines matter most.
+    KeepEnds,
+}
+
+/// Stops a command together with everything it started.
+struct ProcessGroup(util::process::Child);
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.kill() {
+            log::debug!("failed to stop a sandbox command: {error:#}");
+        }
     }
 }
 
 async fn run_process(
-    mut process: Command,
+    process: Command,
     input: Option<&[u8]>,
+    limit: OutputLimit,
     cancellation: &CancellationToken,
 ) -> Result<SandboxOutput> {
     ensure!(!cancellation.is_cancelled(), "sandbox was cancelled");
-    let mut child = process
-        .stdin(if input.is_some() {
+    let mut group = ProcessGroup(util::process::Child::spawn(
+        process,
+        if input.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        },
+        Stdio::piped(),
+        Stdio::piped(),
+    )?);
+    let child = &mut group.0;
     let stdout = child
         .stdout
         .take()
@@ -218,8 +312,11 @@ async fn run_process(
             }
             Ok::<_, anyhow::Error>(())
         };
-        let (stdout, stderr, ()) =
-            futures::try_join!(read_output(stdout), read_output(stderr), write)?;
+        let (stdout, stderr, ()) = futures::try_join!(
+            read_output(stdout, limit),
+            read_output(stderr, limit),
+            write
+        )?;
         let status = child.status().await?;
         Ok(SandboxOutput {
             exit_code: status.code(),
@@ -381,8 +478,13 @@ fn posix_relative(path: &Path) -> Result<String> {
 impl ActiveSandbox for RemoteSandbox {
     async fn read_file(&self, path: &Path, cancellation: &CancellationToken) -> Result<Vec<u8>> {
         let path = format!("./{}", posix_relative(path)?);
-        let output =
-            run_process(self.process(&self.root, "cat", &[path]), None, cancellation).await?;
+        let output = run_process(
+            self.process(&self.root, "cat", &[path]),
+            None,
+            OutputLimit::Fail,
+            cancellation,
+        )
+        .await?;
         ensure!(output.exit_code == Some(0), "sandbox file read failed");
         Ok(output.stdout)
     }
@@ -403,7 +505,7 @@ impl ActiveSandbox for RemoteSandbox {
             "sh",
             &["-c".into(), "cat > \"$1\"".into(), "sh".into(), path],
         );
-        let output = run_process(process, Some(contents), cancellation).await?;
+        let output = run_process(process, Some(contents), OutputLimit::Fail, cancellation).await?;
         ensure!(output.exit_code == Some(0), "sandbox file write failed");
         Ok(())
     }
@@ -425,23 +527,47 @@ impl ActiveSandbox for RemoteSandbox {
         run_process(
             self.process(&directory, &command.program, &command.arguments),
             None,
+            OutputLimit::KeepEnds,
             cancellation,
         )
         .await
     }
 }
 
-async fn read_output(output: impl futures::AsyncRead + Unpin) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    output
-        .take(MAX_COMMAND_OUTPUT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .await?;
-    ensure!(
-        bytes.len() <= MAX_COMMAND_OUTPUT_BYTES,
-        "sandbox command output exceeds the limit"
-    );
-    Ok(bytes)
+async fn read_output(
+    mut output: impl futures::AsyncRead + Unpin,
+    limit: OutputLimit,
+) -> Result<Vec<u8>> {
+    let half = MAX_COMMAND_OUTPUT_BYTES / 2;
+    let mut head = Vec::new();
+    let mut tail = std::collections::VecDeque::<u8>::new();
+    let mut dropped = 0;
+    let mut chunk = vec![0; 16 * 1024];
+    loop {
+        let read = output.read(&mut chunk).await?;
+        let Some(mut bytes) = chunk.get(..read).filter(|bytes| !bytes.is_empty()) else {
+            break;
+        };
+        if head.len() < half {
+            let (first, rest) = bytes.split_at(bytes.len().min(half - head.len()));
+            head.extend_from_slice(first);
+            bytes = rest;
+        }
+        tail.extend(bytes);
+        let excess = tail.len().saturating_sub(half);
+        if excess > 0 {
+            if matches!(limit, OutputLimit::Fail) {
+                bail!("sandbox command output exceeds the limit");
+            }
+            tail.drain(..excess);
+            dropped += excess;
+        }
+    }
+    if dropped > 0 {
+        head.extend_from_slice(format!("\n[{dropped} bytes left out]\n").as_bytes());
+    }
+    head.extend(tail);
+    Ok(head)
 }
 
 pub struct ReadSandboxFile;

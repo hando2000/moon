@@ -1,17 +1,19 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use agent_spi::{
     AgentEvent, AgentLoop, AgentMiddleware, AgentProfileId, AgentTool, DoneStatus, HarnessError,
     LoopCapabilities, MiddlewareDecision, ModelCompletionRequest, ModelFinishReason, ModelMessage,
     ModelProvider, ModelStreamChunk, ModelToolCall, ModelToolDefinition, PendingToolCall,
-    PermissionKind, PermissionMode, PermissionRequest, RunControls, RunRequest, SandboxProvider,
-    SandboxSelection, SessionEnvironment, SteeringMode, StepContext, ToolCall, ToolDiff,
-    ToolExecutionContext, ToolPermissionRequirement, TurnEnvelope, TurnSettings,
-    decision_without_gate,
+    PermissionKind, PermissionMode, PermissionRequest, PieceRun, ResultTransform, RunControls,
+    RunRequest, SandboxProvider, SandboxSelection, SessionEnvironment, SteeringMode, StepContext,
+    TokenUsage, ToolCall, ToolDiff, ToolEvent, ToolExecutionContext, ToolPermissionRequirement,
+    ToolResult, TransformContext, TurnEnvelope, TurnOutcome, TurnRecord, TurnSettings, UsageSource,
+    apply_transforms, decision_without_gate, estimate_tokens,
 };
 use anyhow::{Result, anyhow, bail};
 use gpui::App;
@@ -28,8 +30,8 @@ pub use native_agent_settings::{
 
 mod deepseek;
 mod native_agent_settings;
-mod profile;
 mod probe;
+mod profile;
 mod programmatic;
 mod sandbox;
 use async_trait::async_trait;
@@ -42,7 +44,8 @@ use futures::{
 pub use profile::NativeAgentPlugin;
 pub use programmatic::{PROGRAMMATIC_TOOL_LOOP_ID, ProgrammaticToolLoop};
 pub use sandbox::{
-    DevContainerSandbox, LocalHostSandbox, ReadSandboxFile, RemoteSshSandbox, WorktreeJailedSandbox,
+    DevContainerSandbox, LocalHostSandbox, OsSandbox, ReadSandboxFile, RemoteSshSandbox,
+    WorktreeJailedSandbox,
 };
 
 pub const NATIVE_REACT_LOOP_ID: &str = "native-react";
@@ -57,6 +60,13 @@ pub fn init(cx: &mut App) -> Result<()> {
         return Ok(());
     }
     agent_spi::ensure_agent_registry(cx);
+    agent_pieces::init(cx)?;
+    // The first check starts processes, so have the answer ready before a chat needs it.
+    cx.background_executor()
+        .spawn(async {
+            agent_sandbox::capabilities();
+        })
+        .detach();
     let environment = process_environment();
     let credential_store = Arc::new(moon_credentials::KeychainStore);
     for plugin in [
@@ -78,8 +88,31 @@ pub fn init(cx: &mut App) -> Result<()> {
     Ok(())
 }
 
-const MAX_STEPS: usize = 16;
 const MAX_TOOLS_PER_STEP: usize = 32;
+const MAX_FAILED_CHECKS: u32 = 3;
+const PIECE_DEADLINE: Duration = Duration::from_millis(150);
+/// How long to wait for a usage report once the model has finished.
+const USAGE_GRACE: Duration = Duration::from_secs(5);
+
+/// The provider refused a request because of what it contains, so sending the same messages again
+/// would fail again.
+#[derive(Debug)]
+pub struct RequestRejected {
+    pub provider: &'static str,
+    pub status: u16,
+}
+
+impl std::fmt::Display for RequestRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} request failed (HTTP {})",
+            self.provider, self.status
+        )
+    }
+}
+
+impl std::error::Error for RequestRejected {}
 
 /// A native loop that can start a fresh conversation sharing its model, tools, and sandbox.
 pub trait NativeAgentLoop: AgentLoop + Sized {
@@ -99,6 +132,8 @@ struct NativeLoopCore {
     tools: Arc<BTreeMap<String, RegisteredTool>>,
     sandbox_selection: Option<Arc<SandboxSelection>>,
     history: Arc<tokio::sync::Mutex<Vec<ModelMessage>>>,
+    max_steps: u32,
+    default_model: Option<String>,
 }
 
 #[derive(Clone)]
@@ -122,6 +157,15 @@ impl NativeReactLoop {
     pub fn with_sandbox(self, selection: Arc<SandboxSelection>) -> Self {
         Self(self.0.with_sandbox(selection))
     }
+
+    pub fn with_max_steps(self, max_steps: u32) -> Self {
+        Self(self.0.with_max_steps(max_steps))
+    }
+
+    /// Names the model the provider uses when a turn asks for none, for the turn's record.
+    pub fn with_default_model(self, model: String) -> Self {
+        Self(self.0.with_default_model(model))
+    }
 }
 
 impl NativeAgentLoop for NativeReactLoop {
@@ -137,9 +181,7 @@ impl AgentLoop for NativeReactLoop {
     }
 
     fn default_sandbox(&self, working_directory: &Path) -> Option<Arc<dyn SandboxProvider>> {
-        Some(Arc::new(WorktreeJailedSandbox::new(
-            working_directory.to_path_buf(),
-        )))
+        Some(Arc::new(OsSandbox::new(working_directory.to_path_buf())))
     }
 
     fn capabilities(&self) -> LoopCapabilities {
@@ -185,6 +227,8 @@ impl NativeLoopCore {
             tools: Arc::new(registered),
             sandbox_selection: None,
             history: Arc::default(),
+            max_steps: agent_pieces::DEFAULT_MAX_STEPS,
+            default_model: None,
         })
     }
 
@@ -194,7 +238,19 @@ impl NativeLoopCore {
             tools: self.tools.clone(),
             sandbox_selection: self.sandbox_selection.clone(),
             history: Arc::default(),
+            max_steps: self.max_steps,
+            default_model: self.default_model.clone(),
         }
+    }
+
+    fn with_max_steps(mut self, max_steps: u32) -> Self {
+        self.max_steps = max_steps.max(1);
+        self
+    }
+
+    fn with_default_model(mut self, model: String) -> Self {
+        self.default_model = Some(model);
+        self
     }
 
     fn with_sandbox(mut self, selection: Arc<SandboxSelection>) -> Self {
@@ -252,6 +308,8 @@ impl NativeLoopCore {
                 .clone()
                 .or_else(|| self.sandbox_selection.clone()),
             history: self.history.clone(),
+            turn: TurnState::new(self.default_model.clone()),
+            max_steps: self.max_steps,
             environment,
             controls,
             output,
@@ -267,14 +325,26 @@ impl NativeLoopCore {
                     result = run => Some(result),
                 }
             };
-            let (status, error) = match result {
-                None => (DoneStatus::Interrupted, None),
-                Some(Ok(())) => (DoneStatus::Completed, None),
+            // A provider that refused these messages would refuse them again with the next prompt.
+            let keep_history =
+                !matches!(&result, Some(Err(error)) if error.is::<RequestRejected>());
+            let (status, outcome, error) = match result {
+                None => (DoneStatus::Interrupted, TurnOutcome::Stopped, None),
+                Some(Ok(outcome)) => (DoneStatus::Completed, outcome, None),
                 Some(Err(error)) => (
                     DoneStatus::Errored,
+                    TurnOutcome::Error,
                     Some(redact_secrets(&redact_command(&error.to_string()))),
                 ),
             };
+            runner.turn.save_history(keep_history);
+            let record = runner.turn.record(outcome, &runner.environment.pieces);
+            if let Err(error) = runner.emit(AgentEvent::TurnRecorded { record }).await {
+                log::error!(
+                    "failed to report a native agent turn: {}",
+                    redact_secrets(&redact_command(&error.to_string()))
+                );
+            }
             if let Err(error) = runner
                 .emit(AgentEvent::Done {
                     status,
@@ -309,6 +379,246 @@ struct TurnRunner {
     environment: Arc<SessionEnvironment>,
     controls: RunControls,
     output: mpsc::Sender<Result<AgentEvent, HarnessError>>,
+    max_steps: u32,
+    turn: TurnState,
+}
+
+/// What a turn has done so far. It lives outside the turn's future, which is dropped when the
+/// person stops the turn.
+struct TurnState {
+    started_at: SystemTime,
+    model: Option<String>,
+    /// Held for the whole turn. `None` when the turn leaves no history behind.
+    history: Option<tokio::sync::OwnedMutexGuard<Vec<ModelMessage>>>,
+    messages: Vec<ModelMessage>,
+    /// The reply being streamed, not yet part of `messages`.
+    partial_text: String,
+    request: Option<RequestUsage>,
+    usage: TokenUsage,
+    steps: u32,
+    tools: Vec<ToolEvent>,
+    check_passed: Option<bool>,
+    failed_checks: u32,
+}
+
+/// Token counts of the request in flight.
+struct RequestUsage {
+    estimated_input: u64,
+    estimated_output: u64,
+    reported: Option<TokenUsage>,
+}
+
+impl TurnState {
+    fn new(model: Option<String>) -> Self {
+        Self {
+            started_at: SystemTime::now(),
+            model,
+            history: None,
+            messages: Vec::new(),
+            partial_text: String::new(),
+            request: None,
+            usage: TokenUsage::default(),
+            steps: 0,
+            tools: Vec::new(),
+            check_passed: None,
+            failed_checks: 0,
+        }
+    }
+
+    fn settle_usage(&mut self) {
+        if let Some(request) = self.request.take() {
+            self.usage += request.reported.unwrap_or(TokenUsage {
+                input: request.estimated_input,
+                cached_input: 0,
+                output: request.estimated_output,
+                source: UsageSource::Estimated,
+            });
+        }
+    }
+
+    fn save_history(&mut self, keep: bool) {
+        if let Some(mut history) = self.history.take()
+            && keep
+        {
+            let mut messages = std::mem::take(&mut self.messages);
+            close_open_messages(&mut messages, std::mem::take(&mut self.partial_text));
+            *history = messages;
+        }
+    }
+
+    fn record(&mut self, outcome: TurnOutcome, pieces: &[Arc<dyn ResultTransform>]) -> TurnRecord {
+        self.settle_usage();
+        TurnRecord {
+            started_at: unix_millis(self.started_at),
+            ended_at: unix_millis(SystemTime::now()),
+            model: self.model.clone(),
+            pieces: pieces.iter().map(|piece| piece.id()).collect(),
+            steps: self.steps,
+            outcome,
+            usage: self.usage,
+            check_passed: self.check_passed,
+            tools: std::mem::take(&mut self.tools),
+        }
+    }
+
+    fn record_check(&mut self, command: &str, output: &str, is_error: bool) {
+        if !agent_pieces::CargoCommand::find(command).is_some_and(|command| command.is_check()) {
+            return;
+        }
+        let passed = !agent_pieces::cargo_failed(output, is_error);
+        self.check_passed = Some(passed);
+        self.failed_checks = if passed { 0 } else { self.failed_checks + 1 };
+    }
+}
+
+fn unix_millis(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+/// Makes a conversation that stopped anywhere one that providers accept: every tool call has a
+/// result, and the next prompt follows a reply.
+fn close_open_messages(messages: &mut Vec<ModelMessage>, partial_text: String) {
+    if !partial_text.is_empty() {
+        messages.push(ModelMessage::Assistant {
+            text: partial_text,
+            tool_calls: Vec::new(),
+        });
+        return;
+    }
+    let last_call = messages.iter().rposition(
+        |message| matches!(message, ModelMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty()),
+    );
+    if let Some(index) = last_call
+        && let Some(ModelMessage::Assistant { tool_calls, .. }) = messages.get(index)
+    {
+        let answered = messages
+            .iter()
+            .skip(index + 1)
+            .filter_map(|message| match message {
+                ModelMessage::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
+        let unanswered = tool_calls
+            .iter()
+            .filter(|call| !answered.contains(call.id.as_str()))
+            .map(|call| ModelMessage::ToolResult {
+                call_id: call.id.clone(),
+                content:
+                    "Interrupted before this tool finished. It may have made some of its changes."
+                        .into(),
+                is_error: true,
+            })
+            .collect::<Vec<_>>();
+        messages.extend(unanswered);
+    }
+    if matches!(messages.last(), Some(ModelMessage::User(_))) {
+        messages.push(ModelMessage::Assistant {
+            text: "(This turn stopped before a reply.)".into(),
+            tool_calls: Vec::new(),
+        });
+    }
+}
+
+fn estimate_request(request: &ModelCompletionRequest) -> u64 {
+    let messages: u64 = request
+        .messages
+        .iter()
+        .map(|message| match message {
+            ModelMessage::System(text) | ModelMessage::User(text) => estimate_tokens(text),
+            ModelMessage::Assistant { text, tool_calls } => {
+                estimate_tokens(text) + tool_calls.iter().map(estimate_call).sum::<u64>()
+            }
+            ModelMessage::ToolResult { content, .. } => estimate_tokens(content),
+        })
+        .sum();
+    let tools: u64 = request
+        .tools
+        .iter()
+        .map(|tool| {
+            estimate_tokens(&tool.name)
+                + estimate_tokens(&tool.description)
+                + estimate_tokens(&tool.input_schema.to_string())
+        })
+        .sum();
+    messages + tools
+}
+
+fn estimate_call(call: &ModelToolCall) -> u64 {
+    estimate_tokens(&call.name) + estimate_tokens(&call.input.to_string())
+}
+
+/// Pieces quote files, which can hold secrets the tool's own output did not.
+struct RedactedTransform(Arc<dyn ResultTransform>);
+
+#[async_trait]
+impl ResultTransform for RedactedTransform {
+    fn id(&self) -> agent_spi::PieceId {
+        self.0.id()
+    }
+
+    fn applies_to(&self, call: &ToolCall) -> bool {
+        self.0.applies_to(call)
+    }
+
+    async fn transform(
+        &self,
+        context: &TransformContext,
+        call: &ToolCall,
+        result: &ToolResult,
+    ) -> Result<Option<agent_spi::Addition>> {
+        let addition = self.0.transform(context, call, result).await?;
+        Ok(addition.map(|addition| agent_spi::Addition {
+            title: redact_secrets(&redact_command(&addition.title)),
+            text: redact_secrets(&redact_command(&addition.text)),
+        }))
+    }
+}
+
+/// Where a command that goes through the sandbox runs.
+struct CommandConfinement {
+    provider: Arc<dyn SandboxProvider>,
+    contained: bool,
+}
+
+impl CommandConfinement {
+    /// Fixes the provider before anyone is asked, so that a sandbox picked in the meantime cannot
+    /// change what was allowed.
+    async fn for_call(
+        tool: &dyn AgentTool,
+        input: &serde_json::Value,
+        context: &ToolExecutionContext,
+    ) -> Option<Self> {
+        if !tool.runs_commands_in_sandbox() {
+            return None;
+        }
+        let provider = context.sandbox_selection.as_ref()?.current();
+        let contained = !tool.requests_unconfined(input) && {
+            let provider = provider.clone();
+            smol::unblock(move || provider.capabilities().contains_commands()).await
+        };
+        Some(Self {
+            provider,
+            contained,
+        })
+    }
+
+    fn context(&self, context: &ToolExecutionContext) -> ToolExecutionContext {
+        let provider = if self.contained {
+            None
+        } else {
+            self.provider.unconfined()
+        };
+        ToolExecutionContext {
+            working_directory: context.working_directory.clone(),
+            cancellation: context.cancellation.clone(),
+            sandbox_selection: Some(Arc::new(SandboxSelection::new(
+                provider.unwrap_or_else(|| self.provider.clone()),
+            ))),
+        }
+    }
 }
 
 impl TurnRunner {
@@ -325,7 +635,7 @@ impl TurnRunner {
         Ok(())
     }
 
-    async fn run(&mut self, request: RunRequest) -> Result<()> {
+    async fn run(&mut self, request: RunRequest) -> Result<TurnOutcome> {
         let mut turn = TurnEnvelope {
             profile_id: self.profile_id.clone(),
             request,
@@ -347,16 +657,14 @@ impl TurnRunner {
             cancellation: self.controls.interrupt.clone(),
             sandbox_selection: self.sandbox_selection.clone(),
         };
-        let history = self.history.clone();
-        let mut history = history.lock().await;
-        let mut messages = if request.ephemeral {
-            Vec::new()
-        } else {
-            history.clone()
-        };
-        messages.push(ModelMessage::User(request.prompt));
+        let history = self.history.clone().lock_owned().await;
+        if !request.ephemeral {
+            self.turn.messages = history.clone();
+            self.turn.history = Some(history);
+        }
+        self.turn.messages.push(ModelMessage::User(request.prompt));
         let mut model = request.model;
-        for step_index in 0..MAX_STEPS {
+        for step_index in 0..self.max_steps as usize {
             let mut step = StepContext {
                 profile_id: self.profile_id.clone(),
                 step_index,
@@ -367,13 +675,16 @@ impl TurnRunner {
                 check_decision(middleware.on_pre_step(&mut step).await?)?;
             }
             model = step.model;
+            if model.is_some() {
+                self.turn.model = model.clone();
+            }
             let completion = ModelCompletionRequest {
                 settings: TurnSettings {
                     model: model.clone(),
                     reasoning: request.reasoning,
                     model_options: request.model_options.clone(),
                 },
-                messages: messages.clone(),
+                messages: self.turn.messages.clone(),
                 tools: match self.mode {
                     LoopMode::React => self
                         .tools
@@ -385,11 +696,18 @@ impl TurnRunner {
                     }
                 },
             };
+            self.turn.steps += 1;
+            let estimated_input = estimate_request(&completion);
             let mut stream = self
                 .provider
                 .stream_completion(completion, context.cancellation.clone())
                 .await?;
-            let mut text = String::new();
+            // Counted only once the provider accepted the request.
+            self.turn.request = Some(RequestUsage {
+                estimated_input,
+                estimated_output: 0,
+                reported: None,
+            });
             let mut calls: Vec<ModelToolCall> = Vec::new();
             let finish = loop {
                 match stream
@@ -399,10 +717,12 @@ impl TurnRunner {
                     .ok_or_else(|| anyhow!("model stream ended before completion"))?
                 {
                     ModelStreamChunk::TextDelta(delta) => {
-                        text.push_str(&delta);
+                        self.turn.partial_text.push_str(&delta);
+                        self.count_output(estimate_tokens(&delta));
                         self.emit(AgentEvent::TextDelta { text: delta }).await?;
                     }
                     ModelStreamChunk::ReasoningDelta(text) => {
+                        self.count_output(estimate_tokens(&text));
                         self.emit(AgentEvent::ReasoningDelta { text }).await?
                     }
                     ModelStreamChunk::ToolCall(call) => {
@@ -412,57 +732,114 @@ impl TurnRunner {
                         {
                             bail!("model returned an invalid tool call batch");
                         }
+                        self.count_output(estimate_call(&call));
                         calls.push(call);
                     }
-                    ModelStreamChunk::Usage(_) => {}
+                    ModelStreamChunk::Usage(usage) => self.report_usage(usage),
                     ModelStreamChunk::Finished(reason) => break reason,
                 }
             };
-            drop(stream);
+            self.read_late_usage(stream).await;
+            self.turn.settle_usage();
             match finish {
                 ModelFinishReason::Stop if calls.is_empty() => {
-                    if !request.ephemeral {
-                        messages.push(ModelMessage::Assistant {
-                            text,
-                            tool_calls: Vec::new(),
-                        });
-                        *history = messages;
-                    }
-                    return Ok(());
+                    let text = std::mem::take(&mut self.turn.partial_text);
+                    self.turn.messages.push(ModelMessage::Assistant {
+                        text,
+                        tool_calls: Vec::new(),
+                    });
+                    return Ok(TurnOutcome::Completed);
                 }
                 ModelFinishReason::ToolCalls if !calls.is_empty() => {}
                 _ => bail!("model did not complete a valid turn"),
             }
-            messages.push(ModelMessage::Assistant {
+            let text = std::mem::take(&mut self.turn.partial_text);
+            self.turn.messages.push(ModelMessage::Assistant {
                 text,
                 tool_calls: calls.clone(),
             });
             for call in calls {
-                let (content, is_error) = match self.mode {
-                    LoopMode::React => self.execute_tool(&context, &call).await?,
+                let result = match self.mode {
+                    LoopMode::React => {
+                        let pieces = self.environment.pieces.clone();
+                        self.execute_tool(&context, &call, &pieces).await?
+                    }
                     LoopMode::Programmatic => self.execute_program(&context, &call).await?,
                 };
-                messages.push(ModelMessage::ToolResult {
+                self.turn.messages.push(ModelMessage::ToolResult {
                     call_id: call.id,
-                    content,
-                    is_error,
+                    content: result.model_view(),
+                    is_error: result.is_error(),
                 });
+                if self.turn.failed_checks >= MAX_FAILED_CHECKS {
+                    let text = format!(
+                        "Moon stopped this turn because {MAX_FAILED_CHECKS} checks in a row failed. The file changes and the chat history are kept."
+                    );
+                    self.emit(AgentEvent::TextDelta { text: text.clone() })
+                        .await?;
+                    close_open_messages(&mut self.turn.messages, String::new());
+                    self.turn.messages.push(ModelMessage::Assistant {
+                        text,
+                        tool_calls: Vec::new(),
+                    });
+                    return Ok(TurnOutcome::Stopped);
+                }
             }
         }
-        bail!("native agent reached its step limit")
+        self.emit(AgentEvent::StepBudgetReached {
+            steps: self.max_steps,
+        })
+        .await?;
+        Ok(TurnOutcome::Budget)
+    }
+
+    fn count_output(&mut self, tokens: u64) {
+        if let Some(request) = &mut self.turn.request {
+            request.estimated_output += tokens;
+        }
+    }
+
+    /// Later reports replace earlier ones, because providers report running totals.
+    fn report_usage(&mut self, usage: TokenUsage) {
+        if let Some(request) = &mut self.turn.request {
+            request.reported = Some(usage);
+        }
+    }
+
+    /// The reply is complete at this point, so a stream that breaks or stalls costs only its usage.
+    async fn read_late_usage(&mut self, mut stream: BoxStream<'static, Result<ModelStreamChunk>>) {
+        // This runs outside GPUI, so there is no executor to ask for a timer.
+        #[allow(clippy::disallowed_methods)]
+        let mut timeout = futures::FutureExt::fuse(smol::Timer::after(USAGE_GRACE));
+        loop {
+            let chunk = futures::select_biased! {
+                chunk = stream.next().fuse() => chunk,
+                _ = timeout => return,
+            };
+            match chunk {
+                Some(Ok(ModelStreamChunk::Usage(usage))) => self.report_usage(usage),
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    log::debug!("the model stream broke after its reply: {error:#}");
+                    return;
+                }
+                None => return,
+            }
+        }
     }
 
     async fn execute_tool(
         &mut self,
         context: &ToolExecutionContext,
         call: &ModelToolCall,
-    ) -> Result<(String, bool)> {
+        pieces: &[Arc<dyn ResultTransform>],
+    ) -> Result<ToolResult> {
         let Some(tool) = self
             .tools
             .get(&call.name)
             .map(|tool| tool.implementation.clone())
         else {
-            return Ok(("Unknown tool".into(), true));
+            return Ok(ToolResult::new("Unknown tool".into(), true));
         };
         let mut pending = PendingToolCall {
             profile_id: self.profile_id.clone(),
@@ -485,40 +862,71 @@ impl TurnRunner {
             call: pending.call,
         })
         .await?;
-        let result = if guardrail_allows
+        let confinement = if guardrail_allows {
+            CommandConfinement::for_call(tool.as_ref(), &call.input, context).await
+        } else {
+            None
+        };
+        let contained = confinement
+            .as_ref()
+            .map(|confinement| confinement.contained);
+        let allowed = guardrail_allows
             && self
-                .approve(call, &described, requirement, &context.working_directory)
-                .await
-        {
-            tool.execute(call.input.clone(), context).await
+                .approve(
+                    call,
+                    &described,
+                    requirement,
+                    contained,
+                    &context.working_directory,
+                )
+                .await;
+        let started_at = Instant::now();
+        let result = if allowed {
+            match &confinement {
+                Some(confinement) => {
+                    tool.execute(call.input.clone(), &confinement.context(context))
+                        .await
+                }
+                None => tool.execute(call.input.clone(), context).await,
+            }
         } else {
             Err(anyhow!("Tool permission denied"))
         };
+        let duration = started_at.elapsed();
         let (content, is_error) = match result {
             Ok(output) => (output, false),
             Err(error) => (error.to_string(), true),
         };
         let content = redact_secrets(&redact_command(&content));
-        let diff = (!is_error).then_some(described).and_then(|described| match described {
-            ToolCall::EditFile {
-                path,
-                old_string,
-                new_string: Some(new_text),
-            } if !path.is_empty() => Some(ToolDiff {
-                path,
-                old_text: old_string,
-                new_text,
-            }),
-            ToolCall::WriteFile {
-                path,
-                content: Some(new_text),
-            } if !path.is_empty() => Some(ToolDiff {
-                path,
-                old_text: None,
-                new_text,
-            }),
+        let sandboxed = match &described {
+            ToolCall::Exec { command } if allowed => {
+                self.turn.record_check(command, &content, is_error);
+                Some(contained.unwrap_or(false))
+            }
             _ => None,
-        });
+        };
+        let diff = (!is_error)
+            .then(|| described.clone())
+            .and_then(|described| match described {
+                ToolCall::EditFile {
+                    path,
+                    old_string,
+                    new_string: Some(new_text),
+                } if !path.is_empty() => Some(ToolDiff {
+                    path,
+                    old_text: old_string,
+                    new_text,
+                }),
+                ToolCall::WriteFile {
+                    path,
+                    content: Some(new_text),
+                } if !path.is_empty() => Some(ToolDiff {
+                    path,
+                    old_text: None,
+                    new_text,
+                }),
+                _ => None,
+            });
         self.emit(AgentEvent::ToolResult {
             id: call.id.clone(),
             is_error,
@@ -526,7 +934,50 @@ impl TurnRunner {
             diff,
         })
         .await?;
-        Ok((content, is_error))
+        let result = ToolResult::new(content, is_error);
+        let (result, runs) = if allowed && !pieces.is_empty() {
+            let pieces = pieces
+                .iter()
+                .map(|piece| Arc::new(RedactedTransform(piece.clone())) as Arc<dyn ResultTransform>)
+                .collect::<Vec<_>>();
+            let transform_context = TransformContext {
+                working_directory: context.working_directory.clone(),
+                cancellation: context.cancellation.clone(),
+                deadline: PIECE_DEADLINE,
+                max_tokens: agent_pieces::MAX_PACKET_TOKENS,
+            };
+            apply_transforms(&pieces, &transform_context, &described, result).await
+        } else {
+            (result, Vec::new())
+        };
+        self.record_tool(&call.name, &result, duration, sandboxed, runs);
+        if !result.annotations().is_empty() {
+            self.emit(AgentEvent::ToolAnnotated {
+                id: call.id.clone(),
+                annotations: result.annotations().to_vec(),
+            })
+            .await?;
+        }
+        Ok(result)
+    }
+
+    fn record_tool(
+        &mut self,
+        tool: &str,
+        result: &ToolResult,
+        duration: Duration,
+        sandboxed: Option<bool>,
+        pieces: Vec<PieceRun>,
+    ) {
+        self.turn.tools.push(ToolEvent {
+            step: self.turn.steps,
+            tool: tool.to_string(),
+            raw_bytes: result.raw().len() as u64,
+            duration_ms: duration.as_millis() as u64,
+            sandboxed,
+            is_error: result.is_error(),
+            pieces,
+        });
     }
 
     async fn approve(
@@ -534,6 +985,7 @@ impl TurnRunner {
         call: &ModelToolCall,
         described: &ToolCall,
         requirement: ToolPermissionRequirement,
+        contained: Option<bool>,
         cwd: &Path,
     ) -> bool {
         let permission = *self.controls.permission.borrow();
@@ -541,7 +993,14 @@ impl TurnRunner {
             (_, ToolPermissionRequirement::Read) | (PermissionMode::FullAccess, _) => true,
             (PermissionMode::ReadOnly | PermissionMode::DontAsk, _) => false,
             _ => {
-                let kind = permission_kind(call, described, requirement);
+                let mut kind = permission_kind(call, described, requirement);
+                // Saved rules allow a command by its words, which says nothing about running it
+                // unconfined. Naming the shell that runs it keeps those rules from matching.
+                if contained == Some(false)
+                    && let PermissionKind::Exec { command, argv } = &mut kind
+                {
+                    *argv = Some(vec!["sh".into(), "-c".into(), command.clone()]);
+                }
                 let request = PermissionRequest::new(
                     call.id.clone(),
                     self.controls.session_id.as_ref(),
@@ -549,7 +1008,8 @@ impl TurnRunner {
                     kind,
                     cwd.to_path_buf(),
                 )
-                .with_tool_use_id(call.id.clone());
+                .with_tool_use_id(call.id.clone())
+                .contained(contained == Some(true));
                 let mode = *self.controls.mode.borrow();
                 let cancel = self.controls.interrupt.clone();
                 let decision = if cancel.is_cancelled() {
@@ -725,3 +1185,5 @@ fn check_decision(decision: MiddlewareDecision) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod turn_tests;

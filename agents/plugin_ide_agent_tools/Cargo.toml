@@ -16,6 +16,7 @@ doctest = false
 default = []
 
 [dependencies]
+agent_symbols.workspace = true
 agent_spi.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
@@ -26,10 +27,16 @@ language.workspace = true
 project.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+smol.workspace = true
+util.workspace = true
 workspace_spi.workspace = true
 moon_kernel.workspace = true
 
 [dev-dependencies]
+agent_pieces.workspace = true
+agent_sandbox.workspace = true
+settings = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
 agent_spi = { workspace = true, features = ["test-support"] }
 http_client.workspace = true
 plugin_agent_native_dsh.workspace = true

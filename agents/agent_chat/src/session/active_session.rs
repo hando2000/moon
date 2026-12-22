@@ -663,6 +663,20 @@ impl AgentSession {
         self.step_budget_reached && !self.working && self.queue.is_empty()
     }
 
+    /// Names this session in the ledger of changes and turns.
+    pub(crate) fn change_session_key(&self) -> agent_changes::SessionKey {
+        agent_changes::SessionKey {
+            session_id: self.metadata.id.clone().into(),
+            provider: self.metadata.kind.clone(),
+            label: self.display_name.clone(),
+        }
+    }
+
+    /// Whether Moon runs this agent's loop itself, and so measures its turns.
+    pub fn is_native(&self) -> bool {
+        self.native_sandbox.is_some()
+    }
+
     pub fn is_compacting(&self) -> bool {
         self.working && self.compacting
     }
@@ -1336,6 +1350,18 @@ impl AgentSession {
         if let Some(tools) = &ide_tools {
             environment.tools.extend_from_slice(tools.tools());
         }
+        let turn_pieces = native_project.as_ref().map(|project| {
+            agent_pieces::TurnPieces::for_turn(
+                project,
+                &self.metadata.cwd,
+                self.metadata.settings.model.as_deref(),
+                cx,
+            )
+        });
+        if let Some(pieces) = &turn_pieces {
+            environment.pieces.clone_from(&pieces.pieces);
+            environment.tools.extend_from_slice(&pieces.tools);
+        }
         // A tool an extension adds never replaces one Moon provides under the same name.
         for (id, tool) in agent_spi::agent_tool_registry(cx).all() {
             let name = tool.definition().name;
@@ -1429,11 +1455,7 @@ impl AgentSession {
         self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
         let interrupt_for_start = interrupt.clone();
         let baseline = agent_changes::agent_changes(cx).map(|tracker| {
-            let key = agent_changes::SessionKey {
-                session_id: self.metadata.id.clone().into(),
-                provider: profile_id.clone(),
-                label: self.display_name.clone(),
-            };
+            let key = self.change_session_key();
             let task = tracker.update(cx, |tracker, cx| {
                 tracker.begin_turn(key.clone(), &[self.metadata.cwd.clone().into()], cx)
             });
@@ -1441,6 +1463,7 @@ impl AgentSession {
         });
         let events = cx.spawn(async move |this, cx| {
             let _ide_tools = ide_tools;
+            let _turn_pieces = turn_pieces;
             if let Some((tracker,key,task)) = baseline {
                 let turn = match task.await {
                     Ok(turn) => turn,

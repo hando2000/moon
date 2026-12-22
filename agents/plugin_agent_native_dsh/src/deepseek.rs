@@ -6,7 +6,7 @@ use std::{
 
 use agent_spi::{
     CancellationToken, Model, ModelCompletionRequest, ModelFinishReason, ModelMessage,
-    ModelProvider, ModelStreamChunk, ModelToolCall,
+    ModelProvider, ModelStreamChunk, ModelToolCall, TokenUsage, UsageSource,
 };
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
@@ -58,6 +58,13 @@ impl DeepSeekProvider {
             .header("Content-Type", "application/json")
             .body(body)?;
         let response = self.client.send(request).await?;
+        if matches!(response.status().as_u16(), 400 | 413 | 422) {
+            return Err(crate::RequestRejected {
+                provider: "DeepSeek",
+                status: response.status().as_u16(),
+            }
+            .into());
+        }
         ensure!(
             response.status().is_success(),
             "DeepSeek request failed (HTTP {})",
@@ -124,6 +131,7 @@ impl ModelProvider for DeepSeekProvider {
             "messages":messages,
             "thinking":{"type":"disabled"},
             "stream":true,
+            "stream_options":{"include_usage":true},
         });
         if !tools.is_empty() {
             request_body["tools"] = json!(tools);
@@ -167,6 +175,32 @@ fn encode_message(message: ModelMessage) -> Value {
 struct DataFrame {
     #[serde(default)]
     choices: Vec<Choice>,
+    #[serde(default)]
+    usage: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct Usage {
+    prompt_tokens: Option<u64>,
+    prompt_cache_hit_tokens: Option<u64>,
+    prompt_cache_miss_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+}
+
+/// Returns `None` for a report without its totals, which the loop then estimates instead of
+/// ending a turn that otherwise succeeded.
+fn decode_usage(usage: Value) -> Option<TokenUsage> {
+    let usage = serde_json::from_value::<Usage>(usage).ok()?;
+    let cached = usage.prompt_cache_hit_tokens;
+    let input = usage
+        .prompt_tokens
+        .or_else(|| Some(cached?.saturating_add(usage.prompt_cache_miss_tokens?)))?;
+    Some(TokenUsage {
+        input,
+        cached_input: cached.unwrap_or(0).min(input),
+        output: usage.completion_tokens?,
+        source: UsageSource::Provider,
+    })
 }
 
 #[derive(Deserialize)]
@@ -217,26 +251,24 @@ fn decode_stream(body: AsyncBody) -> BoxStream<'static, Result<ModelStreamChunk>
                 if let Some(event) = events.pop_front() {
                     return Ok(Some((event, (lines, calls, events, finished))));
                 }
-                if finished {
-                    return Ok(None);
-                }
-                let line = lines
-                    .next()
-                    .await
-                    .transpose()?
-                    .context("DeepSeek stream ended before its finish reason")?;
+                let line = match lines.next().await.transpose()? {
+                    Some(line) => line,
+                    None if finished => return Ok(None),
+                    None => bail!("DeepSeek stream ended before its finish reason"),
+                };
                 let Some(data) = line.strip_prefix("data:").map(str::trim) else {
                     continue;
                 };
-                ensure!(
-                    data != "[DONE]",
-                    "DeepSeek stream did not provide a finish reason"
-                );
-                let Some(choice) = serde_json::from_str::<DataFrame>(data)?
-                    .choices
-                    .into_iter()
-                    .next()
-                else {
+                if data == "[DONE]" {
+                    ensure!(finished, "DeepSeek stream did not provide a finish reason");
+                    return Ok(None);
+                }
+                let frame = serde_json::from_str::<DataFrame>(data)?;
+                if let Some(usage) = frame.usage.and_then(decode_usage) {
+                    events.push_back(ModelStreamChunk::Usage(usage));
+                }
+                // Only a usage report can follow the finish reason.
+                let Some(choice) = frame.choices.into_iter().next().filter(|_| !finished) else {
                     continue;
                 };
                 if let Some(text) = choice.delta.content.filter(|text| !text.is_empty()) {
@@ -320,5 +352,71 @@ mod tests {
         assert!(matches!(chunks.as_slice(), [
             ModelStreamChunk::ToolCall(call), ModelStreamChunk::Finished(ModelFinishReason::ToolCalls)
         ] if call.id == "call-1" && call.input == json!({"path":"main.rs"})));
+    }
+
+    fn decode(events: &str) -> Result<Vec<ModelStreamChunk>> {
+        futures::executor::block_on(decode_stream(events.to_owned().into()).try_collect::<Vec<_>>())
+    }
+
+    fn usages(chunks: &[ModelStreamChunk]) -> Vec<TokenUsage> {
+        chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                ModelStreamChunk::Usage(usage) => Some(*usage),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reads_usage_wherever_the_stream_reports_it() {
+        const USAGE: &str = r#""usage":{"prompt_tokens":100,"prompt_cache_hit_tokens":64,"prompt_cache_miss_tokens":36,"completion_tokens":7}"#;
+        let expected = TokenUsage {
+            input: 100,
+            cached_input: 64,
+            output: 7,
+            source: UsageSource::Provider,
+        };
+        let finish = r#""choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]"#;
+        for events in [
+            format!("data: {{{finish},{USAGE}}}\n\ndata: [DONE]\n\n"),
+            format!(
+                "data: {{{finish},\"usage\":null}}\n\ndata: {{\"choices\":[],{USAGE}}}\n\ndata: [DONE]\n\n"
+            ),
+            format!("data: {{{finish}}}\n\ndata: {{\"choices\":[],{USAGE}}}\n\n"),
+        ] {
+            let chunks = decode(&events).expect("stream");
+            assert_eq!(usages(&chunks), [expected], "{events}");
+            assert!(
+                chunks.iter().any(|chunk| matches!(
+                    chunk,
+                    ModelStreamChunk::Finished(ModelFinishReason::Stop)
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_malformed_usage_does_not_fail_a_reply() {
+        for usage in [
+            "",
+            r#","usage":null"#,
+            r#","usage":{"prompt_tokens":"many"}"#,
+        ] {
+            let events = format!(
+                "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]{usage}}}\n\ndata: [DONE]\n\n"
+            );
+            let chunks = decode(&events).expect("stream");
+            assert!(matches!(
+                chunks.as_slice(),
+                [ModelStreamChunk::Finished(ModelFinishReason::Stop)]
+            ));
+        }
+    }
+
+    #[test]
+    fn a_stream_without_a_finish_reason_is_an_error() {
+        assert!(decode("data: [DONE]\n\n").is_err());
+        assert!(decode("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n").is_err());
     }
 }

@@ -4,6 +4,7 @@ Moon's desktop manifest starts at version 0.1.0. See [NOTICE](../../NOTICE) for 
 
 ## Unreleased
 
+- Improved Moon's own agent loop: it reads and edits files by exact text, stops after 40 steps and offers Continue, and shows the tokens each turn used. Optional pieces that add context, such as the source around a build error, are off until you turn them on in `native_agent.harness.pieces`.
 - Improved the change history: Moon now keeps a checkpoint of every file before each agent turn, records what each turn cost, notes the edits you save yourself, and removes reviewed history after seven days or above 500 MB.
 - Fixed an approval gap where an agent could edit a file that runs code later, such as `build.rs` or a Git hook, and then have it run by an allowed command without asking. Allowed commands now run in a sandbox, and editing protected files asks first.
 - Fixed the Settings window on macOS, where the close, minimize and zoom buttons covered the Search settings field.

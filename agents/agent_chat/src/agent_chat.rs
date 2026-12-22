@@ -11,6 +11,7 @@ mod orbit;
 mod saved_chats;
 mod session;
 mod slash_commands;
+mod turn_usage;
 mod usage_rings;
 
 pub use agent_chat_settings::{AgentChatSettings, CommitMessageSettings};

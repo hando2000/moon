@@ -12,8 +12,10 @@ members = [
     "agents/agent_chat_settings_content",
     "agents/agent_harness",
     "agents/agent_permissions",
+    "agents/agent_pieces",
     "agents/agent_sandbox",
     "agents/agent_spi",
+    "agents/agent_symbols",
     "agents/agent_changes",
     "agents/agent_ui",
     "crates/askpass",
@@ -234,7 +236,9 @@ activity_indicator = { path = "crates/activity_indicator" }
 agent_chat = { path = "agents/agent_chat" }
 agent_chat_settings_content = { path = "agents/agent_chat_settings_content" }
 agent_harness = { path = "agents/agent_harness" }
+agent_pieces = { path = "agents/agent_pieces" }
 agent_spi = { path = "agents/agent_spi" }
+agent_symbols = { path = "agents/agent_symbols" }
 agent_changes = { path = "agents/agent_changes" }
 agent_ui = { path = "agents/agent_ui" }
 moon_metrics = { path = "crates/moon_metrics" }

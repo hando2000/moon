@@ -188,6 +188,7 @@ dependencies = [
  "agent_chat_settings_content",
  "agent_harness",
  "agent_permissions",
+ "agent_pieces",
  "agent_spi",
  "agent_ui",
  "anyhow",
@@ -313,6 +314,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent_pieces"
+version = "0.1.0"
+dependencies = [
+ "agent_spi",
+ "agent_symbols",
+ "anyhow",
+ "async-trait",
+ "futures",
+ "gpui",
+ "language",
+ "log",
+ "moon_kernel",
+ "paths",
+ "project",
+ "regex",
+ "schemars",
+ "serde",
+ "serde_json",
+ "settings",
+ "shlex 1.3.0",
+ "tempfile",
+]
+
+[[package]]
 name = "agent_sandbox"
 version = "0.1.0"
 dependencies = [
@@ -352,6 +377,21 @@ dependencies = [
  "tokio-util",
  "ui_text",
  "uuid",
+]
+
+[[package]]
+name = "agent_symbols"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clock",
+ "futures",
+ "gpui",
+ "language",
+ "project",
+ "serde_json",
+ "settings",
+ "util",
 ]
 
 [[package]]
@@ -9694,6 +9734,8 @@ version = "0.1.0"
 dependencies = [
  "agent_changes",
  "agent_permissions",
+ "agent_pieces",
+ "agent_sandbox",
  "agent_spi",
  "anyhow",
  "async-trait",
@@ -9708,7 +9750,6 @@ dependencies = [
  "plugin_agent_fake",
  "project",
  "rhai",
- "schemars",
  "serde",
  "serde_json",
  "settings",
@@ -9833,7 +9874,10 @@ dependencies = [
 name = "plugin_ide_agent_tools"
 version = "0.1.0"
 dependencies = [
+ "agent_pieces",
+ "agent_sandbox",
  "agent_spi",
+ "agent_symbols",
  "anyhow",
  "async-trait",
  "editor",
@@ -9849,7 +9893,11 @@ dependencies = [
  "reqwest_client",
  "serde",
  "serde_json",
+ "settings",
+ "smol",
+ "tempfile",
  "tokio",
+ "util",
  "workspace",
  "workspace_spi",
 ]

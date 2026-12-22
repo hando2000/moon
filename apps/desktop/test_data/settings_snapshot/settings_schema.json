@@ -10772,6 +10772,26 @@
             }
           ],
           "description": "How the native agent calls tools: \"react\" calls them one step at a time, and\n\"programmatic\" lets the model write a script that calls several of them.\n\nDefault: the `MOON_NATIVE_DEEPSEEK_LOOP` environment variable, or \"react\""
+        },
+        "max_steps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "How many steps the native agent takes in one turn before it stops and waits. The chat\nkeeps its history, so the next message continues the work. Between 1 and 500.\n\nDefault: 40"
+        },
+        "harness": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeAgentHarnessContent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What Moon adds to the results of the native agent's tools."
         }
       },
       "description": "Settings for the native agent, which runs its own loop against a model provider's API.",
@@ -10789,6 +10809,25 @@
         "react",
         "programmatic"
       ]
+    },
+    "NativeAgentHarnessContent": {
+      "type": "object",
+      "properties": {
+        "pieces": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "boolean"
+            }
+          },
+          "description": "Turns pieces on or off for each model. Use \"*\" for every model; a model's own entry\ntakes precedence over it. A project's settings can only turn pieces off."
+        }
+      },
+      "additionalProperties": false
     },
     "NotificationSettingsContent": {
       "type": "object",
