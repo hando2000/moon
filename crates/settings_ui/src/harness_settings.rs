@@ -5,7 +5,7 @@ use std::{path::Path, rc::Rc};
 use agent_changes::PieceStats;
 use agent_pieces::{
     ENCLOSING_SYMBOLS, FAILURE_PACKET, NATIVE_AGENT_PROFILE_ID, NativeAgentSettingsContent,
-    PieceChoices, READ_SYMBOL, piece_choice,
+    PieceChoices, READ_SYMBOL, REJECT_NOTES, piece_choice,
 };
 use agent_spi::{PieceId, PieceStage, RegisteredPiece, SandboxCapabilities};
 use gpui::{AnyElement, App, Div, FontWeight, SharedString, Task};
@@ -20,7 +20,7 @@ use crate::{
 const HARNESS: &str = "Harness";
 const SANDBOX: &str = "Sandbox and protected paths";
 const CHECKS: &str = "Checks";
-const PIECE_ORDER: [&str; 3] = [ENCLOSING_SYMBOLS, READ_SYMBOL, FAILURE_PACKET];
+const PIECE_ORDER: [&str; 4] = [ENCLOSING_SYMBOLS, READ_SYMBOL, FAILURE_PACKET, REJECT_NOTES];
 const SELF_FIX_CHOICES: [u32; 5] = [1, 2, 3, 5, 10];
 
 pub(crate) fn items() -> [SettingsPageItem; 6] {
@@ -142,6 +142,12 @@ fn piece_copy(piece: &RegisteredPiece) -> (SharedString, SharedString) {
         FAILURE_PACKET => (
             ui_text::text!("Failure context"),
             ui_text::text!("Sends the failing functions along with compiler errors."),
+        ),
+        REJECT_NOTES => (
+            ui_text::text!("Your reject notes"),
+            ui_text::text!(
+                "Shows the agent why you rejected earlier changes to a function it reads. Needs Read by symbol."
+            ),
         ),
         _ => (piece.title.into(), piece.description.into()),
     }

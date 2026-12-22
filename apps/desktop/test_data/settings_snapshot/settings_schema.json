@@ -7710,6 +7710,13 @@
           ],
           "description": "Whether to show active line endings button in the status bar.\n\nDefault: false"
         },
+        "symbols_button": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Whether to show the Symbols button, which tells whether code can be looked up by symbol,\nin the status bar.\n\nDefault: true"
+        },
         "active_encoding_button": {
           "anyOf": [
             {

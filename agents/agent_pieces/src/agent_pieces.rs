@@ -6,6 +6,7 @@ mod enclosing_symbols;
 mod failure_packet;
 mod native_agent_settings;
 mod read_symbol;
+mod reject_notes;
 
 use std::{
     path::{Path, PathBuf},
@@ -22,6 +23,7 @@ use moon_kernel::{
     KernelError, Plugin, PluginContext, PluginId, PluginManifest, PluginRegistry, SharedServiceKey,
 };
 use project::Project;
+use reject_notes::NoteSource;
 
 pub use cargo_command::{CargoCommand, cargo_failed};
 pub use enclosing_symbols::ENCLOSING_SYMBOLS;
@@ -32,6 +34,7 @@ pub use native_agent_settings::{
     piece_choice, project_choices,
 };
 pub use read_symbol::READ_SYMBOL;
+pub use reject_notes::REJECT_NOTES;
 
 /// The id the native agent registers itself under.
 pub const NATIVE_AGENT_PROFILE_ID: AgentProfileId = AgentProfileId::new_static("dsh-native");
@@ -76,6 +79,11 @@ fn builtin_registry() -> PieceRegistry {
             "Failure context",
             "Adds the function around each error when a cargo command fails.",
         ),
+        (
+            REJECT_NOTES,
+            "Your reject notes",
+            "Adds why you rejected earlier changes when the agent reads that function by name.",
+        ),
     ] {
         if let Some(transform) = builtin(id, None) {
             registry.insert(RegisteredPiece {
@@ -94,6 +102,7 @@ fn builtin(id: &str, resolver: Option<SymbolResolver>) -> Option<Arc<dyn ResultT
         ENCLOSING_SYMBOLS => Some(Arc::new(enclosing_symbols::EnclosingSymbols { resolver })),
         READ_SYMBOL => Some(Arc::new(read_symbol::ReadSymbolSwitch)),
         FAILURE_PACKET => Some(Arc::new(failure_packet::FailurePacket { resolver })),
+        REJECT_NOTES => Some(Arc::new(reject_notes::RejectNotes { source: None })),
         _ => None,
     }
 }
@@ -178,7 +187,12 @@ impl TurnPieces {
             .collect();
         let pieces = enabled
             .into_iter()
-            .map(|piece| builtin(&piece.id().0, Some(resolver.clone())).unwrap_or(piece))
+            .map(|piece| match &*piece.id().0 {
+                REJECT_NOTES => Arc::new(reject_notes::RejectNotes {
+                    source: NoteSource::new(project_roots(project, working_directory, cx), cx),
+                }) as Arc<dyn ResultTransform>,
+                id => builtin(id, Some(resolver.clone())).unwrap_or(piece),
+            })
             .collect();
         Self {
             pieces,

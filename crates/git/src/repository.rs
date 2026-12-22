@@ -3769,7 +3769,9 @@ impl GitRepository for RealGitRepository {
             .to_vec();
             args.extend(paths.iter().map(|path| OsString::from(path.as_unix_str())));
 
-            let output = git.build_command(&args).output().await?;
+            let mut command = git.build_command(&args);
+            command.kill_on_drop(true);
+            let output = command.output().await?;
             anyhow::ensure!(
                 output.status.success(),
                 "git log failed:\n{}",

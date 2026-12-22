@@ -152,6 +152,13 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE turns ADD COLUMN transcript_entry INTEGER;
     ALTER TABLE turns ADD COLUMN prompt_sent_at INTEGER;
     "#,
+    r#"
+    ALTER TABLE overlay_notes ADD COLUMN turn_no INTEGER;
+    ALTER TABLE overlay_notes ADD COLUMN file_lines BLOB;
+    UPDATE overlay_notes SET turn_no = (
+        SELECT turns.turn_no FROM turns WHERE turns.id = overlay_notes.turn_id
+    );
+    "#,
 ];
 
 /// The review itself needs only these. A failure in a later migration leaves them as they were,

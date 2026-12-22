@@ -173,3 +173,34 @@ async fn paths_outside_the_project_and_git_metadata_are_refused(cx: &mut TestApp
         assert!(result.is_err(), "{path}");
     }
 }
+
+#[gpui::test]
+async fn a_file_lists_its_symbols_with_kinds_and_positions(cx: &mut TestAppContext) {
+    let (_, project) = test_project(cx).await;
+    let path = Path::new("/project/src/path.rs");
+    let buffer = project
+        .update(cx, |project, cx| project.open_local_buffer(path, cx))
+        .await
+        .expect("buffer");
+    let symbols = file_symbols(&project, &buffer, path, &mut cx.to_async())
+        .await
+        .expect("symbols");
+    let listed = symbols
+        .iter()
+        .map(|symbol| (symbol.name.as_str(), symbol.kind, symbol.start_line))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        listed,
+        [
+            ("Path", Some("struct"), 3),
+            ("impl fmt::Display for Path", Some("impl"), 7),
+            ("impl fmt::Display for Path::fmt", Some("fn"), 9),
+            ("impl fmt::Debug for Path", Some("impl"), 14),
+            ("impl fmt::Debug for Path::fmt", Some("fn"), 15),
+            ("separator", Some("fn"), 20),
+            ("separator#2", Some("fn"), 22),
+        ]
+    );
+    assert_eq!(symbols[0].position, Point::new(2, 7));
+    assert_eq!(symbols[2].position, Point::new(8, 7));
+}

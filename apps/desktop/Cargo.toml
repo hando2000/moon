@@ -150,6 +150,7 @@ plugin_agent_fake = { path = "../../agents/plugin_agent_fake", optional = true }
 plugin_agent_native_dsh.workspace = true
 plugin_agent_opencode.workspace = true
 plugin_agent_review.workspace = true
+plugin_code_graph.workspace = true
 plugin_extension_agents.workspace = true
 plugin_home.workspace = true
 plugin_ide_agent_tools.workspace = true

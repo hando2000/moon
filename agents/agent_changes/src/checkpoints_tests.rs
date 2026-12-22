@@ -1056,7 +1056,6 @@ fn stale_and_forgotten_notes_never_reach_a_model() {
     let project = directory.path();
     let file = project.join("retry.rs");
     fs::write(&file, "one\n").expect("file");
-    let hash = content_hash(b"one\n");
 
     let body = format!(
         "Keep\u{1b}[31m the\nold\u{202e} policy\u{0} {}",
@@ -1071,30 +1070,29 @@ fn stale_and_forgotten_notes_never_reach_a_model() {
             .is_err()
     );
     let notes = ledger
-        .notes_for_symbol(project, "retry::send", &hash)
+        .notes_for_symbol(project, &file, "retry::send", "one\n")
         .expect("notes");
     assert_eq!(notes.len(), 1);
     assert!(!notes[0].stale);
     assert_eq!(notes[0].kind, NoteKind::RejectReason);
     assert_eq!(notes[0].body.chars().count(), crate::NOTE_LENGTH_LIMIT);
     assert!(notes[0].body.starts_with("Keep[31m the old policy é"));
-    let for_model = |hash: &str| {
+    let for_model = |text: &str| {
         ledger
-            .notes_for_model(project, "retry::send", hash)
+            .notes_for_model(project, &file, "retry::send", text)
             .expect("notes")
             .len()
     };
-    assert_eq!(for_model(&hash), 1);
+    assert_eq!(for_model("one\n"), 1);
 
     fs::write(&file, "two\n").expect("change");
-    let changed = content_hash(b"two\n");
     assert!(
         ledger
-            .notes_for_symbol(project, "retry::send", &changed)
+            .notes_for_symbol(project, &file, "retry::send", "two\n")
             .expect("notes")[0]
             .stale
     );
-    assert_eq!(for_model(&changed), 0);
+    assert_eq!(for_model("two\n"), 0);
     assert!(ledger.notes_for_project(project).expect("notes")[0].stale);
     assert!(
         ledger
@@ -1104,8 +1102,58 @@ fn stale_and_forgotten_notes_never_reach_a_model() {
     );
 
     ledger.forget_note(id, 9).expect("forget");
-    assert_eq!(for_model(&hash), 0);
+    assert_eq!(for_model("one\n"), 0);
     assert!(ledger.notes_for_project(project).expect("notes").is_empty());
+}
+
+#[test]
+fn a_note_outlives_small_edits_and_knows_its_turn_and_file() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let ledger = Ledger::open(directory.path().join("ledger")).expect("open");
+    let project = directory.path();
+    let file = project.join("retry.rs");
+    let lines = |range: std::ops::Range<u32>| {
+        range
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>()
+    };
+    fs::write(&file, lines(0..10)).expect("file");
+    ledger
+        .add_note(&note(project, &file, "keep it"), 7)
+        .expect("add");
+
+    let stale = |text: &str| {
+        let notes = ledger
+            .notes_for_symbol(project, &file, "retry::send", text)
+            .expect("notes");
+        assert_eq!(notes.len(), 1);
+        notes[0].stale
+    };
+    assert!(!stale(&lines(0..10)));
+    assert!(!stale(&format!("\n  {}added\n", lines(0..10))));
+    assert!(!stale(&lines(5..15)), "exactly half is still there");
+    assert!(stale(&lines(6..16)));
+    assert!(stale(&lines(0..40)), "the noted lines are a small part now");
+    assert!(stale(""));
+
+    let elsewhere = ledger
+        .notes_for_symbol(project, &project.join("other.rs"), "retry::send", "")
+        .expect("notes");
+    assert!(elsewhere.is_empty(), "a namesake in another file");
+
+    // Notes from before Moon kept the lines.
+    ledger
+        .connection
+        .lock()
+        .exec("UPDATE overlay_notes SET file_lines = NULL, turn_no = 3")
+        .expect("prepare")()
+    .expect("update");
+    assert!(!stale(&lines(0..10)));
+    assert!(stale(&format!("{}added\n", lines(0..10))));
+    assert_eq!(
+        ledger.notes_for_project(project).expect("notes")[0].turn_no,
+        Some(3)
+    );
 }
 
 #[gpui::test]
@@ -1177,7 +1225,7 @@ async fn the_in_memory_backend_rewinds_and_keeps_notes(cx: &mut TestAppContext) 
         .expect("note");
     let notes = tracker
         .read_with(cx, |tracker, cx| {
-            tracker.notes_for_symbol(Path::new("/p"), "retry::send", "other", cx)
+            tracker.notes_for_symbol(Path::new("/p"), a, "retry::send", "other", cx)
         })
         .await
         .expect("notes");

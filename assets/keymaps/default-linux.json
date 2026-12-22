@@ -890,6 +890,29 @@
     },
   },
   {
+    "context": "CodeGraph",
+    "bindings": {
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+      "ctrl-f": "code_graph::FindSymbol",
+      "-": "code_graph::DecreaseDepth",
+      "=": "code_graph::IncreaseDepth",
+      "+": "code_graph::IncreaseDepth",
+    },
+  },
+  {
+    "context": "CodeGraph > Editor",
+    "bindings": {
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext",
+      "-": null,
+      "=": null,
+      "+": null,
+    },
+  },
+  {
     "context": "CallHierarchyPicker > Picker > Editor",
     "bindings": {
       "ctrl-k ctrl-h": "call_hierarchy::ToggleDirection",

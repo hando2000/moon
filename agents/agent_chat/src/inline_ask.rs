@@ -17,7 +17,7 @@ use gpui::{
 };
 use moon_actions::{
     OpenSettingsPage,
-    agent::{AskFromMenu, InlineAsk, MenuAvailability, SendToOrbit},
+    agent::{AskFromMenu, InlineAsk, SendToOrbit, set_menu_availability},
 };
 use settings::Settings;
 use ui::prelude::*;
@@ -27,9 +27,7 @@ use workspace_spi::{ConfirmKind, MoonBarItem, MoonBarMode, MoonBarProvider, Moon
 const ASK_SETUP_ID: &str = "inline-ask.setup";
 
 pub(crate) fn init(cx: &mut App) {
-    cx.set_global(MenuAvailability(|cx| {
-        agent_chat_enabled(cx) && provider(cx).is_some()
-    }));
+    set_menu_availability(|cx| agent_chat_enabled(cx) && provider(cx).is_some(), cx);
     cx.bind_keys([
         gpui::KeyBinding::new("enter", menu::Confirm, Some("InlineAsk > Editor")),
         gpui::KeyBinding::new("escape", menu::Cancel, Some("InlineAsk > Editor")),
@@ -57,6 +55,24 @@ pub(crate) fn init(cx: &mut App) {
                         start_line: 0,
                         end_line: 0,
                         selected_text: None,
+                    };
+                    stage(workspace, String::new(), Some(snippet), window, cx);
+                }
+            }
+            AskFromMenu::Symbol {
+                display_path,
+                path,
+                start_line,
+                end_line,
+                source,
+            } => {
+                if agent_chat_enabled(cx) && ensure_agent_trusted(workspace, window, cx) {
+                    let snippet = EditorContextSnippet {
+                        display_path: display_path.clone().into(),
+                        full_path: Some(path.clone()),
+                        start_line: *start_line,
+                        end_line: *end_line,
+                        selected_text: Some(source.clone()),
                     };
                     stage(workspace, String::new(), Some(snippet), window, cx);
                 }

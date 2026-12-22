@@ -1284,11 +1284,77 @@ pub struct OverlayNote {
     /// The provider and id of the session the note came from.
     pub session: Option<SharedString>,
     pub turn: Option<TurnId>,
+    /// The number of `turn` within its session.
+    pub turn_no: Option<u32>,
     /// Seconds since the Unix epoch.
     pub created_at: i64,
-    /// The file changed since the note was written. A stale note is shown to the person and
-    /// never to a model.
+    /// The file changed a lot since the note was written. A stale note is shown to the person
+    /// and never to a model.
     pub stale: bool,
+}
+
+/// What a noted file held, kept small: enough to tell later how much of it is still there.
+#[derive(Clone, Debug)]
+pub(crate) struct NotedFile {
+    hash: String,
+    /// A sorted hash of every line that is not blank. `None` for a note from before Moon kept
+    /// them, which any change to the file makes stale.
+    lines: Option<Vec<u32>>,
+}
+
+impl NotedFile {
+    pub(crate) fn new(content: &[u8]) -> Self {
+        let mut lines: Vec<u32> = content
+            .split(|byte| *byte == b'\n')
+            .map(|line| line.trim_ascii())
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                let digest = Sha256::digest(line);
+                u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
+            })
+            .collect();
+        lines.sort_unstable();
+        Self {
+            hash: content_hash(content),
+            lines: Some(lines),
+        }
+    }
+
+    fn encoded_lines(&self) -> Option<Vec<u8>> {
+        let lines = self.lines.as_ref()?;
+        Some(lines.iter().flat_map(|line| line.to_le_bytes()).collect())
+    }
+
+    fn decode(hash: String, lines: Option<Vec<u8>>) -> Self {
+        Self {
+            hash,
+            lines: lines.map(|lines| {
+                lines
+                    .chunks_exact(4)
+                    .map(|line| u32::from_le_bytes([line[0], line[1], line[2], line[3]]))
+                    .collect()
+            }),
+        }
+    }
+
+    /// Whether less than half of the two versions is the same lines.
+    pub(crate) fn changed_a_lot(&self, current: &Self) -> bool {
+        if self.hash == current.hash {
+            return false;
+        }
+        let (Some(before), Some(after)) = (&self.lines, &current.lines) else {
+            return true;
+        };
+        let mut remaining = after.iter().peekable();
+        let kept = before
+            .iter()
+            .filter(|line| {
+                while remaining.next_if(|other| other < line).is_some() {}
+                remaining.next_if(|other| other == line).is_some()
+            })
+            .count();
+        kept * 4 < before.len() + after.len()
+    }
 }
 
 /// One line without control characters, or characters that render as nothing or reorder the text
@@ -1330,15 +1396,28 @@ pub(crate) fn clean_note_text(text: &str) -> String {
 
 type NoteRow = (
     (i64, String, String, String, String),
-    (Option<String>, Option<u64>, i64, String),
+    (
+        Option<String>,
+        Option<u64>,
+        Option<u32>,
+        i64,
+        String,
+        Option<Vec<u8>>,
+    ),
 );
 
 const SELECT_NOTES: &str = "SELECT id, symbol_path, abs_path, kind, body, session_id, turn_id,
-            created_at, file_hash_at_creation
+            turn_no, created_at, file_hash_at_creation, file_lines
      FROM overlay_notes WHERE forgotten_at IS NULL AND project_root = ?";
 
-fn overlay_note(row: NoteRow, current_hash: impl FnOnce(&Path) -> Option<String>) -> OverlayNote {
-    let ((id, symbol_path, abs_path, kind, body), (session, turn, created_at, hash)) = row;
+fn overlay_note(
+    row: NoteRow,
+    changed_a_lot: impl FnOnce(&Path, &NotedFile) -> bool,
+) -> OverlayNote {
+    let (
+        (id, symbol_path, abs_path, kind, body),
+        (session, turn, turn_no, created_at, hash, lines),
+    ) = row;
     let abs_path = PathBuf::from(abs_path);
     OverlayNote {
         id: NoteId(id),
@@ -1351,8 +1430,9 @@ fn overlay_note(row: NoteRow, current_hash: impl FnOnce(&Path) -> Option<String>
         body,
         session: session.map(Into::into),
         turn: turn.map(TurnId),
+        turn_no,
         created_at,
-        stale: current_hash(&abs_path) != Some(hash),
+        stale: changed_a_lot(&abs_path, &NotedFile::decode(hash, lines)),
         abs_path,
     }
 }
@@ -1368,15 +1448,24 @@ impl Ledger {
         }
         let content = fs::read(&note.abs_path)
             .with_context(|| format!("reading {}", note.abs_path.display()))?;
+        let file = NotedFile::new(&content);
         let session = note.session.as_ref().map(crate::disk_backend::session_id);
         let id = self.connection.lock().select_row_bound::<(
             (&str, &str, &str, &str, &str),
-            (Option<&str>, Option<u64>, i64, &str),
+            (
+                Option<&str>,
+                Option<u64>,
+                Option<u64>,
+                i64,
+                &str,
+                Option<Vec<u8>>,
+            ),
         ), i64>(
             "INSERT INTO overlay_notes
                      (project_root, symbol_path, abs_path, kind, body, session_id, turn_id,
-                      created_at, file_hash_at_creation)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                      turn_no, created_at, file_hash_at_creation, file_lines)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT turn_no FROM turns WHERE id = ?), ?, ?, ?)
+                 RETURNING id",
         )?((
             (
                 &path_text(&note.project_root)?,
@@ -1388,33 +1477,44 @@ impl Ledger {
             (
                 session.as_deref(),
                 note.turn.map(|turn| turn.0),
+                note.turn.map(|turn| turn.0),
                 now,
-                &content_hash(&content),
+                &file.hash,
+                file.encoded_lines(),
             ),
         ))?
         .context("inserting a note returned no id")?;
         Ok(NoteId(id))
     }
 
-    /// The person's view of a symbol's notes, stale ones marked. `current_file_hash` is
-    /// [`content_hash`] of the file that defines the symbol. For a model, use
+    /// The person's view of a symbol's notes, stale ones marked. `abs_path` is the file that
+    /// defines the symbol and `current_text` what it holds now. For a model, use
     /// [`Ledger::notes_for_model`].
     pub fn notes_for_symbol(
         &self,
         project_root: &Path,
+        abs_path: &Path,
         symbol_path: &str,
-        current_file_hash: &str,
+        current_text: &str,
     ) -> Result<Vec<OverlayNote>> {
         self.ensure_checkpoints()?;
         let rows = self
             .connection
             .lock()
-            .select_bound::<(&str, &str), NoteRow>(&format!(
-                "{SELECT_NOTES} AND symbol_path = ? ORDER BY id"
-            ))?((&path_text(project_root)?, &clean_note_text(symbol_path)))?;
+            .select_bound::<(&str, &str, &str), NoteRow>(&format!(
+                "{SELECT_NOTES} AND symbol_path = ? AND abs_path = ? ORDER BY id"
+            ))?((
+            &path_text(project_root)?,
+            &clean_note_text(symbol_path),
+            &path_text(abs_path)?,
+        ))?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let current = NotedFile::new(current_text.as_bytes());
         Ok(rows
             .into_iter()
-            .map(|row| overlay_note(row, |_| Some(current_file_hash.to_owned())))
+            .map(|row| overlay_note(row, |_, noted| noted.changed_a_lot(&current)))
             .collect())
     }
 
@@ -1422,10 +1522,11 @@ impl Ledger {
     pub fn notes_for_model(
         &self,
         project_root: &Path,
+        abs_path: &Path,
         symbol_path: &str,
-        current_file_hash: &str,
+        current_text: &str,
     ) -> Result<Vec<OverlayNote>> {
-        let mut notes = self.notes_for_symbol(project_root, symbol_path, current_file_hash)?;
+        let mut notes = self.notes_for_symbol(project_root, abs_path, symbol_path, current_text)?;
         notes.retain(|note| !note.stale);
         Ok(notes)
     }
@@ -1439,17 +1540,18 @@ impl Ledger {
             .select_bound::<&str, NoteRow>(&format!("{SELECT_NOTES} ORDER BY id"))?(
             &path_text(project_root)?,
         )?;
-        let mut hashes: HashMap<PathBuf, Option<String>> = HashMap::default();
+        let mut files: HashMap<PathBuf, Option<NotedFile>> = HashMap::default();
         Ok(rows
             .into_iter()
             .map(|row| {
-                overlay_note(row, |path| {
-                    hashes
+                overlay_note(row, |path, noted| {
+                    files
                         .entry(path.to_path_buf())
                         .or_insert_with(|| {
-                            fs::read(path).ok().map(|content| content_hash(&content))
+                            fs::read(path).ok().map(|content| NotedFile::new(&content))
                         })
-                        .clone()
+                        .as_ref()
+                        .is_none_or(|current| noted.changed_a_lot(current))
                 })
             })
             .collect())
@@ -1459,7 +1561,7 @@ impl Ledger {
     pub fn forget_note(&self, id: NoteId, now: i64) -> Result<()> {
         self.ensure_checkpoints()?;
         self.connection.lock().exec_bound::<(i64, i64)>(
-            "UPDATE overlay_notes SET forgotten_at = ?, body = ''
+            "UPDATE overlay_notes SET forgotten_at = ?, body = '', file_lines = NULL
              WHERE id = ? AND forgotten_at IS NULL",
         )?((now, id.0))
     }

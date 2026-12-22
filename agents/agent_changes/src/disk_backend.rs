@@ -2209,15 +2209,17 @@ impl ChangeTrackerBackend for DiskBackend {
     fn notes_for_symbol(
         &self,
         project_root: &Path,
+        abs_path: &Path,
         symbol_path: &str,
-        current_file_hash: &str,
+        current_text: &str,
         cx: &App,
     ) -> Task<Result<Vec<OverlayNote>>> {
         let project_root = project_root.to_path_buf();
         let symbol_path = symbol_path.to_owned();
-        let hash = current_file_hash.to_owned();
+        let abs_path = abs_path.to_path_buf();
+        let current_text = current_text.to_owned();
         self.query(cx, move |ledger| {
-            ledger.notes_for_symbol(&project_root, &symbol_path, &hash)
+            ledger.notes_for_symbol(&project_root, &abs_path, &symbol_path, &current_text)
         })
     }
 

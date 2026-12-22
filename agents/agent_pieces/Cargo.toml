@@ -13,6 +13,7 @@ path = "src/agent_pieces.rs"
 doctest = false
 
 [dependencies]
+agent_changes.workspace = true
 agent_spi.workspace = true
 agent_symbols.workspace = true
 anyhow.workspace = true

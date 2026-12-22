@@ -357,6 +357,7 @@ dependencies = [
 name = "agent_pieces"
 version = "0.1.0"
 dependencies = [
+ "agent_changes",
  "agent_spi",
  "agent_symbols",
  "anyhow",
@@ -7566,6 +7567,7 @@ dependencies = [
  "plugin_agent_native_dsh",
  "plugin_agent_opencode",
  "plugin_agent_review",
+ "plugin_code_graph",
  "plugin_extension_agents",
  "plugin_home",
  "plugin_ide_agent_tools",
@@ -9865,6 +9867,41 @@ dependencies = [
  "ui_text",
  "util",
  "util_macros",
+ "workspace",
+ "workspace_spi",
+]
+
+[[package]]
+name = "plugin_code_graph"
+version = "0.1.0"
+dependencies = [
+ "agent_changes",
+ "agent_pieces",
+ "agent_spi",
+ "agent_symbols",
+ "anyhow",
+ "collections",
+ "editor",
+ "fs",
+ "futures",
+ "git",
+ "gpui",
+ "language",
+ "log",
+ "lsp",
+ "menu",
+ "moon_actions",
+ "moon_kernel",
+ "project",
+ "proto",
+ "serde_json",
+ "settings",
+ "tempfile",
+ "text",
+ "time",
+ "ui",
+ "ui_text",
+ "util",
  "workspace",
  "workspace_spi",
 ]

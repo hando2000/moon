@@ -881,6 +881,31 @@
     },
   },
   {
+    "context": "CodeGraph",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+      "ctrl-f": "code_graph::FindSymbol",
+      "-": "code_graph::DecreaseDepth",
+      "=": "code_graph::IncreaseDepth",
+      "+": "code_graph::IncreaseDepth",
+    },
+  },
+  {
+    "context": "CodeGraph > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext",
+      "-": null,
+      "=": null,
+      "+": null,
+    },
+  },
+  {
     "context": "CallHierarchyPicker > Picker > Editor",
     "use_key_equivalents": true,
     "bindings": {
