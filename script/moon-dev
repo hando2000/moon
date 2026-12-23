@@ -5,7 +5,6 @@ repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 
 (
     cd "$repo_dir"
-    export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
     set -- build --locked --target-dir "$repo_dir/target" --package moon --bin moon --package cli --bin cli
     if [ "$(uname -s)" = Darwin ]; then
         xcode_dir=/Applications/Xcode.app/Contents/Developer
