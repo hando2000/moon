@@ -1,0 +1,12 @@
+base = "349cc9cef00ea53e5ba5fee1387890e7c0e60f38"
+fix = "777d3fb72de5d2e4761f9594a1222b2f6f91884d"
+prompt = """
+`Banner` and `Callout` each choose the icon for a severity themselves. Move the choice into one method, `pub fn icon(self) -> IconName` of `Severity` in the `ui` crate, and use it in both. `Info` shows `IconName::Info`, `Success` shows `IconName::Check`, `Warning` shows `IconName::Triangle` and `Error` shows `IconName::XCircle`.
+"""
+check = "cargo test -p ui --lib eval_check"
+warm = "cargo test -p ui --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/ui/src/styles/severity.rs"
+mode = "append"

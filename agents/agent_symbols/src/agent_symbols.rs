@@ -6,7 +6,7 @@ mod search_row;
 
 use std::{
     collections::{BTreeMap, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -200,6 +200,47 @@ struct Symbol {
     name: String,
     rows: std::ops::Range<u32>,
     is_member_line: bool,
+    kind: Option<&'static str>,
+    position: Point,
+}
+
+/// One symbol of a file's outline, for showing a file to a person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileSymbol {
+    /// As [`SymbolRef::name`] spells it.
+    pub name: String,
+    /// The keyword that declares it, such as `struct`, when there is one.
+    pub kind: Option<&'static str>,
+    /// 1-based and inclusive.
+    pub start_line: u32,
+    pub end_line: u32,
+    /// Where its name is, which is where a language server is asked about it.
+    pub position: Point,
+}
+
+/// The symbols `buffer` holds now, in order. Fields and enum variants are left out.
+pub async fn file_symbols(
+    project: &Entity<Project>,
+    buffer: &Entity<Buffer>,
+    absolute_path: &Path,
+    cx: &mut AsyncApp,
+) -> Result<Vec<FileSymbol>> {
+    let snapshot = parsed_snapshot(project, buffer, absolute_path, cx).await?;
+    Ok(cx
+        .background_spawn(async move {
+            symbols(&snapshot)
+                .into_iter()
+                .filter(|symbol| !symbol.is_member_line)
+                .map(|symbol| FileSymbol {
+                    name: symbol.name,
+                    kind: symbol.kind,
+                    start_line: symbol.rows.start + 1,
+                    end_line: symbol.rows.end,
+                    position: symbol.position,
+                })
+                .collect()
+        })
+        .await)
 }
 
 struct FileOutline {
@@ -232,7 +273,7 @@ impl OutlineCache {
         {
             return Ok(cached.outline.clone());
         }
-        let snapshot = parsed_snapshot(project, &buffer, file, cx).await?;
+        let snapshot = parsed_snapshot(project, &buffer, &file.absolute_path, cx).await?;
         let outline = cx
             .background_spawn(async move {
                 Arc::new(FileOutline {
@@ -262,7 +303,7 @@ impl OutlineCache {
 async fn parsed_snapshot(
     project: &Entity<Project>,
     buffer: &Entity<Buffer>,
-    file: &ProjectFile,
+    absolute_path: &Path,
     cx: &mut AsyncApp,
 ) -> Result<BufferSnapshot> {
     let parsed = buffer.read_with(cx, |buffer, _| {
@@ -275,9 +316,7 @@ async fn parsed_snapshot(
     }
     // A buffer opened just now gets its language later, so parse its text separately.
     let languages = project.read_with(cx, |project, _| project.languages().clone());
-    let language = languages
-        .load_language_for_file_path(&file.absolute_path)
-        .await?;
+    let language = languages.load_language_for_file_path(absolute_path).await?;
     let snapshot = cx.update(|cx| {
         let text = buffer.read(cx).as_rope().clone();
         Buffer::build_snapshot(text, Some(language), Some(languages), None, cx)
@@ -326,6 +365,8 @@ fn symbols(snapshot: &BufferSnapshot) -> Vec<Symbol> {
                 is_member_line: item.depth > 0
                     && item.range.start.row == item.range.end.row
                     && is_plain_member(&item, &own_name),
+                kind: item_kind(&item, &own_name),
+                position: item.selection_range.start,
             }
         })
         .collect()
@@ -341,6 +382,38 @@ fn item_name(item: &OutlineItem<Point>) -> String {
             .to_string(),
         _ => item.text.to_string(),
     }
+}
+
+fn item_kind(item: &OutlineItem<Point>, name: &str) -> Option<&'static str> {
+    const KEYWORDS: [&str; 17] = [
+        "fn",
+        "struct",
+        "enum",
+        "trait",
+        "impl",
+        "mod",
+        "const",
+        "static",
+        "type",
+        "macro_rules",
+        "class",
+        "def",
+        "function",
+        "interface",
+        "func",
+        "namespace",
+        "union",
+    ];
+    // An `impl` block's name is its whole header, which starts with the keyword itself.
+    let before_name = match item.text.find(name) {
+        Some(0) | None => item.text.split_whitespace().next()?,
+        Some(start) => item.text.get(..start)?,
+    };
+    before_name
+        .split(|character: char| !character.is_alphanumeric() && character != '_')
+        .filter_map(|word| KEYWORDS.iter().find(|keyword| **keyword == word))
+        .next_back()
+        .copied()
 }
 
 /// Whether an item is a field or enum variant, which outlines show without a keyword. The type

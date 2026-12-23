@@ -17,6 +17,7 @@ members = [
     "agents/agent_spi",
     "agents/agent_symbols",
     "agents/agent_changes",
+    "agents/agent_eval",
     "agents/agent_ui",
     "crates/askpass",
     "crates/assets",
@@ -128,6 +129,7 @@ members = [
     "agents/plugin_agent_native_dsh",
     "agents/plugin_agent_opencode",
     "agents/plugin_agent_review",
+    "agents/plugin_code_graph",
     "agents/plugin_extension_agents",
     "agents/plugin_ide_agent_tools",
     "crates/project",
@@ -350,6 +352,7 @@ plugin_agent_codex = { path = "agents/plugin_agent_codex" }
 plugin_agent_native_dsh = { path = "agents/plugin_agent_native_dsh" }
 plugin_agent_opencode = { path = "agents/plugin_agent_opencode" }
 plugin_agent_review = { path = "agents/plugin_agent_review" }
+plugin_code_graph = { path = "agents/plugin_code_graph" }
 plugin_extension_agents = { path = "agents/plugin_extension_agents" }
 plugin_ide_agent_tools = { path = "agents/plugin_ide_agent_tools" }
 plugin_moon_bar = { path = "crates/plugin_moon_bar" }

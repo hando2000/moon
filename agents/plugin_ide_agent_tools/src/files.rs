@@ -19,6 +19,7 @@ const MAX_MATCHES: usize = 100;
 const MAX_RANGE_LINES: u32 = 1000;
 const MAX_RANGE_BYTES: usize = 64 * 1024;
 const MAX_NEW_FILE_BYTES: usize = 1024 * 1024;
+const MAX_SAVES_BEFORE_EDIT: usize = 5;
 
 #[derive(Deserialize)]
 pub(crate) struct SearchInput {
@@ -79,12 +80,20 @@ pub(crate) async fn edit(
     cx: &mut AsyncApp,
 ) -> Result<String> {
     let buffer = file.open(project, cx).await?;
-    // Saved apart from the agent's edit, so that the change ledger can tell the two apart.
-    if buffer.read_with(cx, |buffer, _| buffer.is_dirty()) {
+    // Saved apart from the agent's edit, so that the change ledger can tell the two apart. The
+    // person can type during a save, and that text has to be saved apart too.
+    for _ in 0..MAX_SAVES_BEFORE_EDIT {
+        if !buffer.read_with(cx, |buffer, _| buffer.is_dirty()) {
+            break;
+        }
         save(project, &buffer, cx).await?;
     }
     buffer.update(cx, |buffer, cx| {
         ensure!(buffer.capability().editable(), "editor buffer is read-only");
+        ensure!(
+            !buffer.is_dirty(),
+            "the person is typing in this file, so nothing was changed; try again"
+        );
         ensure!(
             !buffer.has_conflict(),
             "the file changed on disk while its editor has unsaved edits"

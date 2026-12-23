@@ -6,6 +6,7 @@ mod enclosing_symbols;
 mod failure_packet;
 mod native_agent_settings;
 mod read_symbol;
+mod reject_notes;
 
 use std::{
     path::{Path, PathBuf},
@@ -17,11 +18,12 @@ use agent_spi::{
 };
 use agent_symbols::{SymbolResolver, SymbolSession};
 use anyhow::Result;
-use gpui::{App, Entity, SharedString};
+use gpui::{App, AppContext as _, Entity, SharedString, Task};
 use moon_kernel::{
     KernelError, Plugin, PluginContext, PluginId, PluginManifest, PluginRegistry, SharedServiceKey,
 };
 use project::Project;
+use reject_notes::NoteSource;
 
 pub use cargo_command::{CargoCommand, cargo_failed};
 pub use enclosing_symbols::ENCLOSING_SYMBOLS;
@@ -32,6 +34,7 @@ pub use native_agent_settings::{
     piece_choice, project_choices,
 };
 pub use read_symbol::READ_SYMBOL;
+pub use reject_notes::REJECT_NOTES;
 
 /// The id the native agent registers itself under.
 pub const NATIVE_AGENT_PROFILE_ID: AgentProfileId = AgentProfileId::new_static("dsh-native");
@@ -76,6 +79,11 @@ fn builtin_registry() -> PieceRegistry {
             "Failure context",
             "Adds the function around each error when a cargo command fails.",
         ),
+        (
+            REJECT_NOTES,
+            "Your reject notes",
+            "Adds why you rejected earlier changes when the agent reads that function by name.",
+        ),
     ] {
         if let Some(transform) = builtin(id, None) {
             registry.insert(RegisteredPiece {
@@ -94,6 +102,7 @@ fn builtin(id: &str, resolver: Option<SymbolResolver>) -> Option<Arc<dyn ResultT
         ENCLOSING_SYMBOLS => Some(Arc::new(enclosing_symbols::EnclosingSymbols { resolver })),
         READ_SYMBOL => Some(Arc::new(read_symbol::ReadSymbolSwitch)),
         FAILURE_PACKET => Some(Arc::new(failure_packet::FailurePacket { resolver })),
+        REJECT_NOTES => Some(Arc::new(reject_notes::RejectNotes { source: None })),
         _ => None,
     }
 }
@@ -131,17 +140,18 @@ pub struct TurnPieces {
 }
 
 impl TurnPieces {
-    /// `model` is the chat's own choice, if it made one.
+    /// `model` is the chat's own choice, if it made one. The project's settings are read off the
+    /// main thread.
     pub fn for_turn(
         project: &Entity<Project>,
         working_directory: &Path,
         model: Option<&str>,
-        cx: &App,
-    ) -> Self {
+        cx: &mut App,
+    ) -> Task<Self> {
         let Some(registry) = PluginRegistry::try_global(cx)
             .and_then(|kernel| kernel.try_shared(&PIECE_REGISTRY_SERVICE))
         else {
-            return Self::default();
+            return Task::ready(Self::default());
         };
         let content = NativeAgentSettingsContent::get(cx)
             .cloned()
@@ -154,13 +164,39 @@ impl TurnPieces {
             .harness
             .and_then(|harness| harness.pieces)
             .unwrap_or_default();
-        let project_choices = project_roots(project, working_directory, cx)
-            .iter()
-            .map(|root| native_agent_settings::project_choices(root))
-            .collect::<Vec<_>>();
-        let enabled = registry.enabled(|piece| {
-            native_agent_settings::resolve_choice(&user, &project_choices, &model, piece)
-        });
+        // A project can only turn pieces off, so without these there is nothing to read.
+        let wanted =
+            registry.enabled(|piece| native_agent_settings::piece_choice(&user, &model, piece));
+        if wanted.is_empty() {
+            return Task::ready(Self::default());
+        }
+        let roots = project_roots(project, working_directory, cx);
+        let project = project.clone();
+        cx.spawn(async move |cx| {
+            let choices: Vec<PieceChoices> = cx
+                .background_spawn({
+                    let roots = roots.clone();
+                    async move {
+                        roots
+                            .iter()
+                            .map(|root| native_agent_settings::project_choices(root))
+                            .collect()
+                    }
+                })
+                .await;
+            let enabled = registry.enabled(|piece| {
+                native_agent_settings::resolve_choice(&user, &choices, &model, piece)
+            });
+            cx.update(|cx| Self::bind(enabled, &project, roots, cx))
+        })
+    }
+
+    fn bind(
+        enabled: Vec<Arc<dyn ResultTransform>>,
+        project: &Entity<Project>,
+        roots: Vec<PathBuf>,
+        cx: &mut App,
+    ) -> Self {
         if enabled.is_empty() {
             return Self::default();
         }
@@ -178,7 +214,12 @@ impl TurnPieces {
             .collect();
         let pieces = enabled
             .into_iter()
-            .map(|piece| builtin(&piece.id().0, Some(resolver.clone())).unwrap_or(piece))
+            .map(|piece| match &*piece.id().0 {
+                REJECT_NOTES => Arc::new(reject_notes::RejectNotes {
+                    source: NoteSource::new(roots.clone(), cx),
+                }) as Arc<dyn ResultTransform>,
+                id => builtin(id, Some(resolver.clone())).unwrap_or(piece),
+            })
             .collect();
         Self {
             pieces,

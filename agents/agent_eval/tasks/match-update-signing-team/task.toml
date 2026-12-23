@@ -1,0 +1,12 @@
+base = "2a4c00a7c4ce9f9e066db8d16e7d1b1705410bb8"
+fix = "83d6044412bd8de5c5b345436d0f5c157569815c"
+prompt = """
+On macOS, Moon must install an update only if it is signed by the same team as the running app. In `crates/auto_update/src/auto_update.rs`, add `fn verify_signing_teams(current: &str, update: &str) -> Result<()>`, which takes the text that `codesign --display --verbose=4` prints for the running app and for the update. It succeeds only if both have a line `TeamIdentifier=<team>` with the same team. A missing line, an empty team and `not set` are errors. It must compile on macOS and in tests on every platform. Then use it in the macOS installation, before the files are copied, after `codesign --verify --deep --strict` accepted both apps.
+"""
+check = "cargo test -p auto_update --lib eval_check"
+warm = "cargo test -p auto_update --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/auto_update/src/auto_update.rs"
+mode = "append"

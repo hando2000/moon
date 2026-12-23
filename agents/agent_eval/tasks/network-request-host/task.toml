@@ -1,0 +1,12 @@
+base = "135ca05f43e6deb942fa020b99f552fa0837e652"
+fix = "7f3f2204644d9191a8f17327cf78bfa6090dcb17"
+prompt = """
+A person who is asked to allow network access should see the host, not a long address. In `agents/agent_harness/src/agent_harness.rs`, add `pub fn url_host(url: &str) -> String`, which returns only the host of a URL: without the scheme, the user name and password, the port, the path, the query and the fragment, and without the brackets of an IPv6 address. The scheme may be missing. If there is no host, it returns the text itself, without the spaces around it.
+"""
+check = "cargo test -p agent_harness --lib eval_check"
+warm = "cargo test -p agent_harness --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "agents/agent_harness/src/agent_harness.rs"
+mode = "append"

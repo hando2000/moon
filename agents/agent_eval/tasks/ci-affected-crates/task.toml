@@ -1,0 +1,18 @@
+base = "65221dc00f34307d1f824b4d8adfad593c77f61c"
+fix = "c4560c18ac73438b1638a516028e3d3f85a756eb"
+prompt = """
+CI should test only what a pull request can break. Write `script/ci/changes.py`. It takes changed paths, relative to the repository, as arguments and prints one JSON object with `rust`, `desktop` and `visual` (true or false) and `crates` (a sorted list of names). `--metadata FILE` reads the output of `cargo metadata` from a file, and otherwise the script runs `cargo metadata --locked --no-deps --format-version 1`. `--full` asks for a full run, and `--base REV` adds the paths that differ between REV and HEAD.
+
+- A path belongs to the workspace crate with the deepest folder that contains it. `rust` is true if any crate changed. `desktop` is true if the crate named `moon` changed or depends on a changed crate, directly or not.
+- `script/ci/contract-crates.txt` lists, one name per line, the crates that have contract tests: agent_spi, workspace_spi, moon_kernel, moon_credentials and agent_harness. `crates` has the listed crates that changed or depend on a change, and also every changed crate under `agents/` or `crates/moon_*`.
+- `script/ci/visual-paths.txt` lists patterns of paths that affect the look: `crates/ui*/**`, `crates/theme*/**`, `crates/gpui*/**`, `assets/themes/**`, `assets/fonts/**`, `assets/icons/**`, `crates/editor/**` and `crates/workspace/**`. `visual` is true if a changed path matches. In both lists, lines that start with `#` are comments.
+- Markdown files are ignored.
+- These paths ask for a full run: `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, everything under `.github/`, `script/`, `tooling/` and `crates/scheduler/`, everything that starts with `crates/gpui`, and every path that belongs to no crate and matches no visual pattern.
+- In a full run, `rust`, `desktop` and `visual` are true and `crates` has all crates of the workspace that are listed in `contract-crates.txt`.
+"""
+check = "python3 script/eval_check.py"
+
+[[files]]
+source = "check.py"
+target = "script/eval_check.py"
+mode = "write"

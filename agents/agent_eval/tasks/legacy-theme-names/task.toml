@@ -1,0 +1,12 @@
+base = "4b3a101576124b9855e6274ac44954b2aa65a954"
+fix = "9e64083a5b8d8f52eaedbb354bb8f6c0896d4244"
+prompt = """
+Moon's themes are getting new names: "Moon Dark" becomes "Moon Nocturne", "Moon Light" becomes "Moon Daymoon" and "Moon Dark Translucent" becomes "Moon Nocturne Translucent". Settings files that still use an old name must keep working. Make `ThemeRegistry::get` find the renamed theme when it is asked for an old name. If a theme with the old name itself is registered, for example the user's own, that one wins. An unknown name is still an error.
+"""
+check = "cargo test -p theme --lib eval_check"
+warm = "cargo test -p theme --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/theme/src/registry.rs"
+mode = "append"

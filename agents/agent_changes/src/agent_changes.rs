@@ -1,4 +1,5 @@
 use std::{
+    hash::{Hash, Hasher},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -45,12 +46,29 @@ pub use conversation::{
     SessionConversationsBackend, TurnAccount, session_conversations,
 };
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct SessionKey {
     pub session_id: SharedString,
     pub provider: AgentProfileId,
+    /// What people see. A chat's name can change, so it doesn't tell sessions apart.
     pub label: SharedString,
 }
+
+impl PartialEq for SessionKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.session_id == other.session_id && self.provider == other.provider
+    }
+}
+
+impl Eq for SessionKey {}
+
+impl Hash for SessionKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.session_id.hash(state);
+        self.provider.hash(state);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct HunkId(pub u64);
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -304,8 +322,9 @@ pub trait ChangeTrackerBackend: 'static {
     fn notes_for_symbol(
         &self,
         _project_root: &Path,
+        _abs_path: &Path,
         _symbol_path: &str,
-        _current_file_hash: &str,
+        _current_text: &str,
         _cx: &App,
     ) -> Task<Result<Vec<OverlayNote>>> {
         no_checkpoints()
@@ -481,12 +500,13 @@ impl AgentChangeTracker {
     pub fn notes_for_symbol(
         &self,
         project_root: &Path,
+        abs_path: &Path,
         symbol_path: &str,
-        current_file_hash: &str,
+        current_text: &str,
         cx: &App,
     ) -> Task<Result<Vec<OverlayNote>>> {
         self.0
-            .notes_for_symbol(project_root, symbol_path, current_file_hash, cx)
+            .notes_for_symbol(project_root, abs_path, symbol_path, current_text, cx)
     }
     pub fn notes_for_project(
         &self,

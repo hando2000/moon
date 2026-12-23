@@ -1,0 +1,12 @@
+base = "73cff72cc62a0ee5b2059a2135c6a969d0a66ef3"
+fix = "db3dfe2a7e3c8944338b0901af65bf462ed45e6c"
+prompt = """
+The setting for reduced motion can only be `on` or `off`. Add the variant `System`, written `system` in settings files, to `ReduceMotionMode` in the `settings_content` crate and make it the default. Add `pub fn enabled(&self, system_reduce_motion: bool) -> bool`, which returns whether motion is reduced when the system's own preference is the argument. Update the places that match on the enum, and the default settings.
+"""
+check = "cargo test -p settings_content --lib eval_check"
+warm = "cargo test -p settings_content --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/settings_content/src/settings_content.rs"
+mode = "append"

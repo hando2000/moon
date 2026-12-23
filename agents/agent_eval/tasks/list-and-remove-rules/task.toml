@@ -1,0 +1,12 @@
+base = "336140f393f82e3998bfcf1cec01a2f6f6ef184b"
+fix = "e41069409f2a18d88623c69331fe94fc78f4c986"
+prompt = """
+People can allow a command for good, but they cannot see or take back what they allowed. Add two methods to `AllowlistStore` in the `agent_permissions` crate: `list(&self, project_root: &Path) -> Result<Vec<CommandPattern>>`, which returns the rules of one project in a stable order, and `remove(&self, project_root: &Path, pattern: &CommandPattern) -> Result<()>`, which removes one rule from one project and leaves the other rules and the other projects alone.
+"""
+check = "cargo test -p agent_permissions --lib eval_check"
+warm = "cargo test -p agent_permissions --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "agents/agent_permissions/src/allowlist.rs"
+mode = "append"

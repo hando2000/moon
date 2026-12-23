@@ -7456,27 +7456,27 @@ impl Repository {
         )
     }
 
+    /// Reads history beside the job queue, because walking a long history would hold up staging
+    /// and status. Dropping the task stops it.
     pub fn file_history_changed_files(
-        &mut self,
+        &self,
         paths: Vec<RepoPath>,
         commit_limit: usize,
-    ) -> oneshot::Receiver<Result<Vec<FileHistoryChangedFileSets>>> {
-        self.send_job(
-            "file_history_changed_files",
-            None,
-            move |git_repo, _cx| async move {
-                match git_repo {
-                    RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
-                        backend
-                            .file_history_changed_files(paths, commit_limit)
-                            .await
-                    }
-                    RepositoryState::Remote(_) => {
-                        anyhow::bail!("file history changed files is only supported locally")
-                    }
+        cx: &App,
+    ) -> Task<Result<Vec<FileHistoryChangedFileSets>>> {
+        let repository_state = self.repository_state.clone();
+        cx.background_spawn(async move {
+            match repository_state.await.map_err(|error| anyhow!(error))? {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend
+                        .file_history_changed_files(paths, commit_limit)
+                        .await
                 }
-            },
-        )
+                RepositoryState::Remote(_) => {
+                    anyhow::bail!("file history changed files is only supported locally")
+                }
+            }
+        })
     }
 
     pub fn get_graph_data(

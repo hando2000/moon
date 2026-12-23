@@ -52,12 +52,24 @@ impl NativeAgentConfig {
             service: "moon.provider",
             account: "deepseek",
         };
-        let api_key = store
-            .read(&key)?
+        let stored = store.read(&key);
+        #[cfg(debug_assertions)]
+        let environment_key = environment_variable(DEEPSEEK_API_KEY_VAR);
+        // A debug build can run where there is no credential store, such as Linux.
+        #[cfg(debug_assertions)]
+        let stored = if environment_key.is_some() {
+            stored.or_else(|error| {
+                log::warn!("using the environment's DeepSeek key: {error:#}");
+                Ok::<_, anyhow::Error>(None)
+            })
+        } else {
+            stored
+        };
+        let api_key = stored?
             .map(|secret| String::from_utf8(secret.to_vec()))
             .transpose()?;
         #[cfg(debug_assertions)]
-        let api_key = api_key.or_else(|| environment_variable(DEEPSEEK_API_KEY_VAR));
+        let api_key = api_key.or(environment_key);
         let Some(api_key) = api_key else {
             return Ok(None);
         };
@@ -397,6 +409,32 @@ mod tests {
         } else {
             assert!(config.is_none());
         }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn test_environment_key_works_without_a_credential_store() {
+        struct NoStore;
+        impl CredentialStore for NoStore {
+            fn read(&self, _: &CredentialKey<'_>) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+                anyhow::bail!("no credential store")
+            }
+            fn write(&self, _: &CredentialKey<'_>, _: &[u8]) -> Result<()> {
+                anyhow::bail!("no credential store")
+            }
+            fn delete(&self, _: &CredentialKey<'_>) -> Result<()> {
+                anyhow::bail!("no credential store")
+            }
+        }
+        let config = NativeAgentConfig::resolve(
+            None,
+            environment(&[(DEEPSEEK_API_KEY_VAR, "environment-key")]),
+            &NoStore,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.api_key, "environment-key");
+        assert!(NativeAgentConfig::resolve(None, environment(&[]), &NoStore).is_err());
     }
 
     #[test]

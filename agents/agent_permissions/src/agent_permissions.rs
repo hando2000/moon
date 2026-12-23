@@ -543,11 +543,9 @@ mod tests {
         );
         let future = broker.decide(request, AgentMode::Agent, CancellationToken::new());
         futures::pin_mut!(future);
-        assert!(futures::executor::block_on(futures::future::poll_fn(
-            |cx| std::task::Poll::Ready(future.as_mut().poll(cx).is_pending())
-        )));
-        assert!(approvals.try_recv().is_err());
-        let capture = captures.try_recv().expect("baseline");
+        let Next::Baseline(capture) = next(future.as_mut(), &mut approvals, &mut captures) else {
+            panic!("the edit asked");
+        };
         assert!(
             matches!(&capture.request.kind, PermissionKind::Edit { paths } if paths == &[path.canonicalize().expect("canonical path")])
         );
@@ -578,15 +576,10 @@ mod tests {
         );
         let future = broker.decide(request, AgentMode::Edit, CancellationToken::new());
         futures::pin_mut!(future);
-        assert!(futures::executor::block_on(futures::future::poll_fn(
-            |cx| std::task::Poll::Ready(future.as_mut().poll(cx).is_pending())
-        )));
-        assert!(approvals.try_recv().is_err());
-        captures
-            .try_recv()
-            .expect("baseline")
-            .respond(Ok(()))
-            .expect("receiver");
+        let Next::Baseline(capture) = next(future.as_mut(), &mut approvals, &mut captures) else {
+            panic!("the edit asked");
+        };
+        capture.respond(Ok(())).expect("receiver");
         assert_eq!(
             futures::executor::block_on(future),
             PermissionDecision::AllowOnce
@@ -1053,6 +1046,30 @@ mod tests {
         futures::FutureExt::now_or_never(decision.as_mut())
     }
 
+    enum Next {
+        Approval(PendingApproval),
+        Baseline(BaselineCapture),
+    }
+
+    /// What the broker wants next. It classifies ordinary paths on another thread, so one poll is
+    /// not enough.
+    fn next(
+        decision: impl Future<Output = agent_spi::PermissionDecision> + Unpin,
+        approvals: &mut futures::channel::mpsc::UnboundedReceiver<PendingApproval>,
+        captures: &mut futures::channel::mpsc::UnboundedReceiver<BaselineCapture>,
+    ) -> Next {
+        use futures::StreamExt as _;
+        let requests = futures::stream::select(
+            approvals.map(Next::Approval),
+            captures.map(Next::Baseline),
+        )
+        .into_future();
+        match futures::executor::block_on(futures::future::select(decision, requests)) {
+            futures::future::Either::Left((decision, _)) => panic!("decided {decision:?}"),
+            futures::future::Either::Right(((request, _), _)) => request.expect("request"),
+        }
+    }
+
     fn exec(
         root: &std::path::Path,
         command: &str,
@@ -1098,6 +1115,11 @@ mod tests {
                 }
             }
         })?;
+        let runs_unconfined = matches!(
+            &approval.request.kind,
+            agent_spi::PermissionKind::Exec { argv: Some(argv), .. } if argv.first().is_some_and(|program| program == "sh")
+        );
+        assert_eq!(approval.outside_sandbox, runs_unconfined);
         let asked = (approval.capability, approval.why, approval.always_allowed);
         approval.respond(answer).expect("receiver");
         futures::executor::block_on(decision);
@@ -1368,18 +1390,19 @@ mod tests {
                 project.path().into(),
             );
             let mut decision = broker.decide(request, AgentMode::Agent, CancellationToken::new());
-            assert!(poll(&mut decision).is_none());
-            let asked = approvals.try_recv().ok().map(|approval| {
-                let why = approval.why;
-                approval.respond(answer).expect("receiver");
-                why
-            });
-            if poll(&mut decision).is_none() {
-                captures
-                    .try_recv()
-                    .expect("baseline")
-                    .respond(Ok(()))
-                    .expect("receiver");
+            let (asked, capture) = match next(&mut decision, approvals, &mut captures) {
+                Next::Baseline(capture) => (None, Some(capture)),
+                Next::Approval(approval) => {
+                    let why = approval.why;
+                    approval.respond(answer).expect("receiver");
+                    let capture = poll(&mut decision)
+                        .is_none()
+                        .then(|| captures.try_recv().expect("baseline"));
+                    (Some(why), capture)
+                }
+            };
+            if let Some(capture) = capture {
+                capture.respond(Ok(())).expect("receiver");
                 assert!(futures::executor::block_on(decision).allows());
             }
             asked
@@ -1434,6 +1457,147 @@ mod tests {
         );
         assert_eq!(check(&mut approvals, false, deny()), None);
     }
+
+    /// Every turn makes a new broker, and so does every chat about the project.
+    #[test]
+    fn a_protected_edit_suspends_saved_rules_in_later_turns_and_other_chats() {
+        use agent_spi::{
+            AgentMode, AgentProfileId, CancellationToken, CommandPattern, PermissionDecision,
+            PermissionGate, PermissionKind, PermissionRequest,
+        };
+        use capability::ApprovalReason;
+        let project = tempfile::tempdir().expect("project");
+        let other_project = tempfile::tempdir().expect("other project");
+        let data = tempfile::tempdir().expect("data");
+        let database = data.path().join("allowlist.db");
+        for root in [project.path(), other_project.path()] {
+            let (root, store) = allowlist::AllowlistStore::for_project(root, &database).expect("store");
+            for command in ["check", "test"] {
+                store
+                    .add(
+                        &root,
+                        &CommandPattern {
+                            argv_prefix: vec!["cargo".into(), command.into()],
+                        },
+                        "session",
+                    )
+                    .expect("rule");
+            }
+        }
+        let run = |root: &std::path::Path, command: &str, answer| {
+            let (broker, mut approvals) = PermissionBroker::new();
+            let broker = broker.with_allowlist(root, &database).expect("store");
+            ask(&broker, &mut approvals, exec(root, command, false), AgentMode::Agent, answer)
+                .map(|(_, why, _)| why)
+        };
+        assert_eq!(run(project.path(), "cargo check", deny()), None);
+
+        let (broker, mut approvals, mut captures) = PermissionBroker::with_baseline_bridge();
+        let broker = broker.with_allowlist(project.path(), &database).expect("store");
+        let edit = PermissionRequest::new(
+            "1",
+            "session",
+            AgentProfileId::from("test"),
+            PermissionKind::Edit { paths: vec!["build.rs".into()] },
+            project.path().into(),
+        );
+        let mut decision = broker.decide(edit, AgentMode::Agent, CancellationToken::new());
+        assert!(poll(&mut decision).is_none());
+        approvals
+            .try_recv()
+            .expect("approval")
+            .respond(PermissionDecision::AllowOnce)
+            .expect("receiver");
+        assert!(poll(&mut decision).is_none());
+        captures.try_recv().expect("baseline").respond(Ok(())).expect("receiver");
+        assert!(futures::executor::block_on(decision).allows());
+
+        let suspended = Some(Some(ApprovalReason::ProtectedPathEdited));
+        assert_eq!(run(project.path(), "cargo check", deny()), suspended);
+        assert_eq!(run(other_project.path(), "cargo check", deny()), None);
+        assert_eq!(run(project.path(), "cargo check", PermissionDecision::AllowOnce), suspended);
+        assert_eq!(run(project.path(), "cargo check", deny()), None);
+        // Approving one command says nothing about what another rule now runs.
+        assert_eq!(run(project.path(), "cargo test", deny()), suspended);
+        assert_eq!(
+            run(
+                project.path(),
+                "cargo test",
+                PermissionDecision::AllowAlways(CommandPattern {
+                    argv_prefix: vec!["cargo".into(), "test".into()],
+                })
+            ),
+            suspended
+        );
+        assert_eq!(run(project.path(), "cargo test -p a", deny()), None);
+    }
+
+    /// A saved rule lets an external agent's `cargo check` run without a sandbox.
+    #[test]
+    fn a_saved_rule_does_not_open_the_agents_build_output() {
+        let project = tempfile::tempdir().expect("project");
+        let data = tempfile::tempdir().expect("data");
+        let (broker, mut approvals) = PermissionBroker::new();
+        let broker = broker
+            .with_allowlist(project.path(), &data.path().join("allowlist.db"))
+            .expect("store");
+        let (root, store) = broker.allowlist.as_ref().expect("allowlist");
+        store
+            .add(
+                root,
+                &agent_spi::CommandPattern {
+                    argv_prefix: vec!["cargo".into(), "check".into()],
+                },
+                "session",
+            )
+            .expect("rule");
+        let targets = agent_sandbox::AgentTargets::directory();
+        let command = format!("cargo check --target-dir {}/0/target", targets.display());
+        let mut asks = |contained| {
+            ask(
+                &broker,
+                &mut approvals,
+                exec(project.path(), &command, contained),
+                agent_spi::AgentMode::Agent,
+                deny(),
+            )
+            .is_some()
+        };
+        assert!(asks(false));
+        assert!(!asks(true));
+    }
+
+    #[test]
+    fn edits_to_code_that_runs_during_a_build_ask() {
+        use agent_spi::{
+            AgentMode, AgentProfileId, CancellationToken, PermissionGate, PermissionKind,
+            PermissionRequest,
+        };
+        let project = tempfile::tempdir().expect("project");
+        let data = tempfile::tempdir().expect("data");
+        std::fs::create_dir(project.path().join("src")).expect("directory");
+        std::fs::write(
+            project.path().join("Cargo.toml"),
+            "[package]\nname = \"macros\"\n[lib]\nproc-macro = true\n",
+        )
+        .expect("manifest");
+        let (broker, mut approvals, mut captures) = PermissionBroker::with_baseline_bridge();
+        let broker = broker
+            .with_allowlist(project.path(), &data.path().join("allowlist.db"))
+            .expect("store");
+        let request = PermissionRequest::new(
+            "1",
+            "session",
+            AgentProfileId::from("test"),
+            PermissionKind::Edit { paths: vec!["src/lib.rs".into()] },
+            project.path().into(),
+        );
+        let decision = broker.decide(request, AgentMode::Agent, CancellationToken::new());
+        let Next::Approval(approval) = next(decision, &mut approvals, &mut captures) else {
+            panic!("the edit did not ask");
+        };
+        assert_eq!(approval.protected, Some(protected_paths::ProtectedPath::Build));
+    }
 }
 
 pub struct PendingApproval {
@@ -1445,6 +1609,9 @@ pub struct PendingApproval {
     /// Set for commands only.
     pub capability: Option<capability::CommandCapability>,
     pub why: Option<capability::ApprovalReason>,
+    /// Moon will run this command itself, with the person's full access. True whatever else `why`
+    /// says about the command.
+    pub outside_sandbox: bool,
     response: futures::channel::oneshot::Sender<agent_spi::PermissionDecision>,
 }
 
@@ -1472,9 +1639,6 @@ pub struct PermissionBroker {
     baselines: Option<futures::channel::mpsc::UnboundedSender<BaselineCapture>>,
     requests: futures::channel::mpsc::UnboundedSender<PendingApproval>,
     command_sandbox: Option<std::sync::Arc<agent_spi::SandboxSelection>>,
-    /// An approved edit to a protected path can change what an already allowed command runs, so
-    /// saved rules wait until the person has approved a command again.
-    rules_suspended: std::sync::atomic::AtomicBool,
 }
 
 pub const PERMISSION_PLUGIN_ID: moon_kernel::PluginId =
@@ -1535,7 +1699,6 @@ impl PermissionBroker {
                 baselines: None,
                 allowlist: None,
                 command_sandbox: None,
-                rules_suspended: Default::default(),
             },
             receiver,
         )
@@ -1634,10 +1797,12 @@ impl agent_spi::PermissionGate for PermissionBroker {
         let outside_sandbox = matches!(&request.kind, agent_spi::PermissionKind::Exec { command, argv: Some(argv) } if argv.as_slice() == ["sh", "-c", command.as_str()]);
         let capability = match &request.kind {
             agent_spi::PermissionKind::Exec { command, argv } => Some(
-                if outside_sandbox
-                    || argv
-                        .as_ref()
-                        .is_none_or(|argv| shlex::split(command).as_ref() == Some(argv))
+                // Unconfined, a command could run what a confined one built there.
+                if (request.contained || !agent_sandbox::mentions_agent_target(command))
+                    && (outside_sandbox
+                        || argv
+                            .as_ref()
+                            .is_none_or(|argv| shlex::split(command).as_ref() == Some(argv)))
                 {
                     capability::classify_command(command)
                 } else {
@@ -1664,15 +1829,13 @@ impl agent_spi::PermissionGate for PermissionBroker {
             if let (Some((root, store)), agent_spi::PermissionKind::Exec { command, .. }) =
                 (&self.allowlist, &request.kind)
             {
-                match store.matches(root, command) {
-                    Ok(true)
-                        if !self
-                            .rules_suspended
-                            .load(std::sync::atomic::Ordering::SeqCst) =>
-                    {
+                match store.find(root, command) {
+                    Ok(allowlist::RuleMatch::Active) => {
                         return agent_spi::PermissionDecision::AllowOnce;
                     }
-                    Ok(matches) => matches_suspended_rule = matches,
+                    Ok(found) => {
+                        matches_suspended_rule = found == allowlist::RuleMatch::Suspended;
+                    }
                     Err(error) => {
                         return agent_spi::PermissionDecision::Deny {
                             reason: Some(error.to_string()),
@@ -1683,9 +1846,25 @@ impl agent_spi::PermissionGate for PermissionBroker {
         }
         let protected = match (&self.allowlist, &request.kind) {
             (Some((root, _)), agent_spi::PermissionKind::Edit { paths }) => {
-                paths.iter().find_map(|path| {
-                    protected_paths::classify_path(root, &resolve_edit_path(&request.cwd, path)?)
-                })
+                let resolved = paths
+                    .iter()
+                    .filter_map(|path| resolve_edit_path(&request.cwd, path))
+                    .collect::<Vec<_>>();
+                let named = resolved
+                    .iter()
+                    .find_map(|path| protected_paths::classify_name(root, path));
+                if named.is_some() {
+                    named
+                } else {
+                    let root = root.clone();
+                    // The first answer reads every manifest of the project.
+                    smol::unblock(move || {
+                        resolved
+                            .iter()
+                            .find_map(|path| protected_paths::classify_path(&root, path))
+                    })
+                    .await
+                }
             }
             _ => None,
         };
@@ -1792,6 +1971,7 @@ impl agent_spi::PermissionGate for PermissionBroker {
                 protected,
                 capability,
                 why,
+                outside_sandbox,
                 response,
             })
             .is_err()
@@ -1808,9 +1988,13 @@ impl agent_spi::PermissionGate for PermissionBroker {
                     agent_spi::PermissionKind::Edit { .. },
                     agent_spi::PermissionDecision::AllowOnce,
                 ) => {
-                    if protected.is_some() {
-                        self.rules_suspended
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    if protected.is_some()
+                        && let Some((root, store)) = &self.allowlist
+                        && let Err(error) = store.suspend(root)
+                    {
+                        return agent_spi::PermissionDecision::Deny {
+                            reason: Some(format!("Cannot pause saved rules: {error}")),
+                        };
                     }
                     self.capture_baseline(baseline_request, cancel.clone())
                         .await
@@ -1822,14 +2006,11 @@ impl agent_spi::PermissionGate for PermissionBroker {
                     && classifier::matches_prefix(&command, &pattern.argv_prefix) =>
                 {
                     if let Some((root, store)) = &self.allowlist {
-                        match store.add(root, &pattern, &session_id) {
-                            Ok(()) => {
-                                if matches_suspended_rule {
-                                    self.rules_suspended
-                                        .store(false, std::sync::atomic::Ordering::SeqCst);
-                                }
-                                agent_spi::PermissionDecision::AllowAlways(pattern)
-                            }
+                        match store
+                            .add(root, &pattern, &session_id)
+                            .and_then(|()| store.resume(root, &command))
+                        {
+                            Ok(()) => agent_spi::PermissionDecision::AllowAlways(pattern),
                             Err(error) => agent_spi::PermissionDecision::Deny {
                                 reason: Some(error.to_string()),
                             },
@@ -1841,13 +2022,14 @@ impl agent_spi::PermissionGate for PermissionBroker {
                     }
                 }
                 (
-                    agent_spi::PermissionKind::Exec { .. },
+                    agent_spi::PermissionKind::Exec { command, .. },
                     agent_spi::PermissionDecision::AllowOnce,
                 ) => {
-                    // Approving an unrelated command says nothing about what the edit changed.
-                    if matches_suspended_rule {
-                        self.rules_suspended
-                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                    if matches_suspended_rule
+                        && let Some((root, store)) = &self.allowlist
+                        && let Err(error) = store.resume(root, &command)
+                    {
+                        log::error!("Saved rules stay paused: {error}");
                     }
                     agent_spi::PermissionDecision::AllowOnce
                 }
