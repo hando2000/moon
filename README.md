@@ -34,7 +34,11 @@ curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/instal
 
 **Review before you keep.** Agent edits arrive as hunks in a Review tab: `⌘Y` accepts, `⌘⇧⌫` rejects, and the "why" sits above the diff. Files with unreviewed changes carry a ◐ mark in the tree and on their tab, and Moon will not commit or format them until you decide.
 
-**One gate for every action.** A command, a file write or a network call from any agent stops at the same permission prompt. Allow once, allow always, or deny, and Moon remembers what you chose.
+**One gate for every action.** A command, a file write or a network call from any agent stops at the same permission prompt. Allow once, allow always, or deny, and Moon remembers what you chose. Files that run code later, such as `build.rs` or a Git hook, ask again each time, unless you gave that chat full access.
+
+**Rewind any turn.** Moon keeps a checkpoint before every agent turn. Go back to before any of them, and the edits you made yourself stay.
+
+**A sandbox for commands.** Commands that Moon's own agent runs with your permission are confined by Seatbelt on macOS and bubblewrap on Linux: they write only to your project and its caches, cannot read known credential files such as SSH keys, and have no network unless you allow it.
 
 **Two lights, never mixed up.** Blue (Selene) is you: focus, selection, the buttons you press. Gold (Harvest) is an agent: proposals, ghost text, "needs you". You can tell at a glance who touched what.
 
@@ -46,7 +50,7 @@ curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/instal
 | --- | --- | --- | --- |
 | UI runtime | Rust, GPU (GPUI on Metal) | Electron (Chromium and Node.js) | Rust, GPU (GPUI) |
 | AI agents | The CLI agents you already use, several at once, one permission gate | Copilot or Cursor's own agent, others through extensions | Zed's agent, plus external agents over ACP |
-| Reviewing agent edits | Per-hunk Review tab, ◐ marks, commit and format guards | Inline accept and reject | Inline accept and reject |
+| Reviewing agent edits | Per-hunk Review tab grouped by turn, ◐ marks, commit and format guards | Inline accept and reject | Inline accept and reject |
 | Extending it | Rust plugins on a kernel with checked dependency rings | JavaScript extensions | WebAssembly extensions |
 | Source | GPL-3.0-or-later | VS Code: MIT source, proprietary build. Cursor: proprietary | GPL, AGPL and Apache |
 
@@ -64,6 +68,22 @@ curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/instal
     <td><b>Review</b> opens as an editor tab. Walk hunks with <code>J</code> / <code>K</code>, accept or reject each, or ask a follow-up about one.</td>
   </tr>
 </table>
+
+### Rewind a turn, keep your own edits
+
+Review lists every turn the agent took. Filter the files by turn with `[` and `]`, or rewind to before one: code, conversation or both. The dialog shows which files change and which of your own edits it keeps, and a rewind can be undone until you quit Moon. Rewinding the conversation works with Moon's own agent. With the CLI agents, Moon rewinds the code.
+
+<p align="center">
+  <img src="docs/images/rewind.png" alt="Rewind to before turn 2: choose code, conversation or both. The dialog says that your own edit to cart.rs is kept" width="85%">
+</p>
+
+### See what a function touches
+
+Put the cursor on a symbol and run `code graph: open code graph` from the command palette to see its callers, the tests that may cover it and the files that usually change with it in Git. When you reject a hunk you can say why, and the graph keeps that reason beside the code. Structure comes live from the language server, so there is no index to build.
+
+<p align="center">
+  <img src="docs/images/code-graph.png" alt="Code graph of apply_discount: its caller, the file that changes with it and the reason a change to it was rejected" width="85%">
+</p>
 
 ### Find anything from one bar
 
@@ -126,7 +146,7 @@ The script downloads `Moon-aarch64.tar.gz` from the latest [GitHub Release](http
 To install a specific version, set `MOON_VERSION`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | MOON_VERSION=0.2.0 sh
+curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | MOON_VERSION=0.4.0 sh
 ```
 
 If `moon` is not found in your terminal afterwards, add `~/.local/bin` to your `PATH`:
@@ -262,6 +282,12 @@ Set `MOON_NATIVE_DEEPSEEK_API_KEY` in the environment of the Moon process, then 
 
 The agent can read unsaved editor text and diagnostics. Approved edits stay in the buffer until you save, and one Undo reverses each tool edit. Prompts and tool results used by the model are sent to DeepSeek.
 
+The agent stops after 40 steps and offers **Continue**, and each turn shows the tokens it used. **Settings › Agents** has three groups for it:
+
+- **Harness** turns on optional context pieces per model, such as the source around a build error or your reasons for rejected changes. They are off by default, because we have not measured yet whether they help.
+- **Sandbox and protected paths** decides whether approved commands run confined, and what happens when they can't be.
+- **Checks** sets how many checks in a row may fail before Moon stops the agent.
+
 ## Build a plugin
 
 Moon does not bolt plugins onto a monolith. The desktop boots a kernel; everything optional is a plugin.
@@ -315,6 +341,8 @@ make visual CARD=Orbit   # macOS: compare one design card with its goldens
 | [Plugin kernel](core/moon_kernel) | Activation, service keys, effect scopes |
 | [Agent interfaces](agents/agent_spi) | Contracts shared by providers and chat |
 | [Codex adapter](agents/plugin_agent_codex) | A concrete provider end to end |
+| [Command sandbox](agents/agent_sandbox) | What an agent's command may read, write and reach |
+| [Agent evaluation](agents/agent_eval) | 40 coding tasks that compare agent setups |
 
 See the [contribution guide](CONTRIBUTING.md), [security policy](SECURITY.md) and [release notes](.github/release/CHANGELOG.md).
 

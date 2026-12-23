@@ -2,7 +2,7 @@
 description = "The fast, native VSCode alternative."
 edition.workspace = true
 name = "moon"
-version = "0.3.0"
+version = "0.4.0"
 publish.workspace = true
 license = "GPL-3.0-or-later"
 default-run = "moon"
