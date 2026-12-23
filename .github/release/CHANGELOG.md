@@ -4,6 +4,8 @@ Moon's desktop manifest starts at version 0.1.0. See [NOTICE](../../NOTICE) for 
 
 ## Unreleased
 
+- Improved the Orbit chat panel: one header row, the model beside the mode, and a single context ring whose popover also shows plan limits. Limits appear outside it only from 75%.
+- Added a chat history to Orbit: chats grouped by day, search inside messages, and old chats you can read without starting an agent. It replaces the Agent Chats panel, the saved chat picker and the saved messages view, so the `agent_chat.dock` setting is gone.
 - Added Claude Opus 5.6, Fable 5.2, Sonnet 5.6, Sonnet 5.5 and Haiku 5.5 to the model picker. Newer models that Claude Code reports show their version, such as "Opus 5.6".
 - Improved agent updates: Moon checks the default agent when it opens, at most every 12 hours, and offers new models without a restart.
 - Fixed Claude Code and other agents installed with Homebrew never updating from Moon.
