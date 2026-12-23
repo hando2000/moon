@@ -22,7 +22,7 @@ pub(crate) fn supports_xhigh(model: &str) -> bool {
         model,
         &[
             "fable-5", "opus-4-7", "opus-4-8", "opus-4-9", "opus-5", "opus-6", "opus-7", "opus-8",
-            "opus-9", "sonnet-5", "sonnet-6", "sonnet-7", "sonnet-8", "sonnet-9",
+            "opus-9", "sonnet-5", "sonnet-6", "sonnet-7", "sonnet-8", "sonnet-9", "haiku-5",
         ],
     )
 }
@@ -186,6 +186,23 @@ fn settings_models_keep_manifest_and_full_ladder() {
     assert_eq!(models_with_settings(&path), static_models());
 }
 
+/// Claude lists its models as "Opus" or "Default (recommended)", which hides the version.
+fn versioned_name(id: &str) -> Option<String> {
+    let (family, version) = id.strip_prefix("claude-")?.split_once('-')?;
+    let name = match family {
+        "fable" => "Fable",
+        "opus" => "Opus",
+        "sonnet" => "Sonnet",
+        "haiku" => "Haiku",
+        _ => return None,
+    };
+    let numbers: Vec<&str> = version
+        .split('-')
+        .take_while(|part| part.len() <= 2 && part.bytes().all(|byte| byte.is_ascii_digit()))
+        .collect();
+    (!numbers.is_empty()).then(|| format!("{name} {}", numbers.join(".")))
+}
+
 pub(super) fn with_discovered_models(
     mut models: Vec<Model>,
     response: &serde_json::Value,
@@ -260,10 +277,26 @@ pub(super) fn with_discovered_models(
         if ladder.contains(&ReasoningLevel::XHigh) {
             ladder.extend([ReasoningLevel::Ultracode, ReasoningLevel::Ultrathink]);
         }
+        // The "default" entry describes the choice, not the model.
+        let described = entries
+            .iter()
+            .filter(|other| {
+                other.get("value").and_then(serde_json::Value::as_str) != Some("default")
+                    && other
+                        .get("resolvedModel")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|resolved| split_context_size(resolved.trim()).0 == id)
+            })
+            .find_map(|other| other.get("description")?.as_str())
+            .map(str::trim)
+            .filter(|description| !description.is_empty())
+            .or_else(|| text("description"));
         ordered.push(Model {
             id: id.into(),
-            label: text("displayName").unwrap_or(id).into(),
-            description: text("description").map(str::to_owned),
+            label: versioned_name(id)
+                .or_else(|| text("displayName").map(str::to_owned))
+                .unwrap_or_else(|| id.to_owned()),
+            description: described.map(str::to_owned),
             reasoning_levels: ladder,
             options: vec![],
         });
@@ -368,23 +401,37 @@ pub(crate) fn model_argument(
 pub fn static_models() -> Vec<Model> {
     vec![
         model(
+            "claude-fable-5-2",
+            "Fable 5.2",
+            "Most intelligent model for building agents",
+            FULL_LADDER,
+            vec![context_window()],
+        ),
+        model(
             "claude-fable-5-1",
             "Fable 5.1",
-            "Most intelligent model for building agents",
+            "Previous generation Fable",
             FULL_LADDER,
             vec![context_window()],
         ),
         model(
             "claude-fable-5",
             "Fable 5",
-            "Previous generation Fable",
+            "Older generation Fable",
+            FULL_LADDER,
+            vec![context_window()],
+        ),
+        model(
+            "claude-opus-5-6",
+            "Opus 5.6",
+            "Best for everyday, complex tasks",
             FULL_LADDER,
             vec![context_window()],
         ),
         model(
             "claude-opus-5-5",
             "Opus 5.5",
-            "Best for everyday, complex tasks",
+            "Previous generation Opus",
             FULL_LADDER,
             vec![
                 context_window(),
@@ -394,7 +441,7 @@ pub fn static_models() -> Vec<Model> {
         model(
             "claude-opus-4-8",
             "Opus 4.8",
-            "Previous generation Opus",
+            "Older generation Opus",
             FULL_LADDER,
             vec![toggle("fastMode", &ui_text::text!("Fast Mode"))],
         ),
@@ -406,16 +453,37 @@ pub fn static_models() -> Vec<Model> {
             vec![toggle("fastMode", &ui_text::text!("Fast Mode"))],
         ),
         model(
-            "claude-sonnet-5",
-            "Sonnet 5",
+            "claude-sonnet-5-6",
+            "Sonnet 5.6",
             "Balanced speed and intelligence",
             XHIGH_LADDER,
             vec![context_window()],
         ),
         model(
+            "claude-sonnet-5-5",
+            "Sonnet 5.5",
+            "Previous generation Sonnet",
+            XHIGH_LADDER,
+            vec![context_window()],
+        ),
+        model(
+            "claude-sonnet-5",
+            "Sonnet 5",
+            "Older generation Sonnet",
+            XHIGH_LADDER,
+            vec![context_window()],
+        ),
+        model(
+            "claude-haiku-5-5",
+            "Haiku 5.5",
+            "Fastest model for everyday tasks",
+            XHIGH_LADDER,
+            vec![],
+        ),
+        model(
             "claude-haiku-4-5",
             "Haiku 4.5",
-            "Fastest model for everyday tasks",
+            "Previous generation Haiku",
             &[],
             vec![toggle("thinking", &ui_text::text!("Thinking"))],
         ),
@@ -519,6 +587,9 @@ mod tests {
         assert!(supports_xhigh("claude-opus-5"));
         assert!(supports_xhigh("claude-opus-5-5"));
         assert!(supports_xhigh("claude-opus-5-5[1m]"));
+        assert!(supports_xhigh("claude-opus-5-6"));
+        assert!(supports_xhigh("claude-haiku-5-5"));
+        assert!(!supports_xhigh("claude-haiku-4-5"));
         assert!(supports_xhigh("claude-opus-4-7-20260101"));
         assert!(!supports_xhigh("claude-opus-4-5"));
         assert!(!supports_xhigh("claude-sonnet-4-5"));

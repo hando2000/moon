@@ -8,7 +8,10 @@ use agent_harness::{AgentProfileId, Harness, Model, SlashCommand, usage::PlanUsa
 use agent_spi::{AgentLoop, CatalogFailure, CatalogFailureCode};
 use collections::HashMap;
 use gpui::{Context, SharedString, Task};
+use settings::Settings as _;
 use util::ResultExt as _;
+
+use crate::agent_chat_settings::AgentChatSettings;
 
 use super::{
     CATALOG_REFRESH_INTERVAL, USAGE_FORCED_MIN_INTERVAL, USAGE_REFRESH_INTERVAL,
@@ -40,6 +43,7 @@ pub(super) struct ModelCatalog {
     pub(super) fallback: Vec<Model>,
     pub(super) loaded: bool,
     failure: Option<CatalogFailureCode>,
+    pub(super) fetched_at: Option<Instant>,
     pub(super) _task: Option<Task<()>>,
 }
 
@@ -183,7 +187,11 @@ impl AgentStore {
         if catalog.fallback.is_empty() && env_loaded {
             catalog.fallback = harness.fallback_models();
         }
-        if catalog.loaded || catalog._task.is_some() {
+        let fresh = catalog.loaded
+            && catalog
+                .fetched_at
+                .is_some_and(|fetched_at| fetched_at.elapsed() < CATALOG_REFRESH_INTERVAL);
+        if fresh || catalog._task.is_some() {
             return;
         }
         let discovery = spawn_agent_work(cx, async move { harness.models().await });
@@ -213,10 +221,17 @@ impl AgentStore {
                     let fallback = this.harness(&kind).fallback_models();
                     let catalog = this.catalogs.entry(kind).or_default();
                     catalog.fallback = fallback;
-                    catalog.loaded = !models.is_empty();
-                    catalog.models = models;
-                    catalog.failure = failure;
+                    catalog.fetched_at = Some(Instant::now());
                     catalog._task = None;
+                    // A refresh that fails in passing must not empty a picker that already works.
+                    let keep_current = catalog.loaded
+                        && models.is_empty()
+                        && failure.is_none_or(CatalogFailureCode::allows_stale);
+                    if !keep_current {
+                        catalog.loaded = !models.is_empty();
+                        catalog.models = models;
+                        catalog.failure = failure;
+                    }
                     cx.notify();
                 })
                 .log_err();
@@ -476,12 +491,48 @@ impl AgentStore {
         self.agent_updates.get(kind)?.status.as_ref()
     }
 
+    /// Chats check their own agent when they open. This covers a launch that restores none.
+    pub(crate) fn update_default_agent_if_due(&mut self, cx: &mut Context<Self>) {
+        let kinds = match super::directory::configured_default_agent(cx) {
+            Some(kind) if self.registry.contains(&kind) => vec![kind],
+            _ => AgentChatSettings::get_global(cx).visible_agents(cx),
+        };
+        let harnesses: Vec<_> = kinds
+            .into_iter()
+            .map(|kind| {
+                let harness = self.harness(&kind);
+                (kind, harness)
+            })
+            .collect();
+        let installed = spawn_agent_work(cx, async move {
+            harnesses
+                .into_iter()
+                .find(|(_, harness)| harness.executable_path().is_some())
+                .map(|(kind, _)| kind)
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(kind)) = installed.await {
+                this.update(cx, |this, cx| this.update_agent_if_due(&kind, cx))
+                    .log_err();
+            }
+        })
+        .detach();
+    }
+
     pub fn update_agent_if_due(&mut self, kind: &AgentProfileId, cx: &mut Context<Self>) {
         if self
             .agent_updates
             .get(kind)
             .is_some_and(|update| update.checked_at.elapsed() < AGENT_UPDATE_INTERVAL)
         {
+            return;
+        }
+        // An upgrade can remove the executable that a running turn still reads from.
+        let working = self.live.values().any(|session| {
+            let session = session.read(cx);
+            session.kind() == kind && session.is_working()
+        });
+        if working {
             return;
         }
         let harness = self.harness(kind);
@@ -522,7 +573,12 @@ impl AgentStore {
                     message: ui_text::text!("Couldn't update {agent}", agent = label),
                     reason: reason.into(),
                 };
-                let status = match run.await {
+                let outcome = run.await;
+                let updated = matches!(
+                    outcome,
+                    Ok(Ok(agent_harness::update::UpdateOutcome::Updated(_)))
+                );
+                let status = match outcome {
                     Ok(Ok(agent_harness::update::UpdateOutcome::Updated(Some(version)))) => {
                         AgentUpdateStatus::Finished(ui_text::text!(
                             "{agent} updated to {version}",
@@ -546,6 +602,13 @@ impl AgentStore {
                     Err(error) => failed(error.to_string()),
                 };
                 this.update(cx, |this, cx| {
+                    // A new release can bring models the previous one didn't know.
+                    if updated {
+                        if let Some(catalog) = this.catalogs.get_mut(&kind) {
+                            catalog.fetched_at = None;
+                        }
+                        this.ensure_models(kind.clone(), cx);
+                    }
                     this.set_agent_update(&kind, Some(status), cx)
                 })
                 .log_err();

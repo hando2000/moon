@@ -32,7 +32,7 @@ use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
 use settings::SettingsStore;
 use workspace::AgentActivity;
 
-use super::{new_store, run_until, session_id};
+use super::{AgentStore, new_store, run_until, session_id, update_chat_settings};
 use crate::{
     agent_chat_settings::{AgentChatSettingsContent, SessionLimitBehavior},
     session::session_directory_for_store,
@@ -1569,4 +1569,110 @@ async fn approval_notification_response_focuses_tool_row(cx: &mut TestAppContext
         assert_eq!(opened_id.as_deref(), Some(handle.0.as_ref()));
     });
     cx.update(|_, cx| scope.dispose(cx));
+}
+
+/// Offers the model named after the version its executable reports.
+#[cfg(unix)]
+struct VersionedHarness {
+    executable: PathBuf,
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl Harness for VersionedHarness {
+    fn id(&self) -> AgentProfileId {
+        FAKE_PROFILE_ID
+    }
+
+    fn display_name(&self) -> &str {
+        "Fake"
+    }
+
+    fn supports_steering(&self) -> bool {
+        false
+    }
+
+    fn steering_mode(&self) -> SteeringMode {
+        SteeringMode::TurnBoundary
+    }
+
+    fn reasoning_levels(&self) -> &[ReasoningLevel] {
+        &[]
+    }
+
+    fn executable_path(&self) -> Option<PathBuf> {
+        Some(self.executable.clone())
+    }
+
+    fn update_args(&self) -> &'static [&'static str] {
+        &["update"]
+    }
+
+    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+        let updated = self.executable.with_file_name("updated").exists();
+        let id = if updated { "new-model" } else { "old-model" };
+        Ok(vec![Model {
+            id: id.into(),
+            label: id.into(),
+            description: None,
+            reasoning_levels: Vec::new(),
+            options: Vec::new(),
+        }])
+    }
+
+    async fn run(
+        &self,
+        _: RunRequest,
+        _: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        Err(HarnessError::Protocol("not used".into()))
+    }
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn updating_the_default_agent_on_launch_offers_its_new_models(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let executable = directory.path().join("agent");
+    std::fs::write(
+        &executable,
+        "#!/bin/sh\n\
+         if [ \"$1\" = update ]; then\n\
+         printf '#!/bin/sh\\necho agent 2.0.0\\n' > \"$0.new\"; chmod +x \"$0.new\"; mv \"$0.new\" \"$0\"\n\
+         touch \"$(dirname \"$0\")/updated\"\n\
+         else echo agent 1.0.0; fi\n",
+    )
+    .expect("write fake agent");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+        .expect("make fake agent runnable");
+    let store = new_store(&directory.path().join("sessions"), cx);
+    let mut scope = EffectScope::default();
+    cx.update(|cx| {
+        let registry = agent_spi::ensure_agent_registry(cx);
+        let descriptor = HarnessDescriptor::new(FAKE_PROFILE_ID, "Fake", move || {
+            Arc::new(VersionedHarness {
+                executable: executable.clone(),
+            })
+        });
+        agent_spi::register_agent_profile_in(&registry, &mut scope, cx, descriptor);
+    });
+    update_chat_settings(cx, |content| {
+        content.default_agent = Some(FAKE_PROFILE_ID.as_str().into())
+    });
+    let offers = |store: &AgentStore, id: &str| {
+        store
+            .models_discovered(&FAKE_PROFILE_ID)
+            .is_some_and(|models| models.iter().any(|model| model.id == id))
+    };
+
+    store.update(cx, |store, cx| store.ensure_models(FAKE_PROFILE_ID, cx));
+    run_until(cx, |cx| {
+        store.read_with(cx, |store, _| offers(store, "old-model"))
+    });
+    store.update(cx, |store, cx| store.update_default_agent_if_due(cx));
+    run_until(cx, |cx| {
+        store.read_with(cx, |store, _| offers(store, "new-model"))
+    });
 }
