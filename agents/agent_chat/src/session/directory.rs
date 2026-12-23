@@ -149,20 +149,24 @@ impl ChatSessionDirectory {
         if let Some(id) = requested {
             return is_provider_ready(id, cx).then(|| id.clone());
         }
-        let settings = AgentChatSettings::get_global(cx);
-        if let Some(default_name) = settings.default_agent.as_deref() {
-            let candidate =
-                AgentChatSettings::from_setting_agent(&AgentChatAgentKey(default_name.to_string()))
-                    .unwrap_or_else(|| AgentProfileId::from(default_name.to_owned()));
-            if is_provider_ready(&candidate, cx) {
-                return Some(candidate);
-            }
+        if let Some(candidate) = configured_default_agent(cx)
+            && is_provider_ready(&candidate, cx)
+        {
+            return Some(candidate);
         }
         agent_spi::agent_registry(cx)
             .profile_ids()
             .into_iter()
             .find(|id| is_provider_ready(id, cx))
     }
+}
+
+pub(super) fn configured_default_agent(cx: &App) -> Option<AgentProfileId> {
+    let name = AgentChatSettings::get_global(cx).default_agent.as_deref()?;
+    Some(
+        AgentChatSettings::from_setting_agent(&AgentChatAgentKey(name.to_string()))
+            .unwrap_or_else(|| AgentProfileId::from(name.to_owned())),
+    )
 }
 
 fn is_provider_ready(id: &AgentProfileId, cx: &App) -> bool {

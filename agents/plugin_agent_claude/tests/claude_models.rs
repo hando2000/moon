@@ -85,6 +85,20 @@ async fn initialize_is_shared_and_curated_metadata_survives_the_live_union() {
 }
 
 #[tokio::test]
+async fn models_newer_than_the_curated_list_show_their_version() {
+    let (_dir, harness) = fixture(json!({"subtype":"success", "response":{"models":[
+        {"value":"default", "resolvedModel":"claude-opus-9-1", "displayName":"Default (recommended)", "description":"Use the default model"},
+        {"value":"opus", "resolvedModel":"claude-opus-9-1", "displayName":"Opus", "description":"For complex work"},
+        {"value":"haiku", "resolvedModel":"claude-haiku-9-20270101", "displayName":"Haiku"}
+    ]}}));
+    let models = harness.models().await.unwrap();
+    assert_eq!(models[0].id, "claude-opus-9-1");
+    assert_eq!(models[0].label, "Opus 9.1");
+    assert_eq!(models[0].description.as_deref(), Some("For complex work"));
+    assert_eq!(models[1].label, "Haiku 9");
+}
+
+#[tokio::test]
 async fn failed_or_logged_out_initialize_falls_back_to_curated_catalog() {
     for error in ["transport failed", "not logged in: authentication required"] {
         let (_dir, harness) = fixture(json!({"subtype":"error","error":error}));

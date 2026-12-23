@@ -577,6 +577,13 @@ fn main() {
             }
         };
 
+        if runtime_profile
+            .feature_groups()
+            .contains(&FeatureGroup::Agents)
+        {
+            agent_chat::update_agent_on_launch(app_state.languages.clone(), cx);
+        }
+
         cx.activate(true);
 
         let open_request = open_request_from_args(&args);
