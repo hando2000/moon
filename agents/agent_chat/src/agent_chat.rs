@@ -277,6 +277,14 @@ pub fn init(shell_env_loaded: Option<futures::channel::oneshot::Receiver<()>>, c
     watch_enabled(cx);
 }
 
+/// Brings the agent that new chats use up to date, so models released since the last launch are offered.
+pub fn update_agent_on_launch(languages: Arc<LanguageRegistry>, cx: &mut App) {
+    if AgentChatSettings::get_global(cx).enabled {
+        session::AgentStore::global(languages, cx)
+            .update(cx, |store, cx| store.update_default_agent_if_due(cx));
+    }
+}
+
 fn watch_enabled(cx: &mut App) {
     session::init_runtime_services(cx);
     let registry = moon_kernel::init(cx);

@@ -22,9 +22,22 @@ pub async fn update_cli(
     installed_after: impl FnOnce() -> Option<PathBuf> + Send,
 ) -> Result<UpdateOutcome, UpdateFailed> {
     let before = version_of(&executable).await;
-    let mut command = crate::process::command(&executable);
+    let mut command = match homebrew_cask(&executable) {
+        Some((brew, cask)) => {
+            let mut command = crate::process::command(brew);
+            command
+                .args(["upgrade", "--cask", &cask])
+                .env("HOMEBREW_NO_ENV_HINTS", "1")
+                .env("HOMEBREW_NO_INSTALL_CLEANUP", "1");
+            command
+        }
+        None => {
+            let mut command = crate::process::command(&executable);
+            command.args(args);
+            command
+        }
+    };
     command
-        .args(args)
         .current_dir(crate::executable::scratch_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -47,6 +60,23 @@ pub async fn update_cli(
     } else {
         UpdateOutcome::UpToDate
     })
+}
+
+/// A CLI installed by Homebrew leaves upgrades to `brew`, and its own update command still exits with success.
+fn homebrew_cask(executable: &Path) -> Option<(PathBuf, String)> {
+    let installed = executable.canonicalize().ok()?;
+    let caskroom = installed
+        .ancestors()
+        .find(|directory| directory.file_name().is_some_and(|name| name == "Caskroom"))?;
+    let cask = installed
+        .strip_prefix(caskroom)
+        .ok()?
+        .iter()
+        .next()?
+        .to_str()?
+        .to_owned();
+    let brew = caskroom.parent()?.join("bin").join("brew");
+    brew.is_file().then_some((brew, cask))
 }
 
 async fn version_of(executable: &Path) -> Option<semver::Version> {
@@ -116,6 +146,41 @@ mod tests {
                 .await
                 .expect("updates"),
             UpdateOutcome::UpToDate
+        );
+    }
+
+    #[tokio::test]
+    async fn homebrew_installs_are_upgraded_by_brew() {
+        let prefix = tempfile::tempdir().expect("temporary directory");
+        let version_dir = |version: &str| {
+            let dir = prefix
+                .path()
+                .join("Caskroom/agent-cask@latest")
+                .join(version);
+            std::fs::create_dir_all(&dir).expect("create cask folder");
+            dir
+        };
+        let bin = prefix.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("create bin folder");
+        let old = fake_cli(&version_dir("1.0.0"), "1.0.0", "exit 0");
+        let new = fake_cli(&version_dir("2.0.0"), "2.0.0", "exit 0");
+        let linked = bin.join("agent");
+        std::os::unix::fs::symlink(&old, &linked).expect("link cask");
+        let brew = fake_cli(
+            &version_dir("brew"),
+            "0.0.0",
+            &format!(
+                "[ \"$*\" = 'upgrade --cask agent-cask@latest' ] || exit 1\nln -sfn '{}' '{}'",
+                new.display(),
+                linked.display()
+            ),
+        );
+        std::fs::rename(brew, bin.join("brew")).expect("install fake brew");
+        assert_eq!(
+            update_cli(linked.clone(), &["update"], || Some(linked))
+                .await
+                .expect("updates"),
+            UpdateOutcome::Updated(Some(semver::Version::new(2, 0, 0)))
         );
     }
 
