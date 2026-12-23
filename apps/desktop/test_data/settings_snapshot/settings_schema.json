@@ -9935,17 +9935,6 @@
           ],
           "description": "Show agent chats in Moon. When off, the agent panel, its commands and all agent work are\nhidden, and running agents stop.\n\nDefault: true"
         },
-        "dock": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/DockSide"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Which side of the window the agent panel docks to.\n\nDefault: left"
-        },
         "chat_panel_dock": {
           "anyOf": [
             {
@@ -9955,7 +9944,7 @@
               "type": "null"
             }
           ],
-          "description": "Which side of the window a chat docks to when you move it out of its tab.\n\nDefault: right"
+          "description": "Which side of the window the agent chats dock to.\n\nDefault: right"
         },
         "send_with": {
           "anyOf": [
