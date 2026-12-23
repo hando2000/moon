@@ -160,6 +160,14 @@ Release Notes:
 - N/A
 ```
 
+# CI
+
+macOS runners are scarce, so each push can wait for hours.
+
+- If you can run commands on a Mac, run the tests for what you changed there before you push, plus `make visual` for UI changes. Check free disk space first; a build can fill the disk. Push once the fixes are done, not after each one.
+- Do not wait for a macOS job that has no runner, and do not re-run it. The `retry-ci` workflow does that.
+- After opening a pull request that targets `main`, turn on squash auto-merge unless you were asked to hold it. Never turn it on for a pull request that targets another branch: it would merge without CI.
+
 # Rules Hygiene
 
 These rules are read by every agent session. Keep them high-signal.

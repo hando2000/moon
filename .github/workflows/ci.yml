@@ -18,7 +18,11 @@ jobs:
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
+      stack_middle: ${{ steps.stack.outputs.middle }}
       rust: ${{ steps.changes.outputs.rust }}
       desktop: ${{ steps.changes.outputs.desktop }}
       visual: ${{ steps.changes.outputs.visual }}
@@ -33,10 +37,37 @@ jobs:
         run: script/check-moon-icon-usage
       - name: Test change detection
         run: python3 -m unittest discover -s script/ci -p 'test_*.py'
+      - name: Find this pull request's place in its stack
+        id: stack
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          middle=false
+          base=$BASE_SHA
+          if [ "$BASE_REF" != "$DEFAULT_BRANCH" ]; then
+            above=0
+            if [ "$SAME_REPO" = true ]; then
+              above=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f base="$HEAD_REF" --jq length)
+            fi
+            if [ "$above" -gt 0 ]; then
+              middle=true
+            else
+              # The top layer also covers the layers below it that skipped macOS.
+              base=$(git merge-base "origin/$DEFAULT_BRANCH" HEAD)
+            fi
+          fi
+          echo "middle=$middle" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
       - id: changes
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ steps.stack.outputs.base }}
         run: |
           if [ "$EVENT_NAME" = pull_request ]; then
             result=$(python3 script/ci/changes.py --base "$BASE_SHA")
@@ -56,13 +87,18 @@ jobs:
   macos:
     needs: changes
     if: >-
-      needs.changes.outputs.crates != '[]' ||
-      ((needs.changes.outputs.desktop == 'true' || needs.changes.outputs.visual == 'true') &&
-       (github.event.pull_request.stack == null ||
-        github.event.pull_request.stack.base.ref == github.event.pull_request.base.ref ||
-        github.event.pull_request.stack.position == github.event.pull_request.stack.size))
+      needs.changes.outputs.stack_middle != 'true' &&
+      (needs.changes.outputs.rust == 'true' ||
+       needs.changes.outputs.crates != '[]' ||
+       needs.changes.outputs.desktop == 'true' ||
+       needs.changes.outputs.visual == 'true')
     runs-on: macos-15
     timeout-minutes: 120
+    env:
+      RUST: ${{ needs.changes.outputs.rust }}
+      DESKTOP: ${{ needs.changes.outputs.desktop }}
+      VISUAL: ${{ needs.changes.outputs.visual }}
+      CRATES: ${{ needs.changes.outputs.crates }}
     steps:
       - uses: actions/checkout@v4
       - run: brew install lld
@@ -72,27 +108,19 @@ jobs:
           shared-key: macos-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      - name: Run desktop tests
-        if: >-
-          needs.changes.outputs.desktop == 'true' &&
-          (github.event.pull_request.stack == null ||
-           github.event.pull_request.stack.base.ref == github.event.pull_request.base.ref ||
-           github.event.pull_request.stack.position == github.event.pull_request.stack.size)
-        run: cargo test --locked -p moon --bin moon
-      - name: Test affected crates
-        if: needs.changes.outputs.crates != '[]'
-        env:
-          CRATES: ${{ needs.changes.outputs.crates }}
-        run: |
-          python3 -c 'import json, os, subprocess; crates=json.loads(os.environ["CRATES"]); subprocess.run(["cargo", "test", "--locked", *sum((["-p", name] for name in crates), [])], check=True)'
+      # The selection must match in both steps, or crates compile twice.
+      - name: Run desktop, crate and sandbox tests
+        run: python3 script/ci/macos_tests.py test
+      - name: Build the visual test runner
+        id: visual_build
+        if: ${{ !cancelled() && needs.changes.outputs.visual == 'true' }}
+        run: python3 script/ci/macos_tests.py build-visual
       - name: Run visual regression tests
         id: visual
-        if: >-
-          needs.changes.outputs.visual == 'true' &&
-          (github.event.pull_request.stack == null ||
-           github.event.pull_request.stack.base.ref == github.event.pull_request.base.ref ||
-           github.event.pull_request.stack.position == github.event.pull_request.stack.size)
-        run: cargo run --locked -p moon --bin moon_visual_test_runner --features visual-tests
+        if: ${{ !cancelled() && steps.visual_build.outcome == 'success' }}
+        env:
+          CARGO_MANIFEST_DIR: ${{ github.workspace }}/apps/desktop
+        run: target/debug/moon_visual_test_runner
       - name: Upload visual test output
         if: failure() && steps.visual.outcome == 'failure'
         uses: actions/upload-artifact@v4
@@ -122,24 +150,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: sandbox-linux
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Attack the sandbox and the approval gate
-        run: cargo test --locked -p agent_sandbox -p agent_permissions
-
-  sandbox_macos:
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    name: Sandbox tests (macOS)
-    runs-on: macos-15
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - run: brew install lld
-      - name: Install the pinned Rust toolchain
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: sandbox-macos
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Attack the sandbox and the approval gate
         run: cargo test --locked -p agent_sandbox -p agent_permissions
@@ -244,8 +254,11 @@ jobs:
         run: cargo xtask plugin-lints
 
   ci-ok:
+    # A middle layer must not report the required `ci-ok`, or it could merge into
+    # main without macOS tests once the layer below it is merged.
+    name: ${{ needs.changes.outputs.stack_middle == 'true' && 'ci-ok (macOS skipped)' || 'ci-ok' }}
     if: always()
-    needs: [changes, release_metadata, macos, sandbox_linux, sandbox_macos, check_linux, check_windows, boot_tests, plugin_lints]
+    needs: [changes, release_metadata, macos, sandbox_linux, check_linux, check_windows, boot_tests, plugin_lints]
     runs-on: ubuntu-24.04
     steps:
       - name: Check job results
