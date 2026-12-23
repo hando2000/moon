@@ -141,4 +141,4 @@ make build
 make run
 ```
 
-On macOS the Makefile enables runtime shaders. For an isolated first launch after building, run `target/debug/moon --user-data-dir "$(mktemp -d)"`. Keep one Cargo build active at a time when disk space is limited.
+On macOS the Makefile enables runtime shaders. For an isolated first launch after building, run `target/debug/moon --user-data-dir "$(mktemp -d)"`. Keep one Cargo build active at a time when disk space is limited. Run `script/clean-target` now and then to remove stale outputs and old incremental caches from `target/`.

@@ -48,7 +48,7 @@ help:
 	  '  UPDATE_BASELINES=1 make visual CARD=Button'
 
 build:
-	CARGO_INCREMENTAL=0 cargo build --locked -p moon --bin moon -p cli --bin cli $(FEATURES_FLAG)
+	cargo build --locked -p moon --bin moon -p cli --bin cli $(FEATURES_FLAG)
 
 run: build
 	"$(MOON_BIN)" $(RUN_FLAGS)
@@ -81,16 +81,16 @@ bundle-mac-install:
 check:
 	cargo xtask check-rings
 	cargo fmt --all -- --check
-	CARGO_INCREMENTAL=0 cargo check --workspace --locked $(FEATURES_FLAG)
+	cargo check --workspace --locked $(FEATURES_FLAG)
 
 test:
-	CARGO_INCREMENTAL=0 cargo test --locked -p moon_kernel -p paths -p release_channel -p theme_settings -p ui_text --lib
-	CARGO_INCREMENTAL=0 cargo test --locked -p cli --bin cli
-	CARGO_INCREMENTAL=0 cargo test --locked -p moon --bin moon $(FEATURES_FLAG) bootstrap::tests
-	CARGO_INCREMENTAL=0 cargo test --locked -p auto_update -p title_bar -p settings_ui -p remote_connection --features remote_connection/test-support -p extensions_ui -p workspace -p agent_chat -p plugin_agent_native_dsh --lib --no-fail-fast
+	cargo test --locked -p moon_kernel -p paths -p release_channel -p theme_settings -p ui_text --lib
+	cargo test --locked -p cli --bin cli
+	cargo test --locked -p moon --bin moon $(FEATURES_FLAG) bootstrap::tests
+	cargo test --locked -p auto_update -p title_bar -p settings_ui -p remote_connection --features remote_connection/test-support -p extensions_ui -p workspace -p agent_chat -p plugin_agent_native_dsh --lib --no-fail-fast
 
 plugin-lints:
-	CARGO_INCREMENTAL=0 cargo xtask plugin-lints
+	cargo xtask plugin-lints
 
 # Budgets hold only with optimizations on; debug test runs just print the timings.
 perf:
