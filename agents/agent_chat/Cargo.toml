@@ -52,7 +52,6 @@ moon_actions.workspace = true
 mermaid_render.workspace = true
 parking_lot.workspace = true
 paths.workspace = true
-picker.workspace = true
 project.workspace = true
 resvg.workspace = true
 serde.workspace = true
