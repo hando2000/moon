@@ -1,4 +1,11 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+};
 
 pub use agent_pieces::{NativeAgentProvider, NativeAgentSettingsContent, NativeAgentToolLoop};
 use agent_spi::{AGENT_REGISTRY_SERVICE, AgentProfileId, AgentRegistry, AgentTool, ProviderProbe};
@@ -16,7 +23,7 @@ use crate::{
 #[cfg(debug_assertions)]
 const DEEPSEEK_API_KEY_VAR: &str = "MOON_NATIVE_DEEPSEEK_API_KEY";
 const DEEPSEEK_LOOP_VAR: &str = "MOON_NATIVE_DEEPSEEK_LOOP";
-const NATIVE_PROFILE_ID: AgentProfileId = AgentProfileId::new_static("dsh-native");
+const NATIVE_PROFILE_ID: AgentProfileId = agent_pieces::NATIVE_AGENT_PROFILE_ID;
 const NATIVE_DISPLAY_NAME: SharedString = SharedString::new_static("DeepSeek");
 
 pub(crate) const NATIVE_AGENT_SETTINGS_PLUGIN_ID: PluginId =
@@ -45,12 +52,24 @@ impl NativeAgentConfig {
             service: "moon.provider",
             account: "deepseek",
         };
-        let api_key = store
-            .read(&key)?
+        let stored = store.read(&key);
+        #[cfg(debug_assertions)]
+        let environment_key = environment_variable(DEEPSEEK_API_KEY_VAR);
+        // A debug build can run where there is no credential store, such as Linux.
+        #[cfg(debug_assertions)]
+        let stored = if environment_key.is_some() {
+            stored.or_else(|error| {
+                log::warn!("using the environment's DeepSeek key: {error:#}");
+                Ok::<_, anyhow::Error>(None)
+            })
+        } else {
+            stored
+        };
+        let api_key = stored?
             .map(|secret| String::from_utf8(secret.to_vec()))
             .transpose()?;
         #[cfg(debug_assertions)]
-        let api_key = api_key.or_else(|| environment_variable(DEEPSEEK_API_KEY_VAR));
+        let api_key = api_key.or(environment_key);
         let Some(api_key) = api_key else {
             return Ok(None);
         };
@@ -89,6 +108,47 @@ impl NativeAgentConfig {
     }
 }
 
+/// Settings that apply to running chats. Restarting the agent for them, as for the rest of its
+/// configuration, would make every open chat forget its conversation.
+pub(crate) struct LiveSettings {
+    sandbox_commands: AtomicBool,
+    max_failed_checks: AtomicU32,
+}
+
+impl Default for LiveSettings {
+    fn default() -> Self {
+        let content = NativeAgentSettingsContent::default();
+        Self {
+            sandbox_commands: AtomicBool::new(content.sandboxes_commands()),
+            max_failed_checks: AtomicU32::new(content.validated_max_failed_checks()),
+        }
+    }
+}
+
+impl LiveSettings {
+    pub(crate) fn apply(&self, content: &NativeAgentSettingsContent) {
+        self.sandbox_commands
+            .store(content.sandboxes_commands(), Ordering::SeqCst);
+        self.max_failed_checks
+            .store(content.validated_max_failed_checks(), Ordering::SeqCst);
+    }
+
+    pub(crate) fn sandboxes_commands(&self) -> bool {
+        self.sandbox_commands.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn max_failed_checks(&self) -> u32 {
+        self.max_failed_checks.load(Ordering::SeqCst)
+    }
+
+    fn follow_settings(&self, cx: &App) {
+        match NativeAgentSettingsContent::get(cx) {
+            Some(content) => self.apply(content),
+            None => self.apply(&NativeAgentSettingsContent::default()),
+        }
+    }
+}
+
 /// Looks up the environment variables that complete the native agent's settings.
 pub(crate) type Environment = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
@@ -101,12 +161,14 @@ pub(crate) fn process_environment() -> Environment {
 pub(crate) struct ConfiguredNativeAgentPlugin {
     pub(crate) environment: Environment,
     pub(crate) credential_store: Arc<dyn CredentialStore>,
+    pub(crate) live: Arc<LiveSettings>,
 }
 
 impl ConfiguredNativeAgentPlugin {
     fn build(
         config: &NativeAgentConfig,
         probe: Arc<dyn ProviderProbe>,
+        live: Arc<LiveSettings>,
         cx: &App,
     ) -> Result<NativeAgentPlugin> {
         let provider = match config.provider {
@@ -123,13 +185,15 @@ impl ConfiguredNativeAgentPlugin {
             NativeAgentToolLoop::React => {
                 let native_loop = NativeReactLoop::new(provider.clone(), tools)?
                     .with_max_steps(config.max_steps)
-                    .with_default_model(config.model.clone());
+                    .with_default_model(config.model.clone())
+                    .with_live_settings(live);
                 NativeAgentPlugin::new(profile_id, display_name, provider, Arc::new(native_loop))
             }
             NativeAgentToolLoop::Programmatic => {
                 let native_loop = ProgrammaticToolLoop::new(provider.clone(), tools)?
                     .with_max_steps(config.max_steps)
-                    .with_default_model(config.model.clone());
+                    .with_default_model(config.model.clone())
+                    .with_live_settings(live);
                 NativeAgentPlugin::new(profile_id, display_name, provider, Arc::new(native_loop))
             }
         };
@@ -151,7 +215,7 @@ impl Plugin for ConfiguredNativeAgentPlugin {
             store: self.credential_store.clone(),
             environment: self.environment.clone(),
         });
-        Self::build(&config, probe, cx)?.activate(context, cx)
+        Self::build(&config, probe, self.live.clone(), cx)?.activate(context, cx)
     }
 }
 
@@ -161,6 +225,7 @@ impl Plugin for ConfiguredNativeAgentPlugin {
 pub(crate) struct NativeAgentSettingsPlugin {
     pub(crate) environment: Environment,
     pub(crate) credential_store: Arc<dyn CredentialStore>,
+    pub(crate) live: Arc<LiveSettings>,
 }
 
 impl Plugin for NativeAgentSettingsPlugin {
@@ -181,6 +246,7 @@ impl Plugin for NativeAgentSettingsPlugin {
             store: self.credential_store.clone(),
             environment: self.environment.clone(),
         });
+        self.live.follow_settings(cx);
         sync_native_agent(
             &kernel,
             &registry,
@@ -198,7 +264,9 @@ impl Plugin for NativeAgentSettingsPlugin {
             let probe = probe.clone();
             let environment = self.environment.clone();
             let credential_store = self.credential_store.clone();
+            let live = self.live.clone();
             move |cx| {
+                live.follow_settings(cx);
                 sync_native_agent(
                     &kernel,
                     &registry,
@@ -345,6 +413,32 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
+    fn test_environment_key_works_without_a_credential_store() {
+        struct NoStore;
+        impl CredentialStore for NoStore {
+            fn read(&self, _: &CredentialKey<'_>) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+                anyhow::bail!("no credential store")
+            }
+            fn write(&self, _: &CredentialKey<'_>, _: &[u8]) -> Result<()> {
+                anyhow::bail!("no credential store")
+            }
+            fn delete(&self, _: &CredentialKey<'_>) -> Result<()> {
+                anyhow::bail!("no credential store")
+            }
+        }
+        let config = NativeAgentConfig::resolve(
+            None,
+            environment(&[(DEEPSEEK_API_KEY_VAR, "environment-key")]),
+            &NoStore,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.api_key, "environment-key");
+        assert!(NativeAgentConfig::resolve(None, environment(&[]), &NoStore).is_err());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
     fn test_native_agent_needs_an_api_key() {
         assert!(
             NativeAgentConfig::resolve(
@@ -446,6 +540,7 @@ mod tests {
                 .register(NativeAgentSettingsPlugin {
                     environment: Arc::new(|_| None),
                     credential_store: credential_store.clone(),
+                    live: Default::default(),
                 })
                 .expect("register settings plugin");
             kernel
@@ -505,12 +600,14 @@ mod tests {
                 .register(ConfiguredNativeAgentPlugin {
                     environment: environment.clone(),
                     credential_store: credential_store.clone(),
+                    live: Default::default(),
                 })
                 .expect("register native plugin");
             kernel
                 .register(NativeAgentSettingsPlugin {
                     environment,
                     credential_store: credential_store.clone(),
+                    live: Default::default(),
                 })
                 .expect("register settings plugin");
             kernel
@@ -602,6 +699,7 @@ mod tests {
     #[gpui::test]
     #[cfg(debug_assertions)]
     fn test_native_agent_restarts_when_its_settings_change(cx: &mut gpui::TestAppContext) {
+        let live = Arc::new(LiveSettings::default());
         cx.update(|cx| {
             let store = SettingsStore::test(cx);
             cx.set_global(store);
@@ -614,12 +712,14 @@ mod tests {
                 .register(ConfiguredNativeAgentPlugin {
                     environment: environment.clone(),
                     credential_store: credential_store.clone(),
+                    live: live.clone(),
                 })
                 .unwrap();
             kernel
                 .register(NativeAgentSettingsPlugin {
                     environment,
                     credential_store,
+                    live: live.clone(),
                 })
                 .unwrap();
             kernel
@@ -659,6 +759,8 @@ mod tests {
             set_native_agent_settings(
                 NativeAgentSettingsContent {
                     tool_loop: Some(NativeAgentToolLoop::Programmatic),
+                    max_failed_checks: Some(5),
+                    sandbox_commands: Some(false),
                     ..Default::default()
                 },
                 cx,
@@ -669,8 +771,10 @@ mod tests {
             cx.update(|cx| native_harness(cx).expect("the native agent is running"));
         assert!(
             Arc::ptr_eq(&second_harness, &unchanged_harness),
-            "an unrelated settings change keeps the running agent"
+            "a setting that applies to open chats keeps the running agent"
         );
+        assert_eq!(live.max_failed_checks(), 5);
+        assert!(!live.sandboxes_commands());
 
         cx.update(|cx| {
             set_native_agent_settings(

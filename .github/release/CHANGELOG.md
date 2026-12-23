@@ -4,6 +4,10 @@ Moon's desktop manifest starts at version 0.1.0. See [NOTICE](../../NOTICE) for 
 
 ## Unreleased
 
+- Fixed Review missing the files an agent changed when Moon had read them before the edit, because the chat's title and the agent's name were taken for two different sessions.
+- Added a code graph for people: open it on any symbol to see its definition, callers and candidate tests, the reasons you rejected changes to it, and the files that usually change with it. A Symbols button in the status bar shows the language server's state.
+- Added agent turns to Review: filter files by turn with `[` and `]`, tell the agent why you rejected a hunk, and rewind code, conversation or both to before any turn while keeping your own edits.
+- Added Harness, Sandbox and Checks groups to Settings › Agents, where you turn context pieces on per model and see what they add.
 - Improved Moon's own agent loop: it reads and edits files by exact text, stops after 40 steps and offers Continue, and shows the tokens each turn used. Optional pieces that add context, such as the source around a build error, are off until you turn them on in `native_agent.harness.pieces`.
 - Improved the change history: Moon now keeps a checkpoint of every file before each agent turn, records what each turn cost, notes the edits you save yourself, and removes reviewed history after seven days or above 500 MB.
 - Fixed an approval gap where an agent could edit a file that runs code later, such as `build.rs` or a Git hook, and then have it run by an allowed command without asking. Allowed commands now run in a sandbox, and editing protected files asks first.

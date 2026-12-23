@@ -27,8 +27,8 @@ use serde_json::{Value, json};
 use util::redact::{redact_command, redact_secrets};
 
 use crate::{
-    AgentTool, LoopMode, NativeAgentLoop, NativeLoopCore, OsSandbox, RegisteredTool, TurnRunner,
-    check_decision,
+    AgentTool, LoopMode, NativeAgentLoop, NativeLoopCore, RegisteredTool, TurnRunner,
+    check_decision, native_agent_settings::LiveSettings,
 };
 
 pub const PROGRAMMATIC_TOOL_LOOP_ID: &str = "native-programmatic";
@@ -66,6 +66,10 @@ impl ProgrammaticToolLoop {
     pub fn with_default_model(self, model: String) -> Self {
         Self(self.0.with_default_model(model))
     }
+
+    pub(crate) fn with_live_settings(self, live: Arc<LiveSettings>) -> Self {
+        Self(self.0.with_live_settings(live))
+    }
 }
 
 impl NativeAgentLoop for ProgrammaticToolLoop {
@@ -81,7 +85,7 @@ impl AgentLoop for ProgrammaticToolLoop {
     }
 
     fn default_sandbox(&self, working_directory: &Path) -> Option<Arc<dyn SandboxProvider>> {
-        Some(Arc::new(OsSandbox::new(working_directory.to_path_buf())))
+        Some(self.0.default_sandbox(working_directory))
     }
 
     fn capabilities(&self) -> LoopCapabilities {

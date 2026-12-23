@@ -1,0 +1,12 @@
+base = "73cff72cc62a0ee5b2059a2135c6a969d0a66ef3"
+fix = "db3dfe2a7e3c8944338b0901af65bf462ed45e6c"
+prompt = """
+`App::reduce_motion` returns true when either the app or the system asks for it, so an app cannot turn motion on while the system reduces it. Add `App::set_reduce_motion_override(&mut self, reduce_motion: Option<bool>)`: `Some` decides alone, and `None`, the initial state, follows the system. `set_reduce_motion(value)` means the same as an override with `Some(value)`. For tests, add `TestAppContext::set_accessibility_options(&self, options: AccessibilityOptions)`, which makes the test platform report these options and announce the change.
+"""
+check = "cargo test -p gpui --lib eval_check"
+warm = "cargo test -p gpui --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/gpui/src/app.rs"
+mode = "append"

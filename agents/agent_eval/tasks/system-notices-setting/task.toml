@@ -1,0 +1,12 @@
+base = "6ac62eab0b7800ebd7aa3eed556f50654fe31336"
+fix = "536bdcb0cbb9956fdf9277625e3fce297cbd7c4b"
+prompt = """
+The setting `notifications.system_when_inactive` has no effect. When it is false, the `NotificationHub` in the `moon_notify` crate must never use the `System` channel. A notice that then has no channel left must not appear in the history. System notifications stay on when the setting is true or missing, and when no settings are loaded.
+"""
+check = "cargo test -p moon_notify --lib eval_check"
+warm = "cargo test -p moon_notify --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/moon_notify/src/moon_notify.rs"
+mode = "append"

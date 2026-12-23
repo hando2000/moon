@@ -15,7 +15,7 @@ use agent_spi::{
 };
 use collections::HashMap;
 use futures::StreamExt as _;
-use gpui::{App, Context, EventEmitter, SharedString, Task};
+use gpui::{App, Context, EventEmitter, SharedString, Task, TaskExt as _};
 use language::LanguageRegistry;
 use settings::Settings as _;
 use util::ResultExt as _;
@@ -28,6 +28,7 @@ use crate::AgentChatSettings;
 use super::{
     IDLE_RECHECK_INTERVAL, KEEPS_LIMITS_NOTICE, RUN_INPUT_BATCH, STOP_IN_PLACE_TIMEOUT,
     attachment_paths,
+    conversation::{RejectReasons, RewoundConversation, saved_reject_reasons},
     store::spawn_agent_work,
     title_from,
     transcript::{
@@ -142,6 +143,11 @@ pub struct AgentSession {
     pub(super) known_tasks: HashMap<String, BackgroundTask>,
     pub(super) run: Option<ActiveRun>,
     pub(super) prompt_after_stop: Option<Prompt>,
+    /// Where the first message in `prompt_after_stop` is in the transcript.
+    pub(super) parked_prompt_entry: Option<usize>,
+    /// The last conversation rewind, until the next message.
+    pub(super) rewound: Option<RewoundConversation>,
+    pub(super) reject_reasons: RejectReasons,
     pub(super) user_stopped: bool,
     pub(super) turn_prompts: usize,
     pub(super) turn_prompt_id: Option<String>,
@@ -160,6 +166,26 @@ pub struct AgentSession {
     pub(super) pending_entries_save: Option<PendingSave>,
     pub(super) unfinished_writes: Arc<()>,
     pub(super) active_at: Instant,
+}
+
+/// A tool an extension adds never replaces one Moon provides under the same name.
+fn add_extension_tools(environment: &mut SessionEnvironment, cx: &App) {
+    for (id, tool) in agent_spi::agent_tool_registry(cx).all() {
+        let name = tool.definition().name;
+        let taken = environment
+            .tools
+            .iter()
+            .any(|existing| existing.definition().name == name);
+        if taken {
+            log::warn!(
+                "skipping tool {} from {}, because the model name {name} is already in use",
+                id.name,
+                id.owner
+            );
+        } else {
+            environment.tools.push(tool);
+        }
+    }
 }
 
 impl EventEmitter<SessionEvent> for AgentSession {}
@@ -210,6 +236,9 @@ impl AgentSession {
                     this.agent_loop =
                         registry.instantiate_loop(&this.metadata.kind, harness.clone());
                     this.harness = harness;
+                    if let Some(rewound) = &mut this.rewound {
+                        rewound.agent_loop = this.agent_loop.clone();
+                    }
                 }
             }
         })
@@ -252,6 +281,9 @@ impl AgentSession {
             known_tasks: HashMap::default(),
             run: None,
             prompt_after_stop: None,
+            parked_prompt_entry: None,
+            rewound: None,
+            reject_reasons: RejectReasons::default(),
             user_stopped: false,
             turn_prompts: 0,
             turn_prompt_id: None,
@@ -1001,6 +1033,7 @@ impl AgentSession {
             skills: skills.clone(),
         };
         self.transcript.truncate(index);
+        self.rewound = None;
         self.metadata.dropped_prompt = self.editable_prompt.take();
         if self.last_user_index().is_none() && self.metadata.title == title_from(&prompt.text) {
             self.metadata.title.clear();
@@ -1011,7 +1044,7 @@ impl AgentSession {
         Some(prompt)
     }
 
-    fn last_user_index(&self) -> Option<usize> {
+    pub(super) fn last_user_index(&self) -> Option<usize> {
         self.transcript
             .entries
             .iter()
@@ -1074,6 +1107,7 @@ impl AgentSession {
         }
         self.user_stopped = false;
         self.editable_prompt = None;
+        self.rewound = None;
         let new_turn = !self.working;
         if self.metadata.title.is_empty() {
             self.metadata.title = title_from(&prompt.text);
@@ -1102,7 +1136,10 @@ impl AgentSession {
         if self.run.as_ref().is_some_and(ActiveRun::stopping) {
             match &mut self.prompt_after_stop {
                 Some(pending) => pending.merge(prompt),
-                None => self.prompt_after_stop = Some(prompt),
+                None => {
+                    self.prompt_after_stop = Some(prompt);
+                    self.parked_prompt_entry = self.last_user_index();
+                }
             }
             cx.notify();
             return;
@@ -1123,8 +1160,10 @@ impl AgentSession {
             self.restart_on_next_send = false;
         }
         if let Some(run) = &self.run {
+            let mut text = prompt.text.clone();
+            self.reject_reasons.attach(&mut text, Vec::new());
             let steer = SteerMessage {
-                prompt: prompt.text.clone(),
+                prompt: text,
                 message_id: None,
                 attachments: attachment_paths(&prompt.attachments),
                 skills: prompt.skills.clone(),
@@ -1143,6 +1182,7 @@ impl AgentSession {
                 cx.notify();
                 return;
             }
+            self.reject_reasons.not_delivered();
             self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
             self.run = None;
         }
@@ -1151,6 +1191,7 @@ impl AgentSession {
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.prompt_after_stop = None;
+        self.parked_prompt_entry = None;
         self.user_stopped = true;
         if self.run.is_some() {
             self.interrupt_run(cx);
@@ -1319,6 +1360,7 @@ impl AgentSession {
     }
 
     pub(super) fn start_run(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
+        self.reject_reasons.delivered();
         if !self.project_is_trusted(cx) {
             self.user_stopped = true;
             self.fail_run("Agents are paused in Restricted mode".to_string(), cx);
@@ -1327,6 +1369,8 @@ impl AgentSession {
         self.restart_on_next_send = false;
         self.unsent_settings = false;
         self.step_budget_reached = false;
+        self.rewound = None;
+        let turn_prompt = self.turn_prompt();
         self.runs_started += 1;
         let run_number = self.runs_started;
         self.turn_prompts = 1;
@@ -1358,29 +1402,7 @@ impl AgentSession {
                 cx,
             )
         });
-        if let Some(pieces) = &turn_pieces {
-            environment.pieces.clone_from(&pieces.pieces);
-            environment.tools.extend_from_slice(&pieces.tools);
-        }
-        // A tool an extension adds never replaces one Moon provides under the same name.
-        for (id, tool) in agent_spi::agent_tool_registry(cx).all() {
-            let name = tool.definition().name;
-            let taken = environment
-                .tools
-                .iter()
-                .any(|existing| existing.definition().name == name);
-            if taken {
-                log::warn!(
-                    "skipping tool {} from {}, because the model name {name} is already in use",
-                    id.name,
-                    id.owner
-                );
-            } else {
-                environment.tools.push(tool);
-            }
-        }
         environment.sandbox_selection = self.native_sandbox.clone();
-        let environment = Arc::new(environment);
         if self.metadata.native_session_id.is_none() {
             self.metadata.context = None;
         }
@@ -1410,7 +1432,7 @@ impl AgentSession {
             }
         };
         let settings = self.metadata.settings.clone();
-        let request = RunRequest {
+        let mut request = RunRequest {
             prompt: text,
             attachments: attachment_paths(&prompt.attachments),
             skills: prompt.skills.clone(),
@@ -1461,9 +1483,9 @@ impl AgentSession {
             });
             (tracker, key, task)
         });
+        let saved_reasons = saved_reject_reasons(&self.metadata.cwd, cx);
         let events = cx.spawn(async move |this, cx| {
             let _ide_tools = ide_tools;
-            let _turn_pieces = turn_pieces;
             if let Some((tracker,key,task)) = baseline {
                 let turn = match task.await {
                     Ok(turn) => turn,
@@ -1473,6 +1495,11 @@ impl AgentSession {
                     }
                 };
                 let started = this.update(cx, |session,cx| {
+                    if let Some(prompt) = turn_prompt {
+                        tracker
+                            .update(cx, |tracker, cx| tracker.describe_turn(turn, prompt, cx))
+                            .detach_and_log_err(cx);
+                    }
                     session.tracked_turn=Some((tracker,turn,key));
                     if !session.project_is_trusted(cx) || interrupt_for_start.is_cancelled() {
                         session.fail_run("Session stopped before launch. Check folder trust and retry.".into(),cx);
@@ -1482,11 +1509,25 @@ impl AgentSession {
                 });
                 if !matches!(started,Ok(true)) { return; }
             }
-            let Ok(run) = this.update(cx, |_,cx| spawn_agent_work(cx, async move {
+            let saved_reasons = match saved_reasons {
+                Some(saved_reasons) => saved_reasons.await.log_err().unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let turn_pieces = match turn_pieces {
+                Some(turn_pieces) => turn_pieces.await,
+                None => Default::default(),
+            };
+            environment.pieces.clone_from(&turn_pieces.pieces);
+            environment.tools.extend_from_slice(&turn_pieces.tools);
+            cx.update(|cx| add_extension_tools(&mut environment, cx));
+            let environment = Arc::new(environment);
+            let Ok(run) = this.update(cx, |session,cx| {
+                session.reject_reasons.attach(&mut request.prompt, saved_reasons);
+                spawn_agent_work(cx, async move {
             agent_loop
                 .execute_run(profile_id, request, environment, controls)
                 .await
-        })) else {return;};
+        })}) else {return;};
             let stream = match run.await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(error)) => {
@@ -1590,6 +1631,7 @@ impl AgentSession {
         } else {
             self.transcript.mark_last_message_undelivered();
         }
+        self.reject_reasons.not_delivered();
         self.push_notice(error.to_string(), true, cx);
         self.run_ended(cx);
     }
@@ -1606,6 +1648,7 @@ impl AgentSession {
         self.run_failed = true;
         self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
         self.transcript.mark_last_message_undelivered();
+        self.reject_reasons.not_delivered();
         self.push_notice(message, true, cx);
         self.run_ended(cx);
     }

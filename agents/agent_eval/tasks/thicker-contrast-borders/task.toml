@@ -1,0 +1,12 @@
+base = "651c5998c0be1d1dea538b52e41c3d926b2f8e8d"
+fix = "36c91503f8cc7d0679c3a78d43a91065720e2747"
+prompt = """
+When the system asks for more contrast, Moon should also draw thicker borders and a plain focus ring. Let `apply_increase_contrast` in the `theme_settings` crate raise the theme's `border_width` to at least 1.5 px and set `focus_glow_blur` to 0. A theme whose borders are already thicker keeps them. Nothing changes when more contrast is not wanted.
+"""
+check = "cargo test -p theme_settings --lib eval_check"
+warm = "cargo test -p theme_settings --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/theme_settings/src/theme_settings.rs"
+mode = "append"

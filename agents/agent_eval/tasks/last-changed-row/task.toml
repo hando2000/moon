@@ -1,0 +1,12 @@
+base = "d1bda121752cb35047842046d764d5e65f624adb"
+fix = "387d8788f7685275aa34c7aad5b56e067a0b321c"
+prompt = """
+The editor should show where an agent wrote last. In `agents/agent_changes/src/disk_backend.rs`, add `fn last_changed_row(before: &str, after: &str) -> Option<u32>`, which compares the two texts by lines and returns the 0-based row in `after` of the last line that changed. For lines that were only deleted, it returns the row at which they were. It returns `None` for equal texts, and never a row that `after` does not have. Then let the `AgentChangeTracker` emit a new public event `AgentWriteLocation` with the fields `path`, `session`, `row` and `at` when it records an agent's write that changed a row, just before `ChangeEvent::WriteObserved`.
+"""
+check = "cargo test -p agent_changes --lib eval_check"
+warm = "cargo test -p agent_changes --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "agents/agent_changes/src/disk_backend.rs"
+mode = "append"

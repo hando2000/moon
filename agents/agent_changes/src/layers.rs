@@ -105,6 +105,23 @@ impl FileLayers {
         Ok(())
     }
 
+    /// Add a layer for a session whose first write a person saved over before Moon knew of it.
+    /// `saved` is what they saved.
+    pub fn add_layer_under_person(
+        &mut self,
+        layer: LayerId,
+        baseline: impl Into<String>,
+        saved: impl Into<String>,
+    ) {
+        let saved = saved.into();
+        if self.current != saved {
+            self.external_edit(saved.clone());
+        }
+        let mut review = FileReview::new(baseline);
+        review.change_shared_with_person(saved);
+        self.layers.push(Layer { id: layer, review });
+    }
+
     pub fn human_edit(&mut self, content: impl Into<String>) {
         self.outside_edit(content.into(), Origin::Human);
     }
@@ -183,6 +200,13 @@ impl FileLayers {
             self.layers.remove(0);
         }
         removed
+    }
+
+    /// Drop layers that have nothing left to review. Undoing an earlier decision on them is not
+    /// possible afterwards.
+    pub fn remove_reviewed(&mut self, ids: &[LayerId]) {
+        self.layers
+            .retain(|layer| !ids.contains(&layer.id) || !layer.review.hunks().is_empty());
     }
 
     fn outside_edit(&mut self, content: String, origin: Origin) {

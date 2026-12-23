@@ -492,6 +492,93 @@ async fn a_broken_stream_keeps_history_and_a_rejected_request_does_not(cx: &gpui
     assert!(!text.contains("too long"), "{text}");
 }
 
+fn refuse(script: &Script) {
+    script.push(Err(RequestRejected {
+        provider: "Test",
+        status: 400,
+    }
+    .into()));
+}
+
+#[gpui::test]
+async fn a_late_refusal_keeps_what_the_turn_did(cx: &gpui::TestAppContext) {
+    cx.executor().allow_parking();
+    let script = Script::new([
+        say("Hello"),
+        call("first", "echo", json!({"output": "read"})),
+        call("second", "echo", json!({"output": "too much"})),
+    ]);
+    refuse(&script);
+    script.push(Ok(say("Going on").into_iter().map(Ok).collect()));
+    let agent = echo_loop(&script);
+    Turn::default().run(&agent, "one").await;
+    let events = Turn::default().run(&agent, "two").await;
+    assert_eq!(ending(&events).1, DoneStatus::Errored);
+
+    let events = Turn::default().run(&agent, "three").await;
+    assert_eq!(ending(&events).1, DoneStatus::Completed);
+    let messages = script.sent(4);
+    assert_provider_accepts(&messages);
+    let text = format!("{messages:?}");
+    for kept in ["one", "Hello", "two", "three"] {
+        assert!(text.contains(kept), "{kept} is missing: {text}");
+    }
+    let results = results(&messages);
+    assert_eq!(results[0], ("first", "read", false));
+    assert_eq!((results[1].0, results[1].2), ("second", true));
+    assert!(results[1].1.contains("refused"), "{results:?}");
+}
+
+#[gpui::test]
+async fn a_chat_whose_history_is_refused_goes_on_without_it(cx: &gpui::TestAppContext) {
+    cx.executor().allow_parking();
+    let script = Script::new([say("Hello"), say("Again")]);
+    let agent = echo_loop(&script);
+    Turn::default().run(&agent, "one").await;
+    Turn::default().run(&agent, "two").await;
+
+    // The first refusal can be the new prompt's fault, so nothing is dropped for it.
+    refuse(&script);
+    let events = Turn::default().run(&agent, "three").await;
+    assert_eq!(ending(&events).1, DoneStatus::Errored);
+    assert_eq!(script.count(), 3);
+
+    // Whatever is left out, this prompt is refused, so the history comes back.
+    for _ in 0..4 {
+        refuse(&script);
+    }
+    let events = Turn::default().run(&agent, "too long").await;
+    assert_eq!(ending(&events).1, DoneStatus::Errored);
+    assert_eq!(script.count(), 7);
+    assert_eq!(script.sent(6).len(), 1);
+
+    for _ in 0..3 {
+        refuse(&script);
+    }
+    script.push(Ok(say("Fresh").into_iter().map(Ok).collect()));
+    let events = Turn::default().run(&agent, "four").await;
+    assert_eq!(ending(&events).1, DoneStatus::Completed);
+    assert!(format!("{:?}", script.sent(7)).contains("Again"));
+    let said = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    assert!(said.contains("left out"), "{said}");
+
+    script.push(Ok(say("Fine").into_iter().map(Ok).collect()));
+    Turn::default().run(&agent, "five").await;
+    let messages = script.sent(11);
+    assert_provider_accepts(&messages);
+    assert!(
+        matches!(&messages[0], ModelMessage::User(prompt) if prompt == "four"),
+        "{messages:?}"
+    );
+    assert_eq!(messages.len(), 3);
+}
+
 #[gpui::test]
 async fn usage_comes_from_the_provider_or_is_marked_as_estimated(cx: &gpui::TestAppContext) {
     cx.executor().allow_parking();
@@ -566,6 +653,54 @@ async fn three_failed_checks_in_a_row_stop_the_turn(cx: &gpui::TestAppContext) {
     let messages = script.sent(7);
     assert_provider_accepts(&messages);
     assert_eq!(results(&messages).len(), 7);
+}
+
+#[gpui::test]
+async fn an_open_chat_follows_the_self_fix_setting(cx: &gpui::TestAppContext) {
+    cx.executor().allow_parking();
+    let check = || {
+        call(
+            "check",
+            "echo",
+            json!({"command": "cargo check", "fails": true, "output": "result"}),
+        )
+    };
+    let script = Script::new([say("Hello"), check(), say("Not reached")]);
+    let live = Arc::new(LiveSettings::default());
+    let agent = echo_loop(&script).with_live_settings(live.clone());
+    Turn::default().run(&agent, "hello").await;
+    live.apply(&NativeAgentSettingsContent {
+        max_failed_checks: Some(1),
+        ..Default::default()
+    });
+    let events = Turn::default().run(&agent, "fix it").await;
+    assert_eq!(ending(&events).0.outcome, TurnOutcome::Stopped);
+    assert_eq!(script.count(), 2);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::TextDelta { text } if text.contains("because a check failed")
+    )));
+    assert!(
+        format!("{:?}", script.sent(1)).contains("Hello"),
+        "the chat keeps its history"
+    );
+}
+
+#[test]
+fn turning_the_sandbox_off_reports_no_confinement_at_once() {
+    let live = Arc::new(LiveSettings::default());
+    let sandbox = OsSandbox::new("/project".into()).with_live_settings(live.clone());
+    let set = |enabled| {
+        live.apply(&NativeAgentSettingsContent {
+            sandbox_commands: enabled,
+            ..Default::default()
+        })
+    };
+    assert_eq!(sandbox.capabilities(), agent_sandbox::capabilities());
+    set(Some(false));
+    assert_eq!(sandbox.capabilities(), SandboxCapabilities::Unavailable);
+    set(None);
+    assert_eq!(sandbox.capabilities(), agent_sandbox::capabilities());
 }
 
 /// Reports which of its two forms ran a command.

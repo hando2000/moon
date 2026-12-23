@@ -147,7 +147,7 @@ fn sandbox_hint(output: &str) -> Option<&'static str> {
         "operation not permitted",
     ])
     .then_some(
-        "[This command ran in a sandbox that can only write to target/. If it must write elsewhere, call run_command again with unsandboxed set to true. The person will be asked to allow it.]",
+        "[This command ran in a sandbox that can only write to $CARGO_TARGET_DIR and $TMPDIR, not to the project. If it must write elsewhere, call run_command again with unsandboxed set to true. The person will be asked to allow it.]",
     )
 }
 

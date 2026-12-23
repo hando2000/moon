@@ -190,6 +190,7 @@ impl ExternalHunkSource for AgentHunkSource {
             phase,
             selected: true,
             reduce_motion: cx.reduce_motion(),
+            rejection: None,
         };
         let handler = |shown: &ShownHunk, action: fn(&ShownHunk, &mut App)| -> SceneHandler {
             let shown = shown.clone();
@@ -214,6 +215,8 @@ impl ExternalHunkSource for AgentHunkSource {
                 let shown = shown.clone();
                 Rc::new(move |window, cx| open_diff(&editor, &shown, window, cx))
             }),
+            undo: None,
+            reason_input: None,
         };
         // The editor lays controls out in a 420x32 box pinned to the right of the hunk's first
         // row, so the header floats there as its own rounded surface instead of spanning the

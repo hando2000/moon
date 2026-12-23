@@ -259,11 +259,11 @@ impl AgentTool for IdeTool {
                 vec!["path", "content"],
             ),
             ToolKind::RunCommand => (
-                "Run a shell command in the project folder and return its output, such as `cargo check`. Files you edited are saved first. Where the computer supports it, the command runs in a sandbox without network access that can only write to `target/`. Edit files with the edit tools, not with commands. If a command cannot work in the sandbox, set needs_network or unsandboxed; the person is then asked to allow it.",
+                "Run a shell command in the project folder and return its output, such as `cargo check`. Files you edited are saved first. Where the computer supports it, the command runs in a sandbox without network access that cannot write to the project; Cargo builds into a separate directory, `$CARGO_TARGET_DIR`. Edit files with the edit tools, not with commands. If a command cannot work in the sandbox, set needs_network or unsandboxed; the person is then asked to allow it.",
                 json!({
                     "command":{"type":"string"},
                     "needs_network":{"type":"boolean","description":"The command needs network access, such as `cargo fetch`"},
-                    "unsandboxed":{"type":"boolean","description":"The command must write outside `target/`"},
+                    "unsandboxed":{"type":"boolean","description":"The command must write to the project or elsewhere on the computer"},
                 }),
                 vec!["command"],
             ),

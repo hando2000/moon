@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     sync::Arc,
     time::Duration,
@@ -20,6 +21,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const BASE_URL: &str = "https://api.deepseek.com";
+/// Points debug builds at a scripted server on this computer, for demos and manual tests.
+#[cfg(debug_assertions)]
+const LOCAL_URL_VAR: &str = "MOON_NATIVE_DEEPSEEK_LOCAL_URL";
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 32;
 
@@ -27,6 +31,23 @@ pub struct DeepSeekProvider {
     client: Arc<dyn HttpClient>,
     api_key: String,
     default_model: String,
+}
+
+fn base_url() -> Cow<'static, str> {
+    #[cfg(debug_assertions)]
+    if let Ok(url) = std::env::var(LOCAL_URL_VAR)
+        && is_local(&url)
+    {
+        return Cow::Owned(url);
+    }
+    Cow::Borrowed(BASE_URL)
+}
+
+/// The API key goes to this address, so nothing but a port on this computer is accepted.
+#[cfg(debug_assertions)]
+fn is_local(url: &str) -> bool {
+    url.strip_prefix("http://127.0.0.1:")
+        .is_some_and(|port| port.parse::<u16>().is_ok())
 }
 
 impl DeepSeekProvider {
@@ -51,7 +72,7 @@ impl DeepSeekProvider {
         authorization.set_sensitive(true);
         let request = Request::builder()
             .method(method)
-            .uri(format!("{BASE_URL}{path}"))
+            .uri(format!("{}{path}", base_url()))
             .follow_redirects(RedirectPolicy::NoFollow)
             .timeout(Duration::from_secs(180))
             .header("Authorization", authorization)
@@ -336,6 +357,19 @@ mod tests {
     use futures::TryStreamExt as _;
 
     use super::*;
+
+    #[test]
+    fn the_key_can_only_be_redirected_to_this_computer() {
+        assert!(is_local("http://127.0.0.1:8080"));
+        for url in [
+            "http://127.0.0.1:8080.example.com",
+            "http://127.0.0.1:80@example.com",
+            "https://example.com",
+            "http://127.0.0.1",
+        ] {
+            assert!(!is_local(url), "{url}");
+        }
+    }
 
     #[test]
     fn streams_a_tool_only_after_its_argument_fragments_are_complete() {

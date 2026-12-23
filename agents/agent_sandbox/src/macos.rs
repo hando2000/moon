@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use agent_spi::SandboxCommand;
+use agent_spi::{SandboxCommand, SandboxOutput};
 use anyhow::Result;
 
 use crate::{Rule, SandboxPolicy, Staging, seatbelt};
@@ -22,6 +22,15 @@ exec /usr/bin/sandbox-exec "$@""#;
 
 pub(crate) fn temporary_directory(staging: &Staging) -> PathBuf {
     staging.temporary()
+}
+
+/// Seatbelt judges each connection when it is made, so there is nothing to list beforehand.
+pub(crate) fn hide_sockets(_: &mut Vec<Rule>) -> Result<Vec<PathBuf>> {
+    Ok(Vec::new())
+}
+
+pub(crate) fn lost_a_socket(_: &SandboxOutput, _: &[PathBuf]) -> bool {
+    false
 }
 
 /// The pipe that `LAUNCHER` watches. The command itself reads from `/dev/null`.

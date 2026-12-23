@@ -2,6 +2,7 @@ mod editor_hunks;
 mod markers;
 mod review_panel;
 pub mod review_scene;
+mod rewind_dialog;
 
 use std::{
     cell::RefCell,
@@ -39,6 +40,18 @@ use workspace_spi::{
 };
 
 use crate::markers::marker_for;
+
+gpui::actions!(
+    agent_review,
+    [
+        /// Shows the changes of the turn before this one.
+        PrevTurn,
+        /// Shows the changes of the turn after this one.
+        NextTurn,
+        /// Takes the last rewind back.
+        UndoRewind,
+    ]
+);
 
 pub const HUNK_LATENCY_SPAN: &str = "agent.hunk_latency";
 /// The ledger keeps no copies of larger files.
@@ -89,6 +102,7 @@ pub(crate) struct ReviewState {
     installs: Vec<Subscription>,
     background: Vec<Task<()>>,
     last_reject: Option<LastReject>,
+    pub(crate) last_rewind: Option<rewind_dialog::LastRewind>,
     #[cfg(test)]
     samples: Vec<Duration>,
     #[cfg(test)]
@@ -173,15 +187,18 @@ impl Plugin for ReviewPlugin {
         let retained = state.clone();
         context.effects().effect(move |cx| {
             set_hunk_presented_hook(None);
-            let notice = {
+            let notices = {
                 let mut state = retained.borrow_mut();
-                let notice = state.last_reject.take().map(|last| last.notice);
+                let notices = [
+                    state.last_reject.take().map(|last| last.notice),
+                    state.last_rewind.take().map(|last| last.notice),
+                ];
                 state.background.clear();
                 state.installs.clear();
                 state.editors.clear();
-                notice
+                notices
             };
-            if let Some(notice) = notice {
+            for notice in notices.into_iter().flatten() {
                 workspace_spi::retract_notice(cx, notice);
             }
             set_review(None);
@@ -242,6 +259,7 @@ impl Plugin for ReviewPlugin {
             }
             ChangeEvent::DecisionApplied { .. }
             | ChangeEvent::SessionSummary { .. }
+            | ChangeEvent::TurnsChanged { .. }
             | ChangeEvent::SaveFailed { .. }
             | ChangeEvent::KeptFileNeedsAttention { .. } => {}
         });
@@ -314,14 +332,20 @@ impl Plugin for ReviewPlugin {
 }
 
 fn watch_person_saves(buffer: &Entity<language::Buffer>, cx: &mut App) {
-    let mut edited_by_person = false;
+    // The buffer's version after each edit of the person's that the ledger has not been told of.
+    // They can type while a save is running, so one save does not always cover every edit.
+    let mut unnoted = Vec::new();
     cx.subscribe(buffer, move |buffer, event, cx| match event {
         BufferEvent::Edited {
             source: BufferEditSource::User,
-        } => edited_by_person = true,
-        BufferEvent::Reloaded => edited_by_person = false,
-        BufferEvent::Saved if std::mem::take(&mut edited_by_person) => {
-            note_person_saved(&buffer, cx)
+        } => unnoted.push(buffer.read(cx).version()),
+        BufferEvent::Reloaded => unnoted.clear(),
+        BufferEvent::Saved => {
+            let saved = buffer.read(cx).saved_version().clone();
+            if unnoted.iter().any(|edit| saved.observed_all(edit)) && note_person_saved(&buffer, cx)
+            {
+                unnoted.retain(|edit| !saved.observed_all(edit));
+            }
         }
         _ => {}
     })
@@ -329,20 +353,22 @@ fn watch_person_saves(buffer: &Entity<language::Buffer>, cx: &mut App) {
 }
 
 /// Tells the ledger about a person's own edit, so that neither review nor rewind takes it for
-/// the agent's.
-fn note_person_saved(buffer: &Entity<language::Buffer>, cx: &mut App) {
+/// the agent's. Returns whether the ledger was told.
+fn note_person_saved(buffer: &Entity<language::Buffer>, cx: &mut App) -> bool {
     let Some(tracker) = agent_changes(cx) else {
-        return;
+        return false;
     };
     let (path, content) = {
         let buffer = buffer.read(cx);
         let Some(file) = buffer.file().and_then(|file| file.as_local()) else {
-            return;
+            return false;
         };
-        if buffer.len() > PERSON_EDIT_LIMIT_BYTES || buffer.is_dirty() {
-            return;
+        // What was saved, which is not what the buffer holds if the person kept typing.
+        let saved = buffer.rope_for_version(buffer.saved_version());
+        if saved.len() > PERSON_EDIT_LIMIT_BYTES {
+            return false;
         }
-        let mut content = buffer.text();
+        let mut content = saved.to_string();
         if buffer.line_ending() == language::LineEnding::Windows {
             content = content.replace('\n', "\r\n");
         }
@@ -351,6 +377,7 @@ fn note_person_saved(buffer: &Entity<language::Buffer>, cx: &mut App) {
     tracker.update(cx, |tracker, cx| {
         tracker.note_person_saved(&path, content, cx)
     });
+    true
 }
 
 fn unreviewed_hunks(paths: &[ProjectPath], cx: &App) -> Vec<AgentHunk> {
@@ -588,6 +615,7 @@ fn install_actions(cx: &mut App) {
     cx.on_action(|_: &NextHunk, cx| act_move(true, cx));
     cx.on_action(|_: &PrevHunk, cx| act_move(false, cx));
     cx.on_action(|_: &UndoDecision, cx| undo_rejected_hunk(cx));
+    cx.on_action(|_: &UndoRewind, cx| rewind_dialog::undo_last_rewind(cx));
 }
 
 fn act_one(accept: bool, cx: &mut App) {
@@ -682,6 +710,12 @@ fn clean_up_daily(
             drop(backend);
             if let Err(error) = cleanup.await {
                 log::error!("could not clean up the agent change ledger: {error:#}");
+            }
+            let targets = cx.background_spawn(async {
+                agent_sandbox::AgentTargets::default().remove_unused(std::time::SystemTime::now())
+            });
+            if let Err(error) = targets.await {
+                log::error!("could not clean up what sandboxed commands built: {error:#}");
             }
         }
     })
@@ -1165,6 +1199,81 @@ mod tests {
                     .any(|hunk| matches!(hunk.status, HunkStatus::Accepted))
             );
         });
+    }
+
+    #[gpui::test]
+    async fn typing_while_a_file_is_saved_does_not_hide_the_save(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            init(cx).expect("start review");
+        });
+        let backend = review_state()
+            .and_then(|state| state.borrow().test_backend.clone())
+            .expect("backend");
+        let files = project::FakeFs::new(cx.executor());
+        files
+            .insert_tree("/project", serde_json::json!({"a.txt": "one\n"}))
+            .await;
+        let project = project::Project::test(files, ["/project".as_ref()], cx).await;
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer("/project/a.txt", cx)
+            })
+            .await
+            .expect("buffer");
+        let edit = |text: &'static str, source: BufferEditSource, cx: &mut TestAppContext| {
+            buffer.update(cx, |buffer, cx| {
+                buffer.start_transaction();
+                buffer.edit([(0..0, text)], None, cx);
+                buffer.end_transaction_with_source(source, cx);
+            });
+        };
+        let save = |cx: &mut TestAppContext| {
+            project.update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+        };
+        let path = PathBuf::from("/project/a.txt");
+        let noted = |text: &str| (path.clone(), text.to_string());
+
+        edit("a", BufferEditSource::User, cx);
+        let saving = save(cx);
+        edit("b", BufferEditSource::User, cx);
+        saving.await.expect("save");
+        cx.run_until_parked();
+        assert_eq!(backend.person_saves(), [noted("aone\n")]);
+        save(cx).await.expect("save");
+        cx.run_until_parked();
+        assert_eq!(backend.person_saves(), [noted("aone\n"), noted("baone\n")]);
+
+        // The agent's own save is not the person's, even when they type while it runs.
+        edit("X", BufferEditSource::Agent, cx);
+        let saving = save(cx);
+        edit("c", BufferEditSource::User, cx);
+        saving.await.expect("save");
+        cx.run_until_parked();
+        assert_eq!(backend.person_saves().len(), 2);
+        save(cx).await.expect("save");
+        cx.run_until_parked();
+        assert_eq!(backend.person_saves()[2..], [noted("cXbaone\n")]);
+
+        // A save the ledger could not be told of is still owed to it.
+        let large = "x".repeat(PERSON_EDIT_LIMIT_BYTES + 1);
+        buffer.update(cx, |buffer, cx| {
+            buffer.start_transaction();
+            buffer.edit([(0..0, large.as_str())], None, cx);
+            buffer.end_transaction_with_source(BufferEditSource::User, cx);
+        });
+        save(cx).await.expect("save");
+        cx.run_until_parked();
+        assert_eq!(backend.person_saves().len(), 3);
+        buffer.update(cx, |buffer, cx| {
+            buffer.start_transaction();
+            buffer.edit([(0..large.len(), "")], None, cx);
+            buffer.end_transaction_with_source(BufferEditSource::Agent, cx);
+        });
+        save(cx).await.expect("save");
+        cx.run_until_parked();
+        assert_eq!(backend.person_saves()[3..], [noted("cXbaone\n")]);
     }
 
     #[gpui::test]

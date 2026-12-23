@@ -7710,6 +7710,13 @@
           ],
           "description": "Whether to show active line endings button in the status bar.\n\nDefault: false"
         },
+        "symbols_button": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Whether to show the Symbols button, which tells whether code can be looked up by symbol,\nin the status bar.\n\nDefault: true"
+        },
         "active_encoding_button": {
           "anyOf": [
             {
@@ -10781,6 +10788,22 @@
           "format": "uint32",
           "minimum": 0,
           "description": "How many steps the native agent takes in one turn before it stops and waits. The chat\nkeeps its history, so the next message continues the work. Between 1 and 500.\n\nDefault: 40"
+        },
+        "max_failed_checks": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "How many cargo checks in a row may fail in one turn before Moon stops the native agent.\nBetween 1 and 20.\n\nDefault: 3"
+        },
+        "sandbox_commands": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Run the native agent's commands in a sandbox without network access that cannot write to\nthe project. Cargo builds into a directory that only these commands use. When off,\ncommands run with your full access and Moon asks before each one, unless the chat has full\naccess.\n\nDefault: true"
         },
         "harness": {
           "anyOf": [

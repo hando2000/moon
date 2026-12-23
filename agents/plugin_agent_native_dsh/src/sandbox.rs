@@ -19,6 +19,8 @@ use futures::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
 };
 
+use crate::native_agent_settings::LiveSettings;
+
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
 
@@ -32,11 +34,20 @@ pub struct WorktreeJailedSandbox {
 /// Keeps files inside the worktree and runs commands confined by the operating system.
 pub struct OsSandbox {
     root: PathBuf,
+    live: Arc<LiveSettings>,
 }
 
 impl OsSandbox {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            live: Arc::default(),
+        }
+    }
+
+    pub(crate) fn with_live_settings(mut self, live: Arc<LiveSettings>) -> Self {
+        self.live = live;
+        self
     }
 }
 
@@ -47,7 +58,12 @@ impl SandboxProvider for OsSandbox {
     }
 
     fn capabilities(&self) -> SandboxCapabilities {
-        agent_sandbox::capabilities()
+        // Reporting no confinement is what makes every command need a decision.
+        if self.live.sandboxes_commands() {
+            agent_sandbox::capabilities()
+        } else {
+            SandboxCapabilities::Unavailable
+        }
     }
 
     fn unconfined(&self) -> Option<Arc<dyn SandboxProvider>> {
@@ -234,6 +250,13 @@ impl ActiveSandbox for LocalSandbox {
                 bail!("process execution is unavailable in a worktree jail")
             }
             ProcessAccess::Host => {
+                ensure!(
+                    !std::iter::once(&command.program)
+                        .chain(&command.arguments)
+                        .any(|argument| agent_sandbox::mentions_agent_target(argument)),
+                    "{} holds what sandboxed commands built, so nothing outside the sandbox may use it. Let the command use the project's own target directory instead.",
+                    agent_sandbox::AgentTargets::directory().display()
+                );
                 let mut process = Command::new(command.program);
                 process
                     .args(command.arguments)
@@ -612,5 +635,41 @@ impl AgentTool for ReadSandboxFile {
             .read_file(Path::new(path), &context.cancellation)
             .await?;
         Ok(String::from_utf8(contents)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_unconfined_uses_what_sandboxed_commands_built() {
+        let project = tempfile::tempdir().expect("project");
+        let program = agent_sandbox::AgentTargets::directory().join("0/target/debug/program");
+        smol::block_on(async {
+            let cancellation = CancellationToken::new();
+            let host = LocalHostSandbox
+                .open(project.path(), &cancellation)
+                .await
+                .expect("open");
+            let run = |script: String| {
+                host.execute(
+                    SandboxCommand {
+                        program: "sh".into(),
+                        arguments: vec!["-c".into(), script],
+                        working_directory: PathBuf::new(),
+                    },
+                    &cancellation,
+                )
+            };
+            let output = run("echo \"$CARGO_TARGET_DIR\"".into())
+                .await
+                .expect("command");
+            assert!(!agent_sandbox::mentions_agent_target(
+                &String::from_utf8_lossy(&output.stdout)
+            ));
+            let refused = run(program.display().to_string()).await;
+            assert!(refused.is_err_and(|error| error.to_string().contains("sandbox")));
+        });
     }
 }

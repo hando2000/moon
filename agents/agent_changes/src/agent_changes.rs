@@ -1,4 +1,5 @@
 use std::{
+    hash::{Hash, Hasher},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -19,6 +20,7 @@ mod checkpoints;
 mod checkpoints_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod contract_tests;
+mod conversation;
 pub mod disk_backend;
 #[cfg(test)]
 mod disk_backend_tests;
@@ -37,15 +39,36 @@ pub use checkpoints::{
     CHECKPOINT_RETENTION_SECONDS, KeptInRewind, KeptReason, NOTE_LENGTH_LIMIT, NewNote,
     NotCapturedReason, NoteId, NoteKind, OverlayNote, PieceStats, RewindAction, RewindFailed,
     RewindFile, RewindOutcome, RewindPlan, StoredTurnRecord, TOOL_EVENT_RETENTION_SECONDS,
-    TurnSummary, content_hash,
+    TurnPrompt, TurnSummary, content_hash,
+};
+pub use conversation::{
+    CheckRun, RejectReason, SESSION_CONVERSATIONS, SessionConversations,
+    SessionConversationsBackend, TurnAccount, session_conversations,
 };
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct SessionKey {
     pub session_id: SharedString,
     pub provider: AgentProfileId,
+    /// What people see. A chat's name can change, so it doesn't tell sessions apart.
     pub label: SharedString,
 }
+
+impl PartialEq for SessionKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.session_id == other.session_id && self.provider == other.provider
+    }
+}
+
+impl Eq for SessionKey {}
+
+impl Hash for SessionKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.session_id.hash(state);
+        self.provider.hash(state);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct HunkId(pub u64);
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -135,6 +158,10 @@ pub enum ChangeEvent {
         session: SessionKey,
         pending: usize,
         files: usize,
+    },
+    /// A turn of the session began or ended, or more is known about one.
+    TurnsChanged {
+        session: SessionKey,
     },
     /// The review state of a file could not be saved, so a restart could lose it. Decisions on
     /// the file are refused until a save works again.
@@ -268,6 +295,14 @@ pub trait ChangeTrackerBackend: 'static {
     ) -> Task<Result<()>> {
         no_checkpoints()
     }
+    fn describe_turn(
+        &self,
+        _turn: TurnId,
+        _prompt: TurnPrompt,
+        _cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<()>> {
+        no_checkpoints()
+    }
     fn turn_records(
         &self,
         _session: &SessionKey,
@@ -287,8 +322,9 @@ pub trait ChangeTrackerBackend: 'static {
     fn notes_for_symbol(
         &self,
         _project_root: &Path,
+        _abs_path: &Path,
         _symbol_path: &str,
-        _current_file_hash: &str,
+        _current_text: &str,
         _cx: &App,
     ) -> Task<Result<Vec<OverlayNote>>> {
         no_checkpoints()
@@ -433,6 +469,15 @@ impl AgentChangeTracker {
     ) -> Task<Result<()>> {
         self.0.record_turn(turn, record, cx)
     }
+    /// Remember what the person asked for in a turn, and where in the chat they asked.
+    pub fn describe_turn(
+        &mut self,
+        turn: TurnId,
+        prompt: TurnPrompt,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.0.describe_turn(turn, prompt, cx)
+    }
     pub fn turn_records(
         &self,
         session: &SessionKey,
@@ -455,12 +500,13 @@ impl AgentChangeTracker {
     pub fn notes_for_symbol(
         &self,
         project_root: &Path,
+        abs_path: &Path,
         symbol_path: &str,
-        current_file_hash: &str,
+        current_text: &str,
         cx: &App,
     ) -> Task<Result<Vec<OverlayNote>>> {
         self.0
-            .notes_for_symbol(project_root, symbol_path, current_file_hash, cx)
+            .notes_for_symbol(project_root, abs_path, symbol_path, current_text, cx)
     }
     pub fn notes_for_project(
         &self,

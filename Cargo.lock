@@ -259,6 +259,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent_eval"
+version = "0.1.0"
+dependencies = [
+ "agent_pieces",
+ "agent_sandbox",
+ "agent_spi",
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "clap",
+ "client",
+ "futures",
+ "gpui",
+ "gpui_platform",
+ "http_client",
+ "language",
+ "languages",
+ "log",
+ "moon_credentials",
+ "node_runtime",
+ "parking_lot",
+ "plugin_agent_native_dsh",
+ "plugin_ide_agent_tools",
+ "project",
+ "release_channel",
+ "reqwest_client",
+ "semver",
+ "serde",
+ "serde_json",
+ "settings",
+ "sha2 0.10.9",
+ "smol",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "util",
+ "zlog",
+]
+
+[[package]]
 name = "agent_harness"
 version = "0.1.0"
 dependencies = [
@@ -317,6 +357,7 @@ dependencies = [
 name = "agent_pieces"
 version = "0.1.0"
 dependencies = [
+ "agent_changes",
  "agent_spi",
  "agent_symbols",
  "anyhow",
@@ -348,6 +389,9 @@ dependencies = [
  "libc",
  "log",
  "paths",
+ "proc-macro2",
+ "sha2 0.10.9",
+ "syn 2.0.117",
  "tempfile",
  "toml 0.8.23",
 ]
@@ -7526,6 +7570,7 @@ dependencies = [
  "plugin_agent_native_dsh",
  "plugin_agent_opencode",
  "plugin_agent_review",
+ "plugin_code_graph",
  "plugin_extension_agents",
  "plugin_home",
  "plugin_ide_agent_tools",
@@ -9758,6 +9803,7 @@ dependencies = [
  "text",
  "tokio",
  "util",
+ "zeroize",
 ]
 
 [[package]]
@@ -9799,13 +9845,16 @@ name = "plugin_agent_review"
 version = "0.1.0"
 dependencies = [
  "agent_changes",
+ "agent_sandbox",
  "agent_spi",
+ "agent_symbols",
  "anyhow",
  "assets",
  "editor",
  "gpui",
  "language",
  "log",
+ "menu",
  "moon_actions",
  "moon_kernel",
  "moon_metrics",
@@ -9823,6 +9872,41 @@ dependencies = [
  "ui_text",
  "util",
  "util_macros",
+ "workspace",
+ "workspace_spi",
+]
+
+[[package]]
+name = "plugin_code_graph"
+version = "0.1.0"
+dependencies = [
+ "agent_changes",
+ "agent_pieces",
+ "agent_spi",
+ "agent_symbols",
+ "anyhow",
+ "collections",
+ "editor",
+ "fs",
+ "futures",
+ "git",
+ "gpui",
+ "language",
+ "log",
+ "lsp",
+ "menu",
+ "moon_actions",
+ "moon_kernel",
+ "project",
+ "proto",
+ "serde_json",
+ "settings",
+ "tempfile",
+ "text",
+ "time",
+ "ui",
+ "ui_text",
+ "util",
  "workspace",
  "workspace_spi",
 ]
@@ -12085,8 +12169,12 @@ dependencies = [
 name = "settings_ui"
 version = "0.1.0"
 dependencies = [
+ "agent_changes",
  "agent_chat_settings_content",
  "agent_permissions",
+ "agent_pieces",
+ "agent_sandbox",
+ "agent_spi",
  "anyhow",
  "component",
  "dap",

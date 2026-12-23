@@ -1,0 +1,12 @@
+base = "2a4c00a7c4ce9f9e066db8d16e7d1b1705410bb8"
+fix = "83d6044412bd8de5c5b345436d0f5c157569815c"
+prompt = """
+Moon must never contact Zed's servers. In the `http_client` crate, add `pub fn reject_zed_host(host: Option<&str>) -> Result<()>`. It returns an error for `zed.dev` and all its subdomains, in any letter case and also with a trailing dot, and accepts every other host and `None`. `HttpClientWithProxy` and `HttpClientWithUrl` must use it, so that a request to such a host fails before it reaches the client they wrap.
+"""
+check = "cargo test -p http_client --lib eval_check"
+warm = "cargo test -p http_client --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/http_client/src/http_client.rs"
+mode = "append"

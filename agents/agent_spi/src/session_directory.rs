@@ -126,6 +126,10 @@ pub trait AgentSessionDirectory: 'static {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<SessionHandle, StartRefused>;
+    /// The agent a request without a provider goes to, or `None` when none is ready.
+    fn default_agent(&self, _cx: &App) -> Option<AgentProfileId> {
+        None
+    }
     fn sessions(&self, cx: &App) -> Vec<SessionSummary>;
     /// Sessions a quit would stop.
     ///

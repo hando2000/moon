@@ -1,0 +1,63 @@
+[package]
+name = "agent_eval"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/agent_eval.rs"
+doctest = false
+
+[[bin]]
+name = "agent_eval"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+agent_pieces.workspace = true
+agent_sandbox.workspace = true
+agent_spi.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+clap.workspace = true
+client.workspace = true
+futures.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+http_client.workspace = true
+language.workspace = true
+languages = { workspace = true, features = ["load-grammars"] }
+log.workspace = true
+node_runtime.workspace = true
+parking_lot.workspace = true
+plugin_agent_native_dsh.workspace = true
+plugin_ide_agent_tools.workspace = true
+project.workspace = true
+release_channel.workspace = true
+reqwest_client.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+settings.workspace = true
+sha2.workspace = true
+smol.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+toml.workspace = true
+util.workspace = true
+zlog.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+moon_credentials.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+language = { workspace = true, features = ["test-support"] }
+
+[package.metadata.moon]
+ring = "app"

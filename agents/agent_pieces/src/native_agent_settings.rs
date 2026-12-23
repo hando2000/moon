@@ -13,6 +13,8 @@ const MODEL_VAR: &str = "MOON_NATIVE_DEEPSEEK_MODEL";
 pub const DEFAULT_NATIVE_MODEL: &str = "deepseek-flash";
 pub const DEFAULT_MAX_STEPS: u32 = 40;
 const MAX_STEPS_LIMIT: u32 = 500;
+pub const DEFAULT_MAX_FAILED_CHECKS: u32 = 3;
+const MAX_FAILED_CHECKS_LIMIT: u32 = 20;
 const MAX_PROJECT_SETTINGS_BYTES: u64 = 1024 * 1024;
 
 /// Settings for the native agent, which runs its own loop against a model provider's API.
@@ -38,6 +40,18 @@ pub struct NativeAgentSettingsContent {
     ///
     /// Default: 40
     pub max_steps: Option<u32>,
+    /// How many cargo checks in a row may fail in one turn before Moon stops the native agent.
+    /// Between 1 and 20.
+    ///
+    /// Default: 3
+    pub max_failed_checks: Option<u32>,
+    /// Run the native agent's commands in a sandbox without network access that cannot write to
+    /// the project. Cargo builds into a directory that only these commands use. When off,
+    /// commands run with your full access and Moon asks before each one, unless the chat has full
+    /// access.
+    ///
+    /// Default: true
+    pub sandbox_commands: Option<bool>,
     /// What Moon adds to the results of the native agent's tools.
     pub harness: Option<NativeAgentHarnessContent>,
 }
@@ -97,6 +111,31 @@ impl NativeAgentSettingsContent {
             .unwrap_or_else(|| DEFAULT_NATIVE_MODEL.to_string())
     }
 
+    pub fn validated_max_failed_checks(&self) -> u32 {
+        self.max_failed_checks
+            .unwrap_or(DEFAULT_MAX_FAILED_CHECKS)
+            .clamp(1, MAX_FAILED_CHECKS_LIMIT)
+    }
+
+    pub fn sandboxes_commands(&self) -> bool {
+        self.sandbox_commands.unwrap_or(true)
+    }
+
+    pub fn piece_choices(&self) -> Option<&PieceChoices> {
+        self.harness.as_ref()?.pieces.as_ref()
+    }
+
+    /// Turns a piece on or off for one model, leaving every other choice as it is.
+    pub fn set_piece(&mut self, model: &str, piece: &PieceId, enabled: bool) {
+        self.harness
+            .get_or_insert_default()
+            .pieces
+            .get_or_insert_default()
+            .entry(model.to_string())
+            .or_default()
+            .insert(piece.0.to_string(), enabled);
+    }
+
     pub fn validated_max_steps(&self) -> u32 {
         match self.max_steps {
             None => DEFAULT_MAX_STEPS,
@@ -113,7 +152,8 @@ impl NativeAgentSettingsContent {
     }
 }
 
-fn choice(choices: &PieceChoices, model: &str, piece: &PieceId) -> Option<bool> {
+/// What `choices` say about a piece for `model`, or `None` when they leave it at its default.
+pub fn piece_choice(choices: &PieceChoices, model: &str, piece: &PieceId) -> Option<bool> {
     let piece = &*piece.0;
     [model, "*"]
         .iter()
@@ -131,16 +171,17 @@ pub(crate) fn resolve_choice(
 ) -> Option<bool> {
     if project
         .iter()
-        .any(|project| choice(project, model, piece) == Some(false))
+        .any(|project| piece_choice(project, model, piece) == Some(false))
     {
         return Some(false);
     }
-    choice(user, model, piece)
+    piece_choice(user, model, piece)
 }
 
 /// Reads the piece choices in the `.moon/settings.json` of `root`. The settings store only keeps
-/// the parts of a project's file that may override the person's own settings.
-pub(crate) fn project_choices(root: &Path) -> PieceChoices {
+/// the parts of a project's file that may override the person's own settings. This blocks on the
+/// disk.
+pub fn project_choices(root: &Path) -> PieceChoices {
     let path: PathBuf = root
         .join(paths::local_settings_folder_name())
         .join("settings.json");
