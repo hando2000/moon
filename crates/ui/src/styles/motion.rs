@@ -1,4 +1,4 @@
-use gpui::{App, Hsla, Rgba, Subscription, Window, WindowId};
+use gpui::{App, EntityId, Hsla, Rgba, Subscription, Window, WindowId};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -120,6 +120,10 @@ struct LeaseState {
     kind: LoopKind,
     active: bool,
     last_frame: Option<Instant>,
+    /// A frame tick is already waiting for the 30fps slot, so renders don't stack more ticks.
+    tick_pending: bool,
+    /// Views that asked for the next frame; a lease shared across views redraws all of them.
+    views: Vec<EntityId>,
 }
 pub struct LoopLease {
     state: Rc<RefCell<LeaseState>>,
@@ -162,6 +166,8 @@ impl BudgetState {
             kind,
             active: true,
             last_frame: None,
+            tick_pending: false,
+            views: Vec::new(),
         }));
         budget.leases.push(Rc::downgrade(&lease));
         Some(lease)
@@ -248,17 +254,69 @@ impl LoopLease {
         self.state.borrow().active
     }
 
+    /// Keeps the current view redrawing at up to 30fps. A render that lands before the next
+    /// 30fps slot leaves a frame tick waiting for that slot, so the loop never stalls. Every view
+    /// that calls this before the tick lands is redrawn by it.
     pub fn request_frame_if_due(&self, window: &mut Window) {
-        if window.window_handle().window_id() == self.window_id
-            && self.budget.borrow_mut().request(
-                &mut self.state.borrow_mut(),
-                window.is_window_active() && !self.reduce_motion.get(),
-                Instant::now(),
-            )
+        if window.window_handle().window_id() != self.window_id
+            || !window.is_window_active()
+            || self.reduce_motion.get()
         {
-            window.request_animation_frame();
+            return;
         }
+        {
+            let mut state = self.state.borrow_mut();
+            if !state.active {
+                return;
+            }
+            let view = window.current_view();
+            if !state.views.contains(&view) {
+                state.views.push(view);
+            }
+            if state.tick_pending {
+                return;
+            }
+            state.tick_pending = true;
+        }
+        schedule_frame_tick(
+            window,
+            Rc::downgrade(&self.state),
+            Rc::downgrade(&self.budget),
+            self.reduce_motion.clone(),
+        );
     }
+}
+
+fn schedule_frame_tick(
+    window: &Window,
+    state: Weak<RefCell<LeaseState>>,
+    budget: Weak<RefCell<BudgetState>>,
+    reduce_motion: Rc<Cell<bool>>,
+) {
+    window.on_next_frame(move |window, cx| {
+        let (Some(state_rc), Some(budget_rc)) = (state.upgrade(), budget.upgrade()) else {
+            return;
+        };
+        let allowed = window.is_window_active() && !reduce_motion.get();
+        let mut lease = state_rc.borrow_mut();
+        if !allowed || !lease.active {
+            lease.tick_pending = false;
+            lease.views.clear();
+            return;
+        }
+        if budget_rc
+            .borrow_mut()
+            .request(&mut lease, true, Instant::now())
+        {
+            lease.tick_pending = false;
+            for view in std::mem::take(&mut lease.views) {
+                cx.notify(view);
+            }
+        } else {
+            drop(lease);
+            schedule_frame_tick(window, state, budget, reduce_motion);
+        }
+    });
 }
 
 #[cfg(test)]
