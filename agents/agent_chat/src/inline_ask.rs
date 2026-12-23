@@ -3,8 +3,8 @@ use std::sync::Arc;
 use crate::{
     AgentChatSettings,
     agent_chat_settings::AgentChatAgentKey,
-    agent_panel::{agent_chat_enabled, ensure_agent_trusted},
     chat_view::{ChatView, EditorContextSnippet, extract_editor_context},
+    chats::{agent_chat_enabled, ensure_agent_trusted},
 };
 use agent_changes::{HunkFilter, HunkStatus, agent_changes};
 use editor::{

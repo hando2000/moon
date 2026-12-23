@@ -1,15 +1,21 @@
 use super::*;
 use crate::{
-    agent_panel::open_agent_chat_settings,
-    chat_style::{composer_surface, icon, icon_size_px, tracked_upper},
+    chat_style::{composer_surface, icon, tracked_upper},
+    chats::open_agent_chat_settings,
     session::AgentUpdateStatus,
 };
 use agent_spi::CatalogFailureCode;
+use ui::{ContextMenu, IconPosition, UsageRing};
 
 const TEXTAREA_MAX: f32 = 260.;
 const COMPOSER_INSET: f32 = 12.;
 const ACTION_PRIMARY_GAP: f32 = 8.;
 const MODEL_CHIP_PADDING: f32 = 6.;
+/// Narrower than this, the agent mode is a menu instead of three segments.
+const SEGMENTED_MODE_MIN: f32 = 480.;
+/// A chat this full says so above the composer.
+const CONTEXT_NOTICE: f32 = ui::USAGE_RING_DANGER_THRESHOLD;
+const COMPACT_COMMAND: &str = "compact";
 const TRAY_RADIUS: f32 = 16.;
 pub(super) const TRAY_SIDE_INSET: f32 = 16.;
 pub(super) const TRAY_COMPOSER_OVERLAP: f32 = 18.;
@@ -34,12 +40,11 @@ pub(super) fn tray_surface(cx: &App) -> gpui::Div {
         .flex_col()
 }
 
+/// Clears the composer, which the ring sits at the bottom of.
+const USAGE_CARD_LIFT: f32 = 22.;
+
 impl ChatView {
-    pub(super) fn render_model_chip(
-        &self,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
+    pub(super) fn render_model_chip(&self, cx: &Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
         let kind = session.kind();
         let settings = session.settings();
@@ -48,7 +53,6 @@ impl ChatView {
         let effort = selection.reasoning.map(view::reasoning_label);
         let fast = selection.fast_on();
         let colors = cx.theme().colors();
-        let brand = agent_icon(kind, cx).size(icon_size_px(16., window));
         let session = self.session.clone();
         let store = self.store.clone();
         PopoverMenu::new(SharedString::from(format!(
@@ -58,16 +62,15 @@ impl ChatView {
         .trigger(
             Chip::new(
                 "agent-model-chip",
-                16.,
+                6.,
                 h_flex()
-                    .h(px(32.))
+                    .h(px(24.))
                     .max_w(px(248.))
                     .min_w_0()
                     .px(px(MODEL_CHIP_PADDING))
                     .gap(px(6.))
                     .text_size(ui(12.))
-                    .font_weight(FontWeight::NORMAL)
-                    .child(brand)
+                    .font_weight(FontWeight::MEDIUM)
                     .child(div().min_w_0().truncate().child(model_label))
                     .when_some(effort, |this, effort| {
                         this.child(
@@ -88,7 +91,7 @@ impl ChatView {
                     .child(icon(IconName::AgentArrowDown, px(12.), colors.text_muted)),
             )
             .shrinkable()
-            .text_colors(colors.text.opacity(0.9), colors.text),
+            .text_colors(colors.text_muted, colors.text),
         )
         .menu(move |window, cx| {
             let session = session.clone();
@@ -164,27 +167,211 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn render_mode_segment(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_mode(&self, cx: &Context<Self>) -> AnyElement {
         let session = self.session.clone();
         let handler: scene::ModeHandler = std::rc::Rc::new(move |mode, _window, cx| {
             session.update(cx, |session, cx| session.set_agent_mode(mode, cx));
         });
-        scene::mode_segment(self.session.read(cx).agent_mode(), Some(handler), cx)
+        let selected = self.session.read(cx).agent_mode();
+        let segmented = self
+            .root_bounds
+            .get()
+            .is_some_and(|bounds| bounds.size.width >= px(SEGMENTED_MODE_MIN));
+        if segmented {
+            return scene::mode_segment(selected, Some(handler), cx).into_any_element();
+        }
+        let colors = cx.theme().colors();
+        PopoverMenu::new(SharedString::from(format!("agent-mode-{}", cx.entity_id())))
+            .trigger(
+                Chip::new("agent-mode-chip", 6., scene::mode_label_menu(selected, cx))
+                    .tooltip(ui_text::text!("Agent mode"))
+                    .text_colors(colors.text, colors.text),
+            )
+            .menu(move |window, cx| {
+                let handler = handler.clone();
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    scene::AGENT_MODES.into_iter().fold(menu, |menu, mode| {
+                        let handler = handler.clone();
+                        menu.toggleable_entry(
+                            scene::mode_label(mode),
+                            mode == selected,
+                            IconPosition::End,
+                            None,
+                            move |window, cx| handler(mode, window, cx),
+                        )
+                    })
+                }))
+            })
+            .anchor(Anchor::BottomRight)
+            .attach(Anchor::TopRight)
+            .offset(point(px(0.), px(-6.)))
+            .into_any_element()
     }
 
-    fn render_mention_button(&self, cx: &Context<Self>) -> impl IntoElement {
-        let hover = ink(0.10, cx);
-        scene::mention_glyph(cx)
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover))
-            .tooltip(Tooltip::text(ui_text::text!("Add context")))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.composer.update(cx, |editor, cx| {
-                    editor.insert("@", window, cx);
-                });
-                let focus_handle = this.composer.focus_handle(cx);
-                window.focus(&focus_handle, cx);
-            }))
+    fn insert_in_composer(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |editor, cx| editor.insert(text, window, cx));
+        let focus_handle = self.composer.focus_handle(cx);
+        window.focus(&focus_handle, cx);
+    }
+
+    /// The one percentage in the panel: how much of this chat's context is used.
+    fn render_context_ring(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let session = self.session.read(cx);
+        if session.entries().is_empty() {
+            return None;
+        }
+        let fraction = session
+            .context()
+            .and_then(|context| context.fraction())
+            .map(|fraction| fraction as f32);
+        let label = match fraction {
+            Some(fraction) => ui_text::text!(
+                "Context {percent}% used",
+                percent = (fraction.clamp(0., 1.) * 100.).round() as u32
+            ),
+            None => ui_text::text!("Context and limits"),
+        };
+        let ring = h_flex()
+            .h(px(24.))
+            .min_w(px(24.))
+            .px(px(4.))
+            .justify_center()
+            .child(
+                UsageRing::new(fraction.unwrap_or(0.))
+                    .id("agent-context-ring")
+                    .aria_label(label.clone()),
+            );
+        let session = self.session.clone();
+        let store = self.store.clone();
+        let opens_on_accounts = self.usage_opens_on_accounts.clone();
+        Some(
+            div()
+                .debug_selector(|| "agent-context-ring".into())
+                .flex_none()
+                .child(
+                    PopoverMenu::new(SharedString::from(format!(
+                        "agent-usage-{}",
+                        cx.entity_id()
+                    )))
+                    .trigger(Chip::new("agent-usage-chip", 6., ring).tooltip(label))
+                    .menu(move |_, cx| {
+                        let session = session.clone();
+                        let store = store.clone();
+                        let on_accounts = opens_on_accounts.take();
+                        Some(cx.new(|cx| {
+                            let card = UsageCard::new(session, store, cx);
+                            if on_accounts {
+                                card.showing_accounts()
+                            } else {
+                                card
+                            }
+                        }))
+                    })
+                    .with_handle(self.usage_card.clone())
+                    .anchor(Anchor::BottomRight)
+                    .attach(Anchor::TopRight)
+                    .offset(point(px(0.), px(-USAGE_CARD_LIFT))),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// At most one line above the composer: a nearly full context, else a nearly used plan limit.
+    pub(super) fn render_usage_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let session = self.session.read(cx);
+        let fraction = session
+            .context()
+            .and_then(|context| context.fraction())
+            .map(|fraction| fraction as f32)
+            .filter(|fraction| *fraction >= CONTEXT_NOTICE);
+        if let Some(fraction) = fraction {
+            let text = ui_text::text!(
+                "Context is {percent}% full.",
+                percent = (fraction.min(1.) * 100.).round() as u32
+            );
+            let compacts = self
+                .command_items(cx)
+                .iter()
+                .any(|item| item.name == COMPACT_COMMAND);
+            let button = if compacts {
+                scene::SceneButton::new(
+                    "agent-context-compact",
+                    ui_text::text!("Compact"),
+                    scene::SceneButtonStyle::Secondary,
+                )
+            } else {
+                scene::SceneButton::new(
+                    "agent-context-start-fresh",
+                    ui_text::text!("Start fresh"),
+                    scene::SceneButtonStyle::Secondary,
+                )
+                .tooltip(ui_text::text!(
+                    "Opens a new chat that keeps what was said here, without the tool output"
+                ))
+            };
+            let chat = cx.weak_entity();
+            let button = button
+                .enabled(!session.is_working())
+                .on_click(Some(std::rc::Rc::new(move |window, cx| {
+                    chat.update(cx, |this, cx| {
+                        if compacts {
+                            this.send_prompt(
+                                Prompt::from(format!("/{COMPACT_COMMAND}")),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.start_fresh(window, cx);
+                        }
+                    })
+                    .log_err();
+                })));
+            return Some(
+                scene::composer_notice(scene::NoticeTone::Danger, text, None, button, cx)
+                    .into_any_element(),
+            );
+        }
+        let kind = session.kind();
+        let store = self.store.read(cx);
+        let (text, resets) = limit_notice(store.plan_usage(kind)?.usage.as_ref()?)?;
+        let switches = store
+            .accounts(kind)
+            .is_some_and(|state| state.accounts.len() > 1);
+        let handle = self.usage_card.clone();
+        let opens_on_accounts = self.usage_opens_on_accounts.clone();
+        let button = scene::SceneButton::new(
+            "agent-limit-details",
+            if switches {
+                ui_text::text!("Switch account")
+            } else {
+                ui_text::text!("See limits")
+            },
+            scene::SceneButtonStyle::Secondary,
+        )
+        .on_click(Some(std::rc::Rc::new(move |window, cx| {
+            opens_on_accounts.set(switches);
+            handle.show(window, cx);
+        })));
+        Some(
+            scene::composer_notice(scene::NoticeTone::Warning, text, resets, button, cx)
+                .into_any_element(),
+        )
+    }
+
+    fn start_fresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        let fresh = self
+            .store
+            .update(cx, |store, cx| store.start_fresh_session(&session, cx));
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    crate::chats::open_chat(workspace, fresh, window, cx)
+                })
+                .log_err();
+        });
     }
 
     fn render_context_chips(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -257,31 +444,48 @@ impl ChatView {
         )
     }
 
-    fn render_attach_button(&self, dictating: bool, cx: &Context<Self>) -> impl IntoElement {
+    fn render_add_button(&self, dictating: bool, cx: &Context<Self>) -> AnyElement {
         let hover = ink(0.10, cx);
-        scene::bar_glyph(
-            "agent-attach",
-            if dictating {
-                IconName::AgentClose
-            } else {
-                IconName::Plus
-            },
-            cx,
-        )
-        .cursor_pointer()
-        .hover(move |style| style.bg(hover))
-        .tooltip(Tooltip::text(if dictating {
-            ui_text::text!("Cancel dictation")
-        } else {
-            ui_text::text!("Attach images")
-        }))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            if dictating {
-                this.cancel_dictation(cx);
-            } else {
-                this.pick_images(window, cx);
-            }
-        }))
+        if dictating {
+            return scene::bar_glyph("agent-attach", IconName::AgentClose, cx)
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .tooltip(Tooltip::text(ui_text::text!("Cancel dictation")))
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_dictation(cx)))
+                .into_any_element();
+        }
+        let chat = cx.weak_entity();
+        PopoverMenu::new(SharedString::from(format!("agent-add-{}", cx.entity_id())))
+            .trigger(
+                Chip::new(
+                    "agent-add-chip",
+                    4.,
+                    scene::bar_glyph("agent-attach", IconName::Plus, cx),
+                )
+                .hover_background(hover)
+                .tooltip(ui_text::text!("Add to the message")),
+            )
+            .menu(move |window, cx| {
+                let entry = |action: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+                    let chat = chat.clone();
+                    move |window: &mut Window, cx: &mut App| {
+                        chat.update(cx, |this, cx| action(this, window, cx))
+                            .log_err();
+                    }
+                };
+                let attach = entry(|this, window, cx| this.pick_images(window, cx));
+                let mention = entry(|this, window, cx| this.insert_in_composer("@", window, cx));
+                let command = entry(|this, window, cx| this.insert_in_composer("/", window, cx));
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    menu.entry(ui_text::text!("Attach images"), None, attach)
+                        .entry(ui_text::text!("Mention a file"), None, mention)
+                        .entry(ui_text::text!("Commands"), None, command)
+                }))
+            })
+            .anchor(Anchor::BottomLeft)
+            .attach(Anchor::TopLeft)
+            .offset(point(px(0.), px(-6.)))
+            .into_any_element()
     }
 
     pub(super) fn render_pill(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
@@ -306,25 +510,22 @@ impl ChatView {
             .is_some()
             .then(|| self.render_voice_track(cx))
             .flatten();
-        // Docked in Orbit, the panel header owns the model menu.
-        let model_picker = (!self.docked && voice_track.is_none()).then(|| {
-            div()
+        let model_picker = voice_track.is_none().then(|| {
+            h_flex()
                 .flex_1()
                 .min_w_0()
-                .child(self.render_model_chip(window, cx))
+                .justify_end()
+                .child(self.render_model_chip(cx))
                 .into_any_element()
         });
-        let leading = [
-            Some(self.render_attach_button(dictating, cx).into_any_element()),
-            (!dictating).then(|| self.render_mention_button(cx).into_any_element()),
-            model_picker,
-        ]
-        .into_iter()
-        .flatten();
+        let leading = [Some(self.render_add_button(dictating, cx)), model_picker]
+            .into_iter()
+            .flatten();
         let trailing = [
             voice_track,
             microphone,
-            Some(self.render_mode_segment(cx).into_any_element()),
+            Some(self.render_mode(cx)),
+            self.render_context_ring(cx),
             Some(self.render_send_controls(cx)),
         ]
         .into_iter()
@@ -411,127 +612,26 @@ impl ChatView {
         })
     }
 
-    pub(super) fn render_move_to_panel(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
-        if self.docked || self.subagent.is_some() {
-            return None;
-        }
-        let color = cx.theme().colors().text_muted.opacity(0.8);
-        Some(
-            Chip::new(
-                "agent-move-to-panel",
-                6.,
-                div()
-                    .size(px(24.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(IconName::Split, px(14.), color)),
-            )
-            .hover_background(ink(0.05, cx))
-            .tooltip(ui_text::text!("Move to Side Panel"))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.move_to_panel(&crate::MoveChatToPanel, window, cx)
-            })),
-        )
-    }
-
-    pub(super) fn render_footer(&self, cx: &Context<Self>) -> impl IntoElement {
-        let session = self.session.read(cx);
-        let kind = session.kind();
-        let context = session.context();
-        let context_fraction = context
-            .and_then(|context| context.fraction())
-            .map(|fraction| fraction as f32);
-        let usage_fraction = self
-            .store
-            .read(cx)
-            .plan_usage(kind)
-            .and_then(|state| state.usage.as_ref())
-            .and_then(|usage| usage.used_fraction());
-        let has_plan_usage = agent_spi::agent_registry(cx).has_plan_usage(kind);
-        let store = self.store.clone();
-        let ring_hover = ink(0.05, cx);
-        h_flex()
-            .h(px(24.))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .pl(px(10.))
-                    .gap(px(8.))
-                    .children(self.render_agent_update(cx)),
-            )
-            .children(self.render_background_indicator(cx))
-            .child(
-                h_flex()
-                    .flex_none()
-                    .pl(px(4.))
-                    .pr(px(10.))
-                    .gap(px(4.))
-                    .when(has_plan_usage, |this| {
-                        this.child(
-                            PopoverMenu::new(SharedString::from(format!(
-                                "agent-plan-usage-{}",
-                                cx.entity_id()
-                            )))
-                            .trigger(
-                                Chip::new(
-                                    "agent-plan-usage-chip",
-                                    6.,
-                                    usage_chip(usage_fraction, cx),
-                                )
-                                .hover_background(ring_hover),
-                            )
-                            .menu({
-                                let kind = kind.clone();
-                                move |_, cx| {
-                                    let store = store.clone();
-                                    let kind = kind.clone();
-                                    Some(cx.new(|cx| UsageCard::new(store, kind, cx)))
-                                }
-                            })
-                            .anchor(Anchor::BottomRight)
-                            .attach(Anchor::TopRight)
-                            .offset(point(px(0.), px(-6.))),
-                        )
-                    })
-                    .child(
-                        PopoverMenu::new(SharedString::from(format!(
-                            "agent-context-usage-{}",
-                            cx.entity_id()
-                        )))
-                        .trigger(
-                            Chip::new("agent-context-chip", 6., context_chip(context_fraction, cx))
-                                .hover_background(ring_hover),
-                        )
-                        .menu(move |_, cx| Some(cx.new(|cx| ContextCard::new(context, cx))))
-                        .anchor(Anchor::BottomRight)
-                        .attach(Anchor::TopRight)
-                        .offset(point(px(0.), px(-6.))),
-                    )
-                    .children(self.render_move_to_panel(cx)),
-            )
-    }
-
+    /// What is going on around the chat, above the composer. Nothing going on takes no room.
     pub(super) fn render_status_strip(&self, cx: &Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
-        let pill: Option<AnyElement> =
-            if self.last_turn_stopped && !session.is_working() && !session.run_failed() {
-                Some(
-                    ui::StatusPill::new(ui_text::text!("Stopped"))
-                        .tone(ui::StatusTone::Muted)
-                        .icon(IconName::Stop)
-                        .into_any_element(),
-                )
-            } else {
-                None
-            };
+        let stopped = (self.last_turn_stopped && !session.is_working() && !session.run_failed())
+            .then(|| {
+                ui::StatusPill::new(ui_text::text!("Stopped"))
+                    .tone(ui::StatusTone::Muted)
+                    .icon(IconName::Stop)
+            });
+        let update = self.render_agent_update(cx);
+        let background = self.render_background_indicator(cx);
+        let empty = stopped.is_none() && update.is_none() && background.is_none();
         h_flex()
-            .min_h(px(24.))
-            .px(px(12.))
-            .pb(px(4.))
-            .items_center()
-            .children(pill)
+            .min_h(px(8.))
+            .when(!empty, |this| this.min_h(px(24.)).pb(px(4.)))
+            .gap(px(8.))
+            .children(stopped)
+            .children(update)
+            .child(div().flex_1())
+            .children(background)
     }
 
     pub(super) fn render_provider_issue(&self, cx: &Context<Self>) -> Option<impl IntoElement> {

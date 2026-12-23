@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent_panel::open_agent_chat_settings;
+use crate::chats::open_agent_chat_settings;
 use agent_permissions::capability::ApprovalReason;
 use agent_spi::PermissionKind;
 

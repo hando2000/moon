@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use documented::Documented;
 use gpui::{Hsla, PathBuilder, Role, WindowId, canvas, point};
 
-use crate::{LoopBudget, LoopKind, LoopLease, MoonDuration, lerp_hsla, prelude::*};
+use crate::{LoopBudget, LoopKind, LoopLease, lerp_hsla, prelude::*};
 
 /// Total duration of one full indeterminate 16-phase cycle (150ms × 16 = 2.4s).
 pub const PHASE_LOADER_CYCLE: Duration = Duration::from_millis(2400);
@@ -498,6 +498,7 @@ impl Component for PhaseLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MoonDuration;
     use gpui::{Entity, Rgba};
 
     #[test]

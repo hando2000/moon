@@ -111,6 +111,12 @@ pub struct ContextMenuEntry {
 }
 
 impl ContextMenuEntry {
+    /// Marks an entry that can't be undone.
+    pub fn destructive(mut self) -> Self {
+        self.kind = EntryKind::Destructive;
+        self
+    }
+
     pub fn new(label: impl Into<SharedString>) -> Self {
         ContextMenuEntry {
             kind: EntryKind::Normal,

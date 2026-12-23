@@ -26,11 +26,7 @@ pub struct AgentChatSettingsContent {
     ///
     /// Default: true
     pub enabled: Option<bool>,
-    /// Which side of the window the agent panel docks to.
-    ///
-    /// Default: left
-    pub dock: Option<DockSide>,
-    /// Which side of the window a chat docks to when you move it out of its tab.
+    /// Which side of the window the agent chats dock to.
     ///
     /// Default: right
     pub chat_panel_dock: Option<DockSide>,

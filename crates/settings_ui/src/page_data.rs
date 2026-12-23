@@ -7792,7 +7792,7 @@ fn sound_page() -> SettingsPage {
 }
 
 fn agent_chat_page() -> SettingsPage {
-    fn general_section() -> [SettingsPageItem; 5] {
+    fn general_section() -> [SettingsPageItem; 4] {
         [
             SettingsPageItem::SectionHeader("General"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -7836,28 +7836,8 @@ fn agent_chat_page() -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Agent Panel Dock",
-                description: "Where to dock the agent panel.",
-                field: Box::new(SettingField {
-                    json_path: Some("agent_chat.dock"),
-                    pick: |settings_content| {
-                        settings_content
-                            .namespace::<AgentChatSettingsContent>()?
-                            .dock
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .namespace_mut::<AgentChatSettingsContent>()
-                            .dock = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
                 title: "Chat Panel Dock",
-                description: "Where to dock a chat you move out of its tab.",
+                description: "Where to dock the agent chats.",
                 field: Box::new(SettingField {
                     json_path: Some("agent_chat.chat_panel_dock"),
                     pick: |settings_content| {

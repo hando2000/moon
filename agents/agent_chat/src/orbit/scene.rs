@@ -6,8 +6,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, BoxShadow, ElementId, FontWeight, Hsla, IntoElement, ParentElement,
-    PathBuilder, Pixels, RenderOnce, Role, SharedString, Window, canvas, div, point, px,
+    AnyElement, App, BoxShadow, ElementId, FontWeight, Hsla, IntoElement, ParentElement, Pixels,
+    RenderOnce, Role, SharedString, Window, div, point, px,
 };
 use theme::ActiveTheme as _;
 use ui::{
@@ -17,14 +17,17 @@ use ui::{
 
 /// Orbit rail width (07 §6).
 pub const RAIL_WIDTH_PX: f32 = 44.0;
-/// Orbit panel header height (C.9.1).
-pub const HEADER_HEIGHT_PX: f32 = 44.0;
-/// Session title strip under the header.
-pub const SESSION_STRIP_HEIGHT_PX: f32 = 32.0;
+/// Orbit panel header height.
+pub const HEADER_HEIGHT_PX: f32 = 40.0;
 /// Avatar disc on the rail (C.5.6).
 pub const RAIL_AVATAR_PX: f32 = 28.0;
-/// Avatar disc in the panel header (C.9.1).
-pub const HEADER_AVATAR_PX: f32 = 20.0;
+/// Provider mark in the panel header.
+pub const HEADER_LOGO_PX: f32 = 14.0;
+/// The open tab grows between these widths.
+pub const ACTIVE_TAB_MIN_PX: f32 = 176.0;
+pub const ACTIVE_TAB_MAX_PX: f32 = 230.0;
+/// Room one background tab takes.
+pub const TAB_PX: f32 = 104.0;
 /// Avatars shown before the overflow item (C.5.6).
 pub const MAX_RAIL_AVATARS: usize = 8;
 /// Default Orbit panel width (07 §6).
@@ -34,12 +37,15 @@ pub const PANEL_MIN_PX: f32 = 320.0;
 /// Below this editor width the panel overlays the editor instead of squeezing it.
 pub const EDITOR_MIN_PX: f32 = 560.0;
 
+/// ⋯ and ✕, with their padding.
+const HEADER_ACTIONS_PX: f32 = 100.0;
+/// The "+N ▾" button and the gap before it.
+const OVERFLOW_PX: f32 = 64.0;
 const RAIL_GAP_PX: f32 = 14.0;
 const RAIL_PADDING_PX: f32 = 12.0;
 const ORBIT_OFFSET_PX: f32 = 4.0;
 const SATELLITE_PX: f32 = 6.0;
 const NEEDS_YOU_DOT_PX: f32 = 9.0;
-const USAGE_RING_PX: f32 = 16.0;
 /// The card breathes the "Needs you" dot every 2s; the motion scale has no 2s step, so this is
 /// five `SLOW` steps.
 const NEEDS_YOU_BREATH: Duration = MoonDuration::SLOW.saturating_mul(5);
@@ -125,13 +131,6 @@ pub fn panel_placement(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UsageTone {
-    Calm,
-    Warning,
-    Danger,
-}
-
 /// One provider on the rail.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OrbitRailItem {
@@ -141,6 +140,8 @@ pub struct OrbitRailItem {
     pub state: OrbitAvatarState,
     pub pending_review: usize,
     pub selected: bool,
+    /// "5-hour 27% · Weekly 12%", shown in the tooltip.
+    pub limits: Option<SharedString>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -148,9 +149,6 @@ pub struct OrbitRailScene {
     pub items: Vec<OrbitRailItem>,
     /// Providers past [`MAX_RAIL_AVATARS`].
     pub hidden: usize,
-    pub usage_fraction: f32,
-    pub usage_tone: UsageTone,
-    pub usage_label: SharedString,
     /// Fixes the satellite angle and stops every loop, for goldens.
     pub frozen_orbit_angle: Option<f32>,
 }
@@ -178,15 +176,9 @@ pub fn orbit_rail(scene: OrbitRailScene, handlers: OrbitRailHandlers) -> OrbitRa
 impl RenderOnce for OrbitRailView {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.theme().colors().clone();
-        let status = cx.theme().status().clone();
         let scene = self.scene;
         let handlers = self.handlers;
         let frozen = scene.frozen_orbit_angle;
-        let usage_color = match scene.usage_tone {
-            UsageTone::Calm => colors.text_muted,
-            UsageTone::Warning => status.warning,
-            UsageTone::Danger => status.error,
-        };
         v_flex()
             .id("orbit-rail")
             .h_full()
@@ -217,7 +209,12 @@ impl RenderOnce for OrbitRailView {
                     })
                     .flex_none()
                     .cursor_pointer()
-                    .tooltip(Tooltip::text(label))
+                    .map(|this| match item.limits.clone() {
+                        Some(limits) => this.tooltip(move |_, cx| {
+                            Tooltip::with_meta(label.clone(), None, limits.clone(), cx)
+                        }),
+                        None => this.tooltip(Tooltip::text(label)),
+                    })
                     .child(
                         OrbitAvatar::new(
                             SharedString::from(format!("orbit-avatar-{}", item.provider)),
@@ -286,54 +283,7 @@ impl RenderOnce for OrbitRailView {
                         this.on_click(move |_event, window, cx| on_new_session(window, cx))
                     })
             })
-            .child(
-                div()
-                    .id("orbit-usage")
-                    .role(Role::Image)
-                    .aria_label(scene.usage_label.clone())
-                    .tooltip(Tooltip::text(scene.usage_label))
-                    .flex_none()
-                    .child(usage_ring(scene.usage_fraction, usage_color)),
-            )
     }
-}
-
-/// The 16px usage ring of the card: a 2px track at 30% and a round-capped arc from 12 o'clock.
-pub fn usage_ring(fraction: f32, color: Hsla) -> impl IntoElement {
-    let fraction = fraction.clamp(0.0, 1.0);
-    let track = color.opacity(0.3);
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let center = bounds.center();
-            let mut arc_path = |fraction: f32, color: Hsla| {
-                if fraction <= 0.0 {
-                    return;
-                }
-                let steps = (48.0 * fraction).ceil().max(2.0) as usize;
-                let mut path = PathBuilder::stroke(px(2.));
-                for step in 0..=steps {
-                    let angle = -FRAC_PI_2 + TAU * fraction * step as f32 / steps as f32;
-                    let position = point(
-                        center.x + px(6.5 * angle.cos()),
-                        center.y + px(6.5 * angle.sin()),
-                    );
-                    if step == 0 {
-                        path.move_to(position);
-                    } else {
-                        path.line_to(position);
-                    }
-                }
-                if let Ok(path) = path.build() {
-                    window.paint_path(path, color);
-                }
-            };
-            arc_path(1.0, track);
-            arc_path(fraction, color);
-        },
-    )
-    .size(px(USAGE_RING_PX))
-    .flex_none()
 }
 
 struct OrbitClock {
@@ -708,84 +658,171 @@ impl RenderOnce for OrbitAvatar {
     }
 }
 
-/// The header of one Orbit panel: avatar, agent ▾, model ▾, usage ring, menu.
+/// One chat in the panel header.
 #[derive(Clone, Debug, PartialEq)]
-pub struct OrbitHeaderScene {
-    pub name: SharedString,
+pub struct OrbitHeaderTab {
+    pub title: SharedString,
     pub logo: Option<IconName>,
-    /// `None` hides the model control (no session, or the agent has no model choice yet).
-    pub model: Option<SharedString>,
-    /// Context used by the open session; `None` hides the ring.
-    pub usage_fraction: Option<f32>,
-    pub usage_tone: UsageTone,
+    pub needs_you: bool,
 }
 
-/// Live controls that replace the static ones. A `None` slot draws the card's static control,
-/// which is what the goldens use.
-#[derive(Default)]
-pub struct OrbitHeaderSlots {
-    pub agent: Option<AnyElement>,
-    pub model: Option<AnyElement>,
-    pub usage: Option<AnyElement>,
-    pub actions: Option<AnyElement>,
+/// The header of the Orbit panel: the chat's name, or a tab for each chat once there are two.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrbitHeaderScene {
+    /// The tabs that fit. The first one is the open chat.
+    pub tabs: Vec<OrbitHeaderTab>,
+    /// Chats behind the "+N" button.
+    pub hidden: usize,
+    pub hidden_needs_you: bool,
+    /// "2m", drawn after the name while there is only one chat.
+    pub meta: Option<SharedString>,
 }
 
 #[derive(IntoElement)]
 pub struct OrbitHeaderView {
     scene: OrbitHeaderScene,
-    slots: OrbitHeaderSlots,
 }
 
-pub fn orbit_header(scene: OrbitHeaderScene, slots: OrbitHeaderSlots) -> OrbitHeaderView {
-    OrbitHeaderView { scene, slots }
+pub fn orbit_header(scene: OrbitHeaderScene) -> OrbitHeaderView {
+    OrbitHeaderView { scene }
 }
 
-fn chevron(color: Hsla) -> impl IntoElement {
-    Icon::new(IconName::ChevronDown)
-        .size(IconSize::XSmall)
-        .color(Color::Custom(color))
-}
-
-/// "Claude Code ▾": 13px semibold `text-primary`.
-pub fn header_agent_label(name: SharedString, cx: &App) -> gpui::Div {
-    let colors = cx.theme().colors();
-    h_flex()
-        .flex_none()
-        .gap(px(2.))
-        .text_size(px(13.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(colors.text)
-        .child(name)
-        .child(chevron(colors.text))
-}
-
-/// "Sonnet 4.5 ▾": 12px `text-tertiary`.
-pub fn header_model_label(model: SharedString, cx: &App) -> gpui::Div {
-    let colors = cx.theme().colors();
-    h_flex()
-        .min_w(px(0.))
-        .gap(px(2.))
-        .text_size(px(12.))
-        .text_color(colors.text_placeholder)
-        .child(div().min_w(px(0.)).truncate().child(model))
-        .child(chevron(colors.text_placeholder))
-}
-
-/// The ring and "62%": 11px medium `text-secondary`, or the status colour past the thresholds.
-pub fn header_usage(fraction: f32, tone: UsageTone, cx: &App) -> gpui::Div {
-    let color = match tone {
-        UsageTone::Calm => cx.theme().colors().text_muted,
-        UsageTone::Warning => cx.theme().status().warning,
-        UsageTone::Danger => cx.theme().status().error,
+/// Which tabs of `count` fit in a header `width` wide, in tab order. The open chat always does.
+pub fn visible_tabs(width: f32, count: usize, active: usize) -> Vec<usize> {
+    let everything = width - HEADER_ACTIONS_PX - ACTIVE_TAB_MIN_PX;
+    let others = count.saturating_sub(1);
+    let room = if everything >= others as f32 * TAB_PX {
+        others
+    } else {
+        ((everything - OVERFLOW_PX).max(0.) / TAB_PX) as usize
     };
+    let mut visible: Vec<usize> = (0..count)
+        .filter(|index| *index != active)
+        .take(room)
+        .chain((active < count).then_some(active))
+        .collect();
+    visible.sort_unstable();
+    visible
+}
+
+pub fn header_frame(cx: &App) -> gpui::Div {
     h_flex()
         .flex_none()
-        .gap(px(4.))
-        .text_size(px(11.))
+        .h(px(HEADER_HEIGHT_PX))
+        .w_full()
+        .items_center()
+        .bg(cx.theme().moon().surface_panel)
+        .border_b_1()
+        .border_color(cx.theme().colors().border_variant)
+}
+
+pub fn header_logo(logo: Option<IconName>, color: Hsla) -> impl IntoElement {
+    div().flex_none().children(logo.map(|logo| {
+        Icon::new(logo)
+            .size(IconSize::Custom(rems_from_px(HEADER_LOGO_PX)))
+            .color(Color::Custom(color))
+    }))
+}
+
+/// The provider mark, the chat's name and a quiet meta such as "2m".
+pub fn header_title(
+    logo: Option<IconName>,
+    title: impl IntoElement,
+    meta: Option<SharedString>,
+    cx: &App,
+) -> gpui::Div {
+    let colors = cx.theme().colors();
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .pl(px(12.))
+        .gap(px(8.))
+        .text_size(px(13.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(color)
-        .child(usage_ring(fraction, color))
-        .child(format!("{:.0}%", fraction.clamp(0.0, 1.0) * 100.0))
+        .text_color(colors.text)
+        .child(header_logo(logo, colors.text))
+        .child(div().min_w_0().truncate().child(title))
+        .children(meta.map(|meta| {
+            div()
+                .flex_none()
+                .text_size(px(11.))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(colors.text_placeholder)
+                .child(meta)
+        }))
+}
+
+/// The box of one tab. The open tab takes the transcript's surface and a Selene underline.
+pub fn header_tab_frame(
+    id: impl Into<ElementId>,
+    active: bool,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let colors = cx.theme().colors();
+    let hover = colors.text;
+    h_flex()
+        .id(id)
+        .relative()
+        .h(px(HEADER_HEIGHT_PX - 1.))
+        .px(px(12.))
+        .gap(px(8.))
+        .text_size(px(12.))
+        .cursor_pointer()
+        .map(|this| {
+            if active {
+                this.flex_1()
+                    .min_w(px(ACTIVE_TAB_MIN_PX))
+                    .max_w(px(ACTIVE_TAB_MAX_PX))
+                    .bg(colors.editor_background)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.text)
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left(px(12.))
+                            .right(px(12.))
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(cx.theme().moon().accent_human),
+                    )
+            } else {
+                this.flex_none()
+                    .max_w(px(TAB_PX))
+                    .text_color(colors.text_muted)
+                    .hover(move |style| style.text_color(hover))
+            }
+        })
+}
+
+/// The Harvest dot of a chat that waits for a decision.
+pub fn needs_you_dot(cx: &App) -> gpui::Div {
+    div()
+        .flex_none()
+        .size(px(6.))
+        .rounded_full()
+        .bg(cx.theme().moon().accent_agent)
+}
+
+/// "+5 ▾": the chats that have no room, behind the button that lists them all.
+pub fn header_overflow(hidden: usize, needs_you: bool, cx: &App) -> gpui::Div {
+    let colors = cx.theme().colors();
+    h_flex()
+        .flex_none()
+        .h(px(24.))
+        .px(px(8.))
+        .gap(px(4.))
+        .rounded(px(4.))
+        .bg(cx.theme().moon().surface_elevated)
+        .text_size(px(11.))
+        .text_color(colors.text_muted)
+        .when(needs_you, |this| this.child(needs_you_dot(cx)))
+        .child(overflow_label(hidden))
+        .child(
+            Icon::new(IconName::ChevronDown)
+                .size(IconSize::XSmall)
+                .color(Color::Custom(colors.text_muted)),
+        )
 }
 
 /// One 24px `text-tertiary` header action (☰, ⋯, ✕).
@@ -804,89 +841,63 @@ pub fn header_action_icon(icon: IconName, cx: &App) -> gpui::Div {
         )
 }
 
-impl RenderOnce for OrbitHeaderView {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let colors = cx.theme().colors().clone();
-        let moon = cx.theme().moon().clone();
-        let scene = self.scene;
-        let slots = self.slots;
-        let agent = slots
-            .agent
-            .unwrap_or_else(|| header_agent_label(scene.name.clone(), cx).into_any_element());
-        let model = slots.model.or_else(|| {
-            scene
-                .model
-                .clone()
-                .map(|model| header_model_label(model, cx).into_any_element())
-        });
-        let usage = slots.usage.or_else(|| {
-            scene
-                .usage_fraction
-                .map(|fraction| header_usage(fraction, scene.usage_tone, cx).into_any_element())
-        });
-        let actions = slots.actions.unwrap_or_else(|| {
-            h_flex()
-                .flex_none()
-                .gap(px(8.))
-                .child(header_action_icon(IconName::Menu, cx))
-                .child(header_action_icon(IconName::Ellipsis, cx))
-                .child(header_action_icon(IconName::Close, cx))
-                .into_any_element()
-        });
-        h_flex()
-            .id("orbit-header")
-            .flex_none()
-            .h(px(HEADER_HEIGHT_PX))
-            .w_full()
-            .px(px(12.))
-            .gap(px(8.))
-            .items_center()
-            .bg(moon.surface_panel)
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(
-                OrbitAvatar::new("orbit-header-avatar", scene.name.clone())
-                    .logo(scene.logo)
-                    .diameter(px(HEADER_AVATAR_PX)),
-            )
-            .child(agent)
-            .children(model)
-            .child(div().flex_1().min_w(px(0.)))
-            .children(usage)
-            .child(actions)
-    }
-}
-
-/// The 32px strip under the header: session title, then a muted meta such as "2m".
-pub fn session_strip(title: SharedString, meta: Option<SharedString>, cx: &App) -> gpui::Div {
-    let colors = cx.theme().colors();
+pub fn header_actions(actions: impl IntoIterator<Item = AnyElement>) -> gpui::Div {
     h_flex()
         .flex_none()
-        .h(px(SESSION_STRIP_HEIGHT_PX))
-        .w_full()
-        .px(px(12.))
-        .gap(px(8.))
-        .bg(cx.theme().moon().surface_panel)
-        .border_b_1()
-        .border_color(colors.border_variant)
-        .text_size(px(13.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(colors.text)
-        .child(div().flex_1().min_w(px(0.)).truncate().child(title))
-        .children(meta.map(|meta| {
-            div()
-                .flex_none()
-                .text_size(px(11.))
-                .text_color(colors.text_placeholder)
-                .child(meta)
-        }))
+        .ml_auto()
+        .px(px(8.))
+        .gap(px(4.))
+        .children(actions)
+}
+
+impl RenderOnce for OrbitHeaderView {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let mut scene = self.scene;
+        let overflows = scene.hidden > 0;
+        let single = scene.tabs.len() < 2 && !overflows;
+        let frame = header_frame(cx).id("orbit-header");
+        let frame = match (single, scene.tabs.pop()) {
+            (true, Some(tab)) => frame.child(header_title(tab.logo, tab.title, scene.meta, cx)),
+            (true, None) => frame,
+            (false, last) => {
+                let tabs = scene.tabs.into_iter().chain(last).enumerate();
+                frame.children(tabs.map(|(index, tab)| {
+                    header_tab_frame(("orbit-header-tab", index), index == 0, cx)
+                        .child(header_logo(
+                            tab.logo,
+                            if index == 0 {
+                                cx.theme().colors().text
+                            } else {
+                                cx.theme().colors().text_muted
+                            },
+                        ))
+                        .child(div().min_w_0().truncate().child(tab.title))
+                        .when(tab.needs_you, |this| this.child(needs_you_dot(cx)))
+                }))
+            }
+        };
+        frame
+            .when(overflows, |this| {
+                this.child(div().pl(px(8.)).child(header_overflow(
+                    scene.hidden,
+                    scene.hidden_needs_you,
+                    cx,
+                )))
+            })
+            .child(header_actions(
+                (!overflows)
+                    .then_some(IconName::Menu)
+                    .into_iter()
+                    .chain([IconName::Ellipsis, IconName::Close])
+                    .map(|icon| header_action_icon(icon, cx).into_any_element()),
+            ))
+    }
 }
 
 /// The rail and header of the four Orbit card cells, for goldens.
 pub mod fixtures {
     use super::*;
 
-    const USAGE_LABEL: &str = "Usage across agents 34%";
     /// Two o'clock, where the card draws the satellite.
     const ORBIT_ANGLE: f32 = -std::f32::consts::FRAC_PI_6;
 
@@ -903,6 +914,7 @@ pub mod fixtures {
             state,
             pending_review: 0,
             selected: false,
+            limits: None,
         }
     }
 
@@ -910,25 +922,20 @@ pub mod fixtures {
         OrbitRailScene {
             items,
             hidden: 0,
-            usage_fraction: 0.34,
-            usage_tone: UsageTone::Calm,
-            usage_label: SharedString::new_static(USAGE_LABEL),
             frozen_orbit_angle: Some(ORBIT_ANGLE),
         }
     }
 
-    fn header(
-        name: &'static str,
-        logo: IconName,
-        model: &'static str,
-        usage_fraction: Option<f32>,
-    ) -> OrbitHeaderScene {
+    fn header(title: &'static str, logo: IconName, meta: Option<&'static str>) -> OrbitHeaderScene {
         OrbitHeaderScene {
-            name: SharedString::new_static(name),
-            logo: Some(logo),
-            model: Some(SharedString::new_static(model)),
-            usage_fraction,
-            usage_tone: UsageTone::Calm,
+            tabs: vec![OrbitHeaderTab {
+                title: SharedString::new_static(title),
+                logo: Some(logo),
+                needs_you: false,
+            }],
+            hidden: 0,
+            hidden_needs_you: false,
+            meta: meta.map(SharedString::new_static),
         }
     }
 
@@ -962,7 +969,7 @@ pub mod fixtures {
     }
 
     pub fn empty_header() -> OrbitHeaderScene {
-        header("Claude Code", IconName::AgentClaude, "Sonnet 4.5", None)
+        header("Claude Code", IconName::AgentClaude, None)
     }
 
     pub fn working_rail() -> OrbitRailScene {
@@ -975,13 +982,13 @@ pub mod fixtures {
         ])
     }
 
+    /// Six chats in the default panel: the open one, and the rest behind "+5".
     pub fn working_header() -> OrbitHeaderScene {
-        header(
-            "Claude Code",
-            IconName::AgentClaude,
-            "Sonnet 4.5",
-            Some(0.62),
-        )
+        OrbitHeaderScene {
+            hidden: 5,
+            hidden_needs_you: true,
+            ..header("Add retry to HTTP client", IconName::AgentClaude, None)
+        }
     }
 
     pub fn error_rail() -> OrbitRailScene {
@@ -993,7 +1000,11 @@ pub mod fixtures {
     }
 
     pub fn error_header() -> OrbitHeaderScene {
-        header("Codex", IconName::AgentCodex, "gpt-5 codex", None)
+        header(
+            "Write tests for parser",
+            IconName::AgentCodex,
+            Some("14:02"),
+        )
     }
 
     pub fn sign_in_rail() -> OrbitRailScene {
@@ -1005,12 +1016,7 @@ pub mod fixtures {
     }
 
     pub fn sign_in_header() -> OrbitHeaderScene {
-        header(
-            "Antigravity",
-            IconName::AgentAntigravity,
-            "Gemini 3 Pro",
-            None,
-        )
+        header("Antigravity", IconName::AgentAntigravity, None)
     }
 }
 
@@ -1021,9 +1027,8 @@ mod tests {
     #[test]
     fn orbit_measures_follow_the_card() {
         assert_eq!(RAIL_WIDTH_PX, 44.0);
-        assert_eq!(HEADER_HEIGHT_PX, 44.0);
+        assert_eq!(HEADER_HEIGHT_PX, 40.0);
         assert_eq!(RAIL_AVATAR_PX, 28.0);
-        assert_eq!(HEADER_AVATAR_PX, 20.0);
         assert_eq!(MAX_RAIL_AVATARS, 8);
         assert_eq!(PANEL_WIDTH_PX, 400.0);
         assert_eq!(PANEL_MIN_PX, 320.0);
@@ -1102,6 +1107,15 @@ mod tests {
     }
 
     #[test]
+    fn the_open_tab_always_fits_and_the_rest_keep_their_order() {
+        assert_eq!(visible_tabs(400.0, 6, 2), [2]);
+        assert_eq!(visible_tabs(720.0, 6, 4), [0, 1, 2, 4]);
+        assert_eq!(visible_tabs(400.0, 2, 0), [0, 1]);
+        assert_eq!(visible_tabs(320.0, 2, 1), [1]);
+        assert_eq!(visible_tabs(400.0, 0, 0), [] as [usize; 0]);
+    }
+
+    #[test]
     fn needs_you_dot_breathes_between_half_and_full() {
         assert_eq!(needs_you_breath_opacity(Duration::ZERO), 1.0);
         let dip = needs_you_breath_opacity(NEEDS_YOU_BREATH / 2);
@@ -1111,12 +1125,10 @@ mod tests {
     #[test]
     fn card_fixtures_cover_the_four_cells() {
         assert!(fixtures::empty_rail().items[0].selected);
-        assert_eq!(fixtures::empty_header().usage_fraction, None);
         assert_eq!(
             fixtures::working_rail().items[1].state,
             OrbitAvatarState::NeedsYou
         );
-        assert_eq!(fixtures::working_header().usage_fraction, Some(0.62));
         assert_eq!(
             fixtures::error_rail().items[1].state,
             OrbitAvatarState::Error

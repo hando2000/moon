@@ -104,6 +104,7 @@ impl Render for OrbitRail {
             model::collapse_by_provider(&rail_providers(cx), &rail_sessions(&self.directory, cx));
         let (visible, overflow) = model::arrange_providers(entries, selected.as_ref());
         let registry = agent_spi::agent_registry(cx);
+        let store = AgentStore::try_global(cx);
         let items = visible
             .iter()
             .map(|entry| OrbitRailItem {
@@ -113,26 +114,16 @@ impl Render for OrbitRail {
                 state: entry.state,
                 pending_review: entry.pending_review,
                 selected: selected.as_ref() == Some(&entry.provider),
+                limits: store
+                    .as_ref()
+                    .and_then(|store| store.read(cx).plan_usage(&entry.provider)?.usage.as_ref())
+                    .and_then(|usage| model::limits_label(&usage.windows))
+                    .map(SharedString::from),
             })
             .collect();
-        let usage = usage_snapshot(window, cx);
-        let context_fraction = usage
-            .context
-            .and_then(|snapshot| snapshot.fraction())
-            .map(|fraction| fraction as f32);
-        let usage_fraction =
-            model::usage_arc_fraction(model::displayed_usage_arc(usage.quota, context_fraction));
         let rail_scene = OrbitRailScene {
             items,
             hidden: overflow.len(),
-            usage_fraction,
-            usage_tone: model::usage_tone(usage_fraction),
-            usage_label: model::usage_tooltip(
-                usage.context,
-                usage.quota,
-                usage.quota_label.as_deref(),
-            )
-            .into(),
             frozen_orbit_angle: None,
         };
         let handlers = OrbitRailHandlers {
@@ -165,54 +156,4 @@ impl Render for OrbitRail {
         };
         scene::orbit_rail(rail_scene, handlers)
     }
-}
-
-struct UsageSnapshot {
-    quota: Option<f32>,
-    quota_label: Option<String>,
-    context: Option<agent_spi::ContextSnapshot>,
-}
-
-fn usage_snapshot(window: &Window, cx: &App) -> UsageSnapshot {
-    let store = AgentStore::try_global(cx);
-    let (quota, quota_label) = store
-        .as_ref()
-        .and_then(|store| fullest_quota(store.read(cx), cx))
-        .map(|(fraction, label)| (Some(fraction), Some(label)))
-        .unwrap_or((None, None));
-    let context = focused_context(window, cx);
-    UsageSnapshot {
-        quota,
-        quota_label,
-        context,
-    }
-}
-
-fn fullest_quota(store: &AgentStore, cx: &App) -> Option<(f32, String)> {
-    let mut fullest: Option<(f32, String)> = None;
-    for kind in agent_spi::agent_registry(cx).profile_ids() {
-        let Some(usage) = store
-            .plan_usage(&kind)
-            .and_then(|state| state.usage.as_ref())
-        else {
-            continue;
-        };
-        for window in &usage.windows {
-            let fraction = window.used_fraction.clamp(0.0, 1.0);
-            let replace = fullest
-                .as_ref()
-                .is_none_or(|(current, _)| fraction > *current);
-            if replace {
-                fullest = Some((fraction, window.label.clone()));
-            }
-        }
-    }
-    fullest
-}
-
-fn focused_context(window: &Window, cx: &App) -> Option<agent_spi::ContextSnapshot> {
-    let id = super::focused_session_id(window, cx)?;
-    let store = AgentStore::try_global(cx)?;
-    let session = store.read(cx).loaded_session(&id)?;
-    session.read(cx).metadata().context
 }

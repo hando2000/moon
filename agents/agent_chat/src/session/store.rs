@@ -23,9 +23,9 @@ use util::ResultExt as _;
 use crate::AgentChatSettings;
 
 use super::{
-    FORKED_NOTICE, IDLE_SESSION_TIMEOUT, NEW_CHAT_TITLE, SIDE_CHAT_NOTICE,
+    FORKED_NOTICE, FRESH_NOTICE, IDLE_SESSION_TIMEOUT, NEW_CHAT_TITLE, SIDE_CHAT_NOTICE,
     active_session::{AgentSession, IdleCheck, SessionEvent},
-    agent_title, display_title, fork_context, fork_title, now,
+    agent_title, chat_title, conversation_digest, fork_context, fork_title, now,
     storage::JsonFileSessionStorage,
     store_catalogs::{
         AccountsState, AgentUpdate, CommandCatalog, ModelCatalog, PlanUsageState, SkillCatalog,
@@ -37,6 +37,8 @@ pub struct SessionSummary {
     pub id: String,
     pub kind: AgentProfileId,
     pub title: SharedString,
+    /// Whether anything was sent yet.
+    pub started: bool,
     pub created_at: i64,
     pub updated_at: i64,
     pub working: bool,
@@ -707,11 +709,12 @@ impl AgentStore {
                 SessionSummary {
                     id: metadata.id.clone(),
                     kind: metadata.kind.clone(),
-                    title: display_title(&metadata.title),
+                    title: chat_title(metadata, cx),
+                    started: !metadata.title.is_empty(),
                     created_at: metadata.created_at,
                     updated_at: metadata.updated_at,
                     working: live.is_some_and(|session| session.is_working()),
-                    needs_input: live.is_some_and(|session| !session.pending_questions.is_empty()),
+                    needs_input: live.is_some_and(|session| session.needs_input()),
                     pinned: metadata.pinned,
                     parent_id: metadata.parent_id.clone(),
                     side_chat: metadata.side_chat,
@@ -912,6 +915,37 @@ impl AgentStore {
         })
     }
 
+    /// A new chat that knows what was said in `parent`, for when its context is full.
+    pub fn start_fresh_session(
+        &mut self,
+        parent: &Entity<AgentSession>,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentSession> {
+        let (parent, entries) = parent.read_with(cx, |parent, cx| {
+            (parent.metadata.clone(), parent.transcript.serialize(cx))
+        });
+        let mut metadata = SessionMetadata::new(
+            parent.kind.clone(),
+            parent.cwd.clone(),
+            parent.settings.clone(),
+        );
+        metadata.agent_mode = parent.agent_mode;
+        metadata.project_root = parent.project_root.clone();
+        metadata.branch = parent.branch.clone();
+        metadata.parent_id = Some(parent.id.clone());
+        metadata.fork_context = conversation_digest(&entries);
+        metadata.title = fork_title(&parent.title, &self.sessions);
+        let notice = ui_text::format(
+            SharedString::new_static(FRESH_NOTICE),
+            &[("title", &chat_title(&parent, cx))],
+        );
+        let entries = vec![SerializedEntry::Notice {
+            text: notice.to_string(),
+            is_error: false,
+        }];
+        self.insert_session(metadata, SavedTranscript::EntriesOnly(entries), cx)
+    }
+
     fn insert_session(
         &mut self,
         metadata: SessionMetadata,
@@ -939,6 +973,17 @@ impl AgentStore {
         self.track(session.clone(), cx);
         self.emit_directory_event(agent_spi::SessionDirectoryEvent::SessionsChanged, cx);
         session
+    }
+
+    /// What `id` holds right now, without opening it.
+    pub(crate) fn saved_transcript(&self, id: &str, cx: &App) -> Task<Result<SavedTranscript>> {
+        if let Some(session) = self.loaded_session(id) {
+            let entries = session.read(cx).transcript.serialize(cx);
+            return Task::ready(Ok(SavedTranscript::EntriesOnly(entries)));
+        }
+        let storage = self.storage.clone();
+        let id = id.to_owned();
+        cx.background_spawn(async move { storage.load_transcript(&id).await })
     }
 
     /// Chats the agent's own app saved for `cwd`, minus the ones Moon runs itself.

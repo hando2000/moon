@@ -15,12 +15,13 @@ use agent_harness::{
     AgentEvent, AgentProfileId, CancellationToken, DoneStatus, Model, PermissionMode,
     ReasoningLevel, ToolCall, UserInputAnswer, UserInputQuestion,
 };
+use agent_spi::ChatOutcome;
 use gpui::{App, AppContext as _, Entity, Task, TestAppContext};
 use language::LanguageRegistry;
 use plugin_agent_claude::ClaudeHarness;
 
 use super::{
-    AGENT_UPDATE_INTERVAL, ActiveRun, AgentSession, AgentStore, ChatListPrefs, ChatOutcome, Entry,
+    AGENT_UPDATE_INTERVAL, ActiveRun, AgentSession, AgentStore, ChatListPrefs, Entry,
     IDLE_RECHECK_INTERVAL, IDLE_SESSION_TIMEOUT, PendingQuestion, Prompt, RunInput, RunSettings,
     SAVE_DEBOUNCE, SAVE_INTERVAL_WHILE_WORKING, SavedTranscript, SerializedEntry, SessionMetadata,
     Subagent, ToolEntry, ToolStatus, agent_stopped_waiting, agent_updates_path,

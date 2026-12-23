@@ -541,6 +541,13 @@ impl AgentSession {
         true
     }
 
+    /// The branch the next message is sent on, saved with it.
+    pub(crate) fn set_branch(&mut self, branch: Option<String>) {
+        if branch.is_some() {
+            self.metadata.branch = branch;
+        }
+    }
+
     pub fn start_fresh_with_summary(&mut self, summary: String, cx: &mut Context<Self>) -> bool {
         let summary = summary.trim().to_string();
         if !matches!(self.phase, agent_spi::SessionPhase::Crashed { .. })
@@ -584,7 +591,7 @@ impl AgentSession {
         ListedState {
             phase: self.phase.clone(),
             working: self.working,
-            needs_input: !self.pending_questions.is_empty() || !self.approvals.is_empty(),
+            needs_input: self.needs_input(),
             deleted: self.deleted,
         }
     }
@@ -734,6 +741,11 @@ impl AgentSession {
 
     pub fn run_failed(&self) -> bool {
         self.run_failed
+    }
+
+    /// Whether the agent waits on the person: a question or an approval.
+    pub(crate) fn needs_input(&self) -> bool {
+        !self.pending_questions.is_empty() || !self.approvals.is_empty()
     }
 
     pub fn pending_questions(&self) -> &[PendingQuestion] {

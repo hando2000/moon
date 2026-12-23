@@ -3481,13 +3481,11 @@ fn render_chrome_editor_empty(_window: &mut gpui::Window, cx: &mut gpui::App) ->
 fn orbit_frame(
     rail: agent_chat::orbit_scene::OrbitRailScene,
     header: agent_chat::orbit_scene::OrbitHeaderScene,
-    strip: Option<(&'static str, &'static str)>,
     chat: gpui::AnyElement,
     cx: &gpui::App,
 ) -> gpui::AnyElement {
     use agent_chat::orbit_scene::{
-        OrbitHeaderSlots, OrbitRailHandlers, PANEL_WIDTH_PX, RAIL_WIDTH_PX, orbit_header,
-        orbit_rail, session_strip,
+        OrbitRailHandlers, PANEL_WIDTH_PX, RAIL_WIDTH_PX, orbit_header, orbit_rail,
     };
     use ui::prelude::*;
     let colors = cx.theme().colors();
@@ -3503,14 +3501,7 @@ fn orbit_frame(
                 .h_full()
                 .border_l_1()
                 .border_color(colors.border_variant)
-                .child(orbit_header(header, OrbitHeaderSlots::default()))
-                .children(strip.map(|(title, meta)| {
-                    session_strip(
-                        SharedString::new_static(title),
-                        Some(SharedString::new_static(meta)),
-                        cx,
-                    )
-                }))
+                .child(orbit_header(header))
                 .child(div().flex_1().min_h_0().w_full().child(chat)),
         )
         .child(orbit_rail(rail, OrbitRailHandlers::default()))
@@ -3523,7 +3514,6 @@ fn render_orbit_empty(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::A
     orbit_frame(
         fixtures::empty_rail(),
         fixtures::empty_header(),
-        None,
         chat_scene::empty_scene("moon-core", "Claude Code", cx).into_any_element(),
         cx,
     )
@@ -3535,7 +3525,6 @@ fn render_orbit_working(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui:
     orbit_frame(
         fixtures::working_rail(),
         fixtures::working_header(),
-        Some(("Add retry to HTTP client", "✎ · 2m")),
         chat_scene::working_scene(
             chat_scene::WorkingFixture::card(Some(ui::IconName::AgentClaude)),
             cx,
@@ -3572,7 +3561,6 @@ fn render_orbit_error(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::A
     orbit_frame(
         fixtures::error_rail(),
         fixtures::error_header(),
-        Some(("Write tests for parser", "⊗ · 14:02")),
         chat_scene::error_scene(
             "Codex",
             "Write property tests for the tokenizer.",
@@ -3590,7 +3578,6 @@ fn render_orbit_sign_in(_window: &mut gpui::Window, cx: &mut gpui::App) -> gpui:
     orbit_frame(
         fixtures::sign_in_rail(),
         fixtures::sign_in_header(),
-        None,
         chat_scene::provider_scene(
             "Antigravity",
             "agy 1.3 is installed but signed out. Moon opens the CLI login in a terminal; your account stays on this Mac.",

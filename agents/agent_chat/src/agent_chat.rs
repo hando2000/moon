@@ -1,21 +1,20 @@
 pub mod agent_chat_settings;
-mod agent_panel;
 mod chat_panel;
 mod chat_style;
 mod chat_view;
+mod chats;
 mod commit_message;
+mod history;
 mod inline_ask;
 mod model_picker;
 pub mod notifications;
 mod orbit;
-mod saved_chats;
 mod session;
 mod slash_commands;
 mod turn_usage;
 mod usage_rings;
 
 pub use agent_chat_settings::{AgentChatSettings, CommitMessageSettings};
-pub use agent_panel::AgentPanel;
 pub use agent_spi::AgentProfileId;
 pub use chat_panel::ChatPanel;
 pub use chat_view::ChatView;
@@ -50,9 +49,9 @@ use workspace::MultiWorkspace;
 actions!(
     agent_chat,
     [
-        /// Toggles focus on the agent panel.
+        /// Shows or hides the chat history.
         ToggleFocus,
-        /// Continues a chat started in an agent's own app.
+        /// Finds a chat started in an agent's own app in the chat history.
         ContinueSavedChat,
         /// Sends the message in the chat box.
         Send,
@@ -151,7 +150,6 @@ impl Plugin for AgentChatPlugin {
             .provide_foreground(&agent_spi::AGENT_SESSION_DIRECTORY, session_directory)?;
         let conversations = session::create_session_conversations(cx);
         plugin_context.provide_foreground(&agent_changes::SESSION_CONVERSATIONS, conversations)?;
-        workspace_spi::register_panel(plugin_context.effects(), cx, AgentPanel::load);
         workspace_spi::register_panel(plugin_context.effects(), cx, ChatPanel::load);
         workspace_spi::register_lazy_toolbar_item(
             plugin_context.effects(),
@@ -241,8 +239,6 @@ fn close_unloaded_profile_chats(cx: &mut App) {
 
 fn retain_chat_teardown(effects: &mut EffectScope) {
     effects.effect(session::stop_all_agents);
-    workspace_spi::retain_workspace_modal::<saved_chats::SavedChatPicker>(effects);
-    workspace_spi::retain_workspace_panel::<AgentPanel>(effects);
     workspace_spi::retain_pane_items::<ChatView>(effects, |workspace, cx| {
         workspace
             .panel::<ChatPanel>(cx)
@@ -275,7 +271,7 @@ pub fn init(shell_env_loaded: Option<futures::channel::oneshot::Receiver<()>>, c
         cx.set_global(session::ShellEnvLoaded(loaded.shared()));
     }
     workspace::ensure_agent_activity_changes(cx);
-    agent_panel::init(cx);
+    chats::init(cx);
     chat_panel::init(cx);
     orbit::init(cx);
     watch_enabled(cx);
@@ -548,7 +544,7 @@ mod tests {
         let store = new_store(directory.path(), cx);
         store.update(cx, |store, _| store.skip_plan_usage());
         cx.update(|cx| {
-            agent_panel::init(cx);
+            chats::init(cx);
             chat_panel::init(cx);
             watch_enabled(cx);
             <settings::SettingsStore as gpui::UpdateGlobal>::update_global(cx, |store, cx| {
@@ -599,14 +595,15 @@ mod tests {
             ]
         });
 
-        for (index, (action, expected_profile)) in cases.into_iter().enumerate() {
+        // Asking again for an agent whose chat is still empty goes back to that chat.
+        for ((action, expected_profile), open) in cases.into_iter().zip([1, 1, 2, 3, 4]) {
             workspace.update_in(cx, |_, window, cx| {
                 window.dispatch_action(action, cx);
             });
             cx.run_until_parked();
             workspace.read_with(cx, |workspace, cx| {
                 let chats: Vec<_> = workspace.items_of_type::<ChatView>(cx).collect();
-                assert_eq!(chats.len(), index + 1);
+                assert_eq!(chats.len(), open);
                 let active = workspace
                     .active_item(cx)
                     .and_then(|item| item.downcast::<ChatView>())
@@ -815,7 +812,7 @@ mod tests {
         let store = new_store(directory.path(), cx);
         store.update(cx, |store, _| store.skip_plan_usage());
         cx.update(|cx| {
-            agent_panel::init(cx);
+            chats::init(cx);
             chat_panel::init(cx);
             watch_enabled(cx);
             <settings::SettingsStore as gpui::UpdateGlobal>::update_global(cx, |store, cx| {

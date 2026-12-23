@@ -1,8 +1,9 @@
 use crate::{
     AgentChatSettings, AgentProfileId, AskAgentAboutSelection, MoveChatToPanel, MoveChatToTab,
     ToggleChatPanel,
-    agent_panel::{agent_chat_enabled, create_session, store_for},
     chat_view::{ChatView, extract_editor_context},
+    chats::{agent_chat_enabled, chat_view_for, create_session, empty_chat, store_for},
+    history::ChatHistory,
     session::{AgentSession, AgentStore},
 };
 use anyhow::Result;
@@ -19,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use settings::{DockSide, Settings as _};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 use ui::{
-    Button, ButtonCommon as _, ButtonStyle, Color, ContextMenu, ElevationIndex, Icon, IconButton,
-    IconName, IconSize, LabelSize, PopoverMenu, Tooltip, prelude::*,
+    Button, ButtonCommon as _, ButtonStyle, Color, ElevationIndex, Icon, IconName, IconSize,
+    LabelSize, Tooltip, prelude::*,
 };
 use util::ResultExt as _;
 use workspace::{
@@ -99,10 +100,10 @@ pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace
             .register_action(|workspace, _: &ToggleChatPanel, window, cx| {
-                let has_chats = workspace
+                let has_content = workspace
                     .panel::<ChatPanel>(cx)
-                    .is_some_and(|panel| panel.read(cx).has_chats(cx));
-                if agent_chat_enabled(cx) && (has_chats || panel_is_visible(workspace, cx)) {
+                    .is_some_and(|panel| panel.read(cx).has_content(cx));
+                if agent_chat_enabled(cx) && (has_content || panel_is_visible(workspace, cx)) {
                     workspace.toggle_panel_focus::<ChatPanel>(window, cx);
                 }
             })
@@ -132,7 +133,7 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-fn panel_is_visible(workspace: &Workspace, cx: &App) -> bool {
+pub(crate) fn panel_is_visible(workspace: &Workspace, cx: &App) -> bool {
     workspace.all_docks().iter().any(|dock| {
         dock.read(cx)
             .visible_panel()
@@ -147,7 +148,7 @@ pub(crate) fn show_chat_in_panel(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let view = match crate::agent_panel::chat_view_for(workspace, &session, cx) {
+    let view = match crate::chats::chat_view_for(workspace, &session, cx) {
         Some(view) => view,
         None => {
             let project = workspace.project().clone();
@@ -182,9 +183,30 @@ pub(crate) fn move_chat_to_panel(
     pane.update(cx, |pane, cx| {
         pane.add_item(Box::new(view), true, false, None, window, cx)
     });
+    panel.update(cx, |panel, cx| panel.hide_history(cx));
     cx.defer_in(window, |workspace, window, cx| {
         workspace.focus_panel::<ChatPanel>(window, cx);
     });
+}
+
+/// Gives a chat that was being read in the history its place among the open ones.
+pub(crate) fn keep_chat(
+    workspace: &mut Workspace,
+    view: Entity<ChatView>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let session = view.read(cx).session().clone();
+    match crate::chats::chat_view_for(workspace, &session, cx) {
+        Some(open) if open.read(cx).is_docked() => reveal_chat(workspace, &open, window, cx),
+        Some(open) => {
+            if let Some(panel) = workspace.panel::<ChatPanel>(cx) {
+                panel.update(cx, |panel, cx| panel.hide_history(cx));
+            }
+            workspace.activate_item(&open, true, true, window, cx);
+        }
+        None => move_chat_to_panel(workspace, view, window, cx),
+    }
 }
 
 pub(crate) fn reveal_chat(
@@ -201,6 +223,7 @@ pub(crate) fn reveal_chat(
             pane.activate_item(index, true, false, window, cx);
         }
     });
+    panel.update(cx, |panel, cx| panel.hide_history(cx));
     cx.defer_in(window, |workspace, window, cx| {
         workspace.focus_panel::<ChatPanel>(window, cx);
     });
@@ -227,21 +250,18 @@ pub(crate) fn move_chat_to_tab(
     workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
 }
 
-fn new_chat_in_panel(
-    workspace: &mut Workspace,
-    kind: AgentProfileId,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    open_new_chat_in_panel(workspace, kind, window, cx);
-}
-
 pub(crate) fn open_new_chat_in_panel(
     workspace: &mut Workspace,
     kind: AgentProfileId,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Option<Entity<ChatView>> {
+    let empty =
+        empty_chat(workspace, &kind, cx).and_then(|session| chat_view_for(workspace, &session, cx));
+    if let Some(empty) = empty {
+        move_chat_to_panel(workspace, empty.clone(), window, cx);
+        return Some(empty);
+    }
     let session = create_session(workspace, kind.clone(), window, cx)?;
     let store = store_for(workspace, cx);
     store.update(cx, |store, cx| store.update_agent_if_due(&kind, cx));
@@ -257,7 +277,7 @@ pub(crate) fn ask_agent_about_selection(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    if !agent_chat_enabled(cx) || !crate::agent_panel::ensure_agent_trusted(workspace, window, cx) {
+    if !agent_chat_enabled(cx) || !crate::chats::ensure_agent_trusted(workspace, window, cx) {
         return;
     }
     let Some(editor) = workspace
@@ -444,80 +464,12 @@ impl SavedChats {
     }
 }
 
-fn new_chat_menu(workspace: WeakEntity<Workspace>) -> impl IntoElement {
-    PopoverMenu::new("chat-panel-new-chat")
-        .trigger_with_tooltip(
-            IconButton::new("chat-panel-new-chat-trigger", IconName::Plus)
-                .icon_size(IconSize::Small),
-            Tooltip::text(ui_text::text!("New Chat")),
-        )
-        .anchor(gpui::Anchor::TopLeft)
-        .menu(move |window, cx| {
-            let workspace = workspace.clone();
-            let registry = agent_spi::agent_registry(cx);
-            let agents = AgentChatSettings::get_global(cx).visible_agents(cx);
-            Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                agents.into_iter().fold(menu, |menu, kind| {
-                    let workspace = workspace.clone();
-                    let label = registry.display_name(&kind);
-                    menu.entry(label, None, move |window, cx| {
-                        let kind = kind.clone();
-                        workspace
-                            .update(cx, |workspace, cx| {
-                                new_chat_in_panel(workspace, kind, window, cx)
-                            })
-                            .log_err();
-                    })
-                })
-            }))
-        })
-}
-
-fn tab_bar_buttons(workspace: WeakEntity<Workspace>) -> AnyElement {
-    let open_in_tab = IconButton::new("chat-panel-open-in-tab", IconName::Maximize)
-        .icon_size(IconSize::Small)
-        .tooltip(Tooltip::text(ui_text::text!("Open in Tab")))
-        .on_click({
-            let workspace = workspace.clone();
-            move |_, window, cx| {
-                let workspace = workspace.clone();
-                window.defer(cx, move |window, cx| {
-                    workspace
-                        .update(cx, |workspace, cx| {
-                            let active_chat = workspace
-                                .panel::<ChatPanel>(cx)
-                                .and_then(|panel| panel.read(cx).active_chat(cx));
-                            if let Some(view) = active_chat {
-                                move_chat_to_tab(workspace, view, window, cx);
-                            }
-                        })
-                        .log_err();
-                });
-            }
-        });
-    let close = IconButton::new("chat-panel-close", IconName::Close)
-        .icon_size(IconSize::Small)
-        .tooltip(Tooltip::text(ui_text::text!("Close")))
-        .on_click(move |_, window, cx| {
-            workspace
-                .update(cx, |workspace, cx| {
-                    workspace.close_panel::<ChatPanel>(window, cx)
-                })
-                .log_err();
-        });
-    h_flex()
-        .gap_1()
-        .child(open_in_tab)
-        .child(close)
-        .into_any_element()
-}
-
 fn is_panel_chat(item: &dyn ItemHandle, cx: &App) -> bool {
     item.downcast::<ChatView>()
         .is_some_and(|view| !view.read(cx).is_subagent())
 }
 
-fn can_drop_in_panel(dragged: &dyn std::any::Any, _: &mut Window, cx: &mut App) -> bool {
+pub(crate) fn can_drop_in_panel(dragged: &dyn std::any::Any, _: &mut Window, cx: &mut App) -> bool {
     if let Some(tab) = dragged.downcast_ref::<DraggedTab>() {
         return is_panel_chat(tab.item.as_ref(), cx);
     }
@@ -528,9 +480,10 @@ pub struct ChatPanel {
     workspace: WeakEntity<Workspace>,
     pane: Entity<Pane>,
     restoring: bool,
-    /// The pane decides whether to draw its tab bar while it is being updated, when it cannot
-    /// be read, so the panel keeps the count where that decision can see it.
-    chat_count: Rc<Cell<usize>>,
+    /// Shown in place of the chats while it is open.
+    history: Option<Entity<ChatHistory>>,
+    /// How wide the panel was last drawn, which decides how many tabs fit.
+    width: Rc<Cell<Option<Pixels>>>,
 }
 
 impl ChatPanel {
@@ -568,7 +521,6 @@ impl ChatPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let chat_count = Rc::new(Cell::new(0));
         let pane = cx.new(|cx| {
             let mut pane = Pane::new(
                 workspace.clone(),
@@ -582,38 +534,25 @@ impl ChatPanel {
             );
             pane.set_can_navigate(false, cx);
             pane.display_nav_history_buttons(None);
-            pane.set_should_display_tab_bar({
-                let chat_count = chat_count.clone();
-                move |_, _| chat_count.get() > 1
-            });
+            // The panel draws the tabs in its own header.
+            pane.set_should_display_tab_bar(|_, _| false);
             pane.set_can_split(Some(Arc::new(|_, _, _, _| false)));
             pane.set_can_toggle_zoom(false, cx);
             pane.set_close_pane_if_empty(false, cx);
             pane.set_zoom_out_on_close(false);
-            pane.set_render_trailing_tab_button(cx, {
-                let workspace = workspace.clone();
-                move |_, _, _| Some(new_chat_menu(workspace.clone()).into_any_element())
-            });
-            pane.set_render_tab_bar_buttons(cx, {
-                let workspace = workspace.clone();
-                move |_, _, _| (None, Some(tab_bar_buttons(workspace.clone())))
-            });
             let languages = Some(project.read(cx).languages().clone());
             workspace::setup_pane_search_bars(languages, pane.toolbar(), window, cx);
             pane
         });
         cx.subscribe_in(&pane, window, Self::handle_pane_event)
             .detach();
-        cx.observe(&pane, |panel, pane, cx| {
-            panel.chat_count.set(pane.read(cx).items_len());
-            cx.notify();
-        })
-        .detach();
+        cx.observe(&pane, |_, _, cx| cx.notify()).detach();
         Self {
             workspace,
             pane,
             restoring: false,
-            chat_count,
+            history: None,
+            width: Rc::default(),
         }
     }
 
@@ -645,7 +584,7 @@ impl ChatPanel {
                     view.update(cx, |view, cx| view.set_docked(false, window, cx));
                 }
                 self.save(cx);
-                if !self.has_chats(cx) {
+                if !self.has_content(cx) {
                     cx.emit(PanelEvent::Close);
                 }
             }
@@ -718,7 +657,7 @@ impl ChatPanel {
             this.update_in(cx, |this, _, cx| {
                 this.restoring = false;
                 this.save(cx);
-                if !this.has_chats(cx) {
+                if !this.has_content(cx) {
                     cx.emit(PanelEvent::Close);
                 }
             })
@@ -813,6 +752,58 @@ impl ChatPanel {
         self.pane.read(cx).items_len() > 0
     }
 
+    fn has_content(&self, cx: &App) -> bool {
+        self.has_chats(cx) || self.history.is_some()
+    }
+
+    pub(crate) fn workspace(&self) -> &WeakEntity<Workspace> {
+        &self.workspace
+    }
+
+    pub(crate) fn width(&self, _: &App) -> Pixels {
+        self.width.get().unwrap_or(px(crate::orbit::PANEL_WIDTH_PX))
+    }
+
+    pub(crate) fn history(&self) -> Option<&Entity<ChatHistory>> {
+        self.history.as_ref()
+    }
+
+    pub(crate) fn show_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history.is_some() {
+            return;
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let store = workspace.update(cx, |workspace, cx| store_for(workspace, cx));
+        let project = workspace.read(cx).project().clone();
+        let workspace = self.workspace.clone();
+        let width = self.width.clone();
+        self.history =
+            Some(cx.new(|cx| ChatHistory::new(store, project, workspace, width, window, cx)));
+        cx.notify();
+    }
+
+    pub(crate) fn hide_history(&mut self, cx: &mut Context<Self>) {
+        if self.history.take().is_some() {
+            if !self.has_content(cx) && !self.restoring {
+                cx.emit(PanelEvent::Close);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn activate_chat(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pane.update(cx, |pane, cx| {
+            pane.activate_item(index, true, true, window, cx)
+        });
+    }
+
     pub(crate) fn active_chat(&self, cx: &App) -> Option<Entity<ChatView>> {
         self.pane.read(cx).active_item()?.downcast::<ChatView>()
     }
@@ -858,38 +849,59 @@ impl EventEmitter<PanelEvent> for ChatPanel {}
 
 impl Focusable for ChatPanel {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.pane.focus_handle(cx)
+        match &self.history {
+            Some(history) => history.focus_handle(cx),
+            None => self.pane.focus_handle(cx),
+        }
     }
 }
 
 impl Render for ChatPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let session = self
-            .active_chat(cx)
-            .map(|chat| chat.read(cx).session().clone());
-        self.chat_count.set(self.pane.read(cx).items_len());
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut key_context = KeyContext::default();
         key_context.add("ChatPanel");
         key_context.add("AgentChat");
-        let root = workspace::wrap_div_with_pane_search_actions(div(), self.pane.clone(), cx);
-        root.key_context(key_context)
+        let root = match &self.history {
+            Some(_) => div(),
+            None => workspace::wrap_div_with_pane_search_actions(div(), self.pane.clone(), cx),
+        };
+        let root = root
+            .key_context(key_context)
+            .relative()
             .flex()
             .flex_col()
             .size_full()
             .bg(cx.theme().colors().panel_background)
-            .child(crate::orbit::panel_header(session.clone()))
-            .children(
-                session
-                    .filter(|_| self.chat_count.get() == 1)
-                    .map(|session| crate::orbit::session_strip(&session, cx)),
-            )
-            .child(
+            .child(self.track_width(cx));
+        match self.history.clone() {
+            Some(history) => root.child(history),
+            None => root.child(self.render_header(window, cx)).child(
                 div()
                     .flex_1()
                     .min_h(px(0.))
                     .size_full()
                     .child(self.pane.clone()),
-            )
+            ),
+        }
+    }
+}
+
+impl ChatPanel {
+    fn track_width(&self, cx: &Context<Self>) -> impl IntoElement {
+        let width = self.width.clone();
+        let panel = cx.entity().downgrade();
+        gpui::canvas(
+            move |bounds, _, cx| {
+                if width.replace(Some(bounds.size.width)) != Some(bounds.size.width) {
+                    cx.defer(move |cx| {
+                        panel.update(cx, |_, cx| cx.notify()).log_err();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
     }
 }
 
@@ -963,11 +975,11 @@ impl Panel for ChatPanel {
     }
 
     fn enabled(&self, cx: &App) -> bool {
-        agent_chat_enabled(cx) && (self.has_chats(cx) || self.restoring)
+        agent_chat_enabled(cx) && (self.has_content(cx) || self.restoring)
     }
 
     fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
-        let empty = !self.has_chats(cx) && !self.restoring;
+        let empty = !self.has_content(cx) && !self.restoring;
         if active && (empty || !agent_chat_enabled(cx)) {
             cx.emit(PanelEvent::Close);
         }
@@ -975,21 +987,21 @@ impl Panel for ChatPanel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::{agent_panel::chat_view_for, session::tests::new_store};
+    use crate::{chats::chat_view_for, session::tests::new_store};
     use gpui::{TestAppContext, VisualTestContext};
     use project::FakeFs;
 
-    struct Setup {
-        workspace: Entity<Workspace>,
-        panel: Entity<ChatPanel>,
-        store: Entity<AgentStore>,
+    pub(crate) struct Setup {
+        pub workspace: Entity<Workspace>,
+        pub panel: Entity<ChatPanel>,
+        pub store: Entity<AgentStore>,
         project: Entity<Project>,
         directory: tempfile::TempDir,
     }
 
-    async fn setup(cx: &mut TestAppContext) -> (Setup, &mut VisualTestContext) {
+    pub(crate) async fn setup(cx: &mut TestAppContext) -> (Setup, &mut VisualTestContext) {
         cx.update(|cx| {
             workspace::AppState::test(cx);
             editor::init(cx);
@@ -1028,7 +1040,7 @@ mod tests {
         )
     }
 
-    fn new_session(setup: &Setup, cx: &mut VisualTestContext) -> Entity<AgentSession> {
+    pub(crate) fn new_session(setup: &Setup, cx: &mut VisualTestContext) -> Entity<AgentSession> {
         setup.store.update(cx, |store, cx| {
             store.create_session(
                 plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
@@ -1070,7 +1082,7 @@ mod tests {
         })
     }
 
-    fn docked(setup: &Setup, cx: &mut VisualTestContext) -> Vec<Entity<ChatView>> {
+    pub(crate) fn docked(setup: &Setup, cx: &mut VisualTestContext) -> Vec<Entity<ChatView>> {
         setup.panel.read_with(cx, |panel, cx| {
             panel.pane.read(cx).items_of_type::<ChatView>().collect()
         })
@@ -1084,7 +1096,7 @@ mod tests {
         view.read_with(cx, |view, _| view.is_docked())
     }
 
-    fn panel_open(setup: &Setup, cx: &mut VisualTestContext) -> bool {
+    pub(crate) fn panel_open(setup: &Setup, cx: &mut VisualTestContext) -> bool {
         setup
             .workspace
             .read_with(cx, |workspace, cx| panel_is_visible(workspace, cx))
@@ -1226,6 +1238,73 @@ mod tests {
         assert_eq!(docked(&setup, cx).len(), 3);
         assert_eq!(active(&setup, cx), Some(tab));
         assert!(tabs(&setup, cx).is_empty());
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        // The first frame measures the panel, the second lays out the tabs that fit.
+        for _ in 0..2 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    async fn the_header_shows_tabs_that_fit_and_a_click_switches(cx: &mut TestAppContext) {
+        let (setup, cx) = setup(cx).await;
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.simulate_resize(gpui::size(px(1512.), px(982.)));
+        let first = open_tab(&setup, cx);
+        dock(&setup, &first, cx);
+        draw(cx);
+        assert!(
+            cx.debug_bounds("orbit-tab-0").is_none(),
+            "one chat needs no tab"
+        );
+
+        let second = open_tab(&setup, cx);
+        dock(&setup, &second, cx);
+        draw(cx);
+        assert!(cx.debug_bounds("orbit-tab-1").is_some());
+        let tab = cx.debug_bounds("orbit-tab-0").expect("the other tab");
+        cx.simulate_click(tab.center(), gpui::Modifiers::none());
+        draw(cx);
+        assert_eq!(active(&setup, cx), Some(first));
+
+        for _ in 0..3 {
+            let chat = open_tab(&setup, cx);
+            dock(&setup, &chat, cx);
+        }
+        draw(cx);
+        let open = setup
+            .panel
+            .read_with(cx, |panel, cx| panel.pane.read(cx).active_item_index());
+        let tabs = [
+            "orbit-tab-0",
+            "orbit-tab-1",
+            "orbit-tab-2",
+            "orbit-tab-3",
+            "orbit-tab-4",
+        ];
+        let shown: Vec<usize> = (0..tabs.len())
+            .filter(|index| cx.debug_bounds(tabs[*index]).is_some())
+            .collect();
+        assert!(shown.contains(&open), "the open chat is always there");
+        assert!(shown.len() < tabs.len(), "the rest sit behind the count");
+    }
+
+    #[gpui::test]
+    async fn a_new_chat_reuses_the_one_nothing_was_said_in(cx: &mut TestAppContext) {
+        let (setup, cx) = setup(cx).await;
+        let chat = open_tab(&setup, cx);
+        dock(&setup, &chat, cx);
+        let kind = plugin_agent_claude::CLAUDE_CODE_PROFILE_ID;
+        let reused = setup.workspace.update_in(cx, |workspace, window, cx| {
+            open_new_chat_in_panel(workspace, kind, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(reused, Some(chat.clone()));
+        assert_eq!(docked(&setup, cx), vec![chat]);
     }
 
     #[gpui::test]
