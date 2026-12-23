@@ -46,6 +46,18 @@ class ChangesTest(unittest.TestCase):
     def test_markdown_only(self):
         self.assertEqual(self.calculate('crates/other/README.md'), {'rust': False, 'desktop': False, 'visual': False, 'crates': []})
 
+    def test_github_files_outside_ci_run_nothing(self):
+        result = self.calculate('.github/release/CHANGELOG.md', '.github/workflows/release.yml')
+        self.assertEqual(result, {'rust': False, 'desktop': False, 'visual': False, 'crates': []})
+
+    def test_changelog_does_not_widen_a_code_change(self):
+        self.assertEqual(
+            self.calculate('.github/release/CHANGELOG.md', 'crates/other/src/lib.rs'),
+            self.calculate('crates/other/src/lib.rs'))
+
+    def test_ci_workflow_runs_full(self):
+        self.assertTrue(self.calculate('.github/workflows/ci.yml')['visual'])
+
     def test_lockfile_runs_full(self):
         self.assertEqual(self.calculate('Cargo.lock'), {'rust': True, 'desktop': True, 'visual': True, 'crates': ['agent_spi', 'workspace_spi']})
 

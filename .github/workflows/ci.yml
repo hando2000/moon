@@ -88,11 +88,17 @@ jobs:
     needs: changes
     if: >-
       needs.changes.outputs.stack_middle != 'true' &&
-      (needs.changes.outputs.crates != '[]' ||
+      (needs.changes.outputs.rust == 'true' ||
+       needs.changes.outputs.crates != '[]' ||
        needs.changes.outputs.desktop == 'true' ||
        needs.changes.outputs.visual == 'true')
     runs-on: macos-15
     timeout-minutes: 120
+    env:
+      RUST: ${{ needs.changes.outputs.rust }}
+      DESKTOP: ${{ needs.changes.outputs.desktop }}
+      VISUAL: ${{ needs.changes.outputs.visual }}
+      CRATES: ${{ needs.changes.outputs.crates }}
     steps:
       - uses: actions/checkout@v4
       - run: brew install lld
@@ -102,19 +108,19 @@ jobs:
           shared-key: macos-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      - name: Run desktop tests
-        if: needs.changes.outputs.desktop == 'true'
-        run: cargo test --locked -p moon --bin moon
-      - name: Test affected crates
-        if: needs.changes.outputs.crates != '[]'
-        env:
-          CRATES: ${{ needs.changes.outputs.crates }}
-        run: |
-          python3 -c 'import json, os, subprocess; crates=json.loads(os.environ["CRATES"]); subprocess.run(["cargo", "test", "--locked", *sum((["-p", name] for name in crates), [])], check=True)'
+      # The selection must match in both steps, or crates compile twice.
+      - name: Run desktop, crate and sandbox tests
+        run: python3 script/ci/macos_tests.py test
+      - name: Build the visual test runner
+        id: visual_build
+        if: ${{ !cancelled() && needs.changes.outputs.visual == 'true' }}
+        run: python3 script/ci/macos_tests.py build-visual
       - name: Run visual regression tests
         id: visual
-        if: needs.changes.outputs.visual == 'true'
-        run: cargo run --locked -p moon --bin moon_visual_test_runner --features visual-tests
+        if: ${{ !cancelled() && steps.visual_build.outcome == 'success' }}
+        env:
+          CARGO_MANIFEST_DIR: ${{ github.workspace }}/apps/desktop
+        run: target/debug/moon_visual_test_runner
       - name: Upload visual test output
         if: failure() && steps.visual.outcome == 'failure'
         uses: actions/upload-artifact@v4
@@ -144,24 +150,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: sandbox-linux
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Attack the sandbox and the approval gate
-        run: cargo test --locked -p agent_sandbox -p agent_permissions
-
-  sandbox_macos:
-    needs: changes
-    if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.stack_middle != 'true'
-    name: Sandbox tests (macOS)
-    runs-on: macos-15
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - run: brew install lld
-      - name: Install the pinned Rust toolchain
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: sandbox-macos
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Attack the sandbox and the approval gate
         run: cargo test --locked -p agent_sandbox -p agent_permissions
@@ -270,7 +258,7 @@ jobs:
     # main without macOS tests once the layer below it is merged.
     name: ${{ needs.changes.outputs.stack_middle == 'true' && 'ci-ok (macOS skipped)' || 'ci-ok' }}
     if: always()
-    needs: [changes, release_metadata, macos, sandbox_linux, sandbox_macos, check_linux, check_windows, boot_tests, plugin_lints]
+    needs: [changes, release_metadata, macos, sandbox_linux, check_linux, check_windows, boot_tests, plugin_lints]
     runs-on: ubuntu-24.04
     steps:
       - name: Check job results

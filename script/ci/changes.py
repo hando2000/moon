@@ -26,11 +26,14 @@ def calculate(metadata, paths, force_full=False):
     visual = force_full
     changed = set()
     for path in paths:
+        if path.lower().endswith('.md'):
+            continue
+        # The ci workflow does not use the other files in .github.
+        if path.startswith('.github/') and path != '.github/workflows/ci.yml':
+            continue
         if (path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml')
                 or path.startswith(('.github/', 'script/', 'tooling/', 'crates/gpui', 'crates/scheduler/'))):
             full = True
-        if path.lower().endswith('.md'):
-            continue
         if any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns):
             visual = True
         containing = [(directory, package) for directory, package in directories.items() if path.startswith(directory + '/')]

@@ -54,6 +54,7 @@ path = "src/main.rs"
 [[bin]]
 name = "moon_visual_test_runner"
 path = "src/visual_test_runner.rs"
+test = false
 required-features = ["visual-tests"]
 
 [dependencies]
