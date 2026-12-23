@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use proptest::prelude::*;
 
@@ -227,7 +227,7 @@ fn saving_a_layer_that_was_never_added_fails() {
 #[test]
 fn garbage_collection_keeps_anything_left_to_review() {
     let directory = tempfile::tempdir().expect("temporary directory");
-    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let ledger = Arc::new(Ledger::open(directory.path()).expect("open ledger"));
     let day = 24 * 60 * 60;
     let reviewed_path = Path::new("/project/reviewed.rs");
     let pending_path = Path::new("/project/pending.rs");
@@ -565,7 +565,7 @@ fn a_decision_over_many_files_is_saved_whole_or_not_at_all() {
 #[test]
 fn kept_files_go_after_the_retention_period() {
     let directory = tempfile::tempdir().expect("temporary directory");
-    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let ledger = Arc::new(Ledger::open(directory.path()).expect("open ledger"));
     let day = 24 * 60 * 60;
     let kept = ledger.kept_directory("test/claude");
     std::fs::create_dir_all(&kept).expect("kept directory");
@@ -596,7 +596,7 @@ fn kept_files_go_after_the_retention_period() {
 #[test]
 fn a_kept_file_written_after_the_decision_is_never_removed() {
     let directory = tempfile::tempdir().expect("temporary directory");
-    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let ledger = Arc::new(Ledger::open(directory.path()).expect("open ledger"));
     let day = 24 * 60 * 60;
     let kept = ledger.kept_directory("test/claude");
     std::fs::create_dir_all(&kept).expect("kept directory");
@@ -638,7 +638,7 @@ fn a_kept_file_written_after_the_decision_is_never_removed() {
 #[test]
 fn a_recorded_kept_file_expires_by_when_it_was_kept_not_its_modification_time() {
     let directory = tempfile::tempdir().expect("temporary directory");
-    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let ledger = Arc::new(Ledger::open(directory.path()).expect("open ledger"));
     let day = 24 * 60 * 60;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -678,7 +678,7 @@ fn a_recorded_kept_file_expires_by_when_it_was_kept_not_its_modification_time() 
 #[test]
 fn expired_kept_files_go_to_the_trash_and_stay_when_it_refuses() {
     let directory = tempfile::tempdir().expect("temporary directory");
-    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let ledger = Arc::new(Ledger::open(directory.path()).expect("open ledger"));
     let day = 24 * 60 * 60;
     let kept = ledger.kept_directory("test/claude");
     std::fs::create_dir_all(&kept).expect("kept directory");
@@ -734,7 +734,7 @@ fn garbage_collection_keeps_an_applying_decision_blob() {
     let file_path = directory.path().join("a.txt");
     std::fs::write(&file_path, "agent\n").expect("file");
     let ledger_root = directory.path().join("ledger");
-    let ledger = Ledger::open(&ledger_root).expect("open ledger");
+    let ledger = Arc::new(Ledger::open(&ledger_root).expect("open ledger"));
     ledger
         .record_session(&session("claude", 1))
         .expect("session");
@@ -767,12 +767,109 @@ fn garbage_collection_keeps_an_applying_decision_blob() {
     ledger.load().expect("load");
 }
 
+/// Garbage collection runs while Moon does, so what looks like the traces of a crash is work in
+/// progress.
+#[test]
+fn garbage_collection_does_not_recover_live_work() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let file_path = directory.path().join("a.txt");
+    let other_path = directory.path().join("b.txt");
+    // The reject below has written one of its two files.
+    std::fs::write(&file_path, "before\n").expect("file");
+    std::fs::write(&other_path, "agent\n").expect("file");
+    let ledger = Arc::new(Ledger::open(directory.path().join("ledger")).expect("open ledger"));
+    ledger
+        .record_session(&session("claude", 1))
+        .expect("session");
+    let mut decided = Vec::new();
+    for path in [&file_path, &other_path] {
+        let layer = ledger
+            .add_layer(
+                "claude",
+                path,
+                Some(b"before\n"),
+                BaselineSource::PreWrite,
+                false,
+            )
+            .expect("layer");
+        let mut file = FileLayers::new("before\n");
+        file.agent_write(layer, "agent\n");
+        ledger.save_file(path, &file).expect("save");
+        decided.push((path.clone(), file.reject(layer, &[0]).expect("reject")));
+    }
+    ledger
+        .begin_applying(7, "reject", &decided, None)
+        .expect("begin");
+    let gated = Path::new("/project/gated.txt");
+    ledger
+        .stop_after_intent
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let baseline = Some(b"before\n".as_slice());
+    let source = BaselineSource::PreWrite;
+    assert!(
+        ledger
+            .add_layer("claude", gated, baseline, source, false)
+            .is_err()
+    );
+    ledger
+        .stop_after_intent
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+
+    ledger
+        .collect_garbage(10, 7, u64::MAX, &trash_into(directory.path()))
+        .expect("collect");
+    assert_eq!(
+        std::fs::read_to_string(&other_path).expect("read"),
+        "agent\n",
+        "the decision writes its own files"
+    );
+    ledger
+        .add_layer("claude", gated, baseline, source, false)
+        .expect("the gate goes on");
+}
+
+#[test]
+fn a_session_that_started_again_is_not_dropped() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    ledger
+        .record_session(&session("claude", 1))
+        .expect("session");
+    ledger.end_session("claude", "done", 2).expect("end");
+    ledger.begin_turn("claude", 3).expect("turn");
+    // Chosen while the session was over, dropped when it is not.
+    assert!(!ledger.drop_reviewed_session("claude", true).expect("drop"));
+    assert_eq!(ledger.load().expect("load").sessions.len(), 1);
+}
+
+#[test]
+fn layer_ids_are_never_used_twice() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = Path::new("/project/a.txt");
+    let add = |ledger: &Ledger| {
+        ledger
+            .record_session(&session("claude", 1))
+            .expect("session");
+        let layer = ledger
+            .add_layer("claude", path, Some(b"a"), BaselineSource::Shadow, false)
+            .expect("layer");
+        ledger.end_session("claude", "done", 2).expect("end");
+        assert!(ledger.drop_reviewed_session("claude", true).expect("drop"));
+        layer
+    };
+    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let (first, second) = (add(&ledger), add(&ledger));
+    drop(ledger);
+    let third = add(&Ledger::open(directory.path()).expect("reopen"));
+    assert!(first.0 < second.0 && second.0 < third.0);
+}
+
 /// A baseline blob is stored before its `file_layers` row. The intent file is what refers to
 /// it in that window, so garbage collection must not delete it.
 #[test]
 fn garbage_collection_keeps_a_baseline_blob_named_only_by_an_intent() {
     let directory = tempfile::tempdir().expect("temporary directory");
-    let ledger = Ledger::open(directory.path()).expect("open ledger");
+    let ledger = Arc::new(Ledger::open(directory.path()).expect("open ledger"));
     ledger
         .record_session(&session("claude", 1))
         .expect("session");

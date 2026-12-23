@@ -816,11 +816,25 @@ pub mod agent_review {
     }
 }
 
+pub mod code_graph {
+    gpui::actions!(
+        code_graph,
+        [
+            /// Shows what is related to the symbol at the cursor: code, your notes and history.
+            OpenCodeGraph
+        ]
+    );
+}
+
 pub mod agent {
     pub use agent_spi::AgentMode;
 
-    pub struct MenuAvailability(pub fn(&gpui::App) -> bool);
+    struct MenuAvailability(fn(&gpui::App) -> bool);
     impl gpui::Global for MenuAvailability {}
+
+    pub fn set_menu_availability(check: fn(&gpui::App) -> bool, cx: &mut gpui::App) {
+        cx.set_global(MenuAvailability(check));
+    }
 
     pub fn menu_available(cx: &gpui::App) -> bool {
         cx.try_global::<MenuAvailability>()
@@ -835,6 +849,14 @@ pub mod agent {
         File {
             display_path: String,
             path: std::path::PathBuf,
+        },
+        /// Lines are 1-based and inclusive.
+        Symbol {
+            display_path: String,
+            path: std::path::PathBuf,
+            start_line: u32,
+            end_line: u32,
+            source: String,
         },
     }
 

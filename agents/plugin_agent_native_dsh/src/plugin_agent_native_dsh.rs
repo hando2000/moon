@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashSet},
+    iter,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -133,7 +134,7 @@ struct NativeLoopCore {
     provider: Arc<dyn ModelProvider>,
     tools: Arc<BTreeMap<String, RegisteredTool>>,
     sandbox_selection: Option<Arc<SandboxSelection>>,
-    history: Arc<tokio::sync::Mutex<Vec<ModelMessage>>>,
+    history: Arc<tokio::sync::Mutex<History>>,
     max_steps: u32,
     default_model: Option<String>,
     live: Arc<LiveSettings>,
@@ -346,9 +347,7 @@ impl NativeLoopCore {
                     result = run => Some(result),
                 }
             };
-            // A provider that refused these messages would refuse them again with the next prompt.
-            let keep_history =
-                !matches!(&result, Some(Err(error)) if error.is::<RequestRejected>());
+            let refused = matches!(&result, Some(Err(error)) if error.is::<RequestRejected>());
             let (status, outcome, error) = match result {
                 None => (DoneStatus::Interrupted, TurnOutcome::Stopped, None),
                 Some(Ok(outcome)) => (DoneStatus::Completed, outcome, None),
@@ -358,7 +357,7 @@ impl NativeLoopCore {
                     Some(redact_secrets(&redact_command(&error.to_string()))),
                 ),
             };
-            runner.turn.save_history(keep_history);
+            runner.turn.save_history(refused);
             let record = runner.turn.record(outcome, &runner.environment.pieces);
             if let Err(error) = runner.emit(AgentEvent::TurnRecorded { record }).await {
                 log::error!(
@@ -396,7 +395,7 @@ struct TurnRunner {
     provider: Arc<dyn ModelProvider>,
     tools: Arc<BTreeMap<String, RegisteredTool>>,
     sandbox_selection: Option<Arc<SandboxSelection>>,
-    history: Arc<tokio::sync::Mutex<Vec<ModelMessage>>>,
+    history: Arc<tokio::sync::Mutex<History>>,
     environment: Arc<SessionEnvironment>,
     controls: RunControls,
     output: mpsc::Sender<Result<AgentEvent, HarnessError>>,
@@ -411,8 +410,10 @@ struct TurnState {
     started_at: SystemTime,
     model: Option<String>,
     /// Held for the whole turn. `None` when the turn leaves no history behind.
-    history: Option<tokio::sync::OwnedMutexGuard<Vec<ModelMessage>>>,
+    history: Option<tokio::sync::OwnedMutexGuard<History>>,
     messages: Vec<ModelMessage>,
+    /// How many of `messages` the provider took with the last request it accepted in this turn.
+    accepted: Option<usize>,
     /// The reply being streamed, not yet part of `messages`.
     partial_text: String,
     request: Option<RequestUsage>,
@@ -421,6 +422,15 @@ struct TurnState {
     tools: Vec<ToolEvent>,
     check_passed: Option<bool>,
     failed_checks: u32,
+}
+
+/// The conversation a chat's next prompt continues.
+#[derive(Default)]
+struct History {
+    messages: Vec<ModelMessage>,
+    /// The provider refused the last request it judged. If it refuses the next prompt too, these
+    /// messages are the likely cause.
+    refused: bool,
 }
 
 /// Token counts of the request in flight.
@@ -437,6 +447,7 @@ impl TurnState {
             model,
             history: None,
             messages: Vec::new(),
+            accepted: None,
             partial_text: String::new(),
             request: None,
             usage: TokenUsage::default(),
@@ -458,14 +469,28 @@ impl TurnState {
         }
     }
 
-    fn save_history(&mut self, keep: bool) {
-        if let Some(mut history) = self.history.take()
-            && keep
-        {
-            let mut messages = std::mem::take(&mut self.messages);
-            close_open_messages(&mut messages, std::mem::take(&mut self.partial_text));
-            *history = messages;
+    fn save_history(&mut self, refused: bool) {
+        let Some(mut history) = self.history.take() else {
+            return;
+        };
+        history.refused = refused || (history.refused && self.accepted.is_none());
+        let mut messages = std::mem::take(&mut self.messages);
+        let mut unanswered = INTERRUPTED_TOOL;
+        if refused {
+            // A provider that refused these messages would refuse them again with the next prompt.
+            // What it had accepted stays, with its reply to that.
+            let Some(accepted) = self.accepted else {
+                return;
+            };
+            messages.truncate(accepted + 1);
+            unanswered = REFUSED_TOOL_RESULT;
         }
+        close_open_messages(
+            &mut messages,
+            std::mem::take(&mut self.partial_text),
+            unanswered,
+        );
+        history.messages = messages;
     }
 
     fn record(&mut self, outcome: TurnOutcome, pieces: &[Arc<dyn ResultTransform>]) -> TurnRecord {
@@ -499,9 +524,14 @@ fn unix_millis(time: SystemTime) -> i64 {
         .unwrap_or_default()
 }
 
+const INTERRUPTED_TOOL: &str =
+    "Interrupted before this tool finished. It may have made some of its changes.";
+const HISTORY_LEFT_OUT: &str = "The model provider refused the earlier messages of this chat, so some or all of them are left out from now on. The model no longer knows what they said.\n\n";
+const REFUSED_TOOL_RESULT: &str = "This tool ran and may have made changes, but the model provider refused the request with its result, so the result is left out.";
+
 /// Makes a conversation that stopped anywhere one that providers accept: every tool call has a
-/// result, and the next prompt follows a reply.
-fn close_open_messages(messages: &mut Vec<ModelMessage>, partial_text: String) {
+/// result, which is `unanswered` where there was none, and the next prompt follows a reply.
+fn close_open_messages(messages: &mut Vec<ModelMessage>, partial_text: String, unanswered: &str) {
     if !partial_text.is_empty() {
         messages.push(ModelMessage::Assistant {
             text: partial_text,
@@ -523,18 +553,16 @@ fn close_open_messages(messages: &mut Vec<ModelMessage>, partial_text: String) {
                 _ => None,
             })
             .collect::<HashSet<_>>();
-        let unanswered = tool_calls
+        let results = tool_calls
             .iter()
             .filter(|call| !answered.contains(call.id.as_str()))
             .map(|call| ModelMessage::ToolResult {
                 call_id: call.id.clone(),
-                content:
-                    "Interrupted before this tool finished. It may have made some of its changes."
-                        .into(),
+                content: unanswered.into(),
                 is_error: true,
             })
             .collect::<Vec<_>>();
-        messages.extend(unanswered);
+        messages.extend(results);
     }
     if matches!(messages.last(), Some(ModelMessage::User(_))) {
         messages.push(ModelMessage::Assistant {
@@ -542,6 +570,35 @@ fn close_open_messages(messages: &mut Vec<ModelMessage>, partial_text: String) {
             tool_calls: Vec::new(),
         });
     }
+}
+
+/// What to send instead of a refused conversation that ends with a new prompt: without the turn
+/// before that prompt, then only the later half of the turns, then the prompt alone.
+fn shorter_conversations(messages: &[ModelMessage]) -> Vec<Vec<ModelMessage>> {
+    let turns: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| matches!(message, ModelMessage::User(_)))
+        .map(|(index, _)| index)
+        .collect();
+    let [earlier @ .., prompt] = turns.as_slice() else {
+        return Vec::new();
+    };
+    let Some(last) = earlier.last() else {
+        return Vec::new();
+    };
+    let (history, prompt) = messages.split_at(*prompt);
+    let without_last = history.get(..*last).unwrap_or_default();
+    let later_half = earlier
+        .get(earlier.len() / 2)
+        .and_then(|start| history.get(*start..))
+        .unwrap_or_default();
+    [without_last, later_half]
+        .into_iter()
+        .filter(|kept| !kept.is_empty() && kept.len() < history.len())
+        .chain([Default::default()])
+        .map(|kept| kept.iter().chain(prompt).cloned().collect())
+        .collect()
 }
 
 fn estimate_request(request: &ModelCompletionRequest) -> u64 {
@@ -681,7 +738,7 @@ impl TurnRunner {
         };
         let history = self.history.clone().lock_owned().await;
         if !request.ephemeral {
-            self.turn.messages = history.clone();
+            self.turn.messages = history.messages.clone();
             self.turn.history = Some(history);
         }
         self.turn.messages.push(ModelMessage::User(request.prompt));
@@ -719,11 +776,9 @@ impl TurnRunner {
                 },
             };
             self.turn.steps += 1;
-            let estimated_input = estimate_request(&completion);
-            let mut stream = self
-                .provider
-                .stream_completion(completion, context.cancellation.clone())
-                .await?;
+            let (mut stream, estimated_input) =
+                self.request_completion(completion, &context).await?;
+            self.turn.accepted = Some(self.turn.messages.len());
             // Counted only once the provider accepted the request.
             self.turn.request = Some(RequestUsage {
                 estimated_input,
@@ -805,7 +860,7 @@ impl TurnRunner {
                     );
                     self.emit(AgentEvent::TextDelta { text: text.clone() })
                         .await?;
-                    close_open_messages(&mut self.turn.messages, String::new());
+                    close_open_messages(&mut self.turn.messages, String::new(), INTERRUPTED_TOOL);
                     self.turn.messages.push(ModelMessage::Assistant {
                         text,
                         tool_calls: Vec::new(),
@@ -819,6 +874,58 @@ impl TurnRunner {
         })
         .await?;
         Ok(TurnOutcome::Budget)
+    }
+
+    /// Asks for the next reply. When the provider refuses a prompt right after it refused another
+    /// one, the chat could never go on, so earlier messages are left out until it accepts.
+    async fn request_completion(
+        &mut self,
+        completion: ModelCompletionRequest,
+        context: &ToolExecutionContext,
+    ) -> Result<(BoxStream<'static, Result<ModelStreamChunk>>, u64)> {
+        let refused_before = self
+            .turn
+            .history
+            .as_ref()
+            .is_some_and(|history| history.refused);
+        let retries = if refused_before && self.turn.accepted.is_none() {
+            shorter_conversations(&completion.messages)
+        } else {
+            Vec::new()
+        };
+        let ModelCompletionRequest {
+            settings,
+            messages,
+            tools,
+        } = completion;
+        let mut refusal = None;
+        for messages in iter::once(messages).chain(retries) {
+            let request = ModelCompletionRequest {
+                settings: settings.clone(),
+                messages: messages.clone(),
+                tools: tools.clone(),
+            };
+            let input = estimate_request(&request);
+            match self
+                .provider
+                .stream_completion(request, context.cancellation.clone())
+                .await
+            {
+                Ok(stream) => {
+                    if refusal.is_some() {
+                        self.turn.messages = messages;
+                        self.emit(AgentEvent::TextDelta {
+                            text: HISTORY_LEFT_OUT.into(),
+                        })
+                        .await?;
+                    }
+                    return Ok((stream, input));
+                }
+                Err(error) if error.is::<RequestRejected>() => refusal = refusal.or(Some(error)),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(refusal.unwrap_or_else(|| anyhow!("the model provider was not asked")))
     }
 
     fn count_output(&mut self, tokens: u64) {

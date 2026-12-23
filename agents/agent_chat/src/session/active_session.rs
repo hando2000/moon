@@ -168,6 +168,26 @@ pub struct AgentSession {
     pub(super) active_at: Instant,
 }
 
+/// A tool an extension adds never replaces one Moon provides under the same name.
+fn add_extension_tools(environment: &mut SessionEnvironment, cx: &App) {
+    for (id, tool) in agent_spi::agent_tool_registry(cx).all() {
+        let name = tool.definition().name;
+        let taken = environment
+            .tools
+            .iter()
+            .any(|existing| existing.definition().name == name);
+        if taken {
+            log::warn!(
+                "skipping tool {} from {}, because the model name {name} is already in use",
+                id.name,
+                id.owner
+            );
+        } else {
+            environment.tools.push(tool);
+        }
+    }
+}
+
 impl EventEmitter<SessionEvent> for AgentSession {}
 
 pub(super) const SESSION_LIMIT_NOTICE: &str =
@@ -1382,29 +1402,7 @@ impl AgentSession {
                 cx,
             )
         });
-        if let Some(pieces) = &turn_pieces {
-            environment.pieces.clone_from(&pieces.pieces);
-            environment.tools.extend_from_slice(&pieces.tools);
-        }
-        // A tool an extension adds never replaces one Moon provides under the same name.
-        for (id, tool) in agent_spi::agent_tool_registry(cx).all() {
-            let name = tool.definition().name;
-            let taken = environment
-                .tools
-                .iter()
-                .any(|existing| existing.definition().name == name);
-            if taken {
-                log::warn!(
-                    "skipping tool {} from {}, because the model name {name} is already in use",
-                    id.name,
-                    id.owner
-                );
-            } else {
-                environment.tools.push(tool);
-            }
-        }
         environment.sandbox_selection = self.native_sandbox.clone();
-        let environment = Arc::new(environment);
         if self.metadata.native_session_id.is_none() {
             self.metadata.context = None;
         }
@@ -1488,7 +1486,6 @@ impl AgentSession {
         let saved_reasons = saved_reject_reasons(&self.metadata.cwd, cx);
         let events = cx.spawn(async move |this, cx| {
             let _ide_tools = ide_tools;
-            let _turn_pieces = turn_pieces;
             if let Some((tracker,key,task)) = baseline {
                 let turn = match task.await {
                     Ok(turn) => turn,
@@ -1516,6 +1513,14 @@ impl AgentSession {
                 Some(saved_reasons) => saved_reasons.await.log_err().unwrap_or_default(),
                 None => Vec::new(),
             };
+            let turn_pieces = match turn_pieces {
+                Some(turn_pieces) => turn_pieces.await,
+                None => Default::default(),
+            };
+            environment.pieces.clone_from(&turn_pieces.pieces);
+            environment.tools.extend_from_slice(&turn_pieces.tools);
+            cx.update(|cx| add_extension_tools(&mut environment, cx));
+            let environment = Arc::new(environment);
             let Ok(run) = this.update(cx, |session,cx| {
                 session.reject_reasons.attach(&mut request.prompt, saved_reasons);
                 spawn_agent_work(cx, async move {

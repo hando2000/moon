@@ -323,7 +323,9 @@ pub async fn run_task(
     cx: &mut AsyncApp,
 ) -> Result<(RunRecord, Vec<RecordedReply>)> {
     checkout.reset(&task.base_commit).await?;
-    checkout.warm(task, options.warm_timeout).await?;
+    checkout
+        .warm(task, options.confinement, options.warm_timeout)
+        .await?;
     let (run_source, provider, replay) = match source {
         ModelSource::Live(provider) => (RunSource::Live, provider, None),
         ModelSource::Replay(replies) => {
@@ -416,12 +418,10 @@ async fn run_agent(
     .context("the settings of the branch are not valid")?;
     let project = app.open(root, cx).await?;
     // Both sessions answer the tools' requests, so they must outlive the turn.
-    let (tools, pieces) = cx.update(|cx| {
-        (
-            IdeToolSession::new(&project, cx),
-            TurnPieces::for_turn(&project, root, Some(&options.model), cx),
-        )
-    });
+    let tools = cx.update(|cx| IdeToolSession::new(&project, cx));
+    let pieces = cx
+        .update(|cx| TurnPieces::for_turn(&project, root, Some(&options.model), cx))
+        .await;
     let enabled = pieces
         .pieces
         .iter()
@@ -555,7 +555,9 @@ pub async fn validate_task(
     for commit in [&task.base_commit, &task.fix_commit] {
         checkout.reset(commit).await?;
         // Fails when the commit does not build at all, which would look like a failing check.
-        checkout.warm(task, options.warm_timeout).await?;
+        checkout
+            .warm(task, options.confinement, options.warm_timeout)
+            .await?;
         outcomes.push(
             checkout
                 .check(task, options.confinement, options.check_timeout)

@@ -45,9 +45,10 @@ pub struct NativeAgentSettingsContent {
     ///
     /// Default: 3
     pub max_failed_checks: Option<u32>,
-    /// Run the native agent's commands in a sandbox without network access that can only write
-    /// to `target/`. When off, commands run with your full access and Moon asks before each one,
-    /// unless the chat has full access.
+    /// Run the native agent's commands in a sandbox without network access that cannot write to
+    /// the project. Cargo builds into a directory that only these commands use. When off,
+    /// commands run with your full access and Moon asks before each one, unless the chat has full
+    /// access.
     ///
     /// Default: true
     pub sandbox_commands: Option<bool>,

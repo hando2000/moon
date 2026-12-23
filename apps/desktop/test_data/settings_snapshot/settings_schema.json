@@ -7710,6 +7710,13 @@
           ],
           "description": "Whether to show active line endings button in the status bar.\n\nDefault: false"
         },
+        "symbols_button": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Whether to show the Symbols button, which tells whether code can be looked up by symbol,\nin the status bar.\n\nDefault: true"
+        },
         "active_encoding_button": {
           "anyOf": [
             {
@@ -10796,7 +10803,7 @@
             "boolean",
             "null"
           ],
-          "description": "Run the native agent's commands in a sandbox without network access that can only write\nto `target/`. When off, commands run with your full access and Moon asks before each one,\nunless the chat has full access.\n\nDefault: true"
+          "description": "Run the native agent's commands in a sandbox without network access that cannot write to\nthe project. Cargo builds into a directory that only these commands use. When off,\ncommands run with your full access and Moon asks before each one, unless the chat has full\naccess.\n\nDefault: true"
         },
         "harness": {
           "anyOf": [

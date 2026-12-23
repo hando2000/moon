@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use agent_sandbox::{SandboxLimits, SandboxPolicy};
+use agent_sandbox::{AgentTargets, SandboxLimits, SandboxPolicy};
 use agent_spi::{CancellationToken, SandboxCommand, SandboxOutput, SandboxProvider as _};
 use anyhow::{Context as _, Result, bail, ensure};
 use futures::FutureExt as _;
@@ -18,8 +18,9 @@ const TAIL_BYTES: usize = 4000;
 
 /// A copy of the source repository that holds one commit at a time.
 ///
-/// Only files that differ are rewritten when the commit changes, and `target/` stays, so that
-/// Cargo rebuilds what changed. The copy's Git history is that one commit, because the later
+/// Only files that differ are rewritten when the commit changes, and the build output stays, so
+/// that Cargo rebuilds what changed. Sandboxed commands build in the agent's own directory, others
+/// in `target/`. The copy's Git history is that one commit, because the later
 /// commits contain the answers.
 pub struct Checkout {
     source: PathBuf,
@@ -143,13 +144,32 @@ impl Checkout {
         Ok(())
     }
 
-    /// Builds what the task's check needs. The checkout must hold a commit nobody has edited,
-    /// because this runs outside the sandbox: it may have to download dependencies.
-    pub async fn warm(&self, task: &Task, timeout: Duration) -> Result<()> {
+    /// Builds what the agent's commands and the task's check need, where they will build it, so
+    /// that the first of them does not pay for a cold build. The checkout must hold a commit
+    /// nobody has edited, because its dependencies are downloaded outside the sandbox.
+    pub async fn warm(
+        &self,
+        task: &Task,
+        confinement: Confinement,
+        timeout: Duration,
+    ) -> Result<()> {
         let Some(command) = &task.warm else {
             return Ok(());
         };
-        let output = self.execute(command, Confinement::Host, timeout).await?;
+        // The sandbox has no network. This runs no code of the project.
+        if confinement == Confinement::Sandbox && self.root.join("Cargo.lock").exists() {
+            let output = self
+                .execute("cargo fetch --locked", Confinement::Host, timeout)
+                .await?;
+            if output.exit_code != Some(0) {
+                log::warn!(
+                    "could not download the dependencies of {}: {}",
+                    task.id,
+                    tail(&output)
+                );
+            }
+        }
+        let output = self.execute(command, confinement, timeout).await?;
         ensure!(
             output.exit_code == Some(0),
             "preparing the build for {} failed: {}",
@@ -272,10 +292,15 @@ impl Checkout {
             return Ok(());
         }
         let target = self.root.join("target");
-        log::warn!("low disk space: deleting {}", target.display());
+        log::warn!(
+            "low disk space: deleting what was built for {}",
+            self.root.display()
+        );
         smol::fs::remove_dir_all(&target).await?;
         smol::fs::create_dir_all(&target).await?;
         smol::fs::write(self.root.join(MARKER), "").await?;
+        let root = self.root.clone();
+        smol::unblock(move || AgentTargets::default().clear(&root)).await?;
         let free = self.free_gigabytes().await?;
         if free < minimum_gigabytes {
             bail!(
@@ -346,6 +371,47 @@ mod tests {
         assert!(ran_no_tests("running 0 tests\n\nrunning 0 tests\n"));
         assert!(!ran_no_tests("running 0 tests\nrunning 1 test\n"));
         assert!(!ran_no_tests("a script that runs no Rust tests"));
+    }
+
+    #[test]
+    fn warming_up_builds_where_the_agents_commands_do() {
+        smol::block_on(async {
+            if Confinement::detect().await != Confinement::Sandbox {
+                return;
+            }
+            let directory = tempfile::tempdir().expect("directory");
+            let source = directory.path().join("source");
+            std::fs::create_dir(&source).expect("source");
+            let checkout = Checkout::new(&source, &directory.path().join("workspace"))
+                .await
+                .expect("checkout");
+            let task = Task {
+                id: "task".into(),
+                base_commit: String::new(),
+                fix_commit: String::new(),
+                prompt: String::new(),
+                check: "test -e \"$CARGO_TARGET_DIR/warm\"".into(),
+                warm: Some("echo x > \"$CARGO_TARGET_DIR/warm\"".into()),
+                check_files: Vec::new(),
+            };
+            let timeout = Duration::from_secs(60);
+            for confinement in [Confinement::Sandbox, Confinement::Host] {
+                checkout
+                    .warm(&task, confinement, timeout)
+                    .await
+                    .expect("warm");
+                let outcome = checkout
+                    .check(&task, confinement, timeout)
+                    .await
+                    .expect("check");
+                assert!(outcome.passed, "{confinement:?}: {}", outcome.output_tail);
+                let in_project = checkout.root().join("target/warm").exists();
+                assert_eq!(in_project, confinement == Confinement::Host);
+            }
+            AgentTargets::default()
+                .clear(checkout.root())
+                .expect("clean up");
+        });
     }
 
     #[test]

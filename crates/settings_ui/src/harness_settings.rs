@@ -1,11 +1,11 @@
 //! The groups on the Agents page about what Moon adds around its own agent's model.
 
-use std::{path::Path, rc::Rc};
+use std::rc::Rc;
 
 use agent_changes::PieceStats;
 use agent_pieces::{
     ENCLOSING_SYMBOLS, FAILURE_PACKET, NATIVE_AGENT_PROFILE_ID, NativeAgentSettingsContent,
-    PieceChoices, READ_SYMBOL, piece_choice,
+    PieceChoices, READ_SYMBOL, REJECT_NOTES, piece_choice,
 };
 use agent_spi::{PieceId, PieceStage, RegisteredPiece, SandboxCapabilities};
 use gpui::{AnyElement, App, Div, FontWeight, SharedString, Task};
@@ -20,7 +20,7 @@ use crate::{
 const HARNESS: &str = "Harness";
 const SANDBOX: &str = "Sandbox and protected paths";
 const CHECKS: &str = "Checks";
-const PIECE_ORDER: [&str; 3] = [ENCLOSING_SYMBOLS, READ_SYMBOL, FAILURE_PACKET];
+const PIECE_ORDER: [&str; 4] = [ENCLOSING_SYMBOLS, READ_SYMBOL, FAILURE_PACKET, REJECT_NOTES];
 const SELF_FIX_CHOICES: [u32; 5] = [1, 2, 3, 5, 10];
 
 pub(crate) fn items() -> [SettingsPageItem; 6] {
@@ -143,6 +143,12 @@ fn piece_copy(piece: &RegisteredPiece) -> (SharedString, SharedString) {
             ui_text::text!("Failure context"),
             ui_text::text!("Sends the failing functions along with compiler errors."),
         ),
+        REJECT_NOTES => (
+            ui_text::text!("Your reject notes"),
+            ui_text::text!(
+                "Shows the agent why you rejected earlier changes to a function it reads. Needs Read by symbol."
+            ),
+        ),
         _ => (piece.title.into(), piece.description.into()),
     }
 }
@@ -168,6 +174,16 @@ fn measured_line(measurements: &Measurements, piece: &PieceId) -> (SharedString,
     } else {
         ui_text::text!("· {turns} turns", turns = stats.turns)
     };
+    if stats.applied == 0 && stats.timed_out > 0 {
+        return (
+            ui_text::text!(
+                "Too slow for {timed_out} of {runs} results, so nothing was added",
+                timed_out = stats.timed_out,
+                runs = stats.runs
+            ),
+            turns,
+        );
+    }
     if stats.applied == 0 {
         return (ui_text::text!("Nothing added yet"), turns);
     }
@@ -204,7 +220,9 @@ fn sandbox_description(
             Color::Warning,
         ),
         Some(SandboxCapabilities::FilesystemAndNetwork) if enabled => (
-            ui_text::text!("For DeepSeek's commands. No network. Writes limited to target/."),
+            ui_text::text!(
+                "For DeepSeek's commands. No network. They build in a folder of their own and can't write to the project."
+            ),
             Color::Placeholder,
         ),
         Some(SandboxCapabilities::FilesystemAndNetwork) => (
@@ -217,9 +235,7 @@ fn sandbox_description(
 }
 
 fn protected_names() -> SharedString {
-    agent_sandbox::protected_paths::protected_entries(Path::new(""))
-        .iter()
-        .map(|path| path.to_string_lossy())
+    agent_sandbox::protected_paths::protected_names()
         .collect::<Vec<_>>()
         .join("  ")
         .into()
@@ -608,7 +624,7 @@ impl SettingsWindow {
                     )
                     .child(description(
                         ui_text::text!(
-                            "Protected paths. Edits here always ask, except in chats with Full access."
+                            "Protected paths. Edits here always ask, and so do edits to code that runs during a build and to scripts that hooks or CI run, except in chats with Full access."
                         ),
                         Color::Placeholder,
                         cx,

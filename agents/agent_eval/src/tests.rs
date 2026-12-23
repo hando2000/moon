@@ -523,6 +523,13 @@ fn the_report_applies_the_rule_and_leaves_the_rest_not_run() {
 
     assert!(report.contains("| failure_packet | not run |"));
 
+    let mut unreported = records.clone();
+    unreported[1].turn.usage.source = UsageSource::Estimated;
+    let report = render(&unreported).expect("report");
+    assert!(!report.contains("keep:"), "{report}");
+    assert!(report.contains("1 of 12 pairs lack usage"), "{report}");
+    assert!(report.contains("does not count as improved"), "{report}");
+
     // An outage, a replay and a result of an older task must not fill the gap.
     let gap = &tasks.tasks[0];
     let mut outage = live_run(gap, Branch::A3, true, 1);

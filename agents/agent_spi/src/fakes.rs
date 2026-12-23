@@ -210,6 +210,12 @@ impl AgentSessionDirectory for FakeSessionDirectory {
         Ok(handle)
     }
 
+    fn default_agent(&self, _cx: &App) -> Option<AgentProfileId> {
+        self.provider_ready
+            .borrow()
+            .then(|| AgentProfileId::from("fake"))
+    }
+
     fn sessions(&self, _cx: &App) -> Vec<SessionSummary> {
         self.sessions.borrow().clone()
     }

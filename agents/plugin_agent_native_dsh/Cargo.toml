@@ -48,6 +48,7 @@ settings = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 text.workspace = true
 util.workspace = true
+zeroize.workspace = true
 
 [package.metadata.moon]
 ring = "plugin"

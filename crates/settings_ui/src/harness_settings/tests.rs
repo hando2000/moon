@@ -193,6 +193,12 @@ fn measurements_say_only_what_was_recorded() {
     );
     assert_eq!(line(&Measurements::Loaded(Vec::new())), "Not measured yet");
     assert_eq!(line(&loaded(1, 0)), "Nothing added yet · 1 turn");
+    let mut slow = stats(ENCLOSING_SYMBOLS, 1, 0);
+    slow.timed_out = 2;
+    assert_eq!(
+        line(&Measurements::Loaded(vec![slow])),
+        "Too slow for 2 of 20 results, so nothing was added · 1 turn"
+    );
     assert_eq!(
         line(&loaded(6, 14)),
         "+101 tokens per turn, added to 14 of 20 results · 6 turns"

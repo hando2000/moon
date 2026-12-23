@@ -295,8 +295,13 @@ pub fn decide(comparison: &Comparison) -> Decision {
             ),
         };
     }
+    // The pairs without usage are not a random part: long runs lose their report more often.
+    let tokens_count = comparison.pairs_without_usage == 0;
     let improved = [
-        (UNCACHED_INPUT, comparison.uncached_input),
+        (
+            UNCACHED_INPUT,
+            comparison.uncached_input.filter(|_| tokens_count),
+        ),
         (STEPS_TO_PASS, comparison.steps_to_pass),
     ]
     .into_iter()
@@ -304,9 +309,15 @@ pub fn decide(comparison: &Comparison) -> Decision {
     .map(|(name, _)| name)
     .collect::<Vec<_>>();
     if improved.is_empty() {
-        return Decision::Trying {
-            reason: "no target metric improves with an interval that excludes 0".into(),
-        };
+        let mut reason =
+            "no target metric improves with an interval that excludes 0".to_string();
+        if !tokens_count {
+            reason.push_str(&format!(
+                "; {UNCACHED_INPUT} does not count, because {} of {} pairs lack usage",
+                comparison.pairs_without_usage, comparison.paired_runs
+            ));
+        }
+        return Decision::Trying { reason };
     }
     Decision::Keep { improved }
 }
@@ -397,6 +408,20 @@ mod tests {
             decide(&both),
             Decision::Keep {
                 improved: vec![UNCACHED_INPUT, STEPS_TO_PASS]
+            }
+        );
+        // Which pairs lack usage can depend on the branch, so the rest is a biased sample.
+        let mut unreported = comparison();
+        unreported.pairs_without_usage = 1;
+        let Decision::Trying { reason } = decide(&unreported) else {
+            panic!("kept on part of the pairs");
+        };
+        assert!(reason.contains("1 of 120 pairs lack usage"), "{reason}");
+        unreported.steps_to_pass = estimate(-1.0, -2.0, -1.0);
+        assert_eq!(
+            decide(&unreported),
+            Decision::Keep {
+                improved: vec![STEPS_TO_PASS]
             }
         );
         let mut incomplete = comparison();

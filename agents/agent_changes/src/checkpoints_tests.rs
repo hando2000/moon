@@ -2,7 +2,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use agent_spi::{
@@ -15,6 +18,7 @@ use crate::{
     AgentChangeTracker, BaselineSource, HunkFilter, HunkStatus, KeptReason, NewNote,
     NotCapturedReason, NoteKind, RewindAction, RewindFailed, RewindOutcome, RewindPlan, SessionKey,
     TurnEnd, TurnId, content_hash,
+    disk_backend::WriteHooks,
     disk_backend_tests::{Harness, git, kill_child, plain_directory, repository, session},
     in_memory::InMemoryBackend,
     layers::FileLayers,
@@ -39,6 +43,38 @@ impl Harness {
             .await
             .expect("capture");
         self.agent_writes(session, name, content, cx).await;
+    }
+
+    async fn capture(&self, session: &SessionKey, name: &str, cx: &mut TestAppContext) {
+        let path = self.path(name);
+        self.tracker
+            .update(cx, |tracker, cx| {
+                tracker.capture_baseline(session, &path, cx)
+            })
+            .await
+            .expect("capture");
+    }
+
+    fn person_saves(&self, name: &str, content: &str, cx: &mut TestAppContext) {
+        let path = self.path(name);
+        fs::write(&path, content).expect("person save");
+        self.tracker.update(cx, |tracker, cx| {
+            tracker.note_person_saved(&path, content.to_owned(), cx)
+        });
+    }
+
+    /// The next gate or turn start sets the returned flag once it read what files hold, before
+    /// the tracker does anything with that.
+    fn watch_captures(&self) -> Arc<AtomicBool> {
+        let captured = Arc::new(AtomicBool::new(false));
+        self.backend.write_hooks.replace(Arc::new(WriteHooks {
+            after_capture: Some(Box::new({
+                let captured = captured.clone();
+                move || captured.store(true, Ordering::Relaxed)
+            })),
+            ..WriteHooks::default()
+        }));
+        captured
     }
 
     async fn finish(&self, turn: TurnId, cx: &mut TestAppContext) {
@@ -70,6 +106,19 @@ impl Harness {
             .update(cx, |tracker, cx| tracker.undo(outcome.decision, cx))
             .await
     }
+}
+
+fn run_until_captured(captured: &AtomicBool, cx: &mut TestAppContext) {
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(30) {
+        if captured.load(Ordering::Relaxed) {
+            return;
+        }
+        if !cx.executor().tick() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    panic!("nothing was captured");
 }
 
 fn restored(plan: &RewindPlan) -> Vec<(String, RewindAction)> {
@@ -349,6 +398,180 @@ async fn a_noted_edit_by_the_person_during_a_turn_is_never_rewound(cx: &mut Test
     assert_eq!(plan.kept.len(), 1);
     assert_eq!(name_of(&plan.kept[0].abs_path), "mixed.txt");
     assert_eq!(plan.kept[0].reason, KeptReason::EditedBetween);
+}
+
+#[gpui::test]
+async fn a_save_between_the_gate_and_the_write_is_never_taken_for_the_agent_s(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let files = [("a.txt", "one\ntwo\n"), ("b.txt", "one\ntwo\n")];
+    let (directory, root) = repository(&files);
+    let mut harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    let turn = harness.begin_turn(&claude, cx).await;
+    for (name, _) in files {
+        harness.capture(&claude, name, cx).await;
+        harness.person_saves(name, "one\ntwo\nmine\n", cx);
+        harness
+            .agent_writes(&claude, name, "ONE\ntwo\nmine\n", cx)
+            .await;
+    }
+    // The agent creates a file that the person made since the gate.
+    harness.capture(&claude, "new.txt", cx).await;
+    harness.person_saves("new.txt", "mine\n", cx);
+    harness
+        .agent_writes(&claude, "new.txt", "mine\nagent\n", cx)
+        .await;
+    harness.finish(turn, cx).await;
+
+    let plan = harness.plan(&claude, 1, cx).await;
+    assert!(
+        plan.restore
+            .iter()
+            .all(|file| file.action == RewindAction::Restore),
+        "{plan:?}"
+    );
+    let outcome = harness.rewind(plan, cx).await.expect("rewind");
+    for (name, _) in files {
+        assert_eq!(harness.read(name).as_deref(), Some("one\ntwo\nmine\n"));
+    }
+    assert_eq!(harness.read("new.txt").as_deref(), Some("mine\n"));
+    harness.undo(&outcome, cx).await.expect("undo");
+
+    harness.restart(cx).await;
+    harness.reject_all(&claude, cx).await.expect("reject");
+    for (name, _) in files {
+        assert_eq!(harness.read(name).as_deref(), Some("one\ntwo\nmine\n"));
+    }
+    assert_eq!(harness.read("new.txt").as_deref(), Some("mine\n"));
+}
+
+#[gpui::test]
+async fn a_save_while_the_gate_captures_is_never_taken_for_the_agent_s(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "one\ntwo\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    let turn = harness.begin_turn(&claude, cx).await;
+    let path = harness.path("a.txt");
+    let captured = harness.watch_captures();
+    let capture = harness.tracker.update(cx, |tracker, cx| {
+        tracker.capture_baseline(&claude, &path, cx)
+    });
+    run_until_captured(&captured, cx);
+    harness.person_saves("a.txt", "one\ntwo\nmine\n", cx);
+    capture.await.expect("capture");
+    harness
+        .agent_writes(&claude, "a.txt", "ONE\ntwo\nmine\n", cx)
+        .await;
+    harness.finish(turn, cx).await;
+    let plan = harness.plan(&claude, 1, cx).await;
+    assert_eq!(plan.restore[0].target.as_deref(), Some("one\ntwo\nmine\n"));
+    harness.reject_all(&claude, cx).await.expect("reject");
+    assert_eq!(harness.read("a.txt").as_deref(), Some("one\ntwo\nmine\n"));
+}
+
+/// A command line agent reports a write after it happened, so a person can save in between.
+#[gpui::test]
+async fn a_save_over_a_write_not_yet_reported_is_kept(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let files = [("before.txt", "one\ntwo\n"), ("after.txt", "one\ntwo\n")];
+    let (directory, root) = repository(&files);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    let turn = harness.begin_turn(&claude, cx).await;
+    for (name, _) in files {
+        harness.capture(&claude, name, cx).await;
+        fs::write(harness.path(name), "ONE\ntwo\n").expect("agent write");
+    }
+    // One save is noted before the report arrives, the other while it is being recorded.
+    harness.person_saves("before.txt", "ONE\ntwo\nmine\n", cx);
+    harness.backend.flushed().await;
+    for (name, _) in files {
+        let path = harness.path(name);
+        harness.tracker.update(cx, |tracker, cx| {
+            tracker.record_agent_write(&claude, &path, None, cx)
+        });
+        if name == "after.txt" {
+            harness.person_saves(name, "ONE\ntwo\nmine\n", cx);
+        }
+    }
+    harness.finish(turn, cx).await;
+
+    let plan = harness.plan(&claude, 1, cx).await;
+    assert!(plan.restore.is_empty(), "{plan:?}");
+    assert_eq!(plan.kept.len(), 2, "{plan:?}");
+    // What the agent changed still shows, but not as something Reject may throw away.
+    let hunks = harness.hunks(HunkFilter::Project, cx);
+    assert!(hunks.len() >= 2);
+    assert!(
+        hunks
+            .iter()
+            .all(|hunk| matches!(hunk.status, HunkStatus::Conflicted { .. })),
+        "{hunks:?}"
+    );
+}
+
+#[gpui::test]
+async fn a_command_after_the_person_s_save_does_not_hide_it(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    let turn = harness.begin_turn(&claude, cx).await;
+    harness.gated_write(&claude, "a.txt", "A\n", cx).await;
+    harness.gated_write(&claude, "b.txt", "B\n", cx).await;
+    harness.person_saves("a.txt", "A\nmine\n", cx);
+    harness.backend.flushed().await;
+    fs::write(harness.path("a.txt"), "A;\nmine;\n").expect("formatter");
+    harness.finish(turn, cx).await;
+
+    let plan = harness.plan(&claude, 1, cx).await;
+    assert_eq!(
+        restored(&plan),
+        [("b.txt".to_owned(), RewindAction::Restore)]
+    );
+    assert_eq!(plan.kept.len(), 1);
+    assert_eq!(name_of(&plan.kept[0].abs_path), "a.txt");
+    assert_eq!(plan.kept[0].reason, KeptReason::EditedBetween);
+}
+
+#[gpui::test]
+async fn a_save_while_the_turn_starts_is_part_of_its_start(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let files = [
+        ("gated.txt", "one\n"),
+        ("ungated.txt", "one\n"),
+        ("command.txt", "one\n"),
+    ];
+    let (directory, root) = repository(&files);
+    let harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    let worktrees: Vec<Arc<Path>> = vec![harness.root.clone().into()];
+    let captured = harness.watch_captures();
+    let begin = harness.tracker.update(cx, |tracker, cx| {
+        tracker.begin_turn(claude.clone(), &worktrees, cx)
+    });
+    run_until_captured(&captured, cx);
+    for (name, _) in files {
+        harness.person_saves(name, "one\nmine\n", cx);
+    }
+    let turn = begin.await.expect("begin turn");
+    harness
+        .gated_write(&claude, "gated.txt", "ONE\nmine\n", cx)
+        .await;
+    harness
+        .agent_writes(&claude, "ungated.txt", "ONE\nmine\n", cx)
+        .await;
+    fs::write(harness.path("command.txt"), "ONE\nmine\n").expect("command");
+    harness.finish(turn, cx).await;
+
+    let plan = harness.plan(&claude, 1, cx).await;
+    assert_eq!(plan.restore.len(), 3, "{plan:?}");
+    for file in &plan.restore {
+        assert_eq!(file.target.as_deref(), Some("one\nmine\n"), "{file:?}");
+    }
 }
 
 #[gpui::test]
@@ -945,7 +1168,7 @@ async fn turn_records_are_saved_and_summed(cx: &mut TestAppContext) {
 #[test]
 fn old_measurements_and_checkpoints_expire_and_live_blobs_stay() {
     let directory = tempfile::tempdir().expect("temporary directory");
-    let ledger = Ledger::open(directory.path()).expect("open");
+    let ledger = Arc::new(Ledger::open(directory.path()).expect("open"));
     let path = Path::new("/project/a.txt");
     let text = |text: &str| crate::checkpoints::FileState::from_text(Some(text.to_owned()));
     let now = 200 * DAY;
@@ -1056,7 +1279,6 @@ fn stale_and_forgotten_notes_never_reach_a_model() {
     let project = directory.path();
     let file = project.join("retry.rs");
     fs::write(&file, "one\n").expect("file");
-    let hash = content_hash(b"one\n");
 
     let body = format!(
         "Keep\u{1b}[31m the\nold\u{202e} policy\u{0} {}",
@@ -1071,30 +1293,29 @@ fn stale_and_forgotten_notes_never_reach_a_model() {
             .is_err()
     );
     let notes = ledger
-        .notes_for_symbol(project, "retry::send", &hash)
+        .notes_for_symbol(project, &file, "retry::send", "one\n")
         .expect("notes");
     assert_eq!(notes.len(), 1);
     assert!(!notes[0].stale);
     assert_eq!(notes[0].kind, NoteKind::RejectReason);
     assert_eq!(notes[0].body.chars().count(), crate::NOTE_LENGTH_LIMIT);
     assert!(notes[0].body.starts_with("Keep[31m the old policy é"));
-    let for_model = |hash: &str| {
+    let for_model = |text: &str| {
         ledger
-            .notes_for_model(project, "retry::send", hash)
+            .notes_for_model(project, &file, "retry::send", text)
             .expect("notes")
             .len()
     };
-    assert_eq!(for_model(&hash), 1);
+    assert_eq!(for_model("one\n"), 1);
 
     fs::write(&file, "two\n").expect("change");
-    let changed = content_hash(b"two\n");
     assert!(
         ledger
-            .notes_for_symbol(project, "retry::send", &changed)
+            .notes_for_symbol(project, &file, "retry::send", "two\n")
             .expect("notes")[0]
             .stale
     );
-    assert_eq!(for_model(&changed), 0);
+    assert_eq!(for_model("two\n"), 0);
     assert!(ledger.notes_for_project(project).expect("notes")[0].stale);
     assert!(
         ledger
@@ -1104,8 +1325,58 @@ fn stale_and_forgotten_notes_never_reach_a_model() {
     );
 
     ledger.forget_note(id, 9).expect("forget");
-    assert_eq!(for_model(&hash), 0);
+    assert_eq!(for_model("one\n"), 0);
     assert!(ledger.notes_for_project(project).expect("notes").is_empty());
+}
+
+#[test]
+fn a_note_outlives_small_edits_and_knows_its_turn_and_file() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let ledger = Ledger::open(directory.path().join("ledger")).expect("open");
+    let project = directory.path();
+    let file = project.join("retry.rs");
+    let lines = |range: std::ops::Range<u32>| {
+        range
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>()
+    };
+    fs::write(&file, lines(0..10)).expect("file");
+    ledger
+        .add_note(&note(project, &file, "keep it"), 7)
+        .expect("add");
+
+    let stale = |text: &str| {
+        let notes = ledger
+            .notes_for_symbol(project, &file, "retry::send", text)
+            .expect("notes");
+        assert_eq!(notes.len(), 1);
+        notes[0].stale
+    };
+    assert!(!stale(&lines(0..10)));
+    assert!(!stale(&format!("\n  {}added\n", lines(0..10))));
+    assert!(!stale(&lines(5..15)), "exactly half is still there");
+    assert!(stale(&lines(6..16)));
+    assert!(stale(&lines(0..40)), "the noted lines are a small part now");
+    assert!(stale(""));
+
+    let elsewhere = ledger
+        .notes_for_symbol(project, &project.join("other.rs"), "retry::send", "")
+        .expect("notes");
+    assert!(elsewhere.is_empty(), "a namesake in another file");
+
+    // Notes from before Moon kept the lines.
+    ledger
+        .connection
+        .lock()
+        .exec("UPDATE overlay_notes SET file_lines = NULL, turn_no = 3")
+        .expect("prepare")()
+    .expect("update");
+    assert!(!stale(&lines(0..10)));
+    assert!(stale(&format!("{}added\n", lines(0..10))));
+    assert_eq!(
+        ledger.notes_for_project(project).expect("notes")[0].turn_no,
+        Some(3)
+    );
 }
 
 #[gpui::test]
@@ -1177,7 +1448,7 @@ async fn the_in_memory_backend_rewinds_and_keeps_notes(cx: &mut TestAppContext) 
         .expect("note");
     let notes = tracker
         .read_with(cx, |tracker, cx| {
-            tracker.notes_for_symbol(Path::new("/p"), "retry::send", "other", cx)
+            tracker.notes_for_symbol(Path::new("/p"), a, "retry::send", "other", cx)
         })
         .await
         .expect("notes");
