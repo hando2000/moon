@@ -1,10 +1,11 @@
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
+    os::unix::{ffi::OsStrExt as _, fs::FileTypeExt as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
-use agent_spi::SandboxCommand;
+use agent_spi::{SandboxCommand, SandboxOutput};
 use anyhow::{Context as _, Result, ensure};
 
 use crate::{Access, Rule, SandboxPolicy, Staging};
@@ -74,18 +75,6 @@ pub(crate) fn command(
         mount("--ro-bind", &resolver, &resolver);
     }
 
-    let mut rules = rules.to_vec();
-    rules.extend(
-        unix_sockets()
-            .into_iter()
-            .filter(|path| is_visible(path, &rules))
-            .map(|path| Rule {
-                path,
-                access: Access::Hidden,
-            })
-            .collect::<Vec<_>>(),
-    );
-    crate::sort_rules(&mut rules);
     for (index, rule) in rules.iter().enumerate() {
         let outer = rules.get(..index).unwrap_or_default();
         match rule.access {
@@ -132,6 +121,36 @@ pub(crate) fn command(
     Ok(process)
 }
 
+/// Adds a rule for every listening socket the command could reach, and returns those sockets.
+pub(crate) fn hide_sockets(rules: &mut Vec<Rule>) -> Result<Vec<PathBuf>> {
+    let sockets: Vec<_> = unix_sockets()?
+        .into_iter()
+        .filter(|path| is_visible(path, rules))
+        .collect();
+    rules.extend(sockets.iter().map(|path| Rule {
+        path: path.clone(),
+        access: Access::Hidden,
+    }));
+    crate::sort_rules(rules);
+    Ok(sockets)
+}
+
+/// Whether bubblewrap gave up because another program removed its socket after it was listed. The
+/// command has not run in that case, so it is safe to start over.
+pub(crate) fn lost_a_socket(output: &SandboxOutput, sockets: &[PathBuf]) -> bool {
+    output.exit_code == Some(1)
+        && output.stdout.is_empty()
+        && output.stderr.starts_with(b"bwrap: Can't ")
+        && sockets.iter().any(|socket| {
+            let socket_path = socket.as_os_str().as_bytes();
+            !socket.exists()
+                && output
+                    .stderr
+                    .windows(socket_path.len())
+                    .any(|window| window == socket_path)
+        })
+}
+
 /// Mounts an empty directory rather than a tmpfs, so a deeper rule can still mount inside it.
 fn hide_directory(
     mount: &mut impl FnMut(&str, &Path, &Path),
@@ -163,19 +182,22 @@ fn is_visible(path: &Path, rules: &[Rule]) -> bool {
 
 /// Listening sockets elsewhere, such as Docker's in the home directory. One created after the
 /// command starts is not covered.
-fn unix_sockets() -> Vec<PathBuf> {
-    use std::os::unix::fs::FileTypeExt as _;
-    let Ok(table) = std::fs::read_to_string("/proc/net/unix") else {
-        return Vec::new();
-    };
-    table
-        .lines()
-        .filter_map(|line| line.get(line.find(" /")? + 1..))
-        .filter_map(|path| Path::new(path).canonicalize().ok())
+fn unix_sockets() -> Result<Vec<PathBuf>> {
+    let table = std::fs::read("/proc/net/unix").context("Cannot list Unix sockets to hide")?;
+    Ok(socket_paths(&table)
+        .filter_map(|path| path.canonicalize().ok())
         .filter(|path| {
             std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
         })
-        .collect()
+        .collect())
+}
+
+/// A socket's name can hold any bytes, so the table is not always text.
+fn socket_paths(table: &[u8]) -> impl Iterator<Item = &Path> {
+    table.split(|byte| *byte == b'\n').filter_map(|line| {
+        let start = line.windows(2).position(|pair| pair == b" /")? + 1;
+        Some(Path::new(OsStr::from_bytes(line.get(start..)?)))
+    })
 }
 
 pub(crate) fn kill_descendants(_: &Staging) {

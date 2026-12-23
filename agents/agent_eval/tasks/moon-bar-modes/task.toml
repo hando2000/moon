@@ -1,0 +1,12 @@
+base = "9e64083a5b8d8f52eaedbb354bb8f6c0896d4244"
+fix = "2a4c00a7c4ce9f9e066db8d16e7d1b1705410bb8"
+prompt = """
+The Moon Bar is one input for several kinds of search. In the `moon_actions` crate, add a public module `moon_bar` with the enum `MoonBarMode`: `Files`, `Commands`, `FileSymbols`, `WorkspaceSymbols`, `Text`, `Line`, `Ask` and `Picker(SharedString)`. Its method `prefix(&self) -> Option<&'static str>` returns what a person types to choose the mode: `>` for commands, `@` for symbols of the file, `#` for symbols of the workspace, `%` for text, `:` for a line and `/` to ask an agent. Files and pickers have none. Also add an action `Toggle` in the namespace `moon_bar`, with the field `mode: Option<MoonBarMode>`.
+"""
+check = "cargo test -p moon_actions --lib eval_check"
+warm = "cargo test -p moon_actions --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "core/moon_actions/src/lib.rs"
+mode = "append"

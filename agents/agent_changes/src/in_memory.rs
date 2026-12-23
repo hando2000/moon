@@ -177,9 +177,9 @@ use crate::{
     AgentChangeTracker, AgentHunk, BaselineSource, ChangeEvent, ChangeTrackerBackend, HunkFilter,
     HunkId, HunkStatus, HunkText, NewNote, NoteId, OverlayNote, PieceStats, Resolution,
     RewindFailed, RewindOutcome, RewindPlan, SessionKey, StoredTurnRecord, TurnEnd, TurnId,
-    TurnSummary,
+    TurnPrompt, TurnSummary,
     checkpoints::{
-        Checkpoint, FileState, RewindInput, clean_note_text, line_changes, plan_rewind,
+        Checkpoint, FileState, NotedFile, RewindInput, clean_note_text, line_changes, plan_rewind,
         summarize_pieces,
     },
     content_hash,
@@ -187,7 +187,7 @@ use crate::{
 use agent_spi::{TurnOutcome, TurnRecord};
 use gpui::{App, Context, Task};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
@@ -220,6 +220,8 @@ struct MemoryTurn {
     files: BTreeMap<PathBuf, Checkpoint>,
     outcome: Option<TurnOutcome>,
     record: Option<TurnRecord>,
+    prompt: Option<TurnPrompt>,
+    checkpoints_lost: bool,
 }
 
 #[derive(Clone, Default)]
@@ -233,7 +235,7 @@ struct BackendState {
     files: HashMap<PathBuf, String>,
     history: Vec<MemoryTurn>,
     checkpoint_texts: HashMap<String, String>,
-    notes: Vec<(PathBuf, OverlayNote, String)>,
+    notes: Vec<(PathBuf, OverlayNote, NotedFile)>,
     next_epoch: u64,
     next_turn: u64,
     next_decision: u64,
@@ -244,6 +246,7 @@ struct BackendState {
 pub struct InMemoryBackend {
     state: RefCell<BackendState>,
     person_saves: RefCell<Vec<(PathBuf, String)>>,
+    checkpoints_refused: Cell<Option<&'static str>>,
 }
 
 impl InMemoryBackend {
@@ -316,6 +319,12 @@ impl BackendState {
             turns.first().map(|turn| turn.turn_no) == Some(to_before_turn_no),
             "the session has no turn {to_before_turn_no}"
         );
+        if let Some(turn) = turns.iter().find(|turn| turn.checkpoints_lost) {
+            return Err(anyhow!(
+                "the checkpoints of turn {} are no longer kept",
+                turn.turn_no
+            ));
+        }
         let mut files: BTreeMap<PathBuf, Vec<Checkpoint>> = BTreeMap::new();
         for turn in &turns {
             for (path, checkpoint) in &turn.files {
@@ -409,6 +418,24 @@ impl InMemoryBackend {
             Some(content) => state.files.insert(path.into(), content.to_owned()),
             None => state.files.remove(&path.into()),
         };
+    }
+
+    /// Act as if the turn's checkpoints had expired.
+    pub fn lose_checkpoints(&self, turn: TurnId) {
+        if let Some(turn) = self
+            .state
+            .borrow_mut()
+            .history
+            .iter_mut()
+            .find(|entry| entry.id == turn)
+        {
+            turn.checkpoints_lost = true;
+        }
+    }
+
+    /// Act as if the ledger could not keep checkpoints.
+    pub fn refuse_checkpoints(&self, reason: &'static str) {
+        self.checkpoints_refused.set(Some(reason));
     }
 
     pub fn file(&self, path: &Path) -> Option<String> {
@@ -649,6 +676,8 @@ impl ChangeTrackerBackend for InMemoryBackend {
             files: BTreeMap::new(),
             outcome: None,
             record: None,
+            prompt: None,
+            checkpoints_lost: false,
         });
         state.turns.insert(id, session);
         Task::ready(Ok(id))
@@ -756,10 +785,11 @@ impl ChangeTrackerBackend for InMemoryBackend {
                 .collect::<std::collections::HashSet<_>>()
                 .len();
             cx.emit(ChangeEvent::SessionSummary {
-                session,
+                session: session.clone(),
                 pending: hunks.len(),
                 files,
             });
+            cx.emit(ChangeEvent::TurnsChanged { session });
         }
     }
     fn hunks(&self, filter: HunkFilter, _cx: &App) -> Vec<AgentHunk> {
@@ -880,7 +910,7 @@ impl ChangeTrackerBackend for InMemoryBackend {
     }
 
     fn checkpoints_unavailable(&self, _cx: &App) -> Option<gpui::SharedString> {
-        None
+        self.checkpoints_refused.get().map(Into::into)
     }
 
     fn rewind_plan(
@@ -988,7 +1018,7 @@ impl ChangeTrackerBackend for InMemoryBackend {
         &self,
         turn: TurnId,
         record: TurnRecord,
-        _cx: &mut Context<AgentChangeTracker>,
+        cx: &mut Context<AgentChangeTracker>,
     ) -> Task<Result<()>> {
         let mut state = self.state.borrow_mut();
         let Some(turn) = state.history.iter_mut().find(|entry| entry.id == turn) else {
@@ -996,6 +1026,26 @@ impl ChangeTrackerBackend for InMemoryBackend {
         };
         turn.outcome = Some(record.outcome);
         turn.record = Some(record);
+        cx.emit(ChangeEvent::TurnsChanged {
+            session: turn.session.clone(),
+        });
+        Task::ready(Ok(()))
+    }
+
+    fn describe_turn(
+        &self,
+        turn: TurnId,
+        prompt: TurnPrompt,
+        cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<()>> {
+        let mut state = self.state.borrow_mut();
+        let Some(turn) = state.history.iter_mut().find(|entry| entry.id == turn) else {
+            return Task::ready(Err(anyhow!("the turn was never started")));
+        };
+        turn.prompt = Some(prompt);
+        cx.emit(ChangeEvent::TurnsChanged {
+            session: turn.session.clone(),
+        });
         Task::ready(Ok(()))
     }
 
@@ -1048,6 +1098,8 @@ impl ChangeTrackerBackend for InMemoryBackend {
                     additions,
                     deletions,
                     check_passed: turn.record.as_ref().and_then(|record| record.check_passed),
+                    checkpointed: !turn.checkpoints_lost,
+                    prompt: turn.prompt.clone(),
                 }
             })
             .collect()))
@@ -1067,10 +1119,10 @@ impl ChangeTrackerBackend for InMemoryBackend {
 
     fn add_note(&self, note: NewNote, _cx: &App) -> Task<Result<NoteId>> {
         let mut state = self.state.borrow_mut();
-        let Some(hash) = state
+        let Some(file) = state
             .files
             .get(&note.abs_path)
-            .map(|text| content_hash(text.as_bytes()))
+            .map(|text| NotedFile::new(text.as_bytes()))
         else {
             return Task::ready(Err(anyhow!("no in-memory file for the note")));
         };
@@ -1079,6 +1131,11 @@ impl ChangeTrackerBackend for InMemoryBackend {
         if body.is_empty() || symbol_path.is_empty() {
             return Task::ready(Err(anyhow!("a note needs text and a symbol")));
         }
+        let turn_no = state
+            .history
+            .iter()
+            .find(|turn| Some(turn.id) == note.turn)
+            .map(|turn| turn.turn_no);
         let id = NoteId(state.notes.last().map_or(1, |(_, note, _)| note.id.0 + 1));
         state.notes.push((
             note.project_root,
@@ -1093,10 +1150,11 @@ impl ChangeTrackerBackend for InMemoryBackend {
                     .as_ref()
                     .map(|session| crate::disk_backend::session_id(session).into()),
                 turn: note.turn,
+                turn_no,
                 created_at: unix_now(),
                 stale: false,
             },
-            hash,
+            file,
         ));
         Task::ready(Ok(id))
     }
@@ -1104,19 +1162,23 @@ impl ChangeTrackerBackend for InMemoryBackend {
     fn notes_for_symbol(
         &self,
         project_root: &Path,
+        abs_path: &Path,
         symbol_path: &str,
-        current_file_hash: &str,
+        current_text: &str,
         _cx: &App,
     ) -> Task<Result<Vec<OverlayNote>>> {
         let symbol_path = clean_note_text(symbol_path);
+        let current = NotedFile::new(current_text.as_bytes());
         Task::ready(Ok(self
             .state
             .borrow()
             .notes
             .iter()
-            .filter(|(root, note, _)| root == project_root && note.symbol_path == symbol_path)
-            .map(|(_, note, hash)| OverlayNote {
-                stale: hash != current_file_hash,
+            .filter(|(root, note, _)| {
+                root == project_root && note.symbol_path == symbol_path && note.abs_path == abs_path
+            })
+            .map(|(_, note, noted)| OverlayNote {
+                stale: noted.changed_a_lot(&current),
                 ..note.clone()
             })
             .collect()))
@@ -1128,11 +1190,11 @@ impl ChangeTrackerBackend for InMemoryBackend {
             .notes
             .iter()
             .filter(|(root, ..)| root == project_root)
-            .map(|(_, note, hash)| OverlayNote {
+            .map(|(_, note, noted)| OverlayNote {
                 stale: state
                     .files
                     .get(&note.abs_path)
-                    .is_none_or(|text| content_hash(text.as_bytes()) != *hash),
+                    .is_none_or(|text| noted.changed_a_lot(&NotedFile::new(text.as_bytes()))),
                 ..note.clone()
             })
             .collect()))

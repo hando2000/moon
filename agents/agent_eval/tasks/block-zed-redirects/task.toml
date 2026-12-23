@@ -1,0 +1,12 @@
+base = "2a4c00a7c4ce9f9e066db8d16e7d1b1705410bb8"
+fix = "83d6044412bd8de5c5b345436d0f5c157569815c"
+prompt = """
+Moon must never contact Zed's servers. Make `ReqwestClient` refuse requests to `zed.dev` and all its subdomains, and also stop with an error when another server redirects to one of them. Other requests, and the redirect policies that callers can choose today, must keep working as they do now.
+"""
+check = "cargo test -p reqwest_client --lib eval_check"
+warm = "cargo test -p reqwest_client --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/reqwest_client/src/reqwest_client.rs"
+mode = "append"

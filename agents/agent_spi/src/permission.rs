@@ -123,12 +123,14 @@ pub struct CommandPattern {
 /// - P3: for `Edit` in Edit or Agent mode, every path's baseline is durable before `AllowOnce`;
 ///   Ask mode denies edits.
 /// - P5: an edit to a path that other tools execute or take configuration from (build scripts,
-///   Cargo manifests and configuration, Git metadata, agent settings) always asks.
+///   Cargo manifests and configuration, crates that run during a build, Git metadata, hooks and
+///   CI, agent settings) always asks.
 /// - P7: a command runs without asking only in Agent mode, inside the project, when the sandbox can
 ///   contain it and either the request is `contained` or an allowlist rule matches it. Commands
 ///   that need the network, are destructive, compound or unknown always ask. Rules do not apply
-///   when the agent's commands should have been contained but the sandbox is unavailable, or after
-///   an approved P5 edit until the person approves a command the rule covers.
+///   when the agent's commands should have been contained but the sandbox is unavailable. An
+///   approved P5 edit pauses every rule of the project, also in later turns, other sessions and
+///   after a restart, each until the person approves a command that rule covers.
 /// - P6: with no gate, adapters deny `Exec`, `Edit`, `Network` and `Mcp` instead of allowing.
 #[async_trait]
 pub trait PermissionGate: Send + Sync + 'static {

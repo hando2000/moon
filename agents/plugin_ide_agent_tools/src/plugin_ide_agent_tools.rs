@@ -1,3 +1,6 @@
+mod commands;
+mod files;
+
 use std::{
     path::{Component, Path},
     sync::Arc,
@@ -7,6 +10,7 @@ use agent_spi::{
     AgentTool, CancellationToken, ModelToolDefinition, ToolCall, ToolExecutionContext,
     ToolPermissionRequirement,
 };
+use agent_symbols::ProjectFile;
 use anyhow::{Context as _, Result, anyhow, ensure};
 use async_trait::async_trait;
 use futures::{
@@ -14,7 +18,7 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use git::repository::DiffType;
-use gpui::{App, Entity, SharedString, Task};
+use gpui::{App, AsyncApp, Entity, SharedString, Task};
 use language::{Anchor, Buffer, OffsetRangeExt as _, PointUtf16};
 use moon_kernel::{KernelError, Plugin, PluginContext, PluginId, PluginManifest};
 use project::{Project, lsp_store::SymbolLocation};
@@ -74,31 +78,42 @@ pub struct IdeToolSession {
 impl IdeToolSession {
     pub fn new(project: &Entity<Project>, cx: &App) -> Self {
         let project = project.downgrade();
+        let mut edited = files::EditedBuffers::default();
         let (sender, mut receiver) = mpsc::channel::<ToolRequest>(8);
         let worker = cx.spawn(async move |cx| {
             while let Some(request) = receiver.next().await {
-                let result = if request.cancellation.is_cancelled()
-                    || request.response.is_canceled()
-                {
-                    Err(anyhow!("IDE tool was cancelled"))
-                } else {
-                    match project.update(cx, |project, cx| {
-                        request
-                            .operation
-                            .start(project, &request.root, request.cancellation, cx)
-                    }) {
-                        Ok(task) => task.await,
-                        Err(error) => Err(error),
-                    }
-                };
+                let result =
+                    if request.cancellation.is_cancelled() || request.response.is_canceled() {
+                        Err(anyhow!("IDE tool was cancelled"))
+                    } else {
+                        match project.upgrade() {
+                            Some(project) => {
+                                request
+                                    .operation
+                                    .run(
+                                        &project,
+                                        &request.root,
+                                        request.cancellation,
+                                        &mut edited,
+                                        cx,
+                                    )
+                                    .await
+                            }
+                            None => Err(anyhow!("the project was closed")),
+                        }
+                    };
                 if let Err(_result) = request.response.send(result) {
                     // The agent may have stopped while the language server was processing a request.
                 }
             }
         });
         let tools = [
+            ToolKind::Search,
+            ToolKind::ReadRange,
             ToolKind::Read,
             ToolKind::Edit,
+            ToolKind::CreateFile,
+            ToolKind::RunCommand,
             ToolKind::Diagnostics,
             ToolKind::Symbols,
             ToolKind::Definition,
@@ -139,8 +154,12 @@ struct ToolRequest {
 
 #[derive(Clone, Copy)]
 enum ToolKind {
+    Search,
+    ReadRange,
     Read,
     Edit,
+    CreateFile,
+    RunCommand,
     Diagnostics,
     Symbols,
     Definition,
@@ -178,6 +197,10 @@ struct SymbolQuery {
 }
 
 enum Operation {
+    Search(files::SearchInput),
+    ReadRange(files::ReadRangeInput),
+    CreateFile(files::CreateFileInput),
+    SaveEdited,
     Read(BufferPath),
     Edit(BufferEdit),
     Diagnostics(BufferPath),
@@ -197,6 +220,10 @@ struct StageHunks {
 impl ToolKind {
     fn name(self) -> &'static str {
         match self {
+            Self::Search => "search",
+            Self::ReadRange => "read_range",
+            Self::CreateFile => "create_file",
+            Self::RunCommand => "run_command",
             Self::Read => "read_editor_buffer",
             Self::Edit => "edit_editor_buffer",
             Self::Diagnostics => "read_editor_diagnostics",
@@ -213,13 +240,40 @@ impl AgentTool for IdeTool {
     fn definition(&self) -> ModelToolDefinition {
         let path = json!({"type": "string", "description": "Path relative to the active worktree"});
         let (description, properties, required) = match self.kind {
+            ToolKind::Search => (
+                "Search the project's files with a regular expression, one row per matching line as `path:line: text`. Includes unsaved edits and leaves out files Git ignores. Returns at most 100 rows.",
+                json!({
+                    "pattern":{"type":"string","description":"Case-sensitive regular expression"},
+                    "path":{"type":"string","description":"Optional file, folder or glob to search in, such as `src/**/*.rs`"},
+                }),
+                vec!["pattern"],
+            ),
+            ToolKind::ReadRange => (
+                "Read lines of any text file in the project, including unsaved edits. Lines are 1-based and inclusive, and each is prefixed with its number. Returns at most 1000 lines.",
+                json!({"path":path,"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
+                vec!["path", "start_line", "end_line"],
+            ),
+            ToolKind::CreateFile => (
+                "Create a new text file in the project and save it. Its folder must exist. Fails if the file already exists.",
+                json!({"path":path,"content":{"type":"string"}}),
+                vec!["path", "content"],
+            ),
+            ToolKind::RunCommand => (
+                "Run a shell command in the project folder and return its output, such as `cargo check`. Files you edited are saved first. Where the computer supports it, the command runs in a sandbox without network access that cannot write to the project; Cargo builds into a separate directory, `$CARGO_TARGET_DIR`. Edit files with the edit tools, not with commands. If a command cannot work in the sandbox, set needs_network or unsandboxed; the person is then asked to allow it.",
+                json!({
+                    "command":{"type":"string"},
+                    "needs_network":{"type":"boolean","description":"The command needs network access, such as `cargo fetch`"},
+                    "unsandboxed":{"type":"boolean","description":"The command must write to the project or elsewhere on the computer"},
+                }),
+                vec!["command"],
+            ),
             ToolKind::Read => (
                 "Read the current text of an open editor buffer, including unsaved edits.",
                 json!({"path":path}),
                 vec!["path"],
             ),
             ToolKind::Edit => (
-                "Replace one unique nonempty string in an open editor buffer as a single undoable edit.",
+                "Replace one unique nonempty string in a project file as a single undoable edit, and save the file. The file does not have to be open.",
                 json!({"path":path,"old_text":{"type":"string"},"new_text":{"type":"string"}}),
                 vec!["path", "old_text", "new_text"],
             ),
@@ -258,8 +312,8 @@ impl AgentTool for IdeTool {
 
     fn required_permission(&self) -> ToolPermissionRequirement {
         match self.kind {
-            ToolKind::Edit => ToolPermissionRequirement::Edit,
-            ToolKind::StageHunks => ToolPermissionRequirement::Execute,
+            ToolKind::Edit | ToolKind::CreateFile => ToolPermissionRequirement::Edit,
+            ToolKind::StageHunks | ToolKind::RunCommand => ToolPermissionRequirement::Execute,
             _ => ToolPermissionRequirement::Read,
         }
     }
@@ -271,7 +325,29 @@ impl AgentTool for IdeTool {
             .unwrap_or_default()
             .to_owned();
         match self.kind {
-            ToolKind::Read => ToolCall::ReadFile { path },
+            ToolKind::Search => ToolCall::Search {
+                pattern: input
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                path: (!path.is_empty()).then_some(path),
+            },
+            ToolKind::Read | ToolKind::ReadRange => ToolCall::ReadFile { path },
+            ToolKind::CreateFile => ToolCall::WriteFile {
+                path,
+                content: input
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            },
+            ToolKind::RunCommand => ToolCall::Exec {
+                command: input
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            },
             ToolKind::Edit => ToolCall::EditFile {
                 path,
                 old_string: input
@@ -290,8 +366,24 @@ impl AgentTool for IdeTool {
         }
     }
 
+    fn runs_commands_in_sandbox(&self) -> bool {
+        matches!(self.kind, ToolKind::RunCommand)
+    }
+
+    fn requests_unconfined(&self, input: &Value) -> bool {
+        commands::requests_unconfined(input)
+    }
+
     async fn execute(&self, input: Value, context: &ToolExecutionContext) -> Result<String> {
         let operation = match self.kind {
+            ToolKind::RunCommand => {
+                let input = serde_json::from_value(input)?;
+                self.request(Operation::SaveEdited, context).await?;
+                return commands::run(input, context).await;
+            }
+            ToolKind::Search => Operation::Search(serde_json::from_value(input)?),
+            ToolKind::ReadRange => Operation::ReadRange(serde_json::from_value(input)?),
+            ToolKind::CreateFile => Operation::CreateFile(serde_json::from_value(input)?),
             ToolKind::Read => Operation::Read(serde_json::from_value(input)?),
             ToolKind::Edit => Operation::Edit(serde_json::from_value(input)?),
             ToolKind::Diagnostics => Operation::Diagnostics(serde_json::from_value(input)?),
@@ -300,6 +392,16 @@ impl AgentTool for IdeTool {
             ToolKind::GitDiff => Operation::GitDiff,
             ToolKind::StageHunks => Operation::StageHunks(serde_json::from_value(input)?),
         };
+        self.request(operation, context).await
+    }
+}
+
+impl IdeTool {
+    async fn request(
+        &self,
+        operation: Operation,
+        context: &ToolExecutionContext,
+    ) -> Result<String> {
         ensure!(
             !context.cancellation.is_cancelled(),
             "IDE tool was cancelled"
@@ -320,6 +422,54 @@ impl AgentTool for IdeTool {
 }
 
 impl Operation {
+    /// The file the operation names, which has to be inside the project.
+    fn path(&self) -> Option<&str> {
+        match self {
+            Self::ReadRange(files::ReadRangeInput { path, .. })
+            | Self::CreateFile(files::CreateFileInput { path, .. })
+            | Self::Read(BufferPath { path })
+            | Self::Edit(BufferEdit { path, .. })
+            | Self::Diagnostics(BufferPath { path })
+            | Self::Definition(DefinitionPosition { path, .. })
+            | Self::StageHunks(StageHunks { path, .. }) => Some(path),
+            Self::Search(_) | Self::SaveEdited | Self::Symbols(_) | Self::GitDiff => None,
+        }
+    }
+
+    async fn run(
+        self,
+        project: &Entity<Project>,
+        root: &Path,
+        cancellation: CancellationToken,
+        edited: &mut files::EditedBuffers,
+        cx: &mut AsyncApp,
+    ) -> Result<String> {
+        let file = match self.path() {
+            Some(path) => Some(ProjectFile::resolve(project, root, path, cx).await?),
+            None => None,
+        };
+        match (self, file) {
+            (Self::Search(input), _) => {
+                files::search(project, root, input, &cancellation, cx).await
+            }
+            (Self::SaveEdited, _) => edited.save(project, cx).await,
+            (Self::ReadRange(input), Some(file)) => {
+                files::read_range(project, &file, input, cx).await
+            }
+            (Self::CreateFile(input), Some(file)) => {
+                files::create_file(project, &file, input, edited, cx).await
+            }
+            (Self::Edit(input), Some(file)) => files::edit(project, &file, input, edited, cx).await,
+            (operation, _) => {
+                project
+                    .update(cx, |project, cx| {
+                        operation.start(project, root, cancellation, cx)
+                    })
+                    .await
+            }
+        }
+    }
+
     fn start(
         self,
         project: &mut Project,
@@ -434,28 +584,6 @@ impl Operation {
                 );
                 Ok(buffer.text())
             }
-            Self::Edit(request) => {
-                let buffer = open_buffer(project, root, &request.path, cx)?;
-                buffer.update(cx, |buffer, cx| {
-                    ensure!(buffer.capability().editable(), "editor buffer is read-only");
-                    ensure!(
-                        !request.old_text.is_empty(),
-                        "the replaced text must be nonempty"
-                    );
-                    let source = buffer.text();
-                    let mut ranges = source.match_indices(&request.old_text);
-                    let (start, matched) = ranges
-                        .next()
-                        .context("the replaced text is no longer present")?;
-                    ensure!(ranges.next().is_none(), "the replaced text is ambiguous");
-                    buffer.finalize_last_transaction();
-                    buffer.start_transaction();
-                    buffer.edit([(start..start + matched.len(), request.new_text)], None, cx);
-                    buffer.end_transaction(cx);
-                    buffer.finalize_last_transaction();
-                    Ok("Updated editor buffer".into())
-                })
-            }
             Self::Diagnostics(request) => {
                 let buffer = open_buffer(project, root, &request.path, cx)?;
                 let buffer = buffer.read(cx);
@@ -502,5 +630,7 @@ fn open_buffer(project: &Project, root: &Path, relative: &str, cx: &App) -> Resu
         .context("open the file in an editor before using this tool")
 }
 
+#[cfg(test)]
+mod file_tests;
 #[cfg(test)]
 mod tests;

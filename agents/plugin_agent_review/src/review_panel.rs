@@ -1,3 +1,8 @@
+mod rejections;
+#[cfg(test)]
+mod turn_tests;
+mod turns;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
@@ -23,12 +28,16 @@ use project::ProjectPath;
 use ui::{Button, ButtonSize, ButtonStyle, IconName, prelude::*};
 use util::ResultExt as _;
 
+use rejections::{HunkSymbol, RejectedHunk};
+use turns::TurnReview;
+
 use crate::review_scene::{
     AUTO_CLOSE_DELAY, DiffHunkScene, FileMark, FileRowStatus, HunkHandlers, HunkPhase,
     REVIEW_DONE_TOAST, ReviewBody, ReviewFileRow, ReviewHandlers, ReviewStats, ReviewTabScene,
     SceneHandler, accept_fade_duration, diff_lines, reject_collapse_duration, review_tab,
     transition_progress,
 };
+use crate::{NextTurn, PrevTurn, UndoRewind};
 use workspace::{Workspace, item::Item};
 
 pub(crate) fn register(effects: &mut moon_kernel::EffectScope, cx: &mut App) {
@@ -58,10 +67,12 @@ fn open_review_tab(
     };
     tab.update(cx, |tab, cx| {
         tab.session_filter = session_id;
+        tab.turns.selected = None;
         let hunks = tab.hunks(cx);
         tab.epochs.clear();
         tab.ensure_epochs(&hunks, cx);
         tab.select_first_pending(cx);
+        tab.refresh_turns(cx);
         tab.note_interaction();
         tab.had_pending = hunks.iter().any(|hunk| is_actionable(&hunk.status));
     });
@@ -126,6 +137,16 @@ impl ReviewUndoHistory {
         let (action_id, mut decisions) = self.latest_action.take()?;
         decisions.reverse();
         Some((action_id, decisions))
+    }
+
+    /// `decision` was undone on its own.
+    fn forget(&mut self, decision: DecisionId) {
+        if let Some((_, decisions)) = &mut self.latest_action {
+            decisions.retain(|known| *known != decision);
+            if decisions.is_empty() {
+                self.latest_action = None;
+            }
+        }
     }
 }
 
@@ -230,6 +251,11 @@ pub(crate) struct ReviewPanel {
     auto_close: Option<Task<()>>,
     close_requested: bool,
     window_handle: Option<AnyWindowHandle>,
+    turns: TurnReview,
+    rejected: Vec<RejectedHunk>,
+    /// `None` for a change outside every symbol, or while the lookup runs.
+    symbols: HashMap<HunkId, Option<HunkSymbol>>,
+    symbol_session: Option<agent_symbols::SymbolSession>,
 }
 
 impl ReviewPanel {
@@ -257,6 +283,10 @@ impl ReviewPanel {
             auto_close: None,
             close_requested: false,
             window_handle: None,
+            turns: TurnReview::default(),
+            rejected: Vec::new(),
+            symbols: HashMap::new(),
+            symbol_session: None,
         }
     }
 
@@ -271,18 +301,21 @@ impl ReviewPanel {
             editor.set_show_gutter(false, cx);
             editor
         });
-        let panel = cx.new(|cx| Self::new(workspace, feedback_editor, cx));
+        let panel = cx.new(|cx| {
+            cx.on_release(|panel: &mut Self, cx| panel.save_open_reasons(cx))
+                .detach();
+            Self::new(workspace, feedback_editor, cx)
+        });
         if let Some(tracker) = agent_changes(cx) {
             let weak_panel = panel.downgrade();
-            let subscription =
-                cx.subscribe(&tracker, move |_, _, _: &agent_changes::ChangeEvent, cx| {
+            let subscription = cx.subscribe(
+                &tracker,
+                move |_, _, event: &agent_changes::ChangeEvent, cx| {
                     weak_panel
-                        .update(cx, |panel, cx| {
-                            panel.check_completion(cx);
-                            cx.notify();
-                        })
+                        .update(cx, |panel, cx| panel.tracker_changed(event, cx))
                         .log_err();
-                });
+                },
+            );
             panel.update(cx, |panel, _| {
                 panel.tracker_subscription = Some(subscription)
             });
@@ -303,7 +336,7 @@ impl ReviewPanel {
     /// Once the last hunk is decided the tab says so and closes itself after
     /// [`AUTO_CLOSE_DELAY`], unless the person touches it first.
     fn check_completion(&mut self, cx: &mut Context<Self>) {
-        let hunks = self.hunks(cx);
+        let hunks = self.session_hunks(cx);
         if hunks.iter().any(|hunk| is_actionable(&hunk.status)) {
             self.had_pending = true;
             self.close_requested = false;
@@ -331,6 +364,10 @@ impl ReviewPanel {
                     created_at: Instant::now(),
                 },
             );
+        }
+        // A rejected change still offers to say why.
+        if !self.rejected.is_empty() {
+            return;
         }
         let window_handle = self.window_handle;
         let workspace = self.workspace.clone();
@@ -400,23 +437,6 @@ impl ReviewPanel {
                 })
                 .detach_and_log_err(cx);
         });
-    }
-
-    fn hunks(&self, cx: &App) -> Vec<AgentHunk> {
-        let Some(tracker) = agent_changes(cx) else {
-            return Vec::new();
-        };
-        let mut hunks = tracker.read(cx).hunks(HunkFilter::Project, cx);
-        if let Some(session_id) = &self.session_filter {
-            hunks.retain(|hunk| hunk.session.session_id.as_ref() == session_id);
-        }
-        hunks.sort_by(|left, right| {
-            left.path
-                .cmp(&right.path)
-                .then_with(|| left.baseline_range.start.cmp(&right.baseline_range.start))
-                .then_with(|| left.id.0.cmp(&right.id.0))
-        });
-        hunks
     }
 
     fn select_first_pending(&mut self, cx: &App) {
@@ -657,7 +677,15 @@ impl ReviewPanel {
         let target_index = match (current_index, next) {
             (Some(index), true) => (index + 1) % actionable.len(),
             (Some(index), false) => (index + actionable.len() - 1) % actionable.len(),
-            (None, _) => 0,
+            // Nothing is left in this file, so go on from it.
+            (None, true) => actionable
+                .iter()
+                .position(|hunk| Some(&hunk.path) >= self.selected_path.as_ref())
+                .unwrap_or(0),
+            (None, false) => actionable
+                .iter()
+                .rposition(|hunk| Some(&hunk.path) <= self.selected_path.as_ref())
+                .unwrap_or(actionable.len() - 1),
         };
         if let Some(target) = actionable.get(target_index) {
             self.selected_hunk = Some(target.id);
@@ -698,7 +726,18 @@ impl ReviewPanel {
         self.selected_hunk
             .and_then(|id| hunks.iter().find(|hunk| hunk.id == id))
             .cloned()
-            .or_else(|| preferred_hunk(&hunks).cloned())
+            .or_else(|| {
+                // Never decide a change of a file that is not in front.
+                let in_front: Vec<_> = hunks
+                    .into_iter()
+                    .filter(|hunk| {
+                        self.selected_path
+                            .as_ref()
+                            .is_none_or(|path| *path == hunk.path)
+                    })
+                    .collect();
+                preferred_hunk(&in_front).cloned()
+            })
     }
 
     fn decide(&mut self, id: HunkId, accept: bool, cx: &mut Context<Self>) {
@@ -738,14 +777,16 @@ impl ReviewPanel {
             let action_id = self.undo_history.begin_action();
             let task = tracker.update(cx, |tracker, cx| tracker.reject(epoch, &[hunk.id], cx));
             let panel = cx.weak_entity();
+            let path = hunk.path.clone();
             super::watch_reject_with(task, cx, move |decision, cx| {
                 panel
                     .update(cx, |panel, cx| {
                         panel.undo_history.record(action_id, decision);
-                        if let Some(next) = next {
-                            panel.selected_hunk = Some(next.id);
-                            panel.selected_path = Some(next.path);
-                        }
+                        panel.keep_rejected(hunk, decision, cx);
+                        // Another file would hide where the person can say why.
+                        panel.selected_hunk =
+                            next.filter(|next| next.path == path).map(|next| next.id);
+                        panel.selected_path = Some(path);
                         panel.check_completion(cx);
                         cx.notify();
                     })
@@ -826,7 +867,8 @@ impl ReviewPanel {
     }
 
     fn session_title(&self, hunks: &[AgentHunk], cx: &App) -> SharedString {
-        let Some(session) = hunks.first().map(|hunk| &hunk.session) else {
+        let session = hunks.first().map(|hunk| &hunk.session);
+        let Some(session) = session.or(self.turns.session.as_ref()) else {
             return ui_text::text!("Agent changes");
         };
         if hunks.iter().any(|hunk| &hunk.session != session) {
@@ -894,6 +936,7 @@ impl ReviewPanel {
 impl Render for ReviewPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window_handle = Some(window.window_handle());
+        self.follow_session(cx);
         let hunks = self.hunks(cx);
         self.ensure_epochs(&hunks, cx);
         let now = Instant::now();
@@ -906,13 +949,21 @@ impl Render for ReviewPanel {
         for hunk in hunks.iter().cloned() {
             files.entry(hunk.path.clone()).or_default().push(hunk);
         }
+        let rejected: Vec<_> = self
+            .rejected_hunks()
+            .map(|card| card.hunk.clone())
+            .collect();
+        for hunk in &rejected {
+            files.entry(hunk.path.clone()).or_default();
+        }
 
         let selected_path = self
             .selected_path
             .as_ref()
             .filter(|path| files.contains_key(*path))
             .cloned()
-            .or_else(|| preferred_hunk(&hunks).map(|hunk| hunk.path.clone()));
+            .or_else(|| preferred_hunk(&hunks).map(|hunk| hunk.path.clone()))
+            .or_else(|| files.keys().next().cloned());
         let selected_hunk = self
             .selected_hunk
             .and_then(|id| hunks.iter().find(|hunk| hunk.id == id))
@@ -927,7 +978,11 @@ impl Render for ReviewPanel {
             .map(|hunk| hunk.id);
 
         let registry = agent_spi::agent_registry(cx);
-        let provider = hunks.first().map(|hunk| hunk.session.provider.clone());
+        let provider = hunks
+            .first()
+            .map(|hunk| &hunk.session)
+            .or(self.turns.session.as_ref())
+            .map(|session| session.provider.clone());
         let agent: SharedString = provider
             .as_ref()
             .map(|provider| registry.display_name(provider))
@@ -955,7 +1010,8 @@ impl Render for ReviewPanel {
             })));
         }
 
-        let stats = review_stats(&hunks);
+        let mut stats = review_stats(&hunks);
+        stats.note = self.turns.check_note();
         let mut hunk_scenes = Vec::new();
         let mut hunk_handlers = Vec::new();
         if let Some(file_hunks) = selected_path.as_ref().and_then(|path| files.get(path)) {
@@ -963,11 +1019,41 @@ impl Render for ReviewPanel {
                 .as_ref()
                 .and_then(|path| path.path.file_name().map(|name| name.to_owned()))
                 .unwrap_or_default();
+            let mut file_hunks = file_hunks.clone();
+            self.find_symbols(&file_hunks, cx);
+            file_hunks.extend(
+                rejected
+                    .iter()
+                    .filter(|card| {
+                        selected_path.as_ref() == Some(&card.path)
+                            && file_hunks.iter().all(|hunk| hunk.id != card.id)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+            file_hunks.sort_by_key(|hunk| (hunk.baseline_range.start, hunk.id.0));
             for (index, hunk) in file_hunks.iter().enumerate() {
-                let Some(phase) = self.hunk_phase(hunk, now, reduce_motion) else {
+                let is_card = rejected.iter().any(|card| card.id == hunk.id);
+                let phase = self.hunk_phase(hunk, now, reduce_motion);
+                let Some(phase) = (if is_card {
+                    Some(HunkPhase::Rejected)
+                } else {
+                    phase
+                }) else {
                     continue;
                 };
-                let lines = if phase == HunkPhase::Accepted {
+                let rejection = (phase == HunkPhase::Rejected)
+                    .then(|| self.rejection_scene(hunk.id))
+                    .flatten();
+                let reason_input = rejection
+                    .as_ref()
+                    .and_then(|_| self.reason_input(hunk.id, window, cx));
+                let heading = self
+                    .symbols
+                    .get(&hunk.id)
+                    .and_then(Option::as_ref)
+                    .map(|symbol| symbol.heading.clone());
+                let lines = if matches!(phase, HunkPhase::Accepted | HunkPhase::Rejected) {
                     Vec::new()
                 } else {
                     agent_changes(cx)
@@ -983,12 +1069,17 @@ impl Render for ReviewPanel {
                     agent: registry.display_name(&hunk.session.provider),
                     agent_icon: Some(registry.icon(&hunk.session.provider)),
                     show_avatar: false,
-                    title: review_hunk_title(&file_name, index + 1, &hunk.status),
+                    title: hunk_title_in(
+                        review_hunk_title(&file_name, index + 1, &hunk.status),
+                        heading,
+                        &hunk.status,
+                    ),
                     stats: None,
                     lines,
                     phase,
                     selected: selected_hunk == Some(id),
                     reduce_motion,
+                    rejection,
                 });
                 hunk_handlers.push(HunkHandlers {
                     accept: Some(Self::handler(cx, move |this, _, cx| {
@@ -1010,6 +1101,9 @@ impl Render for ReviewPanel {
                         })
                     }),
                     open_review: None,
+                    undo: is_card
+                        .then(|| Self::handler(cx, move |this, _, cx| this.undo_rejection(id, cx))),
+                    reason_input: reason_input.map(Into::into),
                 });
             }
         }
@@ -1018,21 +1112,42 @@ impl Render for ReviewPanel {
         }
 
         let any_actionable = hunks.iter().any(|hunk| is_actionable(&hunk.status));
-        let body = if hunks.is_empty() {
+        let settled = !any_actionable && self.transitions.is_empty() && rejected.is_empty();
+        let turn = self.turns.selected_turn().filter(|_| settled);
+        let body = if let Some(turn) = turn {
+            ReviewBody::Turn(if turn.files == 0 {
+                ui_text::text!("No changes in turn {turn}.", turn = turn.turn_no)
+            } else {
+                ui_text::text!(
+                    "Turn {turn} has no changes left to review.",
+                    turn = turn.turn_no
+                )
+            })
+        } else if hunks.is_empty() && rejected.is_empty() {
             ReviewBody::Empty
-        } else if !any_actionable && self.transitions.is_empty() {
+        } else if settled {
             ReviewBody::Complete
         } else {
             ReviewBody::Hunks(hunk_scenes)
         };
+        let turns = self.turns_scene();
+        let mut select_turn = Vec::new();
+        for id in self.turns.turns.iter().map(|turn| turn.turn_id) {
+            select_turn.push(Some(Self::handler(cx, move |this, _, cx| {
+                // A second click shows every turn again.
+                let selected = (this.turns.selected != Some(id)).then_some(id);
+                this.select_turn(selected, cx);
+            })));
+        }
         let scene = ReviewTabScene {
             agent,
             agent_icon,
             files: file_rows,
+            turns,
             title: self.session_title(&hunks, cx),
             stats,
-            // Neither `agent_changes` nor the session directory carries the agent's rationale yet.
-            why: None,
+            why: self.turns.why(),
+            check: self.turns.check(),
             body,
             error: self.batch_error.clone().map(SharedString::from),
             hints: ReviewTabScene::default_hints(),
@@ -1048,6 +1163,11 @@ impl Render for ReviewPanel {
                 this.confirm_reject_all(window, cx);
             })),
             select_file,
+            select_turn,
+            rewind: Some(Self::handler(cx, |this, window, cx| {
+                this.open_rewind_dialog(window, cx);
+            })),
+            undo_rewind: Some(Rc::new(|_, cx| cx.dispatch_action(&UndoRewind))),
             hunks: hunk_handlers,
             undo: Some(Self::handler(cx, |this, _, cx| this.undo_review(cx))),
             commit: Some(Rc::new(|window, cx| {
@@ -1113,6 +1233,19 @@ impl Render for ReviewPanel {
                 this.navigate(false, cx);
                 cx.stop_propagation();
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NextTurn, _, cx| {
+                this.note_interaction();
+                this.move_turn(true, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &PrevTurn, _, cx| {
+                this.note_interaction();
+                this.move_turn(false, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                this.confirm_input(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextFile, _, cx| {
                 this.note_interaction();
@@ -1182,6 +1315,18 @@ pub(crate) fn review_hunk_title(
     match status {
         HunkStatus::Conflicted { .. } => format!("{title} · {}", status_label(status)).into(),
         _ => title,
+    }
+}
+
+fn hunk_title_in(
+    title: SharedString,
+    symbol: Option<SharedString>,
+    status: &HunkStatus,
+) -> SharedString {
+    match (symbol, status) {
+        // The title already ends in the reason of the conflict.
+        (None, _) | (_, HunkStatus::Conflicted { .. }) => title,
+        (Some(symbol), _) => format!("{title} · {symbol}").into(),
     }
 }
 

@@ -1,0 +1,12 @@
+base = "d4144e894794f677019b85a342742416074c405f"
+fix = "4fced1a29f8c3a4cf918fbe695f6bab905ee7bd8"
+prompt = """
+The macro `text!` in the `ui_text` crate can look a text up by its key, `text!(id = "key", "Text")`, and can fill in values, `text!("{count} files", count = 3)`, but not both at once. Support `text!(id = "key", "{count} files", count = 3)`: it uses the translation of the key in the current language, fills the values into its named placeholders, which may be in another order than in English, and falls back to the text in the macro when the key is unknown. The existing forms must keep working.
+"""
+check = "cargo test -p ui_text --lib eval_check"
+warm = "cargo test -p ui_text --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/ui_text/src/ui_text.rs"
+mode = "append"

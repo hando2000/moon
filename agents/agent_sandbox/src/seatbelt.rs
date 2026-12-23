@@ -53,6 +53,18 @@ const NETWORK: &str = r#"(allow network-outbound)
   (global-name "com.apple.trustd.agent"))
 "#;
 
+/// Hard links are allowed only from and to writable places. Otherwise a command could link a source
+/// file into a writable directory and write to it there.
+///
+/// The directory itself stays as it is: a command that could remove it could put a link in its
+/// place, and the next command would write wherever that leads.
+fn writable(path: &str) -> String {
+    format!(
+        "(allow file-read* file-write* file-link (subpath {path}))\n\
+         (deny file-write-create file-write-unlink file-write-mode file-write-owner file-link (literal {path}))\n"
+    )
+}
+
 /// The arguments for `sandbox-exec`, up to the program. Paths travel as `-D` parameters, so
 /// nothing in a file name can be read as part of the profile.
 pub(crate) fn arguments(
@@ -71,29 +83,25 @@ pub(crate) fn arguments(
         let mut definition = OsString::from(format!("{name}="));
         definition.push(path);
         parameters.extend(["-D".into(), definition]);
-        format!("(subpath (param \"{name}\"))")
+        format!("(param \"{name}\")")
     };
     for rule in rules {
         let path = parameter(&rule.path);
         profile.push_str(&match rule.access {
-            Access::Read => format!("(allow file-read* {path})\n(deny file-write* {path})\n"),
-            // Hard links are allowed only from and to writable places. Otherwise a command could
-            // link a source file into `target/` and write to it there.
-            Access::Write => {
-                format!("(allow file-read* file-write* file-link {path})\n")
-            }
-            Access::ReadOnly => format!("(deny file-write* file-link {path})\n"),
+            Access::Read => format!(
+                "(allow file-read* (subpath {path}))\n(deny file-write* (subpath {path}))\n"
+            ),
+            Access::Write => writable(&path),
+            Access::ReadOnly => format!("(deny file-write* file-link (subpath {path}))\n"),
             Access::Hidden => {
-                format!("(deny file-read* file-write* file-link {path})\n")
+                format!("(deny file-read* file-write* file-link (subpath {path}))\n")
             }
         });
     }
     let temporary = parameter(temporary);
-    profile.push_str(&format!(
-        "(allow file-read* file-write* file-link {temporary})\n"
-    ));
+    profile.push_str(&writable(&temporary));
     let denied_marker = parameter(denied_marker);
-    profile.push_str(&format!("(deny file-read* {denied_marker})\n"));
+    profile.push_str(&format!("(deny file-read* (subpath {denied_marker}))\n"));
 
     let mut arguments: Vec<OsString> = vec!["-p".into(), profile.into()];
     arguments.extend(parameters);
@@ -150,5 +158,8 @@ mod tests {
             position("(allow file-read* file-write* file-link (subpath (param \"PATH_1\")))")
                 < position("(deny file-read* file-write* file-link (subpath (param \"PATH_2\")))")
         );
+        assert!(profile.contains(
+            "(deny file-write-create file-write-unlink file-write-mode file-write-owner file-link (literal (param \"PATH_1\")))"
+        ));
     }
 }

@@ -11,6 +11,7 @@ mod orbit;
 mod saved_chats;
 mod session;
 mod slash_commands;
+mod turn_usage;
 mod usage_rings;
 
 pub use agent_chat_settings::{AgentChatSettings, CommitMessageSettings};
@@ -131,6 +132,7 @@ impl Plugin for AgentChatPlugin {
         PluginManifest::new(AGENT_CHAT_PLUGIN_ID, SharedString::new_static("Agent Chat"))
             .provides_shared(&workspace_spi::TEXT_GENERATION_SERVICE)
             .provides_foreground(&agent_spi::AGENT_SESSION_DIRECTORY)
+            .provides_foreground(&agent_changes::SESSION_CONVERSATIONS)
     }
 
     fn activate(&self, plugin_context: &mut PluginContext<'_>, cx: &mut App) -> anyhow::Result<()> {
@@ -147,6 +149,8 @@ impl Plugin for AgentChatPlugin {
         orbit::register_rail(session_directory.clone(), plugin_context.effects(), cx);
         plugin_context
             .provide_foreground(&agent_spi::AGENT_SESSION_DIRECTORY, session_directory)?;
+        let conversations = session::create_session_conversations(cx);
+        plugin_context.provide_foreground(&agent_changes::SESSION_CONVERSATIONS, conversations)?;
         workspace_spi::register_panel(plugin_context.effects(), cx, AgentPanel::load);
         workspace_spi::register_panel(plugin_context.effects(), cx, ChatPanel::load);
         workspace_spi::register_lazy_toolbar_item(

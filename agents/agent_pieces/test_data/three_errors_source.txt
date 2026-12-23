@@ -1,0 +1,15 @@
+struct Point { x: u32 }
+
+impl Point {
+    /// Doubles.
+    fn double(&self) -> u32 {
+        let value: String = self.x;
+        value * 2
+    }
+}
+
+fn takes(count: u32) {}
+
+fn caller() {
+    takes("one");
+}

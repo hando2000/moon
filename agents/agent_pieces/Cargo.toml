@@ -1,0 +1,43 @@
+[package]
+name = "agent_pieces"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/agent_pieces.rs"
+doctest = false
+
+[dependencies]
+agent_changes.workspace = true
+agent_spi.workspace = true
+agent_symbols.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+gpui.workspace = true
+log.workspace = true
+moon_kernel.workspace = true
+paths.workspace = true
+project.workspace = true
+regex.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+settings.workspace = true
+shlex.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+gpui = { workspace = true, features = ["test-support"] }
+language = { workspace = true, features = ["test-support"] }
+moon_kernel = { workspace = true, features = ["test-support"] }
+project = { workspace = true, features = ["test-support"] }
+settings = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+
+[package.metadata.moon]
+ring = "host"

@@ -10,6 +10,7 @@ use crate::{
     chat_style::Chip,
     model_picker::{ModelPicker, Selection},
     session::{AgentSession, AgentStore},
+    turn_usage::TurnUsageCard,
     usage_rings::ContextCard,
 };
 
@@ -161,6 +162,36 @@ fn usage_menu(
         .into_any_element()
 }
 
+/// Moon measures the turns of an agent whose loop it runs, so its popover has more to say.
+fn turn_usage_menu(
+    fraction: Option<f32>,
+    tone: UsageTone,
+    session: Entity<AgentSession>,
+    cx: &App,
+) -> AnyElement {
+    let label = match fraction {
+        Some(fraction) => scene::header_usage(fraction, tone, cx),
+        None => scene::header_action_icon(IconName::Info, cx),
+    };
+    PopoverMenu::new("orbit-header-turn-usage")
+        .trigger(
+            Chip::new(
+                "orbit-header-turn-usage-trigger",
+                6.,
+                label.px(px(4.)).h(px(24.)),
+            )
+            .tooltip(ui_text::text!("Usage of the last turn")),
+        )
+        .anchor(Anchor::TopRight)
+        .attach(Anchor::BottomRight)
+        .offset(point(px(0.), px(6.)))
+        .menu(move |_window, cx| {
+            let session = session.read(cx).change_session_key();
+            Some(cx.new(|cx| TurnUsageCard::new(session, cx)))
+        })
+        .into_any_element()
+}
+
 fn overflow_menu(has_session: bool, cx: &App) -> AnyElement {
     PopoverMenu::new("orbit-header-menu")
         .trigger(
@@ -250,9 +281,20 @@ impl RenderOnce for OrbitHeader {
                 .zip(store)
                 .zip(header_scene.model.clone())
                 .map(|((session, store), label)| model_menu(label, session, store, cx)),
-            usage: self.session.clone().zip(header_scene.usage_fraction).map(
-                |(session, fraction)| usage_menu(fraction, header_scene.usage_tone, session, cx),
-            ),
+            usage: self.session.clone().and_then(|session| {
+                if session.read(cx).is_native() {
+                    Some(turn_usage_menu(
+                        header_scene.usage_fraction,
+                        header_scene.usage_tone,
+                        session,
+                        cx,
+                    ))
+                } else {
+                    header_scene
+                        .usage_fraction
+                        .map(|fraction| usage_menu(fraction, header_scene.usage_tone, session, cx))
+                }
+            }),
             actions: Some(header_actions(self.session.is_some(), cx)),
         };
         scene::orbit_header(header_scene, slots).into_any_element()

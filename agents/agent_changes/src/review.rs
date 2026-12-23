@@ -130,6 +130,12 @@ impl FileReview {
         self.set_current(content.into(), Origin::External);
     }
 
+    /// Like [`FileReview::unexplained_change`], but a person is one of those who made it. Every
+    /// changed line counts as theirs, also through later agent writes.
+    pub fn change_shared_with_person(&mut self, content: impl Into<String>) {
+        self.set_current(content.into(), Origin::Human);
+    }
+
     /// Someone other than this session changed C. Edits that do not touch an agent hunk are
     /// folded into B and A too, so they never show up as agent changes and Reject can never
     /// remove them (I1). Edits that touch an agent hunk stay only in C and make it `Conflicted`.

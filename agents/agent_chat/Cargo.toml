@@ -22,6 +22,7 @@ shlex.workspace = true
 agent_changes.workspace = true
 agent_chat_settings_content.workspace = true
 agent_harness.workspace = true
+agent_pieces.workspace = true
 agent_spi.workspace = true
 agent_ui.workspace = true
 moon_audio = { path = "../../crates/moon_audio" }

@@ -1,0 +1,12 @@
+base = "cc4c7a92c23f349f007e20b23745ab9736a04bbc"
+fix = "865cb5c888d23fc9639b438b0473260a4f3f416e"
+prompt = """
+The documentation links in Moon still open Zed's website. Moon has no documentation site yet, so `docs_url` in the `release_channel` crate must return `https://github.com/handonn2000/moon` on every release channel, whatever the slug is.
+"""
+check = "cargo test -p release_channel --lib eval_check"
+warm = "cargo test -p release_channel --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/release_channel/src/lib.rs"
+mode = "append"

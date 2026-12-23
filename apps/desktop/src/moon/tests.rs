@@ -3128,6 +3128,7 @@ async fn test_action_namespaces(cx: &mut gpui::TestAppContext) {
             "buffer_search",
             "call_hierarchy",
             "cli",
+            "code_graph",
             "command_palette",
             "console",
             "debug_panel",

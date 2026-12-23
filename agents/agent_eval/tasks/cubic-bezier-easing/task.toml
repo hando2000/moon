@@ -1,0 +1,12 @@
+base = "f57a019f218163fa615eefe9eaa726317ba09ffc"
+fix = "c62950c30dcc490757e8057003a3b1e9e3d175d7"
+prompt = """
+GPUI needs the easing curves that CSS calls `cubic-bezier`. Next to the other easing functions in `crates/gpui/src/elements/animation.rs`, add and export `pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32) -> impl Fn(f32) -> f32`. As in CSS, the argument of the returned function is the x coordinate of the curve and the result is y. Inputs up to 0 give exactly 0, and inputs from 1 give exactly 1.
+"""
+check = "cargo test -p gpui --lib eval_check"
+warm = "cargo test -p gpui --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/gpui/src/elements/animation.rs"
+mode = "append"
