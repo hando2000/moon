@@ -1,0 +1,53 @@
+    Checking a v0.1.0 (/project)
+error[E0308]: mismatched types
+ --> src/lib.rs:6:29
+  |
+6 |         let value: String = self.x;
+  |                    ------   ^^^^^^ expected `String`, found `u32`
+  |                    |
+  |                    expected due to this
+  |
+help: try using a conversion method
+  |
+6 |         let value: String = self.x.to_string();
+  |                                   ++++++++++++
+
+error[E0369]: cannot multiply `String` by `{integer}`
+ --> src/lib.rs:7:15
+  |
+7 |         value * 2
+  |         ----- ^ - {integer}
+  |         |
+  |         String
+  |
+note: `String` does not implement `Mul<{integer}>`
+ --> /rustc/0000/library/alloc/src/string.rs:353:0
+  |
+  = note: `String` is defined in another crate
+
+error[E0308]: mismatched types
+  --> src/lib.rs:14:11
+   |
+14 |     takes("one");
+   |     ----- ^^^^^ expected `u32`, found `&str`
+   |     |
+   |     arguments to this function are incorrect
+   |
+note: function defined here
+  --> src/lib.rs:11:4
+   |
+11 | fn takes(count: u32) {}
+   |    ^^^^^ ----------
+
+warning: unused variable: `count`
+  --> src/lib.rs:11:10
+   |
+11 | fn takes(count: u32) {}
+   |          ^^^^^ help: if this is intentional, prefix it with an underscore: `_count`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+Some errors have detailed explanations: E0308, E0369.
+For more information about an error, try `rustc --explain E0308`.
+warning: `a` (lib) generated 1 warning
+error: could not compile `a` (lib) due to 3 previous errors; 1 warning emitted

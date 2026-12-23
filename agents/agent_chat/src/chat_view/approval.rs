@@ -1,4 +1,6 @@
 use super::*;
+use crate::agent_panel::open_agent_chat_settings;
+use agent_permissions::capability::ApprovalReason;
 use agent_spi::PermissionKind;
 
 const APPROVAL_EXPAND_KEY: &str = "approval-description";
@@ -173,10 +175,44 @@ impl ChatView {
             body
         };
         let view = cx.entity().downgrade();
+        let why = approval.pending.why;
+        let mut command_label = command_label;
+        // A rule for these would never apply, so it is not offered.
+        if why.is_some_and(|why| why != ApprovalReason::ProtectedPathEdited) {
+            command_label = None;
+        }
+        let sandbox_unavailable = why == Some(ApprovalReason::SandboxUnavailable);
+        let sandbox_turned_off = agent_pieces::NativeAgentSettingsContent::get(cx)
+            .is_some_and(|settings| !settings.sandboxes_commands());
         Some(
-            div()
+            v_flex()
                 .w_full()
                 .mb(px(8.))
+                .gap(px(8.))
+                .when(sandbox_unavailable, |this| {
+                    this.child(
+                        scene::ProviderCallout::new(
+                            "agent-sandbox-unavailable",
+                            scene::CalloutTone::Warning,
+                            if sandbox_turned_off {
+                                ui_text::text!("The sandbox is turned off in Settings.")
+                            } else {
+                                ui_text::text!("The sandbox isn't available on this computer.")
+                            },
+                            ui_text::text!(
+                                "Commands run with your full access, so Moon asks every time. Your saved \"always allow\" rules are paused."
+                            ),
+                        )
+                        .action(scene::CalloutAction {
+                            id: "open-sandbox-settings",
+                            label: ui_text::text!("Open settings"),
+                            style: scene::SceneButtonStyle::Secondary,
+                            on_click: Some(std::rc::Rc::new(|window, cx| {
+                                open_agent_chat_settings(window, cx);
+                            })),
+                        }),
+                    )
+                })
                 .child(
                     scene::ApprovalRow::new(
                         SharedString::from(approval.id.clone()),
@@ -186,6 +222,7 @@ impl ChatView {
                     )
                     .target(target)
                     .detail(detail)
+                    .reasons(approval.reasons())
                     .disabled_reason(disabled_reason)
                     .on_choice(move |choice, _window, cx| {
                         view.update(cx, |this, cx| this.respond_to_approval(choice, cx))

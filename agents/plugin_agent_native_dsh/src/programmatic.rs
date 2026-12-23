@@ -6,12 +6,13 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 use agent_spi::{
     AgentEvent, AgentLoop, AgentProfileId, HarnessError, LoopCapabilities, ModelProvider,
     ModelToolCall, ModelToolDefinition, PendingToolCall, RunControls, RunRequest, SandboxProvider,
-    SandboxSelection, SessionEnvironment, ToolCall, ToolExecutionContext,
+    SandboxSelection, SessionEnvironment, ToolCall, ToolExecutionContext, ToolResult,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -27,7 +28,7 @@ use util::redact::{redact_command, redact_secrets};
 
 use crate::{
     AgentTool, LoopMode, NativeAgentLoop, NativeLoopCore, RegisteredTool, TurnRunner,
-    WorktreeJailedSandbox, check_decision,
+    check_decision, native_agent_settings::LiveSettings,
 };
 
 pub const PROGRAMMATIC_TOOL_LOOP_ID: &str = "native-programmatic";
@@ -57,6 +58,18 @@ impl ProgrammaticToolLoop {
     pub fn with_sandbox(self, selection: Arc<SandboxSelection>) -> Self {
         Self(self.0.with_sandbox(selection))
     }
+
+    pub fn with_max_steps(self, max_steps: u32) -> Self {
+        Self(self.0.with_max_steps(max_steps))
+    }
+
+    pub fn with_default_model(self, model: String) -> Self {
+        Self(self.0.with_default_model(model))
+    }
+
+    pub(crate) fn with_live_settings(self, live: Arc<LiveSettings>) -> Self {
+        Self(self.0.with_live_settings(live))
+    }
 }
 
 impl NativeAgentLoop for ProgrammaticToolLoop {
@@ -72,9 +85,7 @@ impl AgentLoop for ProgrammaticToolLoop {
     }
 
     fn default_sandbox(&self, working_directory: &Path) -> Option<Arc<dyn SandboxProvider>> {
-        Some(Arc::new(WorktreeJailedSandbox::new(
-            working_directory.to_path_buf(),
-        )))
+        Some(self.0.default_sandbox(working_directory))
     }
 
     fn capabilities(&self) -> LoopCapabilities {
@@ -157,9 +168,9 @@ impl TurnRunner {
         &mut self,
         context: &ToolExecutionContext,
         call: &ModelToolCall,
-    ) -> Result<(String, bool)> {
+    ) -> Result<ToolResult> {
         if call.name != RUN_PROGRAM_TOOL {
-            return Ok(("Unknown tool".into(), true));
+            return Ok(ToolResult::new("Unknown tool".into(), true));
         }
         let mut pending = PendingToolCall {
             profile_id: self.profile_id.clone(),
@@ -178,6 +189,7 @@ impl TurnRunner {
             call: pending.call,
         })
         .await?;
+        let started_at = Instant::now();
         let outcome = match serde_json::from_value::<ProgramInput>(call.input.clone()) {
             Ok(input) if input.script.len() <= MAX_SCRIPT_BYTES => {
                 self.run_program(context, &call.id, input.script).await?
@@ -199,7 +211,9 @@ impl TurnRunner {
             diff: None,
         })
         .await?;
-        Ok((content, is_error))
+        let result = ToolResult::new(content, is_error);
+        self.record_tool(&call.name, &result, started_at.elapsed(), None, Vec::new());
+        Ok(result)
     }
 
     /// The outer `Result` fails the turn; the inner one is the script's own outcome,
@@ -242,8 +256,10 @@ impl TurnRunner {
                             name: request.name,
                             input: request.input,
                         };
-                        let (content, is_error) = self.execute_tool(context, &call).await?;
-                        if is_error { Err(content) } else { Ok(content) }
+                        // Scripts parse this output, so nothing is added to it.
+                        let result = self.execute_tool(context, &call, &[]).await?;
+                        let output = result.raw().to_string();
+                        if result.is_error() { Err(output) } else { Ok(output) }
                     };
                     if let Err(_reply) = request.reply.send(reply) {
                         // The script was stopped while the tool ran.

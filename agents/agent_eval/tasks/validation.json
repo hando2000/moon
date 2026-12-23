@@ -1,0 +1,362 @@
+{
+  "agent-modes": {
+    "checkDigest": "5b49535bfcfa89681ead827442bd76a98984dbdff1bc65e5bf490aa87918685f",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:24:50Z",
+    "baseOutput": "mandPattern, PermissionDecision, PermissionKind, decision_without_gate};\n864 +     use super::{AgentLoop, CommandPattern, PermissionDecision, PermissionKind, decision_without_gate};\n    |\nhelp: a similar name exists in the module\n    |\n864 -     use super::{AgentMode, CommandPattern, PermissionDecision, PermissionKind, decision_without_gate};\n864 +     use super::{AgentMode, CommandPattern, PermissionDecision, PermissionMode, decision_without_gate};\n    |\n\nFor more information about this error, try `rustc --explain E0432`.\nerror: could not compile `agent_spi` (lib test) due to 1 previous error"
+  },
+  "approval-reminders": {
+    "checkDigest": "00fe669c5ad3400540ec226dcdfddbf0d316bc6ea1c515bde0b905592f8284ef",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:05:53Z",
+    "baseOutput": ")));\n     |                                                   ^^^^^^^^^^^^^^^^^ use of undeclared type `ApprovalReminders`\n\nwarning: unused import: `gpui::AppContext`\n    --> crates/moon_notify/src/moon_notify.rs:1146:9\n     |\n1146 |     use gpui::AppContext as _;\n     |         ^^^^^^^^^^^^^^^^\n     |\n     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default\n\nFor more information about this error, try `rustc --explain E0433`.\nwarning: `moon_notify` (lib test) generated 1 warning\nerror: could not compile `moon_notify` (lib test) due to 1 previous error; 1 warning emitted"
+  },
+  "block-zed-hosts": {
+    "checkDigest": "de3b103866126be633bb131bd0a3d01b803868c81e96cf2ca9fb8d3d59100ef1",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T17:32:07Z",
+    "baseOutput": "t` in this scope\n   --> crates/http_client/src/http_client.rs:540:21\n    |\n540 |             assert!(reject_zed_host(Some(host)).is_ok(), \"{host}\");\n    |                     ^^^^^^^^^^^^^^^ not found in this scope\n\nerror[E0425]: cannot find function `reject_zed_host` in this scope\n   --> crates/http_client/src/http_client.rs:542:17\n    |\n542 |         assert!(reject_zed_host(None).is_ok());\n    |                 ^^^^^^^^^^^^^^^ not found in this scope\n\nFor more information about this error, try `rustc --explain E0425`.\nerror: could not compile `http_client` (lib test) due to 3 previous errors"
+  },
+  "block-zed-redirects": {
+    "checkDigest": "7fe2fe456c4191cfe983264be3fcac9c9b8391b74ae9cc27fd9f9590b20b49e6",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T17:35:35Z",
+    "baseOutput": "to lookup address information: Temporary failure in name resolution\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    eval_check::zed_requests_and_redirects_are_refused\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.08s\n\n   Compiling reqwest_client v0.1.0 (/tmp/ae_ws/crates/reqwest_client)\n    Finished `test` profile [unoptimized] target(s) in 1.50s\n     Running unittests src/reqwest_client.rs (target/debug/deps/reqwest_client-1b9fa52511f79176)\nerror: test failed, to rerun pass `-p reqwest_client --lib`"
+  },
+  "ci-affected-crates": {
+    "checkDigest": "4f3dda92069e08be1490fcb9b5cacacad9c72b7c78311001da98a27107764cc5",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:05:10Z",
+    "baseOutput": "process.py\", line 473, in check_output\n    return run(*popenargs, stdout=PIPE, timeout=timeout, check=True,\n           ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n               **kwargs).stdout\n               ^^^^^^^^^\n  File \"/usr/local/lib/python3.13/subprocess.py\", line 578, in run\n    raise CalledProcessError(retcode, process.args,\n                             output=stdout, stderr=stderr)\nsubprocess.CalledProcessError: Command '['python3', 'script/ci/changes.py', '--metadata', '/tmp/tmpriou47_4/metadata.json', 'agents/agent_spi/src/lib.rs']' returned non-zero exit status 2."
+  },
+  "classify-agent-errors": {
+    "checkDigest": "ec5396b9a9c38573487d10f5e25c2e26d6a75a6a8f18294ec6379e2ca2ff701a",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T17:34:18Z",
+    "baseOutput": "   Compiling agent_harness v0.1.0 (/tmp/ae_ws/agents/agent_harness)\nerror[E0432]: unresolved import `super::error_classify`\n   --> agents/agent_harness/src/agent_harness.rs:370:31\n    |\n370 |     use super::{HarnessError, error_classify::classify};\n    |                               ^^^^^^^^^^^^^^ could not find `error_classify` in the crate root\n\nFor more information about this error, try `rustc --explain E0432`.\nerror: could not compile `agent_harness` (lib test) due to 1 previous error"
+  },
+  "count-working-sessions": {
+    "checkDigest": "6afaae7dd9f599ce3ee8fe9dae3542f916b2bdb26c18dea7140528af2a9a5ab4",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:25:42Z",
+    "baseOutput": "ction or constant not found in `fakes::FakeSessionDirectory`\n\nerror[E0599]: no method named `working_session_count` found for struct `Rc<fakes::FakeSessionDirectory>` in the current scope\n   --> agents/agent_spi/src/fakes.rs:375:52\n    |\n375 |             assert_eq!(FakeSessionDirectory::new().working_session_count(cx), 0);\n    |                                                    ^^^^^^^^^^^^^^^^^^^^^ method not found in `Rc<fakes::FakeSessionDirectory>`\n\nFor more information about this error, try `rustc --explain E0599`.\nerror: could not compile `agent_spi` (lib test) due to 2 previous errors"
+  },
+  "crossfade-reduced-motion": {
+    "checkDigest": "5d46d67da4b128476f8c94b00edcec24a333cfa82334439a8d13fb4568660609",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:00:42Z",
+    "baseOutput": "e_ws/crates/gpui_wgpu)\n   Compiling gpui_linux v0.1.0 (/tmp/ae_ws/crates/gpui_linux)\n   Compiling gpui_platform v0.1.0 (/tmp/ae_ws/crates/gpui_platform)\nerror[E0425]: cannot find value `REDUCED_MOTION_CROSSFADE` in the crate root\n    --> crates/gpui/src/elements/animation.rs:1113:27\n     |\n1113 |         assert_eq!(crate::REDUCED_MOTION_CROSSFADE, Duration::from_millis(120));\n     |                           ^^^^^^^^^^^^^^^^^^^^^^^^ not found in the crate root\n\nFor more information about this error, try `rustc --explain E0425`.\nerror: could not compile `gpui` (lib test) due to 1 previous error"
+  },
+  "cubic-bezier-easing": {
+    "checkDigest": "bdc97caae0721b0349b00773fef2853f002b9d60e6f4526f9e93f03a9ec4919c",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:38:14Z",
+    "baseOutput": "n.rs:1041:20\n     |\n1041 |         let ease = cubic_bezier(0.25, 0.1, 0.25, 1.0);\n     |                    ^^^^^^^^^^^^ not found in this scope\n\nerror[E0425]: cannot find function `cubic_bezier` in this scope\n    --> crates/gpui/src/elements/animation.rs:1043:22\n     |\n1043 |         let linear = cubic_bezier(0.0, 0.0, 1.0, 1.0);\n     |                      ^^^^^^^^^^^^ not found in this scope\n\nFor more information about this error, try `rustc --explain E0425`.\nwarning: `gpui` (lib test) generated 1 warning\nerror: could not compile `gpui` (lib test) due to 3 previous errors; 1 warning emitted"
+  },
+  "display-sizes": {
+    "checkDigest": "fb446bed2174e6f7a4eca692858c97e1b9b1587c0b92f3cc4124f07b36249d0c",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:50:55Z",
+    "baseOutput": "   Compiling ui v0.1.0 (/tmp/ae_ws/crates/ui)\nerror[E0432]: unresolved imports `crate::DisplaySize`, `crate::DisplayText`\n   --> crates/ui/src/styles/typography.rs:297:17\n    |\n297 |     use crate::{DisplaySize, DisplayText};\n    |                 ^^^^^^^^^^^  ^^^^^^^^^^^ no `DisplayText` in the root\n    |                 |\n    |                 no `DisplaySize` in the root\n\nFor more information about this error, try `rustc --explain E0432`.\nerror: could not compile `ui` (lib test) due to 1 previous error"
+  },
+  "empty-state-breath": {
+    "checkDigest": "42d3b765a8df790a4442bf26157d82ab6018c4c95bf5430740448da919509786",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T17:56:17Z",
+    "baseOutput": "       ^^^^^^^^\n    |\n    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default\n\nerror[E0425]: cannot find function `empty_state_breath_opacity` in this scope\n   --> crates/ui/src/components/empty_state.rs:109:13\n    |\n109 |             empty_state_breath_opacity(std::time::Duration::from_millis(milliseconds))\n    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope\n\nFor more information about this error, try `rustc --explain E0425`.\nwarning: `ui` (lib test) generated 1 warning\nerror: could not compile `ui` (lib test) due to 1 previous error; 1 warning emitted"
+  },
+  "fail-abandoned-jobs": {
+    "checkDigest": "395c1d87aebdc680aaad6ada8bc0ea19c353cd149d5072ffb9438aecb39aba1e",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T17:32:21Z",
+    "baseOutput": "Traceback (most recent call last):\n  File \"/tmp/ae_ws/script/eval_check.py\", line 26, in <module>\n    assert process.returncode != 0, f\"{result} passes\"\n           ^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: abandoned passes"
+  },
+  "hover-press-motion": {
+    "checkDigest": "c682b85df9afc9826a634eba7ce69804245a87f94c83853e1aad4293cb5a61d0",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:24:10Z",
+    "baseOutput": "es/ui/src/styles/motion.rs:259:18\n    |\n259 |         assert!((moon_ease_progress(milliseconds(45), milliseconds(90)) - 0.9614).abs() < 0.002);\n    |                  ^^^^^^^^^^^^^^^^^^ not found in this scope\n\nerror[E0425]: cannot find function `lerp_hsla` in this scope\n   --> crates/ui/src/styles/motion.rs:268:36\n    |\n268 |             let mixed = Rgba::from(lerp_hsla(red, green, t));\n    |                                    ^^^^^^^^^ not found in this scope\n\nFor more information about this error, try `rustc --explain E0425`.\nerror: could not compile `ui` (lib test) due to 7 previous errors"
+  },
+  "install-checksum-fallback": {
+    "checkDigest": "885556861eadc23d422c8c563d8f569dc76e2cc19d51c0e898beac5b0e238b4c",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T17:32:25Z",
+    "baseOutput": "Traceback (most recent call last):\n  File \"/tmp/ae_ws/script/eval_check.py\", line 59, in <module>\n    assert not installed, f\"{sums_name} is not checked: {output}\"\n           ^^^^^^^^^^^^^\nAssertionError: SHA256SUMS-linux-x86_64.txt is not checked: Downloading Moon version: 0.2.0 (x86_64)\nTo run Moon from your terminal, add ~/.local/bin to your PATH:\n   echo 'export PATH=$HOME/.local/bin:$PATH' >> ~/.bashrc\n   source ~/.bashrc\nTo run Moon now: ~/.local/bin/moon"
+  },
+  "last-changed-row": {
+    "checkDigest": "20f957d7236a22c30993f7f323341231208d5bab7b0364a17b73031155a85fc8",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:31:33Z",
+    "baseOutput": "ntWriteLocation>>() {}\n     |                                               ^^^^^^^^^^^^^^^^^^ not found in the crate root\n\nerror[E0425]: cannot find type `AgentWriteLocation` in the crate root\n    --> agents/agent_changes/src/disk_backend.rs:2038:26\n     |\n2038 |         let _: fn(crate::AgentWriteLocation) -> u32 = row;\n     |                          ^^^^^^^^^^^^^^^^^^ not found in the crate root\n\nSome errors have detailed explanations: E0422, E0425.\nFor more information about an error, try `rustc --explain E0422`.\nerror: could not compile `agent_changes` (lib test) due to 5 previous errors"
+  },
+  "legacy-theme-names": {
+    "checkDigest": "ec9b6ba9ddbae81e9158e2a3793d5a9291b2e95edb038a404ec549cb87b9982e",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T17:57:04Z",
+    "baseOutput": "e/src/registry.rs:473:13:\nassertion `left == right` failed: Moon Dark\n  left: \"one_dark\"\n right: \"nocturne\"\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    registry::eval_check::old_names_find_the_renamed_themes\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.01s\n\n   Compiling theme v0.1.0 (/tmp/ae_ws/crates/theme)\n    Finished `test` profile [unoptimized] target(s) in 2.62s\n     Running unittests src/theme.rs (target/debug/deps/theme-a53df2f891dd9cf5)\nerror: test failed, to rerun pass `-p theme --lib`"
+  },
+  "list-and-remove-rules": {
+    "checkDigest": "35d46ccb42a96102d7eea5c69111c4c02f307809314de951cef71722687fa23b",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T17:52:52Z",
+    "baseOutput": ");\n   |                          ^^^^ method not found in `allowlist::AllowlistStore`\n   |\n   = help: items from traits can only be used if the trait is implemented and in scope\n   = note: the following traits define an item `list`, perhaps you need to implement one of them:\n           candidate #1: `AssetSource`\n           candidate #2: `language::toolchain::ToolchainLister`\n           candidate #3: `wasmparser::validator::types::TypeIdentifier`\n\nFor more information about this error, try `rustc --explain E0599`.\nerror: could not compile `agent_permissions` (lib test) due to 4 previous errors"
+  },
+  "match-update-signing-team": {
+    "checkDigest": "4de805e71365e6f91e0ed3c39a3992090b735bcb0cc7cf3bf0acef07699b90de",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T17:43:59Z",
+    "baseOutput": "fy_signing_teams(\"\", \"\").is_err());\n     |                 ^^^^^^^^^^^^^^^^^^^^ not found in this scope\n\nerror[E0425]: cannot find function `verify_signing_teams` in this scope\n    --> crates/auto_update/src/auto_update.rs:1854:17\n     |\n1854 |         assert!(verify_signing_teams(&signed(\"ABC123\"), \"\").is_err());\n     |                 ^^^^^^^^^^^^^^^^^^^^ not found in this scope\n\nFor more information about this error, try `rustc --explain E0425`.\nwarning: `auto_update` (lib test) generated 1 warning\nerror: could not compile `auto_update` (lib test) due to 6 previous errors; 1 warning emitted"
+  },
+  "moon-bar-modes": {
+    "checkDigest": "cec75e484224a61bab4fa511f0ee34126c8159204cfb004345a0726f10c28c06",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:22:02Z",
+    "baseOutput": "   Compiling moon_actions v0.1.0 (/tmp/ae_ws/core/moon_actions)\nerror[E0432]: unresolved import `super::moon_bar`\n   --> core/moon_actions/src/lib.rs:772:16\n    |\n772 |     use super::moon_bar::{MoonBarMode, Toggle};\n    |                ^^^^^^^^ could not find `moon_bar` in the crate root\n\nFor more information about this error, try `rustc --explain E0432`.\nerror: could not compile `moon_actions` (lib test) due to 1 previous error"
+  },
+  "moon-docs-url": {
+    "checkDigest": "d57d36f15934968b45a64d284d75713f99ba34364c96c7fa4d2d34b30b970dd2",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:26:28Z",
+    "baseOutput": "eft: \"https://zed.dev/docs\"\n right: \"https://github.com/handonn2000/moon\"\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    eval_check::documentation_links_open_the_repository\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s\n\n   Compiling release_channel v0.1.0 (/tmp/ae_ws/crates/release_channel)\n    Finished `test` profile [unoptimized] target(s) in 1.04s\n     Running unittests src/lib.rs (target/debug/deps/release_channel-8301578853df8965)\nerror: test failed, to rerun pass `-p release_channel --lib`"
+  },
+  "moon-settings-namespaces": {
+    "checkDigest": "38835beb8d7bc355d8f51d5baca3048ff799ae04d450a6b2785462b58959e9dd",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:23:08Z",
+    "baseOutput": "onds\": Number(20)}, \"ui_language\": String(\"system\")}\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    eval_check::the_settings_are_parsed_and_have_defaults\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 34 filtered out; finished in 0.00s\n\n   Compiling settings_content v0.1.0 (/tmp/ae_ws/crates/settings_content)\n    Finished `test` profile [unoptimized] target(s) in 13.33s\n     Running unittests src/settings_content.rs (target/debug/deps/settings_content-e5c849814e9971c5)\nerror: test failed, to rerun pass `-p settings_content --lib`"
+  },
+  "motion-tokens": {
+    "checkDigest": "16b7aaca472937b789cd5dc4563e2f90f6b619c50228783037c20bbf7dce9b7c",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:39:36Z",
+    "baseOutput": "   Compiling ui v0.1.0 (/tmp/ae_ws/crates/ui)\nerror[E0432]: unresolved imports `crate::MoonDuration`, `crate::MoonEasing`\n  --> crates/ui/src/ui.rs:25:17\n   |\n25 |     use crate::{MoonDuration, MoonEasing};\n   |                 ^^^^^^^^^^^^  ^^^^^^^^^^ no `MoonEasing` in the root\n   |                 |\n   |                 no `MoonDuration` in the root\n\nFor more information about this error, try `rustc --explain E0432`.\nerror: could not compile `ui` (lib test) due to 1 previous error"
+  },
+  "network-request-host": {
+    "checkDigest": "57d5d6722f7860ec448fd3eb17058f38bda0fd81ed5799efe336196cbb92b483",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T17:35:02Z",
+    "baseOutput": "   Compiling agent_harness v0.1.0 (/tmp/ae_ws/agents/agent_harness)\nerror[E0425]: cannot find function `url_host` in module `super`\n   --> agents/agent_harness/src/agent_harness.rs:383:31\n    |\n383 |             assert_eq!(super::url_host(url), host, \"{url}\");\n    |                               ^^^^^^^^ not found in `super`\n\nFor more information about this error, try `rustc --explain E0425`.\nerror: could not compile `agent_harness` (lib test) due to 1 previous error"
+  },
+  "observe-accessibility": {
+    "checkDigest": "2cb1204905666233e7b0a8c1ec51a2b3d149306edf4455e2e526181847c62eba",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:42:12Z",
+    "baseOutput": "   |\n3238 |             cx.observe_accessibility(move |cx| seen.borrow_mut().push(cx.reduce_motion()))\n     |                ^^^^^^^^^^^^^^^^^^^^^\n     |\nhelp: there is a method `observe_new` with a similar name\n     |\n3238 -             cx.observe_accessibility(move |cx| seen.borrow_mut().push(cx.reduce_motion()))\n3238 +             cx.observe_new(move |cx| seen.borrow_mut().push(cx.reduce_motion()))\n     |\n\nSome errors have detailed explanations: E0433, E0599.\nFor more information about an error, try `rustc --explain E0433`.\nerror: could not compile `gpui` (lib test) due to 3 previous errors"
+  },
+  "observe-server-exit": {
+    "checkDigest": "f0046aa70963f1a93cb2219ad650b7b4a7e19853c6ecc33c5fccb176d03a169d",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:21:16Z",
+    "baseOutput": "..\n2555 |         server.exited().await;\n     |                ^^^^^^ method not found in `LanguageServer`\n\nerror[E0599]: no method named `exited` found for struct `LanguageServer` in the current scope\n    --> crates/lsp/src/lsp.rs:2556:16\n     |\n 115 | pub struct LanguageServer {\n     | ------------------------- method `exited` not found for this struct\n...\n2556 |         server.exited().await;\n     |                ^^^^^^ method not found in `LanguageServer`\n\nFor more information about this error, try `rustc --explain E0599`.\nerror: could not compile `lsp` (lib test) due to 5 previous errors"
+  },
+  "quiet-extension-defaults": {
+    "checkDigest": "87e671b913a777056f7dd85eb5e5abd14134425511480c1bbc7a8cdee98e3c43",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T17:32:10Z",
+    "baseOutput": "Traceback (most recent call last):\n  File \"/tmp/ae_ws/script/eval_check.py\", line 6, in <module>\n    assert re.search(r'\"auto_install_extensions\"\\s*:\\s*\\{\\s*\\}', text), \"extensions are installed\"\n           ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: extensions are installed"
+  },
+  "quiet-inactive-notices": {
+    "checkDigest": "06b1e1b2085245bdcbdf25aa244743f957d8e58824c648764e151473d47efaa5",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:06:11Z",
+    "baseOutput": "d in 0.00s\n\n   Compiling moon_notify v0.1.0 (/tmp/ae_ws/crates/moon_notify)\nwarning: unused import: `gpui::AppContext`\n    --> crates/moon_notify/src/moon_notify.rs:1146:9\n     |\n1146 |     use gpui::AppContext as _;\n     |         ^^^^^^^^^^^^^^^^\n     |\n     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default\n\nwarning: `moon_notify` (lib test) generated 1 warning\n    Finished `test` profile [unoptimized] target(s) in 2.25s\n     Running unittests src/moon_notify.rs (target/debug/deps/moon_notify-9386615ead5672e6)\nerror: test failed, to rerun pass `-p moon_notify --lib`"
+  },
+  "reduce-motion-follows-system": {
+    "checkDigest": "655a54e44550c6b3e19fe63c64f961c23f0e282b4970880a56c411d2f44fc333",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:08:22Z",
+    "baseOutput": "rue), mode.enabled(false)), (with, without));\n     |                                                  ^^^^^^^ method not found in `ReduceMotionMode`\n     |\n     = help: items from traits can only be used if the trait is implemented and in scope\n     = note: the following traits define an item `enabled`, perhaps you need to implement one of them:\n             candidate #1: `log::Log`\n             candidate #2: `tracing_core::subscriber::Subscriber`\n\nFor more information about this error, try `rustc --explain E0599`.\nerror: could not compile `settings_content` (lib test) due to 4 previous errors"
+  },
+  "reduce-motion-override": {
+    "checkDigest": "22e7a08b6ff566a4852f17defac6b2146542dde96af7cece022ca7753c164023",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:12:41Z",
+    "baseOutput": "   cx.set_reduce_motion_override(value);\n3297 +                 cx.set_reduce_motion(value);\n     |\n\nerror[E0599]: no method named `set_accessibility_options` found for mutable reference `&mut test_context::TestAppContext` in the current scope\n    --> crates/gpui/src/app.rs:3314:12\n     |\n3314 |         cx.set_accessibility_options(crate::AccessibilityOptions {\n     |         ---^^^^^^^^^^^^^^^^^^^^^^^^^ method not found in `&mut test_context::TestAppContext`\n\nFor more information about this error, try `rustc --explain E0599`.\nerror: could not compile `gpui` (lib test) due to 3 previous errors"
+  },
+  "reduced-durations": {
+    "checkDigest": "79677a3c297e235485dac1a95a662294d11085465c4e4f23ab3c1cc12511a6f0",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:20:41Z",
+    "baseOutput": "- similarly named unit struct `MoonDuration` defined here\n...\n346 |                     assert_eq!(motion_duration(duration, cx), expected);\n    |                                ^^^^^^^^^^^^^^^\n    |\nhelp: a unit struct with a similar name exists\n    |\n346 -                     assert_eq!(motion_duration(duration, cx), expected);\n346 +                     assert_eq!(MoonDuration(duration, cx), expected);\n    |\n\nSome errors have detailed explanations: E0425, E0599.\nFor more information about an error, try `rustc --explain E0425`.\nerror: could not compile `ui` (lib test) due to 6 previous errors"
+  },
+  "require-update-digest": {
+    "checkDigest": "4ab665259894ae763fa30dcedc3358a93e98898e06a52b33cb45c1d4f2787b71",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T17:48:36Z",
+    "baseOutput": "pdate.rs:1853:9:\nassertion failed: verify_digest(Sha256::new(), None, \"test\").is_err()\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    eval_check::an_update_needs_a_matching_digest\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s\n\n   Compiling auto_update v0.1.0 (/tmp/ae_ws/crates/auto_update)\n    Finished `test` profile [unoptimized] target(s) in 4.33s\n     Running unittests src/auto_update.rs (target/debug/deps/auto_update-953aa70ae31e5eef)\nerror: test failed, to rerun pass `-p auto_update --lib`"
+  },
+  "revoke-project-rule": {
+    "checkDigest": "5f1aab07275d45958c2d5ea25750b67cf8b0d7df4921ede0ea276d2eb6f2b0de",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T17:53:10Z",
+    "baseOutput": "3:20\n   |\n93 |         assert_eq!(project_rules(project.path(), &database, Some(rule)).unwrap().len(), 1);\n   |                    ^^^^^^^^^^^^^ not found in this scope\n\nerror[E0425]: cannot find function `project_rules` in this scope\n  --> agents/agent_permissions/src/allowlist.rs:94:17\n   |\n94 |         assert!(project_rules(project.path(), &project.path().join(\"a.db\"), None).is_err());\n   |                 ^^^^^^^^^^^^^ not found in this scope\n\nFor more information about this error, try `rustc --explain E0425`.\nerror: could not compile `agent_permissions` (lib test) due to 6 previous errors"
+  },
+  "severity-icons": {
+    "checkDigest": "8399e51d14abae12b7dabd1b0a152b4eba6aeb034358727abd4b955dc9ef2b54",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:50:22Z",
+    "baseOutput": "   Compiling ui v0.1.0 (/tmp/ae_ws/crates/ui)\nerror[E0599]: no method named `icon` found for enum `severity::Severity` in the current scope\n  --> crates/ui/src/styles/severity.rs:27:33\n   |\n 5 | pub enum Severity {\n   | ----------------- method `icon` not found for this enum\n...\n27 |             assert_eq!(severity.icon(), icon);\n   |                                 ^^^^ method not found in `severity::Severity`\n\nFor more information about this error, try `rustc --explain E0599`.\nerror: could not compile `ui` (lib test) due to 1 previous error"
+  },
+  "system-notices-setting": {
+    "checkDigest": "b31346ffcce245f0365b56112a93766f90f99dabe33ec094bb7f68c6ae81674d",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:06:30Z",
+    "baseOutput": "mpiling moon_notify v0.1.0 (/tmp/ae_ws/crates/moon_notify)\nwarning: unused import: `AppContext`\n    --> crates/moon_notify/src/moon_notify.rs:1146:16\n     |\n1146 |     use gpui::{AppContext as _, UpdateGlobal as _};\n     |                ^^^^^^^^^^\n     |\n     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default\n\nwarning: `moon_notify` (lib test) generated 1 warning\n    Finished `test` profile [unoptimized] target(s) in 2.28s\n     Running unittests src/moon_notify.rs (target/debug/deps/moon_notify-9386615ead5672e6)\nerror: test failed, to rerun pass `-p moon_notify --lib`"
+  },
+  "theme-follows-contrast": {
+    "checkDigest": "d5fbd85ec41b6c349ee05335daa7572dedf5345564fad6b4c09496ca3330e287",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:14:04Z",
+    "baseOutput": "   |                 ^^^^^^^^^^^^^^^^^^^^^^^^ variant `theme::ThemeSelection::Dynamic` does not have this field\n\nerror[E0026]: variant `theme::ThemeSelection::Dynamic` does not have a field named `follow_increase_contrast`\n    --> crates/settings_content/src/theme.rs:1690:17\n     |\n1690 |                 follow_increase_contrast: true,\n     |                 ^^^^^^^^^^^^^^^^^^^^^^^^ variant `theme::ThemeSelection::Dynamic` does not have this field\n\nFor more information about this error, try `rustc --explain E0026`.\nerror: could not compile `settings_content` (lib test) due to 2 previous errors"
+  },
+  "thicker-contrast-borders": {
+    "checkDigest": "541e5db78bbd9c357de15815dcbd269909c022c1b305f41b1a2463ceb12ceed2",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:05:06Z",
+    "baseOutput": "ings.rs:836:17:\nassertion `left == right` failed\n  left: 1px\n right: 1.5px\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    eval_check::contrast_makes_borders_thicker\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.02s\n\n   Compiling theme_settings v0.1.0 (/tmp/ae_ws/crates/theme_settings)\n    Finished `test` profile [unoptimized] target(s) in 2.83s\n     Running unittests src/theme_settings.rs (target/debug/deps/theme_settings-9105532edc1ac90e)\nerror: test failed, to rerun pass `-p theme_settings --lib`"
+  },
+  "translated-placeholders": {
+    "checkDigest": "7bafa787fb61e92dbd043e63bbabda30dd6000caac1a1cb54ac832345dda9b4e",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:31:50Z",
+    "baseOutput": "   ^^^^^ no rules expected this token in macro call\n    |\n    = note: while trying to match sequence end\n\nerror: no rules expected `count`\n   --> crates/ui_text/src/ui_text.rs:209:69\n    |\n 80 | macro_rules! text {\n    | ----------------- when calling this macro\n...\n209 |         let unknown = || text!(id = \"missing.key\", \"{count} files\", count = 7);\n    |                                                                     ^^^^^ no rules expected this token in macro call\n    |\n    = note: while trying to match sequence end\n\nerror: could not compile `ui_text` (lib test) due to 2 previous errors"
+  },
+  "trim-entitlements": {
+    "checkDigest": "8391b069ae37592fd85bcb368b840d9b81b91d5485cf99fe897f755e79312cd6",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T17:32:14Z",
+    "baseOutput": "     ^^^^^^^^^^^^^^^^^\nAssertionError: unexpected entitlements: ['com.apple.security.automation.apple-events', 'com.apple.security.cs.allow-jit', 'com.apple.security.cs.allow-unsigned-executable-memory', 'com.apple.security.device.audio-input', 'com.apple.security.device.camera', 'com.apple.security.files.downloads.read-write', 'com.apple.security.files.user-selected.read-write', 'com.apple.security.personal-information.addressbook', 'com.apple.security.personal-information.calendars', 'com.apple.security.personal-information.location', 'com.apple.security.personal-information.photos-library']"
+  },
+  "update-loader-mode": {
+    "checkDigest": "450af8984d634b715f1d6dd35d7643ace1c17fa054a5c713cd778a8f648bc7d8",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T18:34:22Z",
+    "baseOutput": "d `loader_mode` found for struct `update_button::UpdateButton` in the current scope\n   --> crates/ui/src/components/collab/update_button.rs:389:53\n    |\n 11 | pub struct UpdateButton {\n    | ----------------------- method `loader_mode` not found for this struct\n...\n389 |         assert_eq!(UpdateButton::errored(\"offline\").loader_mode(), None);\n    |                                                     ^^^^^^^^^^^ method not found in `update_button::UpdateButton`\n\nFor more information about this error, try `rustc --explain E0599`.\nerror: could not compile `ui` (lib test) due to 4 previous errors"
+  },
+  "warning-triangle-icon": {
+    "checkDigest": "5246152296c130f3aba7bfe39b611ad0a95cd5dae3d6d55067d18d614cde02dc",
+    "basePassed": false,
+    "fixPassed": true,
+    "sandboxed": true,
+    "platform": "linux-x86_64",
+    "checkedAt": "2026-12-22T17:56:32Z",
+    "baseOutput": "d at crates/icons/src/icons.rs:312:9:\nassertion `left == right` failed\n  left: \"icons/warning.svg\"\n right: \"icons/triangle.svg\"\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    eval_check::a_warning_is_a_triangle\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s\n\n   Compiling icons v0.1.0 (/tmp/ae_ws/crates/icons)\n    Finished `test` profile [unoptimized] target(s) in 0.89s\n     Running unittests src/icons.rs (target/debug/deps/icons-a97dd97478f786a6)\nerror: test failed, to rerun pass `-p icons --lib`"
+  }
+}

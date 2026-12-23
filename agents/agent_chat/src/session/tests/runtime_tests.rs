@@ -327,6 +327,91 @@ async fn approval_gate_routes_to_session_and_waits_for_user(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+async fn an_approval_says_when_a_command_runs_outside_the_sandbox(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    cx.update(|cx| AgentStore::install_as_global_for_test(store.clone(), cx));
+    let session = store.update(cx, |store, cx| {
+        store.create_session(
+            plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+            directory.path().to_path_buf(),
+            cx,
+        )
+    });
+    let (gate, session_id) = session.update(cx, |session, cx| {
+        session.working = true;
+        (session.approval_gate(cx), session.metadata().id.clone())
+    });
+    for (command, unconfined) in [
+        ("cargo fetch", true),
+        ("rm -rf build", true),
+        ("make", true),
+        ("cargo check", true),
+        ("cargo fetch", false),
+    ] {
+        let request = agent_spi::PermissionRequest::new(
+            "request",
+            session_id.clone(),
+            plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+            agent_spi::PermissionKind::Exec {
+                command: command.into(),
+                argv: unconfined.then(|| vec!["sh".into(), "-c".into(), command.into()]),
+            },
+            directory.path().into(),
+        );
+        let decision = cx.background_spawn({
+            let gate = gate.clone();
+            async move {
+                gate.decide(
+                    request,
+                    agent_spi::AgentMode::Agent,
+                    CancellationToken::new(),
+                )
+                .await
+            }
+        });
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| !session.approvals.is_empty())
+        });
+        let body = cx.update(|cx| {
+            let mut notice = moon_notify::Notice {
+                source: moon_notify::NoticeSource::Moon,
+                kind: moon_notify::NoticeKind::AgentNeedsYou,
+                title: "Moon".into(),
+                body: None,
+                actions: Default::default(),
+                dedupe_key: None,
+                target: None,
+                created_at: std::time::Instant::now(),
+            };
+            crate::session::approval::decorate(&mut notice, &session_id, "request", cx);
+            notice.body.expect("body")
+        });
+        let fact = "Runs outside the sandbox, with your full access.";
+        assert!(
+            body.starts_with(if unconfined { fact } else { command }),
+            "{body}"
+        );
+        assert!(body.contains(command), "{body}");
+        session.update(cx, |session, cx| {
+            let approval = session.approvals.first().expect("approval");
+            let reasons = approval.reasons();
+            assert_eq!(
+                reasons.first().is_some_and(|(reason, _)| reason == fact),
+                unconfined
+            );
+            for (reason, _) in reasons {
+                assert!(body.contains(reason.as_ref()), "{body}");
+            }
+            let id = approval.id.clone();
+            session.respond(&id, false, false, cx);
+        });
+        assert!(!decision.await.allows());
+    }
+}
+
+#[gpui::test]
 async fn permissions_and_questions_wait_for_the_user(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().expect("temporary directory");
     let store = new_store(directory.path(), cx);
@@ -1823,6 +1908,57 @@ fn phase_tracks_agent_input_events(cx: &mut TestAppContext) {
         session.read_with(cx, |session, _| session.phase.clone()),
         agent_spi::SessionPhase::Working
     );
+}
+
+#[gpui::test]
+fn a_turn_stopped_by_its_step_limit_can_continue(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store = new_store(directory.path(), cx);
+    let session = open_claude(&store, directory.path(), cx);
+    let annotation = agent_spi::Annotation {
+        piece: "failure_packet".into(),
+        title: "Failure context".into(),
+        text: "fn broken() {}".into(),
+        added_tokens: 4,
+    };
+    session.update(cx, |session, _| session.working = true);
+    feed_events(
+        &session,
+        vec![
+            AgentEvent::ToolCall {
+                id: "check".into(),
+                call: ToolCall::Exec {
+                    command: "cargo check".into(),
+                },
+            },
+            AgentEvent::ToolResult {
+                id: "check".into(),
+                is_error: true,
+                output: Some("error[E0382]".into()),
+                diff: None,
+            },
+            AgentEvent::ToolAnnotated {
+                id: "check".into(),
+                annotations: vec![annotation.clone()],
+            },
+            AgentEvent::StepBudgetReached { steps: 40 },
+        ],
+        cx,
+    );
+    session.read_with(cx, |session, _| {
+        let tool = session.tool_entry("check").expect("tool");
+        assert_eq!(tool.output.as_deref(), Some("error[E0382]"));
+        assert_eq!(tool.annotations, [annotation]);
+        assert!(matches!(
+            session.entries().last(),
+            Some(Entry::Notice { text, is_error: false }) if text.contains("40 steps")
+        ));
+        assert!(!session.can_continue_after_step_budget(), "still working");
+    });
+    session.update(cx, |session, _| session.working = false);
+    session.read_with(cx, |session, _| {
+        assert!(session.can_continue_after_step_budget())
+    });
 }
 
 #[gpui::test]

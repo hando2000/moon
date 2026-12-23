@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     sync::Arc,
     time::Duration,
@@ -6,7 +7,7 @@ use std::{
 
 use agent_spi::{
     CancellationToken, Model, ModelCompletionRequest, ModelFinishReason, ModelMessage,
-    ModelProvider, ModelStreamChunk, ModelToolCall,
+    ModelProvider, ModelStreamChunk, ModelToolCall, TokenUsage, UsageSource,
 };
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
@@ -20,6 +21,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const BASE_URL: &str = "https://api.deepseek.com";
+/// Points debug builds at a scripted server on this computer, for demos and manual tests.
+#[cfg(debug_assertions)]
+const LOCAL_URL_VAR: &str = "MOON_NATIVE_DEEPSEEK_LOCAL_URL";
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 32;
 
@@ -27,6 +31,23 @@ pub struct DeepSeekProvider {
     client: Arc<dyn HttpClient>,
     api_key: String,
     default_model: String,
+}
+
+fn base_url() -> Cow<'static, str> {
+    #[cfg(debug_assertions)]
+    if let Ok(url) = std::env::var(LOCAL_URL_VAR)
+        && is_local(&url)
+    {
+        return Cow::Owned(url);
+    }
+    Cow::Borrowed(BASE_URL)
+}
+
+/// The API key goes to this address, so nothing but a port on this computer is accepted.
+#[cfg(debug_assertions)]
+fn is_local(url: &str) -> bool {
+    url.strip_prefix("http://127.0.0.1:")
+        .is_some_and(|port| port.parse::<u16>().is_ok())
 }
 
 impl DeepSeekProvider {
@@ -51,13 +72,20 @@ impl DeepSeekProvider {
         authorization.set_sensitive(true);
         let request = Request::builder()
             .method(method)
-            .uri(format!("{BASE_URL}{path}"))
+            .uri(format!("{}{path}", base_url()))
             .follow_redirects(RedirectPolicy::NoFollow)
             .timeout(Duration::from_secs(180))
             .header("Authorization", authorization)
             .header("Content-Type", "application/json")
             .body(body)?;
         let response = self.client.send(request).await?;
+        if matches!(response.status().as_u16(), 400 | 413 | 422) {
+            return Err(crate::RequestRejected {
+                provider: "DeepSeek",
+                status: response.status().as_u16(),
+            }
+            .into());
+        }
         ensure!(
             response.status().is_success(),
             "DeepSeek request failed (HTTP {})",
@@ -124,6 +152,7 @@ impl ModelProvider for DeepSeekProvider {
             "messages":messages,
             "thinking":{"type":"disabled"},
             "stream":true,
+            "stream_options":{"include_usage":true},
         });
         if !tools.is_empty() {
             request_body["tools"] = json!(tools);
@@ -167,6 +196,32 @@ fn encode_message(message: ModelMessage) -> Value {
 struct DataFrame {
     #[serde(default)]
     choices: Vec<Choice>,
+    #[serde(default)]
+    usage: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct Usage {
+    prompt_tokens: Option<u64>,
+    prompt_cache_hit_tokens: Option<u64>,
+    prompt_cache_miss_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+}
+
+/// Returns `None` for a report without its totals, which the loop then estimates instead of
+/// ending a turn that otherwise succeeded.
+fn decode_usage(usage: Value) -> Option<TokenUsage> {
+    let usage = serde_json::from_value::<Usage>(usage).ok()?;
+    let cached = usage.prompt_cache_hit_tokens;
+    let input = usage
+        .prompt_tokens
+        .or_else(|| Some(cached?.saturating_add(usage.prompt_cache_miss_tokens?)))?;
+    Some(TokenUsage {
+        input,
+        cached_input: cached.unwrap_or(0).min(input),
+        output: usage.completion_tokens?,
+        source: UsageSource::Provider,
+    })
 }
 
 #[derive(Deserialize)]
@@ -217,26 +272,24 @@ fn decode_stream(body: AsyncBody) -> BoxStream<'static, Result<ModelStreamChunk>
                 if let Some(event) = events.pop_front() {
                     return Ok(Some((event, (lines, calls, events, finished))));
                 }
-                if finished {
-                    return Ok(None);
-                }
-                let line = lines
-                    .next()
-                    .await
-                    .transpose()?
-                    .context("DeepSeek stream ended before its finish reason")?;
+                let line = match lines.next().await.transpose()? {
+                    Some(line) => line,
+                    None if finished => return Ok(None),
+                    None => bail!("DeepSeek stream ended before its finish reason"),
+                };
                 let Some(data) = line.strip_prefix("data:").map(str::trim) else {
                     continue;
                 };
-                ensure!(
-                    data != "[DONE]",
-                    "DeepSeek stream did not provide a finish reason"
-                );
-                let Some(choice) = serde_json::from_str::<DataFrame>(data)?
-                    .choices
-                    .into_iter()
-                    .next()
-                else {
+                if data == "[DONE]" {
+                    ensure!(finished, "DeepSeek stream did not provide a finish reason");
+                    return Ok(None);
+                }
+                let frame = serde_json::from_str::<DataFrame>(data)?;
+                if let Some(usage) = frame.usage.and_then(decode_usage) {
+                    events.push_back(ModelStreamChunk::Usage(usage));
+                }
+                // Only a usage report can follow the finish reason.
+                let Some(choice) = frame.choices.into_iter().next().filter(|_| !finished) else {
                     continue;
                 };
                 if let Some(text) = choice.delta.content.filter(|text| !text.is_empty()) {
@@ -306,6 +359,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_key_can_only_be_redirected_to_this_computer() {
+        assert!(is_local("http://127.0.0.1:8080"));
+        for url in [
+            "http://127.0.0.1:8080.example.com",
+            "http://127.0.0.1:80@example.com",
+            "https://example.com",
+            "http://127.0.0.1",
+        ] {
+            assert!(!is_local(url), "{url}");
+        }
+    }
+
+    #[test]
     fn streams_a_tool_only_after_its_argument_fragments_are_complete() {
         let events = concat!(
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":null}]}\n\n",
@@ -320,5 +386,71 @@ mod tests {
         assert!(matches!(chunks.as_slice(), [
             ModelStreamChunk::ToolCall(call), ModelStreamChunk::Finished(ModelFinishReason::ToolCalls)
         ] if call.id == "call-1" && call.input == json!({"path":"main.rs"})));
+    }
+
+    fn decode(events: &str) -> Result<Vec<ModelStreamChunk>> {
+        futures::executor::block_on(decode_stream(events.to_owned().into()).try_collect::<Vec<_>>())
+    }
+
+    fn usages(chunks: &[ModelStreamChunk]) -> Vec<TokenUsage> {
+        chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                ModelStreamChunk::Usage(usage) => Some(*usage),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reads_usage_wherever_the_stream_reports_it() {
+        const USAGE: &str = r#""usage":{"prompt_tokens":100,"prompt_cache_hit_tokens":64,"prompt_cache_miss_tokens":36,"completion_tokens":7}"#;
+        let expected = TokenUsage {
+            input: 100,
+            cached_input: 64,
+            output: 7,
+            source: UsageSource::Provider,
+        };
+        let finish = r#""choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]"#;
+        for events in [
+            format!("data: {{{finish},{USAGE}}}\n\ndata: [DONE]\n\n"),
+            format!(
+                "data: {{{finish},\"usage\":null}}\n\ndata: {{\"choices\":[],{USAGE}}}\n\ndata: [DONE]\n\n"
+            ),
+            format!("data: {{{finish}}}\n\ndata: {{\"choices\":[],{USAGE}}}\n\n"),
+        ] {
+            let chunks = decode(&events).expect("stream");
+            assert_eq!(usages(&chunks), [expected], "{events}");
+            assert!(
+                chunks.iter().any(|chunk| matches!(
+                    chunk,
+                    ModelStreamChunk::Finished(ModelFinishReason::Stop)
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_malformed_usage_does_not_fail_a_reply() {
+        for usage in [
+            "",
+            r#","usage":null"#,
+            r#","usage":{"prompt_tokens":"many"}"#,
+        ] {
+            let events = format!(
+                "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]{usage}}}\n\ndata: [DONE]\n\n"
+            );
+            let chunks = decode(&events).expect("stream");
+            assert!(matches!(
+                chunks.as_slice(),
+                [ModelStreamChunk::Finished(ModelFinishReason::Stop)]
+            ));
+        }
+    }
+
+    #[test]
+    fn a_stream_without_a_finish_reason_is_an_error() {
+        assert!(decode("data: [DONE]\n\n").is_err());
+        assert!(decode("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n").is_err());
     }
 }

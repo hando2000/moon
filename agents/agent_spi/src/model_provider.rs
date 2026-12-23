@@ -58,6 +58,9 @@ pub enum ModelStreamChunk {
     ReasoningDelta(String),
     /// Providers assemble and decode argument deltas before emitting a call.
     ToolCall(ModelToolCall),
+    /// What the provider says the request used. It can arrive before or after `Finished`, so
+    /// loops read the stream to its end.
+    Usage(crate::TokenUsage),
     /// A successful turn needs an explicit terminator. EOF can also mean a dropped connection.
     Finished(ModelFinishReason),
 }

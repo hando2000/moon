@@ -9,9 +9,36 @@ use parking_lot::RwLock;
 
 use crate::CancellationToken;
 
+/// What the operating system can confine a process to on this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxCapabilities {
+    /// Processes run with all of the person's access, so every command needs their decision.
+    Unavailable,
+    Filesystem,
+    FilesystemAndNetwork,
+}
+
+impl SandboxCapabilities {
+    /// Whether a command may run without asking. Without network confinement it could still
+    /// send away what it reads, and that cannot be undone.
+    pub fn contains_commands(self) -> bool {
+        self == Self::FilesystemAndNetwork
+    }
+}
+
 #[async_trait]
 pub trait SandboxProvider: Send + Sync + 'static {
     fn id(&self) -> &str;
+
+    fn capabilities(&self) -> SandboxCapabilities {
+        SandboxCapabilities::Unavailable
+    }
+
+    /// Where a command runs after a person allowed it to run unconfined. `None` means this
+    /// provider itself, as for a container that is already somewhere else.
+    fn unconfined(&self) -> Option<Arc<dyn SandboxProvider>> {
+        None
+    }
 
     async fn open(
         &self,
@@ -59,6 +86,14 @@ impl SandboxSelection {
 
     pub fn replace(&self, provider: Arc<dyn SandboxProvider>) -> Arc<dyn SandboxProvider> {
         std::mem::replace(&mut *self.0.write(), provider)
+    }
+
+    pub fn current(&self) -> Arc<dyn SandboxProvider> {
+        self.0.read().clone()
+    }
+
+    pub fn capabilities(&self) -> SandboxCapabilities {
+        self.0.read().capabilities()
     }
 
     pub async fn open(

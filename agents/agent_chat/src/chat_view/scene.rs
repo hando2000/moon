@@ -960,6 +960,7 @@ pub struct ApprovalRow {
     verb: SharedString,
     target: Option<SharedString>,
     detail: Option<AnyElement>,
+    reasons: Vec<(SharedString, bool)>,
     buttons: Vec<ApprovalButton>,
     disabled_reason: Option<SharedString>,
     on_choice: Option<Rc<dyn Fn(ApprovalChoice, &mut Window, &mut App)>>,
@@ -978,6 +979,7 @@ impl ApprovalRow {
             verb: verb.into(),
             target: None,
             detail: None,
+            reasons: Vec::new(),
             buttons,
             disabled_reason: None,
             on_choice: None,
@@ -994,6 +996,12 @@ impl ApprovalRow {
     /// The full request, shown in the sunken well under the title line.
     pub fn detail(mut self, detail: impl IntoElement) -> Self {
         self.detail = Some(detail.into_any_element());
+        self
+    }
+
+    /// Why Moon asks, one line for each. A warning gets a ▲ and stronger text.
+    pub fn reasons(mut self, reasons: Vec<(SharedString, bool)>) -> Self {
+        self.reasons = reasons;
         self
     }
 
@@ -1128,6 +1136,26 @@ impl RenderOnce for ApprovalRow {
                                 .child(detail),
                         )
                     })
+                    .children(self.reasons.into_iter().map(|(reason, warning)| {
+                        h_flex()
+                            .ml(px(APPROVAL_INDENT))
+                            .mb(px(8.))
+                            .min_w_0()
+                            .items_start()
+                            .gap(px(6.))
+                            .line_height(px(18.))
+                            .when(warning, |this| {
+                                this.font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.text)
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_color(cx.theme().status().warning)
+                                            .child("▲"),
+                                    )
+                            })
+                            .child(div().flex_1().min_w_0().child(reason))
+                    }))
                     .child(
                         h_flex()
                             .ml(px(APPROVAL_INDENT))

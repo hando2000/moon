@@ -5,7 +5,7 @@ use agent_spi::{ChatOutcome, SessionDelta, TranscriptPayload};
 #[cfg(test)]
 use agent_spi::{SavedSubagent, SavedTranscript};
 use anyhow::{Context as _, Result};
-use gpui::{App, AppContext as _, Context, SharedString, Task};
+use gpui::{App, AppContext as _, Context, SharedString, Task, TaskExt as _};
 use util::ResultExt as _;
 
 use super::{
@@ -330,6 +330,29 @@ impl AgentSession {
                     self.apply_phase_event(super::phase::PhaseEvent::InputResolved, cx);
                 }
             }
+            AgentEvent::ToolAnnotated { id, annotations } => {
+                self.transcript.annotate_tool(&id, annotations);
+                self.save_entries(cx);
+            }
+            AgentEvent::StepBudgetReached { steps } => {
+                self.step_budget_reached = true;
+                self.push_notice(
+                    ui_text::text!(
+                        "Stopped after {steps} steps, the limit for one turn.",
+                        steps = steps
+                    )
+                    .to_string(),
+                    false,
+                    cx,
+                );
+            }
+            AgentEvent::TurnRecorded { record } => {
+                if let Some((tracker, turn, _)) = &self.tracked_turn {
+                    tracker
+                        .update(cx, |tracker, cx| tracker.record_turn(*turn, record, cx))
+                        .detach_and_log_err(cx);
+                }
+            }
             AgentEvent::Usage { .. } | AgentEvent::UserMessage { .. } => {}
             AgentEvent::Subagent {
                 parent_tool_use_id,
@@ -368,6 +391,9 @@ impl AgentSession {
                 output,
                 diff,
             } => transcript.finish_tool(&id, is_error, output, diff),
+            AgentEvent::ToolAnnotated { id, annotations } => {
+                transcript.annotate_tool(&id, annotations)
+            }
             AgentEvent::Error { message } => transcript.push_notice(message, true),
             AgentEvent::Done { status, error, .. } => {
                 transcript.cancel_running_tools();

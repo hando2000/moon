@@ -1,7 +1,7 @@
 use std::{ops::RangeInclusive, path::PathBuf, sync::Arc, time::Instant};
 
 use agent_harness::{DoneStatus, SkillRef, ToolCall, ToolDiff, UserInputAnswer, UserInputQuestion};
-use agent_spi::{SavedPrompt, SerializedEntry, ToolStatus};
+use agent_spi::{Annotation, SavedPrompt, SerializedEntry, ToolStatus};
 use anyhow::Result;
 use gpui::{App, AppContext as _, Entity, EntityId, SharedString};
 use language::LanguageRegistry;
@@ -17,6 +17,8 @@ pub struct ToolEntry {
     pub status: ToolStatus,
     pub output: Option<SharedString>,
     pub diff: Option<ToolDiff>,
+    /// What Moon added after the output, in the order the agent saw it.
+    pub annotations: Vec<Annotation>,
 }
 
 pub enum Entry {
@@ -213,6 +215,18 @@ impl Transcript {
         self.text_block_open = false;
     }
 
+    pub(super) fn split_off(&mut self, index: usize) -> Vec<Entry> {
+        let entries = self.entries.split_off(index.min(self.entries.len()));
+        self.forget_encoded_from(index);
+        self.text_block_open = false;
+        entries
+    }
+
+    pub(super) fn extend(&mut self, entries: Vec<Entry>) {
+        self.text_block_open = false;
+        self.entries.extend(entries);
+    }
+
     pub(super) fn remove(&mut self, range: RangeInclusive<usize>) {
         self.forget_encoded_from(*range.start());
         self.entries.drain(range);
@@ -351,6 +365,7 @@ impl Transcript {
                 status: ToolStatus::Running,
                 output: None,
                 diff,
+                annotations: Vec::new(),
             }));
         }
     }
@@ -372,6 +387,12 @@ impl Transcript {
             if diff.is_some() {
                 tool.diff = diff;
             }
+        }
+    }
+
+    pub(super) fn annotate_tool(&mut self, id: &str, annotations: Vec<Annotation>) {
+        if let Some(tool) = self.tool_mut(id) {
+            tool.annotations = annotations;
         }
     }
 
@@ -430,6 +451,7 @@ fn serialized_entry(entry: &Entry, cx: &App) -> SerializedEntry {
                 .as_ref()
                 .filter(|diff| diff_for_call(&tool.call).as_ref() != Some(*diff))
                 .cloned(),
+            annotations: tool.annotations.clone(),
         },
         Entry::Notice { text, is_error } => SerializedEntry::Notice {
             text: text.to_string(),
@@ -499,6 +521,7 @@ fn deserialize_entry(
             status,
             output,
             diff,
+            annotations,
         } => Entry::Tool(ToolEntry {
             diff: diff.or_else(|| diff_for_call(&call)),
             id,
@@ -509,6 +532,7 @@ fn deserialize_entry(
                 status
             },
             output: output.map(Into::into),
+            annotations,
         }),
         SerializedEntry::Notice { text, is_error } => Entry::Notice {
             text: text.into(),

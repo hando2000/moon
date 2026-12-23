@@ -1,0 +1,12 @@
+base = "e41069409f2a18d88623c69331fe94fc78f4c986"
+fix = "d1bda121752cb35047842046d764d5e65f624adb"
+prompt = """
+The update button in the title bar still shows a rotating circle and a progress ring. Let `UpdateButton` show the lunar `PhaseLoader` instead. Add a private method `loader_mode(&self) -> Option<PhaseLoaderMode>` that decides what it shows: `Determinate` with the progress, limited to 0 to 1, when the progress is known, `Indeterminate` while Moon checks, installs, or downloads without a known progress, and `None` when the update is ready or failed, where the button shows its icon as before.
+"""
+check = "cargo test -p ui --lib eval_check"
+warm = "cargo test -p ui --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/ui/src/components/collab/update_button.rs"
+mode = "append"

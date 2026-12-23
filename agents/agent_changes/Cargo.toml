@@ -27,6 +27,7 @@ log.workspace = true
 moon_kernel.workspace = true
 parking_lot.workspace = true
 project.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 sqlez.workspace = true
 text.workspace = true

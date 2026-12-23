@@ -943,8 +943,35 @@ impl ChatView {
             return div().into_any_element();
         };
         let text = text.clone();
+        let offers_continue = self.subagent.is_none()
+            && index + 1 == self.entries(cx).len()
+            && self.session.read(cx).can_continue_after_step_budget();
         if *is_error {
             self.render_error(index, text, cx)
+        } else if offers_continue {
+            let session = self.session.downgrade();
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .gap(px(8.))
+                .text_size(ui(12.))
+                .text_color(cx.theme().colors().text_muted)
+                .child(text)
+                .child(
+                    scene::SceneButton::new(
+                        "agent-continue",
+                        ui_text::text!("Continue"),
+                        scene::SceneButtonStyle::Agent,
+                    )
+                    .on_click(Some(std::rc::Rc::new(move |_window, cx| {
+                        session
+                            .update(cx, |session, cx| {
+                                session.send_message("Continue where you stopped.", cx)
+                            })
+                            .log_err();
+                    }))),
+                )
+                .into_any_element()
         } else {
             div()
                 .text_size(ui(12.))
@@ -1258,7 +1285,7 @@ impl ChatView {
                     let full_log = full_log.clone();
                     agent_ui::AgentErrorAction::ghost(action_id, action.label()).on_click(
                         cx.listener(move |this, _, window, cx| {
-                            this.open_error_log(full_log.clone(), window, cx)
+                            this.open_text_in_tab(full_log.clone(), window, cx)
                         }),
                     )
                 }
@@ -1278,10 +1305,15 @@ impl ChatView {
         div().py(px(4.)).w_full().child(block).into_any_element()
     }
 
-    fn open_error_log(&mut self, log: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_text_in_tab(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let project = self.project.clone();
         let buffer = project.update(cx, |project, cx| {
-            project.create_local_buffer(&log, None, false, cx)
+            project.create_local_buffer(&text, None, false, cx)
         });
         self.workspace
             .update(cx, |workspace, cx| {

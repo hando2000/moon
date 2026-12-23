@@ -2,12 +2,14 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write as _,
     path::{Path, PathBuf},
+    sync::Arc,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use parking_lot::Mutex;
+use futures::future::BoxFuture;
+use parking_lot::{Mutex, RwLock};
 use sha2::{Digest as _, Sha256};
 use sqlez::connection::Connection;
 
@@ -17,7 +19,7 @@ use crate::{
     review::{FileReview, LayerId, Origin},
 };
 
-const MIGRATIONS: &[&str] = &[
+pub(crate) const MIGRATIONS: &[&str] = &[
     r#"
     CREATE TABLE sessions (
         id TEXT PRIMARY KEY,
@@ -74,7 +76,96 @@ const MIGRATIONS: &[&str] = &[
         at INTEGER NOT NULL
     ) STRICT;
     "#,
+    r#"
+    ALTER TABLE turns ADD COLUMN turn_no INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE turns ADD COLUMN start_order INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE turns ADD COLUMN checkpointed INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE turns ADD COLUMN settled INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE turns ADD COLUMN outcome TEXT;
+    ALTER TABLE turns ADD COLUMN measured_started_at INTEGER;
+    ALTER TABLE turns ADD COLUMN measured_ended_at INTEGER;
+    ALTER TABLE turns ADD COLUMN model TEXT;
+    ALTER TABLE turns ADD COLUMN pieces TEXT;
+    ALTER TABLE turns ADD COLUMN steps INTEGER;
+    ALTER TABLE turns ADD COLUMN input_tokens INTEGER;
+    ALTER TABLE turns ADD COLUMN cached_input_tokens INTEGER;
+    ALTER TABLE turns ADD COLUMN output_tokens INTEGER;
+    ALTER TABLE turns ADD COLUMN usage_source TEXT;
+    ALTER TABLE turns ADD COLUMN check_passed INTEGER;
+    UPDATE turns SET turn_no = (
+        SELECT COUNT(*) FROM turns AS earlier
+        WHERE earlier.session_id = turns.session_id AND earlier.id <= turns.id
+    );
+    CREATE INDEX turns_by_session ON turns(session_id, turn_no);
+    CREATE TABLE tool_events (
+        id INTEGER PRIMARY KEY,
+        turn_id INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        step INTEGER NOT NULL,
+        tool TEXT NOT NULL,
+        raw_bytes INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        sandboxed INTEGER,
+        is_error INTEGER NOT NULL,
+        pieces TEXT NOT NULL,
+        at INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX tool_events_by_turn ON tool_events(turn_id);
+    CREATE TABLE turn_files (
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        turn_id INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        abs_path TEXT NOT NULL,
+        existed_before INTEGER NOT NULL,
+        before_blob TEXT,
+        before_bytes INTEGER NOT NULL DEFAULT 0,
+        before_mode INTEGER,
+        after_hash TEXT,
+        after_bytes INTEGER NOT NULL DEFAULT 0,
+        left_hash TEXT,
+        left_order INTEGER NOT NULL DEFAULT 0,
+        captured INTEGER NOT NULL,
+        not_captured_reason TEXT,
+        unreported INTEGER NOT NULL DEFAULT 0,
+        mixed_with TEXT,
+        additions INTEGER NOT NULL DEFAULT 0,
+        deletions INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (turn_id, abs_path)
+    ) STRICT;
+    CREATE INDEX turn_files_by_path ON turn_files(abs_path);
+    CREATE INDEX turn_files_by_session ON turn_files(session_id);
+    CREATE INDEX turn_files_by_order ON turn_files(left_order);
+    CREATE TABLE overlay_notes (
+        id INTEGER PRIMARY KEY,
+        project_root TEXT NOT NULL,
+        symbol_path TEXT NOT NULL,
+        abs_path TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        body TEXT NOT NULL,
+        session_id TEXT,
+        turn_id INTEGER,
+        created_at INTEGER NOT NULL,
+        file_hash_at_creation TEXT NOT NULL,
+        forgotten_at INTEGER
+    ) STRICT;
+    CREATE INDEX overlay_notes_by_symbol ON overlay_notes(project_root, symbol_path);
+    "#,
+    r#"
+    ALTER TABLE turns ADD COLUMN prompt_title TEXT;
+    ALTER TABLE turns ADD COLUMN transcript_entry INTEGER;
+    ALTER TABLE turns ADD COLUMN prompt_sent_at INTEGER;
+    "#,
+    r#"
+    ALTER TABLE overlay_notes ADD COLUMN turn_no INTEGER;
+    ALTER TABLE overlay_notes ADD COLUMN file_lines BLOB;
+    UPDATE overlay_notes SET turn_no = (
+        SELECT turns.turn_no FROM turns WHERE turns.id = overlay_notes.turn_id
+    );
+    "#,
 ];
+
+/// The review itself needs only these. A failure in a later migration leaves them as they were,
+/// so the ledger still opens for review, without checkpoints.
+pub(crate) const REVIEW_MIGRATIONS: usize = 3;
+const MIGRATION_DOMAIN: &str = "agent_review";
 
 /// A blob's address: the SHA-256 of its uncompressed content, in hex.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -118,7 +209,7 @@ pub struct LedgerSnapshot {
     pub files: Vec<StoredFile>,
 }
 
-/// What [`Ledger::collect_garbage`] removed.
+/// What garbage collection removed.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Collected {
     pub sessions: Vec<String>,
@@ -148,7 +239,13 @@ pub struct KeptFile {
 /// same hunks (I5) is here: each session, each file layer's B, A and line origins, and C.
 pub struct Ledger {
     root: PathBuf,
-    connection: Mutex<Connection>,
+    pub(crate) connection: Mutex<Connection>,
+    /// Set when the tables behind checkpoints, turn records and notes could not be created.
+    pub(crate) checkpoints_error: Option<String>,
+    /// Held for reading from storing a blob until a row names it, and for writing by the sweep
+    /// that deletes blobs no row names.
+    pub(crate) blob_gate: RwLock<()>,
+    pins: Arc<Mutex<collections::HashMap<String, usize>>>,
     /// Tests make a save fail once this many of its files are written, so they can check a
     /// failed save leaves nothing half written.
     pub(crate) fail_after_files: AtomicUsize,
@@ -158,8 +255,13 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// Open the ledger, creating or upgrading its database. When only the tables for checkpoints
+    /// cannot be created, this still succeeds and [`Ledger::checkpoints_unavailable`] says why.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        let root = root.into();
+        Self::open_with_migrations(root.into(), MIGRATIONS)
+    }
+
+    pub(crate) fn open_with_migrations(root: PathBuf, migrations: &[&'static str]) -> Result<Self> {
         fs::create_dir_all(root.join("blobs"))
             .with_context(|| format!("creating {}", root.display()))?;
         let database = root.join("ledger.db");
@@ -175,10 +277,36 @@ impl Ledger {
         connection.exec("PRAGMA fullfsync=ON")?()?;
         connection.exec("PRAGMA checkpoint_fullfsync=ON")?()?;
         connection.exec("PRAGMA foreign_keys=ON")?()?;
-        connection.migrate("agent_review", MIGRATIONS, &mut |_, _, _| false)?;
+        let review_migrations = migrations.get(..REVIEW_MIGRATIONS).unwrap_or(migrations);
+        let backed_up = back_up(&connection, &root, migrations.len());
+        // There is no review without these, so a failed backup does not hold them back.
+        connection.migrate(MIGRATION_DOMAIN, review_migrations, &mut |_, _, _| false)?;
+        let upgraded = backed_up
+            .context("backing up the ledger before upgrading it")
+            .and_then(|()| connection.migrate(MIGRATION_DOMAIN, migrations, &mut |_, _, _| false))
+            .and_then(|()| {
+                if migrations.len() > REVIEW_MIGRATIONS {
+                    Self::close_unfinished_turns(&connection, unix_now())
+                } else {
+                    bail!("this ledger was opened without checkpoint tables")
+                }
+            });
+        let checkpoints_error = upgraded.err().map(|error| {
+            log::error!("agent checkpoints are off: {error:#}");
+            format!("{error:#}")
+        });
+        let scratch = root.join("scratch");
+        if scratch.exists()
+            && let Err(error) = fs::remove_dir_all(&scratch)
+        {
+            log::warn!("could not clear {}: {error}", scratch.display());
+        }
         Ok(Self {
             root,
             connection: Mutex::new(connection),
+            checkpoints_error,
+            blob_gate: RwLock::new(()),
+            pins: Arc::default(),
             fail_after_files: AtomicUsize::new(usize::MAX),
             stop_after_intent: AtomicBool::new(false),
         })
@@ -199,6 +327,31 @@ impl Ledger {
         Ok(key)
     }
 
+    /// Store a blob that only memory refers to. Garbage collection leaves it alone until the pin
+    /// is dropped.
+    pub(crate) fn store_pinned_blob(&self, content: &[u8]) -> Result<BlobPin> {
+        let _gate = self.blob_gate.read();
+        let key = self.store_blob(content)?;
+        *self.pins.lock().entry(key.0.clone()).or_default() += 1;
+        Ok(BlobPin {
+            key,
+            pins: self.pins.clone(),
+        })
+    }
+
+    /// A path for a temporary file or directory, removed when the returned value is dropped or
+    /// the ledger next opens.
+    pub(crate) fn scratch_path(&self) -> Result<ScratchPath> {
+        let directory = self.root.join("scratch");
+        fs::create_dir_all(&directory)
+            .with_context(|| format!("creating {}", directory.display()))?;
+        Ok(ScratchPath(directory.join(format!(
+            "{}-{}",
+            std::process::id(),
+            TEMPORARY_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ))))
+    }
+
     pub fn blob(&self, key: &BlobKey) -> Result<Vec<u8>> {
         let compressed =
             fs::read(self.blob_path(key)).with_context(|| format!("missing blob {}", key.0))?;
@@ -209,12 +362,15 @@ impl Ledger {
         Ok(content)
     }
 
-    fn text_blob(&self, key: &BlobKey) -> Result<String> {
+    pub(crate) fn text_blob(&self, key: &BlobKey) -> Result<String> {
         String::from_utf8(self.blob(key)?).with_context(|| format!("blob {} is not text", key.0))
     }
 
     pub fn record_session(&self, session: &StoredSession) -> Result<()> {
-        let connection = self.connection.lock();
+        self.record_session_with(&self.connection.lock(), session)
+    }
+
+    fn record_session_with(&self, connection: &Connection, session: &StoredSession) -> Result<()> {
         connection.exec_bound::<(&str, &str, &str, i64)>(
             "INSERT INTO sessions (id, provider, label, started_at) VALUES (?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET provider = excluded.provider, label = excluded.label",
@@ -234,14 +390,36 @@ impl Ledger {
     }
 
     pub fn begin_turn(&self, session_id: &str, at: i64) -> Result<u64> {
+        self.begin_turn_with(&self.connection.lock(), session_id, at)
+    }
+
+    /// Record the session and begin its turn in one step, so that garbage collection cannot drop
+    /// the session in between.
+    pub(crate) fn start_turn(&self, session: &StoredSession, at: i64) -> Result<u64> {
         let connection = self.connection.lock();
+        connection.with_savepoint("start_turn", || {
+            self.record_session_with(&connection, session)?;
+            self.begin_turn_with(&connection, &session.id, at)
+        })
+    }
+
+    fn begin_turn_with(&self, connection: &Connection, session_id: &str, at: i64) -> Result<u64> {
         // A new turn reopens a session that an earlier turn ended.
         connection.exec_bound::<&str>(
             "UPDATE sessions SET ended_at = NULL, end_status = NULL WHERE id = ?",
         )?(session_id)?;
-        connection.select_row_bound::<(&str, i64), u64>(
-            "INSERT INTO turns (session_id, started_at) VALUES (?, ?) RETURNING id",
-        )?((session_id, at))?
+        if self.checkpoints_error.is_some() {
+            return connection.select_row_bound::<(&str, i64), u64>(
+                "INSERT INTO turns (session_id, started_at) VALUES (?, ?) RETURNING id",
+            )?((session_id, at))?
+            .context("inserting a turn returned no id");
+        }
+        connection.select_row_bound::<(&str, i64, &str), u64>(
+            "INSERT INTO turns (session_id, started_at, checkpointed, start_order, turn_no)
+             VALUES (?, ?, 1, (SELECT COALESCE(MAX(left_order), 0) FROM turn_files),
+                     (SELECT COALESCE(MAX(turn_no), 0) + 1 FROM turns WHERE session_id = ?))
+             RETURNING id",
+        )?((session_id, at, session_id))?
         .context("inserting a turn returned no id")
     }
 
@@ -249,7 +427,19 @@ impl Ledger {
         let connection = self.connection.lock();
         connection.exec_bound::<(i64, &str, u64)>(
             "UPDATE turns SET ended_at = ?, end_status = ? WHERE id = ?",
-        )?((at, end_status, turn))
+        )?((at, end_status, turn))?;
+        if self.checkpoints_error.is_none() {
+            let outcome = match end_status {
+                "done" => "completed",
+                "error" => "error",
+                _ => "stopped",
+            };
+            // A saved turn record already says it more exactly.
+            connection.exec_bound::<(&str, u64)>(
+                "UPDATE turns SET outcome = COALESCE(outcome, ?) WHERE id = ?",
+            )?((outcome, turn))?;
+        }
+        Ok(())
     }
 
     /// Record a session's baseline for a file before the agent writes it. `baseline` is `None`
@@ -263,6 +453,7 @@ impl Ledger {
         source: BaselineSource,
         created: bool,
     ) -> Result<LayerId> {
+        let _gate = self.blob_gate.read();
         let captured = baseline
             .map(|content| self.store_blob(content))
             .transpose()?;
@@ -295,32 +486,58 @@ impl Ledger {
         captured: Option<&BlobKey>,
     ) -> Result<LayerId> {
         let connection = self.connection.lock();
-        let id = connection
-            .select_row_bound::<(&str, &str, &str, bool, Option<&str>), u64>(
-                "INSERT INTO file_layers (session_id, abs_path, baseline_source, created, captured_blob)
-                 VALUES (?, ?, ?, ?, ?)
-                 RETURNING id",
+        connection.with_savepoint("insert_layer", || {
+            // SQLite hands the id of a deleted last row out again, while other layers' origins and
+            // decisions in memory can still name it. The highest id ever used is kept in the
+            // database header, which needs no migration that could fail.
+            let id = connection.select_row::<u64>(
+                "SELECT MAX(COALESCE((SELECT MAX(id) FROM file_layers), 0),
+                            (SELECT user_version FROM pragma_user_version)) + 1",
+            )?()?
+            .context("choosing a file layer id returned nothing")?;
+            connection.exec_bound::<((u64, &str, &str), (&str, bool, Option<&str>))>(
+                "INSERT INTO file_layers
+                     (id, session_id, abs_path, baseline_source, created, captured_blob)
+                 VALUES (?, ?, ?, ?, ?, ?)",
             )?((
-                session_id,
-                path,
-                source_name(source),
-                created,
-                captured.map(|key| key.0.as_str()),
-            ))?
-            .context("inserting a file layer returned no id")?;
-        Ok(LayerId(id))
+                (id, session_id, path),
+                (
+                    source_name(source),
+                    created,
+                    captured.map(|key| key.0.as_str()),
+                ),
+            ))?;
+            connection.exec(&format!("PRAGMA user_version = {id}"))?()?;
+            Ok(LayerId(id))
+        })
+    }
+
+    /// A person saved the file after its baseline was captured and before the agent's write was
+    /// recorded, so their text is the baseline.
+    pub(crate) fn replace_captured(&self, layer: LayerId, content: &str) -> Result<()> {
+        let _gate = self.blob_gate.read();
+        let blob = self.store_blob(content.as_bytes())?;
+        self.connection.lock().exec_bound::<(&str, u64)>(
+            "UPDATE file_layers SET captured_blob = ?, created = 0
+             WHERE id = ? AND baseline_blob IS NULL",
+        )?((&blob.0, layer.0))
     }
 
     /// Record a decision before its files are written. `load` finishes or drops it by comparing
     /// each file with the two snapshots, so a kill between the write and the ledger update still
     /// leaves a review that can put the file back.
+    ///
+    /// `existence` says, per file, whether it exists before and after the decision, for decisions
+    /// where the layers alone do not tell a deleted file from an empty one.
     pub(crate) fn begin_applying(
         &self,
         epoch: u64,
         kind: &str,
         files: &[(PathBuf, FileDecision)],
+        existence: Option<&[(bool, bool)]>,
     ) -> Result<i64> {
-        let encoded = encode_decision_files(files)?;
+        let encoded = encode_decision_files(files, existence)?;
+        let _gate = self.blob_gate.read();
         let blob = self.store_blob(&encoded)?;
         let connection = self.connection.lock();
         connection.select_row_bound::<(u64, &str, &str, i64), i64>(
@@ -356,6 +573,7 @@ impl Ledger {
     /// Save several files in one transaction: a decision over many files is in the ledger
     /// whole or not at all.
     pub fn save_files(&self, files: &[(&Path, &FileLayers)]) -> Result<()> {
+        let _gate = self.blob_gate.read();
         let mut prepared = Vec::with_capacity(files.len());
         for (abs_path, layers) in files {
             let path = path_text(abs_path)?;
@@ -417,9 +635,15 @@ impl Ledger {
         })
     }
 
+    /// Finish what a crash left behind, then read everything. Only for a ledger that nothing
+    /// uses yet: a baseline being captured and a decision being written look like a crash too.
     pub fn load(&self) -> Result<LedgerSnapshot> {
         self.replay_intents()?;
         self.recover_decisions()?;
+        self.snapshot()
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<LedgerSnapshot> {
         let connection = self.connection.lock();
         let sessions = connection
             .select::<(String, String, String, i64, Option<i64>, Option<String>)>(
@@ -569,6 +793,7 @@ impl Ledger {
         read: &str,
         kept_at: i64,
     ) -> Result<()> {
+        let _gate = self.blob_gate.read();
         let read = self.store_blob(read.as_bytes())?;
         self.connection
             .lock()
@@ -716,20 +941,20 @@ impl Ledger {
     /// Drop sessions that ended more than `keep_for_seconds` before `now` and have nothing left
     /// to review, then the oldest such sessions of any age while the blobs take more than
     /// `max_blob_bytes`, then every blob nothing refers to (Q11). A session with a pending or
-    /// conflicted hunk is never dropped.
-    pub fn collect_garbage(
+    /// conflicted hunk is never dropped. `drop_session` does what
+    /// [`Ledger::drop_reviewed_session`] does, or refuses by returning false.
+    pub(crate) async fn collect_garbage_with(
         &self,
         now: i64,
         keep_for_seconds: i64,
         max_blob_bytes: u64,
-        trash: &dyn Fn(&Path) -> Result<()>,
+        trash: &(dyn Fn(&Path) -> Result<()> + Send + Sync),
+        drop_session: &(dyn Fn(String, bool) -> BoxFuture<'static, Result<bool>> + Send + Sync),
     ) -> Result<Collected> {
         let mut collected = Collected::default();
-        // Before reload. An applying decision, and a baseline that only has an intent file,
-        // name blobs no `file_layers` row points at yet. Sweeping them after `load` is too
-        // late: `load` is what needs those blobs.
+        self.drop_expired_measurements(now)?;
         collected.blobs += self.remove_unreferenced_blobs()?;
-        let snapshot = self.load()?;
+        let snapshot = self.snapshot()?;
         let mut reviewed: Vec<&StoredSession> = snapshot
             .sessions
             .iter()
@@ -753,9 +978,9 @@ impl Ledger {
             if !expired && blob_bytes <= max_blob_bytes {
                 continue;
             }
-            self.connection
-                .lock()
-                .exec_bound::<&str>("DELETE FROM sessions WHERE id = ?")?(&session.id)?;
+            if !drop_session(session.id.clone(), blob_bytes > max_blob_bytes).await? {
+                continue;
+            }
             collected.sessions.push(session.id.clone());
             collected.blobs += self.remove_unreferenced_blobs()?;
             blob_bytes = self.blob_bytes()?;
@@ -765,7 +990,30 @@ impl Ledger {
         Ok(collected)
     }
 
+    /// [`Ledger::collect_garbage_with`] for a ledger that no tracker has open.
+    #[cfg(test)]
+    pub(crate) fn collect_garbage(
+        self: &Arc<Self>,
+        now: i64,
+        keep_for_seconds: i64,
+        max_blob_bytes: u64,
+        trash: &(dyn Fn(&Path) -> Result<()> + Send + Sync),
+    ) -> Result<Collected> {
+        let ledger = self.clone();
+        futures::executor::block_on(self.collect_garbage_with(
+            now,
+            keep_for_seconds,
+            max_blob_bytes,
+            trash,
+            &move |session, force| {
+                let dropped = ledger.drop_reviewed_session(&session, force);
+                Box::pin(async move { dropped })
+            },
+        ))
+    }
+
     pub(crate) fn remove_unreferenced_blobs(&self) -> Result<usize> {
+        let _gate = self.blob_gate.write();
         let connection = self.connection.lock();
         connection
             .exec("DELETE FROM files WHERE abs_path NOT IN (SELECT abs_path FROM file_layers)")?(
@@ -787,7 +1035,20 @@ impl Ledger {
                     .flatten(),
             );
         }
+        // Asked of the database rather than of `checkpoints_error`: a later migration can fail
+        // while this one's checkpoints are still there.
+        let has_checkpoints = connection
+            .select_row::<u64>("SELECT COUNT(*) FROM sqlite_master WHERE name = 'turn_files'")?(
+        )?;
+        if has_checkpoints.is_some_and(|tables| tables > 0) {
+            referenced.extend(
+                connection.select::<Option<String>>("SELECT before_blob FROM turn_files")?()?
+                    .into_iter()
+                    .flatten(),
+            );
+        }
         drop(connection);
+        referenced.extend(self.pins.lock().keys().cloned());
         // A baseline blob is durable before its `file_layers` row. The intent written in
         // between is what keeps the blob until that row exists.
         referenced.extend(self.intent_blob_keys()?);
@@ -936,12 +1197,23 @@ impl Ledger {
             "SELECT id, files_blob FROM decisions WHERE state = 'applying' ORDER BY id",
         )?()?;
         for (id, blob) in pending {
-            let files = decode_decision_files(&self.blob(&BlobKey(blob))?)?;
+            let (files, existence) = decode_decision_files(&self.blob(&BlobKey(blob))?)?;
+            let existence = existence.unwrap_or_else(|| {
+                files
+                    .iter()
+                    .map(|(_, decision)| {
+                        (
+                            !side_deletes(&decision.before, &created),
+                            !side_deletes(&decision.after, &created),
+                        )
+                    })
+                    .collect()
+            });
             let mut sides = Vec::with_capacity(files.len());
-            for (path, decision) in &files {
+            for ((path, decision), (before_exists, after_exists)) in files.iter().zip(&existence) {
                 sides.push((
-                    side_matches(path, &decision.after, &created)?,
-                    side_matches(path, &decision.before, &created)?,
+                    side_matches(path, &decision.after, *after_exists)?,
+                    side_matches(path, &decision.before, *before_exists)?,
                 ));
             }
             let all_after = sides.iter().all(|(on_after, _)| *on_after);
@@ -950,26 +1222,45 @@ impl Ledger {
                 .iter()
                 .all(|(on_after, on_before)| *on_after || *on_before);
             if all_after {
-                self.commit_recovered_decision(id, &files)?;
+                self.commit_recovered_decision(id, &files, &existence)?;
             } else if all_before {
                 self.cancel_decision(id)?;
             } else if every_file_matches_a_side {
-                self.rewrite_decision_files(&files, &sides, true, &created)?;
-                self.commit_recovered_decision(id, &files)?;
+                self.rewrite_decision_files(&files, &sides, true, &existence)?;
+                self.commit_recovered_decision(id, &files, &existence)?;
             } else {
                 log::warn!(
                     "decision {id} was in progress when Moon stopped and a file matched neither side; files already swapped were put back and the decision was dropped"
                 );
-                self.rewrite_decision_files(&files, &sides, false, &created)?;
+                self.rewrite_decision_files(&files, &sides, false, &existence)?;
                 self.cancel_decision(id)?;
             }
         }
         Ok(())
     }
 
-    fn commit_recovered_decision(&self, id: i64, files: &[(PathBuf, FileDecision)]) -> Result<()> {
+    fn commit_recovered_decision(
+        &self,
+        id: i64,
+        files: &[(PathBuf, FileDecision)],
+        existence: &[(bool, bool)],
+    ) -> Result<()> {
+        let left: Vec<_> = files
+            .iter()
+            .zip(existence)
+            .map(|((path, decision), (before_exists, after_exists))| {
+                (
+                    path.clone(),
+                    side_hash(&decision.before, *before_exists),
+                    side_hash(&decision.after, *after_exists),
+                )
+            })
+            .collect();
+        self.follow_decision(&left)?;
         let saving: Vec<(&Path, &FileLayers)> = files
             .iter()
+            // A rewind also writes files no session reviews.
+            .filter(|(_, decision)| !decision.after.layers().is_empty())
             .map(|(path, decision)| (path.as_path(), &decision.after))
             .collect();
         self.save_files(&saving)?;
@@ -988,19 +1279,26 @@ impl Ledger {
         files: &[(PathBuf, FileDecision)],
         sides: &[(bool, bool)],
         to_after: bool,
-        created: &collections::HashSet<u64>,
+        existence: &[(bool, bool)],
     ) -> Result<()> {
         let keeper = crate::disk_backend::Keeper::new(self.kept_directory("recover"));
         let hooks = crate::disk_backend::WriteHooks::default();
         let mut wrote = Vec::new();
-        for ((path, decision), (on_after, on_before)) in files.iter().zip(sides.iter().copied()) {
+        for (((path, decision), (on_after, on_before)), (before_exists, after_exists)) in files
+            .iter()
+            .zip(sides.iter().copied())
+            .zip(existence.iter().copied())
+        {
             let (source, destination, needed) = if to_after {
                 (&decision.before, &decision.after, !on_after)
             } else {
                 (&decision.after, &decision.before, on_after && !on_before)
             };
-            let removing = side_deletes(destination, created);
-            let source_removes = side_deletes(source, created);
+            let (source_removes, removing) = if to_after {
+                (!before_exists, !after_exists)
+            } else {
+                (!after_exists, !before_exists)
+            };
             if !needed || (source.current() == destination.current() && removing == source_removes)
             {
                 continue;
@@ -1090,6 +1388,100 @@ impl Ledger {
     }
 }
 
+/// Keeps a blob that only memory refers to.
+#[derive(Debug)]
+pub struct BlobPin {
+    key: BlobKey,
+    pins: Arc<Mutex<collections::HashMap<String, usize>>>,
+}
+
+impl BlobPin {
+    pub(crate) fn key(&self) -> &BlobKey {
+        &self.key
+    }
+}
+
+impl Drop for BlobPin {
+    fn drop(&mut self) {
+        let mut pins = self.pins.lock();
+        if let Some(count) = pins.get_mut(&self.key.0) {
+            *count -= 1;
+            if *count == 0 {
+                pins.remove(&self.key.0);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ScratchPath(PathBuf);
+
+impl ScratchPath {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchPath {
+    fn drop(&mut self) {
+        let removed = if self.0.is_dir() {
+            fs::remove_dir_all(&self.0)
+        } else {
+            fs::remove_file(&self.0)
+        };
+        if let Err(error) = removed
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("could not remove {}: {error}", self.0.display());
+        }
+    }
+}
+
+fn applied_migrations(connection: &Connection) -> Result<usize> {
+    let tables = connection
+        .select_row::<usize>("SELECT COUNT(*) FROM sqlite_master WHERE name = 'migrations'")?(
+    )?;
+    if tables.unwrap_or(0) == 0 {
+        return Ok(0);
+    }
+    Ok(connection
+        .select_row_bound::<&str, usize>("SELECT COUNT(*) FROM migrations WHERE domain = ?")?(
+        MIGRATION_DOMAIN,
+    )?
+    .unwrap_or(0))
+}
+
+/// Copy the database before a migration changes it, once per version it is upgraded from. SQLite
+/// makes the copy, so it includes what is still in the write-ahead log.
+fn back_up(connection: &Connection, root: &Path, target: usize) -> Result<()> {
+    let version = applied_migrations(connection)?;
+    if version == 0 || version >= target {
+        return Ok(());
+    }
+    let directory = root.join("backups");
+    let backup = directory.join(format!("ledger-v{version}.db"));
+    if backup.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(&directory)?;
+    let unfinished = directory.join(format!("ledger-v{version}.db.partial"));
+    if unfinished.exists() {
+        fs::remove_file(&unfinished)?;
+    }
+    {
+        let copy = Connection::open_file(&unfinished.to_string_lossy())?;
+        connection.backup_main(&copy)?;
+        // A copy that ran out of disk space or met a lock can still report success.
+        let check = copy.select_row::<String>("PRAGMA quick_check")?()?;
+        if check.as_deref() != Some("ok") || applied_migrations(&copy)? != version {
+            bail!("the backup of the ledger is incomplete");
+        }
+    }
+    full_sync(&File::open(&unfinished)?)?;
+    fs::rename(&unfinished, &backup)?;
+    full_sync(&File::open(&directory)?)
+}
+
 struct BaselineIntent {
     session_id: String,
     path: String,
@@ -1164,15 +1556,19 @@ fn side_deletes(layers: &FileLayers, created: &collections::HashSet<u64>) -> boo
             .all(|layer| created.contains(&layer.id.0) && layer.review.baseline().is_empty())
 }
 
-fn side_matches(
-    path: &Path,
-    layers: &FileLayers,
-    created: &collections::HashSet<u64>,
-) -> Result<bool> {
-    if side_deletes(layers, created) {
-        file_is_missing(path)
-    } else {
+fn side_matches(path: &Path, layers: &FileLayers, exists: bool) -> Result<bool> {
+    if exists {
         disk_matches(path, layers.current())
+    } else {
+        file_is_missing(path)
+    }
+}
+
+fn side_hash(layers: &FileLayers, exists: bool) -> String {
+    if exists {
+        crate::checkpoints::content_hash(layers.current().as_bytes())
+    } else {
+        crate::checkpoints::MISSING.to_owned()
     }
 }
 
@@ -1220,7 +1616,10 @@ fn decode_intent(bytes: &[u8]) -> Result<BaselineIntent> {
     })
 }
 
-fn encode_decision_files(files: &[(PathBuf, FileDecision)]) -> Result<Vec<u8>> {
+fn encode_decision_files(
+    files: &[(PathBuf, FileDecision)],
+    existence: Option<&[(bool, bool)]>,
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(&(files.len() as u32).to_le_bytes());
     for (path, decision) in files {
@@ -1230,10 +1629,15 @@ fn encode_decision_files(files: &[(PathBuf, FileDecision)]) -> Result<Vec<u8>> {
         push_bytes(&mut out, &before);
         push_bytes(&mut out, &after);
     }
+    for (before, after) in existence.unwrap_or_default() {
+        out.extend_from_slice(&[u8::from(*before), u8::from(*after)]);
+    }
     Ok(out)
 }
 
-fn decode_decision_files(bytes: &[u8]) -> Result<Vec<(PathBuf, FileDecision)>> {
+type DecisionFiles = (Vec<(PathBuf, FileDecision)>, Option<Vec<(bool, bool)>>);
+
+fn decode_decision_files(bytes: &[u8]) -> Result<DecisionFiles> {
     let mut reader = Reader { bytes };
     let count = reader.u32()? as usize;
     let mut files = Vec::with_capacity(count);
@@ -1243,8 +1647,16 @@ fn decode_decision_files(bytes: &[u8]) -> Result<Vec<(PathBuf, FileDecision)>> {
         let after = decode_layers(&reader.owned_bytes()?)?;
         files.push((path, FileDecision { before, after }));
     }
+    if reader.bytes.is_empty() {
+        return Ok((files, None));
+    }
+    let mut existence = Vec::with_capacity(count);
+    for _ in 0..count {
+        let sides = reader.take(2)?;
+        existence.push((sides.first() == Some(&1), sides.get(1) == Some(&1)));
+    }
     ensure_consumed(&reader)?;
-    Ok(files)
+    Ok((files, Some(existence)))
 }
 
 fn encode_layers(layers: &FileLayers) -> Vec<u8> {
@@ -1338,7 +1750,7 @@ fn ensure_consumed(reader: &Reader<'_>) -> Result<()> {
     }
 }
 
-fn path_text(path: &Path) -> Result<String> {
+pub(crate) fn path_text(path: &Path) -> Result<String> {
     path.to_str()
         .map(str::to_owned)
         .ok_or_else(|| anyhow!("{} is not valid UTF-8", path.display()))

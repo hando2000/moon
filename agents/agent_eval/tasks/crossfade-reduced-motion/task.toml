@@ -1,0 +1,12 @@
+base = "651c5998c0be1d1dea538b52e41c3d926b2f8e8d"
+fix = "36c91503f8cc7d0679c3a78d43a91065720e2747"
+prompt = """
+When motion is reduced, an animation that plays once shows its end state at once, which looks abrupt. Let the end state fade in instead: from fully transparent on the first frame to fully opaque after 120 ms, with an opacity that grows evenly with time and without any other movement. Take the time from GPUI's background executor, so that tests can control it. When it has faded in, no more frames may be requested. Repeating animations still show their start state and request no frames. Export the duration from `gpui` as `REDUCED_MOTION_CROSSFADE`.
+"""
+check = "cargo test -p gpui --lib eval_check"
+warm = "cargo test -p gpui --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/gpui/src/elements/animation.rs"
+mode = "append"

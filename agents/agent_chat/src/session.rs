@@ -1,5 +1,6 @@
 mod active_session;
 pub(crate) mod approval;
+mod conversation;
 mod directory;
 mod events;
 mod phase;
@@ -23,6 +24,7 @@ pub use agent_spi::{
     ChatListPrefs, ChatOutcome, ContextSnapshot, Prompt, RunSettings, SavedMessage,
     SerializedEntry, SessionMetadata, ToolStatus,
 };
+pub(crate) use conversation::create_session_conversations;
 pub(crate) use directory::create_session_directory;
 #[cfg(test)]
 pub(crate) use directory::session_directory_for_store;

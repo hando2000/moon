@@ -1,0 +1,11 @@
+base = "2a4c00a7c4ce9f9e066db8d16e7d1b1705410bb8"
+fix = "83d6044412bd8de5c5b345436d0f5c157569815c"
+prompt = """
+Moon's macOS app asks for permissions that it does not use. Remove the entitlements for the camera, the address book, calendars, location and the photo library from the app's entitlements file. Keep all the others.
+"""
+check = "python3 script/eval_check.py"
+
+[[files]]
+source = "check.py"
+target = "script/eval_check.py"
+mode = "write"

@@ -1,0 +1,12 @@
+base = "336140f393f82e3998bfcf1cec01a2f6f6ef184b"
+fix = "e41069409f2a18d88623c69331fe94fc78f4c986"
+prompt = """
+The settings need to show and revoke the commands that a person allowed for good in a project. In `agents/agent_permissions/src/allowlist.rs`, add `pub fn project_rules(project: &Path, database: &Path, revoke: Option<&SavedRule>) -> Result<Vec<SavedRule>>`. It opens the allowlist database, removes `revoke` if it is given, and returns the rules that the project has then. A `SavedRule` is an opaque type that remembers its project, and `label(&self) -> String` gives its command as a person would type it in a shell. It is an error to revoke a rule through another project than its own, and nothing is removed then. As in `PermissionBroker::with_allowlist`, project paths are canonical and a database inside the project is refused.
+"""
+check = "cargo test -p agent_permissions --lib eval_check"
+warm = "cargo test -p agent_permissions --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "agents/agent_permissions/src/allowlist.rs"
+mode = "append"

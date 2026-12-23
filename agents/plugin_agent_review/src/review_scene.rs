@@ -1,6 +1,8 @@
 use std::{rc::Rc, time::Duration};
 
-use gpui::{AnyElement, App, FontWeight, Hsla, Pixels, Role, SharedString, Window, div, px};
+use gpui::{
+    AnyElement, AnyView, App, FontWeight, Hsla, Pixels, Role, SharedString, Window, div, px,
+};
 use ui::{
     AgentAvatar, AgentAvatarSize, Button, ButtonSize, ButtonStyle, ElevationIndex, IconName, Kbd,
     MoonDuration, MoonEasing, prelude::*,
@@ -141,9 +143,15 @@ pub fn diff_lines(before: &str, after: &str, first_line: u32) -> Vec<DiffLine> {
 pub enum HunkPhase {
     Pending,
     Conflicted,
-    Accepting { progress: f32 },
+    Accepting {
+        progress: f32,
+    },
     Accepted,
-    Rejecting { progress: f32 },
+    Rejecting {
+        progress: f32,
+    },
+    /// Collapsed to its header, with a place to say why.
+    Rejected,
 }
 
 impl HunkPhase {
@@ -152,7 +160,7 @@ impl HunkPhase {
         match self {
             Self::Pending | Self::Conflicted | Self::Rejecting { .. } => 1.0,
             Self::Accepting { progress } => 1.0 - moonset(progress, reduce_motion),
-            Self::Accepted => 0.0,
+            Self::Accepted | Self::Rejected => 0.0,
         }
     }
 
@@ -160,14 +168,18 @@ impl HunkPhase {
     pub fn body_scale(self, reduce_motion: bool) -> f32 {
         match self {
             Self::Rejecting { progress } => 1.0 - moonset(progress, reduce_motion),
-            Self::Pending | Self::Conflicted | Self::Accepting { .. } | Self::Accepted => 1.0,
+            Self::Pending
+            | Self::Conflicted
+            | Self::Accepting { .. }
+            | Self::Accepted
+            | Self::Rejected => 1.0,
         }
     }
 
     pub fn is_decided(self) -> bool {
         matches!(
             self,
-            Self::Accepting { .. } | Self::Accepted | Self::Rejecting { .. }
+            Self::Accepting { .. } | Self::Accepted | Self::Rejecting { .. } | Self::Rejected
         )
     }
 }
@@ -193,6 +205,18 @@ pub struct DiffHunkScene {
     /// Only the selected hunk gets the solid Selene Accept.
     pub selected: bool,
     pub reduce_motion: bool,
+    /// Set once the hunk is rejected.
+    pub rejection: Option<RejectionScene>,
+}
+
+/// What a rejected hunk says under its header.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RejectionScene {
+    /// The code the reason is kept for.
+    pub symbol: SharedString,
+    /// What became of the reason, once there is one.
+    pub status: Option<SharedString>,
+    pub failed: bool,
 }
 
 impl DiffHunkScene {
@@ -210,6 +234,9 @@ pub struct HunkHandlers {
     pub select: Option<SceneHandler>,
     /// Clicking the title opens the session in the Review tab.
     pub open_review: Option<SceneHandler>,
+    /// Brings a rejected hunk back.
+    pub undo: Option<SceneHandler>,
+    pub reason_input: Option<AnyView>,
 }
 
 fn scene_button(
@@ -310,6 +337,21 @@ pub fn hunk_header(
             );
         }
         HunkPhase::Rejecting { .. } => {}
+        HunkPhase::Rejected => {
+            header = header
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(colors.text_placeholder)
+                        .child(ui_text::text!("⊘ rejected")),
+                )
+                .child(div().ml_auto().flex_none().child(scene_button(
+                    format!("{}-undo", scene.id),
+                    ui_text::text!("Undo"),
+                    ButtonStyle::Subtle,
+                    handlers.undo.clone(),
+                )));
+        }
         HunkPhase::Pending => {
             let accept_style = if scene.selected {
                 ButtonStyle::PrimaryHuman
@@ -481,6 +523,65 @@ pub fn diff_hunk(
     }
     hunk.child(hunk_header(scene, handlers, surface, cx))
         .child(rows)
+        .when_some(scene.rejection.as_ref(), |hunk, rejection| {
+            hunk.child(rejection_details(scene, rejection, handlers, cx))
+        })
+        .into_any_element()
+}
+
+fn rejection_details(
+    scene: &DiffHunkScene,
+    rejection: &RejectionScene,
+    handlers: &HunkHandlers,
+    cx: &App,
+) -> AnyElement {
+    let colors = cx.theme().colors();
+    let moon = cx.theme().moon();
+    // The code font marks the symbol, so the sentence is drawn in three parts.
+    let note = h_flex()
+        .flex_wrap()
+        .gap_x(px(4.0))
+        .child(ui_text::text!("Moon shows your reason to agents that edit"))
+        .child(div().font_buffer(cx).child(rejection.symbol.clone()))
+        .child(ui_text::text!(
+            "again. You can remove it later from the code graph."
+        ));
+    v_flex()
+        .gap(px(6.0))
+        .px(px(10.0))
+        .pb(px(8.0))
+        .when_some(handlers.reason_input.clone(), |details, input| {
+            details.child(
+                h_flex()
+                    .id(SharedString::from(format!("{}-reason", scene.id)))
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(moon.border_control)
+                    .bg(moon.surface_sunken)
+                    .child(div().flex_1().min_w_0().child(input)),
+            )
+        })
+        .child(
+            v_flex()
+                .text_size(px(11.0))
+                .line_height(px(16.0))
+                .text_color(colors.text_placeholder)
+                .child(note)
+                .when_some(rejection.status.clone(), |details, status| {
+                    details.child(
+                        div()
+                            .id(SharedString::from(format!("{}-reason-status", scene.id)))
+                            .role(Role::Status)
+                            .aria_label(status.clone())
+                            .when(rejection.failed, |line| {
+                                line.text_color(cx.theme().status().error)
+                            })
+                            .child(status),
+                    )
+                }),
+        )
         .into_any_element()
 }
 
@@ -571,10 +672,44 @@ impl ReviewStats {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReviewTurnRow {
+    pub number: u32,
+    pub title: SharedString,
+    pub additions: u32,
+    pub deletions: u32,
+    /// Without a checkpoint the turn's files cannot go back.
+    pub checkpointed: bool,
+    pub selected: bool,
+}
+
+/// The session's turns under the file list.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ReviewTurns {
+    pub rows: Vec<ReviewTurnRow>,
+    /// Why there are no turns, or no checkpoints.
+    pub notice: Option<SharedString>,
+    /// The turn that a rewind goes back to the start of.
+    pub rewind_to: Option<u32>,
+    /// The start of the turn that the last rewind went back to, while that can be undone.
+    pub undo_rewind_to: Option<u32>,
+}
+
+impl ReviewTurns {
+    pub fn checkpoints_label(&self) -> SharedString {
+        match self.rows.iter().filter(|row| row.checkpointed).count() {
+            1 => ui_text::text!("1 checkpoint"),
+            count => ui_text::text!("{count} checkpoints", count = count),
+        }
+    }
+}
+
 /// What the main column shows under the header.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReviewBody {
     Hunks(Vec<DiffHunkScene>),
+    /// The selected turn has nothing to show.
+    Turn(SharedString),
     /// Nothing was changed by an agent.
     Empty,
     /// Every hunk is decided.
@@ -586,10 +721,13 @@ pub struct ReviewTabScene {
     pub agent: SharedString,
     pub agent_icon: Option<IconName>,
     pub files: Vec<ReviewFileRow>,
+    pub turns: Option<ReviewTurns>,
     pub title: SharedString,
     pub stats: ReviewStats,
     /// The agent's own explanation. The block is left out when the agent gave none.
     pub why: Option<SharedString>,
+    /// How the checks of the turn went.
+    pub check: Option<SharedString>,
     pub body: ReviewBody,
     pub error: Option<SharedString>,
     pub hints: Vec<SharedString>,
@@ -603,6 +741,7 @@ impl ReviewTabScene {
             ui_text::text!("⌘Y accept"),
             ui_text::text!("⌘⇧⌫ reject"),
             ui_text::text!("E edit hunk"),
+            ui_text::text!("[ / ] previous · next turn"),
             ui_text::text!("C comment"),
             ui_text::text!("⌘Z undo"),
         ]
@@ -614,6 +753,9 @@ pub struct ReviewHandlers {
     pub accept_all: Option<SceneHandler>,
     pub reject_all: Option<SceneHandler>,
     pub select_file: Vec<Option<SceneHandler>>,
+    pub select_turn: Vec<Option<SceneHandler>>,
+    pub rewind: Option<SceneHandler>,
+    pub undo_rewind: Option<SceneHandler>,
     pub hunks: Vec<HunkHandlers>,
     pub undo: Option<SceneHandler>,
     pub commit: Option<SceneHandler>,
@@ -709,6 +851,149 @@ fn file_row(
     element.into_any_element()
 }
 
+fn turn_row(
+    index: usize,
+    row: &ReviewTurnRow,
+    handler: Option<SceneHandler>,
+    cx: &App,
+) -> AnyElement {
+    let colors = cx.theme().colors();
+    let status = cx.theme().status();
+    let mut label = ui_text::text!(
+        "Turn {number}, {title}",
+        number = row.number,
+        title = row.title
+    )
+    .to_string();
+    if !row.checkpointed {
+        label.push_str(", ");
+        label.push_str(&ui_text::text!("no checkpoint"));
+    }
+    h_flex()
+        .id(("review-turn", index))
+        .role(Role::ListItem)
+        .aria_label(label)
+        .aria_selected(row.selected)
+        .h(REVIEW_FILE_ROW_HEIGHT)
+        .flex_none()
+        .gap(px(8.0))
+        .px(px(16.0))
+        .text_size(px(13.0))
+        .text_color(if row.selected {
+            colors.text
+        } else {
+            colors.text_muted
+        })
+        .when(row.selected, |element| {
+            element.bg(colors.ghost_element_selected)
+        })
+        .child(
+            div()
+                .w(px(14.0))
+                .flex_none()
+                .text_center()
+                .font_buffer(cx)
+                .text_size(px(11.0))
+                .text_color(colors.text_placeholder)
+                .child(row.number.to_string()),
+        )
+        .child(div().min_w_0().truncate().child(row.title.clone()))
+        .child(
+            h_flex()
+                .ml_auto()
+                .flex_none()
+                .gap(px(4.0))
+                .font_buffer(cx)
+                .text_size(px(11.0))
+                .when(!row.checkpointed, |stats| {
+                    stats.child(
+                        div()
+                            .text_color(colors.text_placeholder)
+                            .child(ui_text::text!("no checkpoint")),
+                    )
+                })
+                .when(row.additions > 0, |stats| {
+                    stats.child(
+                        div()
+                            .text_color(status.success)
+                            .child(format!("+{}", row.additions)),
+                    )
+                })
+                .when(row.deletions > 0 && row.additions == 0, |stats| {
+                    stats.child(
+                        div()
+                            .text_color(status.error)
+                            .child(format!("−{}", row.deletions)),
+                    )
+                }),
+        )
+        .when_some(handler, |element, handler| {
+            element
+                .cursor_pointer()
+                .on_click(move |_, window, cx| handler(window, cx))
+        })
+        .into_any_element()
+}
+
+fn turns_section(turns: &ReviewTurns, handlers: &ReviewHandlers, cx: &App) -> AnyElement {
+    let colors = cx.theme().colors();
+    let mut section = v_flex()
+        .id("review-turns")
+        .role(Role::List)
+        .aria_label(ui_text::text!("Turns"))
+        .flex_none()
+        .child(
+            h_flex()
+                .justify_between()
+                .px(px(16.0))
+                .pt(px(14.0))
+                .pb(px(6.0))
+                .text_size(px(11.0))
+                .line_height(px(16.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors.text_placeholder)
+                .child(ui_text::text!("Turns"))
+                .when(!turns.rows.is_empty(), |label| {
+                    label.child(turns.checkpoints_label())
+                }),
+        );
+    for (index, row) in turns.rows.iter().enumerate() {
+        let handler = handlers.select_turn.get(index).cloned().flatten();
+        section = section.child(turn_row(index, row, handler, cx));
+    }
+    if let Some(notice) = &turns.notice {
+        section = section.child(
+            div()
+                .id("review-turns-notice")
+                .role(Role::Status)
+                .aria_label(notice.clone())
+                .px(px(16.0))
+                .py(px(4.0))
+                .text_size(px(11.0))
+                .line_height(px(16.0))
+                .text_color(colors.text_placeholder)
+                .child(notice.clone()),
+        );
+    }
+    if let Some(turn) = turns.rewind_to {
+        section = section.child(h_flex().mx(px(16.0)).mt(px(6.0)).child(scene_button(
+            "review-rewind".into(),
+            ui_text::text!("Rewind to before turn {turn}", turn = turn),
+            ButtonStyle::Subtle,
+            handlers.rewind.clone(),
+        )));
+    }
+    if let Some(turn) = turns.undo_rewind_to {
+        section = section.child(h_flex().mx(px(16.0)).mt(px(2.0)).child(scene_button(
+            "review-undo-rewind".into(),
+            ui_text::text!("Undo rewind to before turn {turn}", turn = turn),
+            ButtonStyle::Subtle,
+            handlers.undo_rewind.clone(),
+        )));
+    }
+    section.into_any_element()
+}
+
 fn batch_button(
     id: &'static str,
     label: SharedString,
@@ -777,6 +1062,9 @@ pub fn review_tab(
     for (index, row) in scene.files.iter().enumerate() {
         let handler = handlers.select_file.get(index).cloned().flatten();
         file_column = file_column.child(file_row(index, row, handler, cx));
+    }
+    if let Some(turns) = &scene.turns {
+        file_column = file_column.child(turns_section(turns, handlers, cx));
     }
 
     let mut stats = h_flex()
@@ -855,12 +1143,11 @@ pub fn review_tab(
                 .child(error.clone()),
         );
     }
-    if let Some(why) = &scene.why {
+    if scene.why.is_some() || scene.check.is_some() {
         main = main.child(
-            h_flex()
+            v_flex()
                 .id("review-why")
                 .flex_none()
-                .items_start()
                 .gap(px(4.0))
                 .mx(px(20.0))
                 .my(px(12.0))
@@ -870,14 +1157,31 @@ pub fn review_tab(
                 .bg(moon.accent_agent_subtle)
                 .text_size(px(12.0))
                 .text_color(colors.text_muted)
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(moon.accent_agent_text)
-                        .child(ui_text::text!("Why:")),
-                )
-                .child(div().min_w_0().child(why.clone())),
+                .when_some(scene.why.clone(), |block, why| {
+                    block.child(
+                        h_flex()
+                            .items_start()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(moon.accent_agent_text)
+                                    .child(ui_text::text!("Why:")),
+                            )
+                            .child(div().min_w_0().child(why)),
+                    )
+                })
+                .when_some(scene.check.clone(), |block, check| {
+                    block.child(
+                        div()
+                            .id("review-check")
+                            .role(Role::Status)
+                            .aria_label(check.clone())
+                            .text_color(colors.text_placeholder)
+                            .child(check),
+                    )
+                }),
         );
     }
 
@@ -900,6 +1204,18 @@ pub fn review_tab(
                     cx,
                 )));
             }
+        }
+        ReviewBody::Turn(message) => {
+            list = list.child(
+                div()
+                    .id("review-turn-empty")
+                    .role(Role::Status)
+                    .aria_label(message.clone())
+                    .pt(px(16.0))
+                    .text_size(px(13.0))
+                    .text_color(colors.text_muted)
+                    .child(message.clone()),
+            );
         }
         ReviewBody::Empty => {
             list = list.child(
@@ -1029,6 +1345,7 @@ pub fn diff_hunk_fixture(phase: HunkPhase) -> DiffHunkScene {
         phase,
         selected: true,
         reduce_motion: false,
+        rejection: None,
     }
 }
 
@@ -1079,6 +1396,7 @@ pub fn review_tab_fixture() -> ReviewTabScene {
                 false,
             ),
         ],
+        turns: None,
         title: "Add retry to HTTP client".into(),
         stats: ReviewStats {
             files: 4,
@@ -1090,6 +1408,7 @@ pub fn review_tab_fixture() -> ReviewTabScene {
             "network errors on flaky Wi-Fi made send fail on the first try. Retries 3 times, 200ms → 800ms."
                 .into(),
         ),
+        check: None,
         body: ReviewBody::Hunks(vec![
             DiffHunkScene {
                 id: "review-hunk-1".into(),
@@ -1106,6 +1425,7 @@ pub fn review_tab_fixture() -> ReviewTabScene {
                 phase: HunkPhase::Accepted,
                 selected: false,
                 reduce_motion: false,
+                rejection: None,
             },
             DiffHunkScene {
                 id: "review-hunk-2".into(),
@@ -1134,6 +1454,7 @@ pub fn review_tab_fixture() -> ReviewTabScene {
                 phase: HunkPhase::Pending,
                 selected: true,
                 reduce_motion: false,
+                rejection: None,
             },
         ]),
         error: None,

@@ -951,6 +951,31 @@
     },
   },
   {
+    "context": "CodeGraph",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+      "cmd-f": "code_graph::FindSymbol",
+      "-": "code_graph::DecreaseDepth",
+      "=": "code_graph::IncreaseDepth",
+      "+": "code_graph::IncreaseDepth",
+    },
+  },
+  {
+    "context": "CodeGraph > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext",
+      "-": null,
+      "=": null,
+      "+": null,
+    },
+  },
+  {
     "context": "CallHierarchyPicker > Picker > Editor",
     "use_key_equivalents": true,
     "bindings": {
@@ -1428,6 +1453,8 @@
     "context": "ReviewTab",
     "use_key_equivalents": true,
     "bindings": {
+      "[": "agent_review::PrevTurn",
+      "]": "agent_review::NextTurn",
       "j": "agent_review::NextHunk",
       "down": "agent_review::NextHunk",
       "k": "agent_review::PrevHunk",
@@ -1442,6 +1469,21 @@
       "e": "agent_review::EditHunk",
       "c": "agent_review::CommentHunk",
       "n": "agent_review::SendFeedback",
+    },
+  },
+  {
+    // A comment or a reject reason is typed in an editor inside the tab.
+    "context": "ReviewTab > Editor",
+    "bindings": {
+      "[": null,
+      "]": null,
+      "j": null,
+      "k": null,
+      "shift-j": null,
+      "shift-k": null,
+      "e": null,
+      "c": null,
+      "n": null,
     },
   },
   {

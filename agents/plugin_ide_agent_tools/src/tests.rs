@@ -247,7 +247,7 @@ async fn verify_editor_turn(
     );
     buffer.read_with(cx, |buffer, _| {
         assert_eq!(buffer.text(), "updated\n");
-        assert!(buffer.is_dirty());
+        assert!(!buffer.is_dirty(), "an edit is saved");
     });
     let (editor, cx) = cx.add_window_view(|window, cx| {
         editor::Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
@@ -261,7 +261,7 @@ async fn verify_editor_turn(
             .load(Path::new("/workspace/main.txt"))
             .await
             .expect("disk contents"),
-        "saved\n"
+        "updated\n"
     );
     events
 }
@@ -712,10 +712,20 @@ async fn read_only_and_dont_ask_block_buffer_edits_and_git_staging(cx: &mut Test
             .try_collect::<Vec<_>>()
             .await
             .expect("native events");
-        if matches!(permission, PermissionMode::ReadOnly | PermissionMode::DontAsk) {
-            assert!(gate.requests().is_empty(), "ReadOnly/DontAsk must block before gate");
+        if matches!(
+            permission,
+            PermissionMode::ReadOnly | PermissionMode::DontAsk
+        ) {
+            assert!(
+                gate.requests().is_empty(),
+                "ReadOnly/DontAsk must block before gate"
+            );
         } else if !permission.skips_prompts() {
-            assert_eq!(gate.requests().len(), 2, "stage + edit must both go through PermissionGate");
+            assert_eq!(
+                gate.requests().len(),
+                2,
+                "stage + edit must both go through PermissionGate"
+            );
         }
         cx.executor().run_until_parked();
         assert!(

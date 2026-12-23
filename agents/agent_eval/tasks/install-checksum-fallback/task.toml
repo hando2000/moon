@@ -1,0 +1,11 @@
+base = "ef452dfce268fbb62276776a4e33df7b3f2f3a4d"
+fix = "3a5d8b8fa5a24b837d6284d8e134d9fa29a559cc"
+prompt = """
+The release 0.2.0 has no `SHA256SUMS.txt`, only one file for each platform, named `SHA256SUMS-<platform>-<arch>.txt`, such as `SHA256SUMS-linux-x86_64.txt` or `SHA256SUMS-macos-aarch64.txt`. Because of that, `script/install.sh` fails on macOS and installs without any verification on Linux. Let it use the combined file if the release has one and the platform's file otherwise. A download that does not match its checksum must not be installed.
+"""
+check = "python3 script/eval_check.py"
+
+[[files]]
+source = "check.py"
+target = "script/eval_check.py"
+mode = "write"

@@ -12,8 +12,12 @@ members = [
     "agents/agent_chat_settings_content",
     "agents/agent_harness",
     "agents/agent_permissions",
+    "agents/agent_pieces",
+    "agents/agent_sandbox",
     "agents/agent_spi",
+    "agents/agent_symbols",
     "agents/agent_changes",
+    "agents/agent_eval",
     "agents/agent_ui",
     "crates/askpass",
     "crates/assets",
@@ -125,6 +129,7 @@ members = [
     "agents/plugin_agent_native_dsh",
     "agents/plugin_agent_opencode",
     "agents/plugin_agent_review",
+    "agents/plugin_code_graph",
     "agents/plugin_extension_agents",
     "agents/plugin_ide_agent_tools",
     "crates/project",
@@ -233,7 +238,9 @@ activity_indicator = { path = "crates/activity_indicator" }
 agent_chat = { path = "agents/agent_chat" }
 agent_chat_settings_content = { path = "agents/agent_chat_settings_content" }
 agent_harness = { path = "agents/agent_harness" }
+agent_pieces = { path = "agents/agent_pieces" }
 agent_spi = { path = "agents/agent_spi" }
+agent_symbols = { path = "agents/agent_symbols" }
 agent_changes = { path = "agents/agent_changes" }
 agent_ui = { path = "agents/agent_ui" }
 moon_metrics = { path = "crates/moon_metrics" }
@@ -271,6 +278,7 @@ env_var = { path = "crates/env_var" }
 extension = { path = "crates/extension" }
 extension_host = { path = "crates/extension_host" }
 agent_permissions = { path = "agents/agent_permissions" }
+agent_sandbox = { path = "agents/agent_sandbox" }
 extensions_ui = { path = "crates/extensions_ui" }
 file_finder = { path = "crates/file_finder" }
 file_icons = { path = "crates/file_icons" }
@@ -344,6 +352,7 @@ plugin_agent_codex = { path = "agents/plugin_agent_codex" }
 plugin_agent_native_dsh = { path = "agents/plugin_agent_native_dsh" }
 plugin_agent_opencode = { path = "agents/plugin_agent_opencode" }
 plugin_agent_review = { path = "agents/plugin_agent_review" }
+plugin_code_graph = { path = "agents/plugin_code_graph" }
 plugin_extension_agents = { path = "agents/plugin_extension_agents" }
 plugin_ide_agent_tools = { path = "agents/plugin_ide_agent_tools" }
 plugin_moon_bar = { path = "crates/plugin_moon_bar" }

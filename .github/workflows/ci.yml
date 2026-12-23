@@ -100,6 +100,50 @@ jobs:
           name: visual-test-output
           path: target/visual_tests
           if-no-files-found: ignore
+  sandbox_linux:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    name: Sandbox tests (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        run: ./script/linux
+      - name: Install bubblewrap and allow user namespaces
+        run: |
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: sandbox-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Attack the sandbox and the approval gate
+        run: cargo test --locked -p agent_sandbox -p agent_permissions
+
+  sandbox_macos:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    name: Sandbox tests (macOS)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install lld
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: sandbox-macos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Attack the sandbox and the approval gate
+        run: cargo test --locked -p agent_sandbox -p agent_permissions
+
   check_linux:
     if: github.event_name == 'workflow_dispatch'
     name: cargo check (Linux)
@@ -201,7 +245,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, release_metadata, macos, check_linux, check_windows, boot_tests, plugin_lints]
+    needs: [changes, release_metadata, macos, sandbox_linux, sandbox_macos, check_linux, check_windows, boot_tests, plugin_lints]
     runs-on: ubuntu-24.04
     steps:
       - name: Check job results

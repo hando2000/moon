@@ -105,6 +105,23 @@ impl FileLayers {
         Ok(())
     }
 
+    /// Add a layer for a session whose first write a person saved over before Moon knew of it.
+    /// `saved` is what they saved.
+    pub fn add_layer_under_person(
+        &mut self,
+        layer: LayerId,
+        baseline: impl Into<String>,
+        saved: impl Into<String>,
+    ) {
+        let saved = saved.into();
+        if self.current != saved {
+            self.external_edit(saved.clone());
+        }
+        let mut review = FileReview::new(baseline);
+        review.change_shared_with_person(saved);
+        self.layers.push(Layer { id: layer, review });
+    }
+
     pub fn human_edit(&mut self, content: impl Into<String>) {
         self.outside_edit(content.into(), Origin::Human);
     }
@@ -132,6 +149,36 @@ impl FileLayers {
         self.decide(layer, |review| review.resolve(index, how))
     }
 
+    /// Take the file back to text it held earlier. `layer` is the session being rewound, if it
+    /// reviews this file; to every other layer this is an outside edit. With `nothing_earlier`
+    /// the text is from before that session's first change, so its review starts over.
+    pub fn rewind(
+        &mut self,
+        layer: Option<LayerId>,
+        content: impl Into<String>,
+        nothing_earlier: bool,
+    ) -> FileDecision {
+        let before = self.clone();
+        let content = content.into();
+        for entry in &mut self.layers {
+            if Some(entry.id) == layer {
+                if nothing_earlier {
+                    entry.review = FileReview::new(content.clone());
+                } else {
+                    entry.review.rewind(content.clone());
+                }
+            } else {
+                let origin = layer.map_or(Origin::External, Origin::OtherSession);
+                entry.review.outside_edit(content.clone(), origin);
+            }
+        }
+        self.current = content;
+        FileDecision {
+            before,
+            after: self.clone(),
+        }
+    }
+
     pub fn undo(&mut self, decision: &FileDecision) -> Result<()> {
         ensure!(
             *self == decision.after,
@@ -153,6 +200,13 @@ impl FileLayers {
             self.layers.remove(0);
         }
         removed
+    }
+
+    /// Drop layers that have nothing left to review. Undoing an earlier decision on them is not
+    /// possible afterwards.
+    pub fn remove_reviewed(&mut self, ids: &[LayerId]) {
+        self.layers
+            .retain(|layer| !ids.contains(&layer.id) || !layer.review.hunks().is_empty());
     }
 
     fn outside_edit(&mut self, content: String, origin: Origin) {

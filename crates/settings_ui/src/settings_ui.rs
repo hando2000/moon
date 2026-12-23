@@ -1,5 +1,6 @@
 mod agent_settings;
 mod components;
+mod harness_settings;
 mod page_data;
 mod project_config;
 pub mod settings_scene;
@@ -965,6 +966,7 @@ pub struct SettingsWindow {
     files_focus_handle: FocusHandle,
     search_index: Option<Arc<SearchIndex>>,
     list_state: ListState,
+    harness: harness_settings::HarnessState,
     pub(crate) regex_validation_error: Option<String>,
     last_copied_link_path: Option<&'static str>,
 }
@@ -1077,6 +1079,7 @@ impl SearchIndex {
                         push_candidates(&mut fuzzy_match_candidates, key_index, action_link.title);
                     }
                     SettingsPageItem::RuntimeInfo(info) => {
+                        json_path = info.json_path();
                         let parts = [page.title, header_str, info.search_title()];
                         documents.push(SearchDocument {
                             id: key_index,
@@ -1234,6 +1237,9 @@ enum SettingsPageItem {
 enum RuntimeInfo {
     AgentProviders,
     AgentAllowlist,
+    AgentHarness,
+    AgentSandbox,
+    AgentChecks,
 }
 
 impl RuntimeInfo {
@@ -1241,6 +1247,20 @@ impl RuntimeInfo {
         match self {
             Self::AgentProviders => "Provider Availability",
             Self::AgentAllowlist => "Agent Command Allowlist",
+            Self::AgentHarness => {
+                "Profile, enclosing symbols in search results, read by symbol, failure context"
+            }
+            Self::AgentSandbox => "Run approved commands in a sandbox, protected paths",
+            Self::AgentChecks => "Self-fix attempts",
+        }
+    }
+
+    fn json_path(self) -> Option<&'static str> {
+        match self {
+            Self::AgentProviders | Self::AgentAllowlist => None,
+            Self::AgentHarness => Some("native_agent.harness"),
+            Self::AgentSandbox => Some("native_agent.sandbox_commands"),
+            Self::AgentChecks => Some("native_agent.max_failed_checks"),
         }
     }
 }
@@ -1350,21 +1370,25 @@ impl SettingsPageItem {
         match self {
             SettingsPageItem::SectionHeader(header) => {
                 SettingsSectionHeader::new(ui_text::SharedString::new_static(header))
+                    .description(harness_settings::section_description(header))
                     .into_any_element()
             }
             SettingsPageItem::RuntimeInfo(info) => {
                 let contents = match info {
                     RuntimeInfo::AgentAllowlist => {
-                        Some(settings_window.render_allowlist(cx).into_any_element())
+                        settings_window.render_allowlist(cx).into_any_element()
                     }
                     RuntimeInfo::AgentProviders => {
-                        Some(agent_settings::render_agents_overview(cx).into_any_element())
+                        agent_settings::render_agents_overview(cx).into_any_element()
                     }
+                    RuntimeInfo::AgentHarness => return settings_window.render_harness(cx),
+                    RuntimeInfo::AgentSandbox => return settings_window.render_sandbox(cx),
+                    RuntimeInfo::AgentChecks => return settings_window.render_checks(cx),
                 };
                 v_flex()
                     .px(px(16.))
                     .py(px(12.))
-                    .children(contents)
+                    .child(contents)
                     .into_any_element()
             }
             SettingsPageItem::SettingItem(setting_item) => {
@@ -1984,6 +2008,13 @@ impl SettingsWindow {
             cx.notify();
         })
         .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.harness_may_be_stale();
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
             this.fetch_files(window, cx);
 
@@ -2159,6 +2190,7 @@ impl SettingsWindow {
             search_index: None,
             regex_validation_error: None,
             list_state,
+            harness: Default::default(),
             last_copied_link_path: None,
         };
 
@@ -2282,12 +2314,8 @@ impl SettingsWindow {
                             any_found_since_last_header = true;
                         }
                     }
-                    SettingsPageItem::RuntimeInfo(info) => {
-                        if matches!(
-                            info,
-                            RuntimeInfo::AgentProviders | RuntimeInfo::AgentAllowlist
-                        ) && !USER.contains(current_file)
-                        {
+                    SettingsPageItem::RuntimeInfo(_) => {
+                        if !USER.contains(current_file) {
                             page_filter[index] = false;
                         } else {
                             any_found_since_last_header = true;
@@ -3501,6 +3529,7 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<SettingsWindow>,
     ) -> impl IntoElement {
+        self.refresh_harness(cx);
         let page_header;
         let page_content;
 
@@ -4008,6 +4037,7 @@ impl SettingsWindow {
                     SettingsPageItem::DynamicItem(dynamic_item) => {
                         dynamic_item.discriminant.field.json_path()
                     }
+                    SettingsPageItem::RuntimeInfo(info) => info.json_path(),
                     _ => None,
                 };
                 if item_json_path == Some(json_path) {
@@ -5153,6 +5183,7 @@ pub mod test {
                 search_index: None,
                 list_state: ListState::new(0, gpui::ListAlignment::Top, px(0.0)),
                 regex_validation_error: None,
+                harness: Default::default(),
                 last_copied_link_path: None,
             }
         }
