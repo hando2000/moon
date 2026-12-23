@@ -1,0 +1,12 @@
+base = "2a4c00a7c4ce9f9e066db8d16e7d1b1705410bb8"
+fix = "83d6044412bd8de5c5b345436d0f5c157569815c"
+prompt = """
+Moon installs an update even when the release does not publish a SHA-256 digest: the updater only logs a warning and skips the verification. Make it refuse such an update with an error. An update with a matching digest, in upper or lower case, must still be accepted.
+"""
+check = "cargo test -p auto_update --lib eval_check"
+warm = "cargo test -p auto_update --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/auto_update/src/auto_update.rs"
+mode = "append"

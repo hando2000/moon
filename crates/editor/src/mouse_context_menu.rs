@@ -237,6 +237,8 @@ pub fn deploy_context_menu(
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
             });
 
+        let show_code_graph =
+            window.is_action_available(&moon_actions::code_graph::OpenCodeGraph, cx);
         let show_agent = moon_actions::agent::menu_available(cx);
         ui::ContextMenu::build(window, cx, |menu, _window, _cx| {
             let builder = menu
@@ -299,6 +301,12 @@ pub fn deploy_context_menu(
                     ui_text::text!("Show Outgoing Calls"),
                     Box::new(moon_actions::ShowOutgoingCalls),
                 )
+                .when(show_code_graph, |builder| {
+                    builder.action(
+                        ui_text::text!("Show Code Graph"),
+                        Box::new(moon_actions::code_graph::OpenCodeGraph),
+                    )
+                })
                 .separator()
                 .action(ui_text::text!("Rename Symbol"), Box::new(Rename))
                 .action(ui_text::text!("Format Buffer"), Box::new(Format))

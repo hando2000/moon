@@ -37,15 +37,15 @@ impl PathResolver for Resolver {
     }
 }
 
-struct Harness {
-    root: PathBuf,
+pub(crate) struct Harness {
+    pub(crate) root: PathBuf,
     ledger_root: PathBuf,
-    backend: Rc<DiskBackend>,
-    tracker: Entity<AgentChangeTracker>,
+    pub(crate) backend: Rc<DiskBackend>,
+    pub(crate) tracker: Entity<AgentChangeTracker>,
     _directory: Option<tempfile::TempDir>,
 }
 
-fn session(name: &str) -> SessionKey {
+pub(crate) fn session(name: &str) -> SessionKey {
     SessionKey {
         session_id: name.to_owned().into(),
         provider: agent_spi::AgentProfileId("test".into()),
@@ -57,7 +57,7 @@ fn session(name: &str) -> SessionKey {
     clippy::disallowed_methods,
     reason = "test setup runs git to completion before anything else happens"
 )]
-fn git(root: &Path, args: &[&str]) {
+pub(crate) fn git(root: &Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
@@ -69,7 +69,7 @@ fn git(root: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed");
 }
 
-fn repository(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+pub(crate) fn repository(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
     let directory = tempfile::tempdir().expect("temporary directory");
     let root = directory
         .path()
@@ -87,7 +87,7 @@ fn repository(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
     (directory, root)
 }
 
-fn plain_directory(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+pub(crate) fn plain_directory(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
     let directory = tempfile::tempdir().expect("temporary directory");
     let root = directory.path().join("project");
     fs::create_dir_all(&root).expect("project directory");
@@ -99,7 +99,11 @@ fn plain_directory(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
 }
 
 impl Harness {
-    fn new(directory: tempfile::TempDir, root: PathBuf, cx: &mut TestAppContext) -> Self {
+    pub(crate) fn new(
+        directory: tempfile::TempDir,
+        root: PathBuf,
+        cx: &mut TestAppContext,
+    ) -> Self {
         let ledger_root = directory.path().join("ledger");
         let (backend, tracker) = Self::open(&ledger_root, &root, cx);
         Self {
@@ -142,18 +146,22 @@ impl Harness {
     }
 
     /// Drop the tracker and start another from the same ledger, as a restart would.
-    async fn restart(&mut self, cx: &mut TestAppContext) {
+    pub(crate) async fn restart(&mut self, cx: &mut TestAppContext) {
         self.backend.flushed().await;
         let (backend, tracker) = Self::open(&self.ledger_root, &self.root, cx);
         self.backend = backend;
         self.tracker = tracker;
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(crate) fn path(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }
 
-    async fn begin_turn(&self, session: &SessionKey, cx: &mut TestAppContext) -> crate::TurnId {
+    pub(crate) async fn begin_turn(
+        &self,
+        session: &SessionKey,
+        cx: &mut TestAppContext,
+    ) -> crate::TurnId {
         let worktrees: Vec<Arc<Path>> = vec![self.root.clone().into()];
         self.tracker
             .update(cx, |tracker, cx| {
@@ -163,7 +171,7 @@ impl Harness {
             .expect("begin turn")
     }
 
-    async fn agent_writes(
+    pub(crate) async fn agent_writes(
         &self,
         session: &SessionKey,
         name: &str,
@@ -178,21 +186,25 @@ impl Harness {
         self.backend.flushed().await;
     }
 
-    fn hunks(&self, filter: HunkFilter, cx: &mut TestAppContext) -> Vec<crate::AgentHunk> {
+    pub(crate) fn hunks(
+        &self,
+        filter: HunkFilter,
+        cx: &mut TestAppContext,
+    ) -> Vec<crate::AgentHunk> {
         self.tracker
             .read_with(cx, |tracker, cx| tracker.hunks(filter, cx))
     }
 
-    fn hunk_text(&self, id: crate::HunkId, cx: &mut TestAppContext) -> Option<HunkText> {
+    pub(crate) fn hunk_text(&self, id: crate::HunkId, cx: &mut TestAppContext) -> Option<HunkText> {
         self.tracker
             .read_with(cx, |tracker, cx| tracker.hunk_text(id, cx))
     }
 
-    fn read(&self, name: &str) -> Option<String> {
+    pub(crate) fn read(&self, name: &str) -> Option<String> {
         fs::read_to_string(self.path(name)).ok()
     }
 
-    async fn reject_all(
+    pub(crate) async fn reject_all(
         &self,
         session: &SessionKey,
         cx: &mut TestAppContext,
@@ -342,6 +354,31 @@ async fn a_pre_write_capture_is_the_baseline(cx: &mut TestAppContext) {
 
     harness.reject_all(&claude, cx).await.expect("reject");
     assert_eq!(harness.read("a.txt").as_deref(), Some("before\nperson\n"));
+}
+
+#[gpui::test]
+async fn a_chat_that_got_a_new_name_keeps_its_baselines(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = plain_directory(&[("a.txt", "before\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let chat = session("claude");
+    harness.begin_turn(&chat, cx).await;
+    let renamed = SessionKey {
+        label: "Fix the total".into(),
+        ..chat.clone()
+    };
+    let path = harness.path("a.txt");
+    harness
+        .tracker
+        .update(cx, |tracker, cx| {
+            tracker.capture_baseline(&renamed, &path, cx)
+        })
+        .await
+        .expect("capture");
+    harness.agent_writes(&chat, "a.txt", "agent\n", cx).await;
+
+    harness.reject_all(&chat, cx).await.expect("reject");
+    assert_eq!(harness.read("a.txt").as_deref(), Some("before\n"));
 }
 
 #[gpui::test]
@@ -579,6 +616,7 @@ fn a_person_s_write_right_before_the_swap_survives() {
     let (_directory, root) = plain_directory(&[("a.txt", "agent\n")]);
     let path = root.join("a.txt");
     let hooks = WriteHooks {
+        after_capture: None,
         before_swap: person_writes(&path, "person\n"),
         after_read: None,
         after_file: None,
@@ -602,6 +640,7 @@ fn a_person_s_write_right_before_a_delete_survives() {
     let (_directory, root) = plain_directory(&[("new.rs", "agent\n")]);
     let path = root.join("new.rs");
     let hooks = WriteHooks {
+        after_capture: None,
         before_swap: person_writes(&path, "person\n"),
         after_read: None,
         after_file: None,
@@ -618,6 +657,7 @@ fn a_person_s_file_created_right_before_ours_survives() {
     let (_directory, root) = plain_directory(&[]);
     let path = root.join("new.rs");
     let hooks = WriteHooks {
+        after_capture: None,
         before_swap: person_writes(&path, "person\n"),
         after_read: None,
         after_file: None,
@@ -659,6 +699,7 @@ fn a_failed_decision_puts_back_only_files_still_holding_its_text() {
     // a.txt is edited by the person after the decision wrote it; c.txt fails, so the decision
     // is rolled back. a.txt must keep the person's text; b.txt goes back to the agent's.
     let hooks = WriteHooks {
+        after_capture: None,
         before_swap: None,
         after_read: None,
         after_file: person_writes(&a, "person a\n"),
@@ -688,6 +729,7 @@ async fn reject_never_overwrites_a_person_s_concurrent_edit(cx: &mut TestAppCont
         .await;
     let path = harness.path("a.txt");
     harness.backend.write_hooks.replace(Arc::new(WriteHooks {
+        after_capture: None,
         before_swap: person_writes(&path, "a\nB\nc\nperson\n"),
         after_read: None,
         after_file: None,
@@ -759,6 +801,7 @@ fn without_an_atomic_exchange_a_file_is_never_overwritten() {
     let (_directory, root) = plain_directory(&[("a.txt", "agent\n")]);
     let path = root.join("a.txt");
     let hooks = WriteHooks {
+        after_capture: None,
         before_swap: None,
         after_read: None,
         after_file: None,
@@ -792,6 +835,7 @@ async fn reject_fails_closed_without_an_atomic_exchange(cx: &mut TestAppContext)
         .agent_writes(&claude, "b.txt", "x\nY\nz\n", cx)
         .await;
     harness.backend.write_hooks.replace(Arc::new(WriteHooks {
+        after_capture: None,
         before_swap: None,
         after_read: None,
         after_file: None,
@@ -1186,6 +1230,200 @@ async fn a_kept_file_whose_directory_cannot_be_synced_is_reported_and_undo_still
 }
 
 #[gpui::test]
+async fn a_save_while_a_reject_reaches_the_ledger_is_kept(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\n")]);
+    let mut harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    let turn = harness.begin_turn(&claude, cx).await;
+    harness.agent_writes(&claude, "a.txt", "A\n", cx).await;
+    harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.end_turn(turn, TurnEnd::Done, cx));
+    harness.backend.flushed().await;
+    let ids: Vec<_> = harness
+        .hunks(HunkFilter::Project, cx)
+        .iter()
+        .map(|hunk| hunk.id)
+        .collect();
+    let rejected = harness.tracker.update(cx, |tracker, cx| {
+        let epoch = tracker.open_review_epoch(claude.clone(), cx);
+        tracker.reject(epoch, &ids, cx)
+    });
+    let in_ledger = |harness: &Harness| {
+        harness
+            .backend
+            .ledger
+            .snapshot()
+            .expect("snapshot")
+            .files
+            .iter()
+            .any(|file| file.layers.current() == "a\n")
+    };
+    while !in_ledger(&harness) {
+        assert!(cx.executor().tick(), "the reject never reached the ledger");
+    }
+    let path = harness.path("a.txt");
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\n"));
+    fs::write(&path, "a\nmine\n").expect("person save");
+    harness.tracker.update(cx, |tracker, cx| {
+        tracker.note_person_saved(&path, "a\nmine\n".into(), cx)
+    });
+    assert!(rejected.await.is_err());
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nmine\n"));
+
+    let statuses = |harness: &Harness, cx: &mut TestAppContext| -> Vec<_> {
+        harness
+            .hunks(HunkFilter::Project, cx)
+            .into_iter()
+            .map(|hunk| (hunk.id, hunk.status))
+            .collect()
+    };
+    let before = statuses(&harness, cx);
+    harness.restart(cx).await;
+    assert_eq!(statuses(&harness, cx), before);
+    let current = harness.backend.ledger.snapshot().expect("snapshot");
+    assert_eq!(current.files[0].layers.current(), "a\nmine\n");
+}
+
+const DAY: i64 = 24 * 60 * 60;
+
+impl Harness {
+    async fn collect(
+        &self,
+        now: i64,
+        max_blob_bytes: u64,
+        cx: &mut TestAppContext,
+    ) -> crate::ledger::Collected {
+        self.tracker
+            .update(cx, |_, cx| {
+                self.backend
+                    .collect_garbage(now, 7 * DAY, max_blob_bytes, cx)
+            })
+            .await
+            .expect("collect")
+    }
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64
+}
+
+fn save_failures(
+    harness: &Harness,
+    cx: &mut TestAppContext,
+) -> Rc<std::cell::RefCell<Vec<String>>> {
+    let failures = Rc::new(std::cell::RefCell::new(Vec::new()));
+    cx.update(|cx| {
+        let failures = failures.clone();
+        cx.subscribe(&harness.tracker, move |_, event: &crate::ChangeEvent, _| {
+            if let crate::ChangeEvent::SaveFailed { error, .. } = event {
+                failures.borrow_mut().push(error.to_string());
+            }
+        })
+        .detach();
+    });
+    failures
+}
+
+#[gpui::test]
+async fn files_can_still_be_written_after_garbage_collection(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "one\n"), ("b.txt", "one\n")]);
+    let mut harness = Harness::new(directory, root, cx);
+    let old = session("old");
+    let turn = harness.begin_turn(&old, cx).await;
+    for name in ["a.txt", "b.txt"] {
+        harness.agent_writes(&old, name, "two\n", cx).await;
+    }
+    harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.end_turn(turn, TurnEnd::Done, cx));
+    harness.tracker.update(cx, |tracker, cx| {
+        let ids: Vec<_> = tracker
+            .hunks(HunkFilter::Project, cx)
+            .iter()
+            .map(|hunk| hunk.id)
+            .collect();
+        let epoch = tracker.open_review_epoch(old.clone(), cx);
+        tracker.accept(epoch, &ids, cx).expect("accept");
+    });
+    harness.restart(cx).await;
+
+    let failures = save_failures(&harness, cx);
+    let collected = harness.collect(now() + 40 * DAY, u64::MAX, cx).await;
+    assert_eq!(collected.sessions, ["test/old"]);
+
+    // The same session goes on with one file, and another one takes up the other.
+    harness.begin_turn(&old, cx).await;
+    harness.agent_writes(&old, "a.txt", "two\nmore\n", cx).await;
+    let new = session("new");
+    harness.begin_turn(&new, cx).await;
+    harness.agent_writes(&new, "b.txt", "two\nnew\n", cx).await;
+    cx.run_until_parked();
+    assert_eq!(*failures.borrow(), Vec::<String>::new());
+
+    let before: Vec<_> = harness
+        .hunks(HunkFilter::Project, cx)
+        .iter()
+        .map(|hunk| (hunk.session.clone(), hunk.path.clone(), hunk.id))
+        .collect();
+    assert_eq!(before.len(), 2);
+    harness.restart(cx).await;
+    let after: Vec<_> = harness
+        .hunks(HunkFilter::Project, cx)
+        .iter()
+        .map(|hunk| (hunk.session.clone(), hunk.path.clone(), hunk.id))
+        .collect();
+    assert_eq!(after, before);
+    harness.reject_all(&old, cx).await.expect("reject");
+    harness.reject_all(&new, cx).await.expect("reject");
+    assert_eq!(harness.read("a.txt").as_deref(), Some("two\n"));
+    assert_eq!(harness.read("b.txt").as_deref(), Some("two\n"));
+}
+
+#[gpui::test]
+async fn garbage_collection_leaves_alone_what_memory_still_needs(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "one\n"), ("b.txt", "one\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let failures = save_failures(&harness, cx);
+    let decided = session("decided");
+    let turn = harness.begin_turn(&decided, cx).await;
+    harness.agent_writes(&decided, "a.txt", "two\n", cx).await;
+    harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.end_turn(turn, TurnEnd::Done, cx));
+    harness.backend.flushed().await;
+    let rejected = harness.reject_all(&decided, cx).await.expect("reject");
+
+    // Over the size cap a session goes whatever its age, but not while its decision can be
+    // undone.
+    assert!(harness.collect(now(), 0, cx).await.sessions.is_empty());
+    harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.undo(rejected, cx))
+        .await
+        .expect("undo");
+    assert_eq!(harness.read("a.txt").as_deref(), Some("two\n"));
+    assert_eq!(harness.hunks(HunkFilter::Project, cx).len(), 1);
+    assert!(
+        harness
+            .collect(now() + 40 * DAY, 0, cx)
+            .await
+            .sessions
+            .is_empty(),
+        "pending again"
+    );
+    harness.agent_writes(&decided, "a.txt", "three\n", cx).await;
+    cx.run_until_parked();
+    assert_eq!(*failures.borrow(), Vec::<String>::new());
+}
+
+#[gpui::test]
 async fn rejecting_one_hunk_leaves_the_other_pending(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (directory, root) = repository(&[("a.txt", "a\nb\nc\n")]);
@@ -1272,7 +1510,7 @@ fn child_crash_root() -> Option<PathBuf> {
     std::env::var("MOON_G22_CRASH_ROOT").ok().map(PathBuf::from)
 }
 
-fn child_harness(cx: &mut TestAppContext) -> Harness {
+pub(crate) fn child_harness(cx: &mut TestAppContext) -> Harness {
     let root = child_crash_root().expect("crash root");
     let project = root.join("project");
     fs::create_dir_all(&project).expect("project directory");
@@ -1382,8 +1620,8 @@ fn child_baseline() {
     clippy::disallowed_methods,
     reason = "the parent has to spawn a child and then SIGKILL it"
 )]
-fn kill_child(point: &str, root: &Path) {
-    let test_name = format!("disk_backend_tests::child_{point}");
+pub(crate) fn kill_child(module: &str, point: &str, root: &Path) {
+    let test_name = format!("{module}::child_{point}");
     let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args(["--exact", &test_name, "--test-threads=1"])
         .env("MOON_G22_CRASH_POINT", point)
@@ -1462,7 +1700,7 @@ async fn restore_to_before(harness: &Harness, name: &str, before: &str, cx: &mut
     assert_eq!(harness.read(name).as_deref(), Some(before));
 }
 
-fn reopen_killed(root: &Path, cx: &mut TestAppContext) -> Harness {
+pub(crate) fn reopen_killed(root: &Path, cx: &mut TestAppContext) -> Harness {
     Harness::at(project_of(root), root.join("ledger"), cx)
 }
 
@@ -1470,7 +1708,7 @@ fn reopen_killed(root: &Path, cx: &mut TestAppContext) -> Harness {
 async fn kill_during_baseline_write_leaves_the_file_restorable(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let directory = tempfile::tempdir().expect("temporary directory");
-    kill_child("baseline", directory.path());
+    kill_child("disk_backend_tests", "baseline", directory.path());
     let project = project_of(directory.path());
     // The gate never returned, but the file can still be replaced. The baseline has to survive
     // that so the old text can be put back.
@@ -1483,7 +1721,7 @@ async fn kill_during_baseline_write_leaves_the_file_restorable(cx: &mut TestAppC
 async fn kill_during_reject_leaves_the_file_restorable(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let directory = tempfile::tempdir().expect("temporary directory");
-    kill_child("reject", directory.path());
+    kill_child("disk_backend_tests", "reject", directory.path());
     let harness = reopen_killed(directory.path(), cx);
     restore_to_before(&harness, "a.txt", BEFORE, cx).await;
 }
@@ -1492,7 +1730,7 @@ async fn kill_during_reject_leaves_the_file_restorable(cx: &mut TestAppContext) 
 async fn kill_during_undo_leaves_the_file_restorable(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let directory = tempfile::tempdir().expect("temporary directory");
-    kill_child("undo", directory.path());
+    kill_child("disk_backend_tests", "undo", directory.path());
     let harness = reopen_killed(directory.path(), cx);
     restore_to_before(&harness, "a.txt", BEFORE, cx).await;
 }
@@ -1582,7 +1820,7 @@ async fn an_undo_cut_between_two_files_keeps_the_baseline_rejectable(cx: &mut Te
             ));
         }
         ledger
-            .begin_applying(7, "undo", &decisions)
+            .begin_applying(7, "undo", &decisions, None)
             .expect("begin undo");
         fs::write(&prepared[0].path, AGENT).expect("first file undone");
     }
@@ -1627,7 +1865,7 @@ async fn a_reject_cut_between_two_files_finishes_or_stays_rejectable(cx: &mut Te
             decisions.push((file.path.clone(), decision));
         }
         ledger
-            .begin_applying(7, "reject", &decisions)
+            .begin_applying(7, "reject", &decisions, None)
             .expect("begin reject");
         fs::write(&prepared[0].path, BEFORE).expect("first file rejected");
     }
@@ -1733,7 +1971,7 @@ async fn a_reject_cut_before_a_created_file_removes_it(cx: &mut TestAppContext) 
             decisions.push((file.path.clone(), decision));
         }
         ledger
-            .begin_applying(7, "reject", &decisions)
+            .begin_applying(7, "reject", &decisions, None)
             .expect("begin reject");
         fs::write(&existing.path, BEFORE).expect("first file rejected");
     }
@@ -1771,7 +2009,7 @@ async fn an_undo_cut_with_an_unmatched_file_removes_the_created_file(cx: &mut Te
         fs::write(&existing.path, BEFORE).expect("rejected text");
         fs::remove_file(&created.path).expect("reject deleted the created file");
         ledger
-            .begin_applying(7, "undo", &decisions)
+            .begin_applying(7, "undo", &decisions, None)
             .expect("begin undo");
         fs::write(&created.path, AGENT).expect("created file restored");
         fs::write(&existing.path, "other\n").expect("matches neither side");

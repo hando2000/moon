@@ -1,0 +1,11 @@
+base = "83d6044412bd8de5c5b345436d0f5c157569815c"
+fix = "670a5800fbc61fc77c24e36ade9903ba2e73d617"
+prompt = """
+The job `ci-ok` in `.github/workflows/ci.yml` passes although GitHub gave up on another job: such a job ends with the result `abandoned`, which the job does not count as a failure. Let `ci-ok` pass only if every job it needs ended with `success` or `skipped`, and name the jobs that did not.
+"""
+check = "python3 script/eval_check.py"
+
+[[files]]
+source = "check.py"
+target = "script/eval_check.py"
+mode = "write"

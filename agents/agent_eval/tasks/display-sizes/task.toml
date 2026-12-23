@@ -1,0 +1,12 @@
+base = "b922f76c858aad26deb7ba1836ee44d1c5d3f46a"
+fix = "349cc9cef00ea53e5ba5fee1387890e7c0e60f38"
+prompt = """
+Moon sets its large titles in the font Instrument Serif. Add this to the typography styles of the `ui` crate and export it. The enum `DisplaySize` has the sizes `XLarge`, 56 px with a line height of 64 px, `Large`, 40 px with 48 px, and `Medium`, 28 px with 36 px. Its methods are `font_px(self) -> f32`, `line_px(self) -> f32` and `italic(self) -> bool`, and only `Medium` is italic. The element `DisplayText` is made with `DisplayText::new(text)`, is `Large` at first, and has the builder methods `size(DisplaySize)`, which also sets whether the text is italic for that size, and `italic(bool)`, which overrides it.
+"""
+check = "cargo test -p ui --lib eval_check"
+warm = "cargo test -p ui --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/ui/src/styles/typography.rs"
+mode = "append"

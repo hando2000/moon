@@ -1,0 +1,12 @@
+base = "f57a019f218163fa615eefe9eaa726317ba09ffc"
+fix = "c62950c30dcc490757e8057003a3b1e9e3d175d7"
+prompt = """
+Moon's design has fixed durations and easing curves for motion. Add them to the styles of the `ui` crate and export them from it. `MoonDuration` has these `Duration` constants: `QUICK` 90 ms, `SWIFT` 160 ms, `SMOOTH` 240 ms, `SLOW` 400 ms, `TIDAL` 800 ms, `PHASE_STEP` 150 ms, `ORBIT` 2400 ms and `REDUCED_CROSSFADE` 120 ms. The enum `MoonEasing` has a method `curve(self) -> impl Fn(f32) -> f32` that evaluates the CSS cubic Bezier curve of each variant: `MoonEase` (0.22, 1, 0.36, 1), `Tide` (0.65, 0, 0.35, 1), `Moonset` (0.55, 0, 0.75, 0.25), `Eclipse` (0.7, 0, 0.84, 0) and `Drift` (0.33, 0, 0.67, 1).
+"""
+check = "cargo test -p ui --lib eval_check"
+warm = "cargo test -p ui --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/ui/src/ui.rs"
+mode = "append"

@@ -5,7 +5,7 @@ use agent_spi::{ChatOutcome, SessionDelta, TranscriptPayload};
 #[cfg(test)]
 use agent_spi::{SavedSubagent, SavedTranscript};
 use anyhow::{Context as _, Result};
-use gpui::{App, AppContext as _, Context, SharedString, Task};
+use gpui::{App, AppContext as _, Context, SharedString, Task, TaskExt as _};
 use util::ResultExt as _;
 
 use super::{
@@ -346,9 +346,14 @@ impl AgentSession {
                     cx,
                 );
             }
-            AgentEvent::TurnRecorded { .. }
-            | AgentEvent::Usage { .. }
-            | AgentEvent::UserMessage { .. } => {}
+            AgentEvent::TurnRecorded { record } => {
+                if let Some((tracker, turn, _)) = &self.tracked_turn {
+                    tracker
+                        .update(cx, |tracker, cx| tracker.record_turn(*turn, record, cx))
+                        .detach_and_log_err(cx);
+                }
+            }
+            AgentEvent::Usage { .. } | AgentEvent::UserMessage { .. } => {}
             AgentEvent::Subagent {
                 parent_tool_use_id,
                 event,

@@ -17,6 +17,8 @@ default = []
 
 [dependencies]
 moon_credentials.workspace = true
+agent_pieces.workspace = true
+agent_sandbox.workspace = true
 agent_spi.workspace = true
 anyhow.workspace = true
 cap-std = "4.0.3"
@@ -33,7 +35,6 @@ gpui.workspace = true
 icons.workspace = true
 moon_kernel.workspace = true
 tokio = { workspace = true, features = ["sync"] }
-schemars.workspace = true
 settings.workspace = true
 
 [dev-dependencies]
@@ -47,6 +48,7 @@ settings = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 text.workspace = true
 util.workspace = true
+zeroize.workspace = true
 
 [package.metadata.moon]
 ring = "plugin"

@@ -289,6 +289,10 @@ impl AgentSessionDirectory for ChatSessionDirectory {
         Ok(SessionHandle(id.into()))
     }
 
+    fn default_agent(&self, cx: &App) -> Option<AgentProfileId> {
+        Self::select_provider(None, cx)
+    }
+
     fn sessions(&self, cx: &App) -> Vec<SessionSummary> {
         let Some(store) = self.existing_store(cx) else {
             return Vec::new();

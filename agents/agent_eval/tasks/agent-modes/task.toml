@@ -1,0 +1,20 @@
+base = "c7b8be995995ade9b42a9b57d0e848a3275f328f"
+fix = "4215b962c253df47a9855e846bd529af261e4fda"
+prompt = """
+Moon wants one place that decides what agents may do. Declare the types for it in the `agent_spi` crate and export them:
+
+- `AgentMode`: `Ask`, `Edit` (the default) and `Agent`, written in snake case when serialized.
+- `PermissionKind`: `Exec { command: String, argv: Option<Vec<String>> }`, `Edit { paths: Vec<PathBuf> }`, `Network { host: String }`, `Mcp { server: String, tool: String }`, `Question { prompt: String }` and `Other { title: String, detail: String }`.
+- `CommandPattern`, with `argv_prefix: Vec<String>`.
+- `PermissionDecision`: `AllowOnce`, `AllowAlways(CommandPattern)`, `Deny { reason: Option<String> }` and `Cancelled`, with a method `allows(&self) -> bool`.
+- `pub fn decision_without_gate(kind: &PermissionKind) -> PermissionDecision`, for the time when nothing can decide yet. It never allows. For `Exec`, `Edit`, `Network` and `Mcp` it gives a reason that a person can read, and for the others none.
+
+The enums and the pattern can be cloned, printed for debugging and serialized, and modes, patterns and decisions can be compared.
+"""
+check = "cargo test -p agent_spi --lib eval_check"
+warm = "cargo test -p agent_spi --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "agents/agent_spi/src/agent_spi.rs"
+mode = "append"

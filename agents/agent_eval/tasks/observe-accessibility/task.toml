@@ -1,0 +1,12 @@
+base = "f57a019f218163fa615eefe9eaa726317ba09ffc"
+fix = "c62950c30dcc490757e8057003a3b1e9e3d175d7"
+prompt = """
+GPUI does not know the system's accessibility preferences. Add a public struct `AccessibilityOptions` with the `bool` fields `reduce_motion`, `increase_contrast` and `ui_audio_enabled`, all `false` by default. The `Platform` trait gets `accessibility_options` and `on_accessibility_change`, with default implementations that report the defaults and never call back. `App` gets `accessibility_options(&self) -> AccessibilityOptions` and `observe_accessibility(&mut self, callback: impl FnMut(&mut App) + 'static) -> Subscription`. `App::reduce_motion` is also true when the system asks for it. Observers run when the platform reports a change and when `set_reduce_motion` changes the value, and not when it sets the value it already has.
+"""
+check = "cargo test -p gpui --lib eval_check"
+warm = "cargo test -p gpui --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/gpui/src/app.rs"
+mode = "append"

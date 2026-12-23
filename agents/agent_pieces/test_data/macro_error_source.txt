@@ -1,0 +1,13 @@
+macro_rules! bad {
+    ($name:expr) => {{
+        let value: u32 = $name.missing();
+        value
+    }};
+}
+
+pub fn uses_macro(text: &str) -> u32 {
+    let size = text.len();
+    bad!(
+        text
+    ) + size as u32
+}

@@ -215,6 +215,18 @@ impl Transcript {
         self.text_block_open = false;
     }
 
+    pub(super) fn split_off(&mut self, index: usize) -> Vec<Entry> {
+        let entries = self.entries.split_off(index.min(self.entries.len()));
+        self.forget_encoded_from(index);
+        self.text_block_open = false;
+        entries
+    }
+
+    pub(super) fn extend(&mut self, entries: Vec<Entry>) {
+        self.text_block_open = false;
+        self.entries.extend(entries);
+    }
+
     pub(super) fn remove(&mut self, range: RangeInclusive<usize>) {
         self.forget_encoded_from(*range.start());
         self.entries.drain(range);

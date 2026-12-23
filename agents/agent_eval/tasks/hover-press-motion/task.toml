@@ -1,0 +1,16 @@
+base = "b922f76c858aad26deb7ba1836ee44d1c5d3f46a"
+fix = "349cc9cef00ea53e5ba5fee1387890e7c0e60f38"
+prompt = """
+Buttons should change color smoothly on hover and press. Add the helpers for it to `crates/ui/src/styles/motion.rs`:
+
+- `pub fn hover_press_duration(reduce_motion: bool) -> Duration` returns `MoonDuration::QUICK`, or `MoonDuration::REDUCED_CROSSFADE` when motion is reduced.
+- `pub fn moon_ease_progress(elapsed: Duration, duration: Duration) -> f32` returns how far the change is, from 0 to 1, with the easing `MoonEasing::MoonEase`. It stays at 1 afterwards, and is 1 for an empty duration.
+- `pub fn lerp_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla` mixes two colors by their red, green, blue and alpha values, so that a mix of red and green does not pass through other hues. `t` is limited to 0 to 1.
+"""
+check = "cargo test -p ui --lib eval_check"
+warm = "cargo test -p ui --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/ui/src/styles/motion.rs"
+mode = "append"

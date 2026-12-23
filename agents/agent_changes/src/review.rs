@@ -130,13 +130,34 @@ impl FileReview {
         self.set_current(content.into(), Origin::External);
     }
 
+    /// Like [`FileReview::unexplained_change`], but a person is one of those who made it. Every
+    /// changed line counts as theirs, also through later agent writes.
+    pub fn change_shared_with_person(&mut self, content: impl Into<String>) {
+        self.set_current(content.into(), Origin::Human);
+    }
+
     /// Someone other than this session changed C. Edits that do not touch an agent hunk are
     /// folded into B and A too, so they never show up as agent changes and Reject can never
     /// remove them (I1). Edits that touch an agent hunk stay only in C and make it `Conflicted`.
     pub fn outside_edit(&mut self, content: impl Into<String>, origin: Origin) {
         let content = content.into();
+        self.fold(&content);
+        self.set_current(content, origin);
+    }
+
+    /// Take the file back to text it held earlier in this session. Hunks from before that point
+    /// are pending again; what was accepted since leaves the baseline with the rest, so undoing
+    /// it does not look like a new change by the agent.
+    pub fn rewind(&mut self, content: impl Into<String>) {
+        let content = content.into();
+        self.fold(&content);
+        self.agent.clone_from(&content);
+        self.set_current(content, Origin::Baseline);
+    }
+
+    fn fold(&mut self, content: &str) {
         let old_current = lines(&self.current);
-        let new_current = lines(&content);
+        let new_current = lines(content);
         let base_view = lines(&self.baseline);
         let agent_view = lines(&self.agent);
         let agent_spans: Vec<Range<usize>> = changed_ranges(&base_view, &old_current)
@@ -165,9 +186,9 @@ impl FileReview {
                 baseline.splice(in_baseline, replacement.iter().copied());
             }
         }
-        self.baseline = baseline.concat();
-        self.agent = agent.concat();
-        self.set_current(content, origin);
+        let (baseline, agent) = (baseline.concat(), agent.concat());
+        self.baseline = baseline;
+        self.agent = agent;
     }
 
     pub fn hunks(&self) -> Vec<ReviewHunk> {

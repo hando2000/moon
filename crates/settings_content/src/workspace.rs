@@ -611,6 +611,11 @@ pub struct StatusBarSettingsContent {
     ///
     /// Default: false
     pub line_endings_button: Option<bool>,
+    /// Whether to show the Symbols button, which tells whether code can be looked up by symbol,
+    /// in the status bar.
+    ///
+    /// Default: true
+    pub symbols_button: Option<bool>,
     /// Whether to show the active encoding button in the status bar.
     ///
     /// Default: non_utf8

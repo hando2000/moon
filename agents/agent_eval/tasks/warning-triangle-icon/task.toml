@@ -1,0 +1,12 @@
+base = "349cc9cef00ea53e5ba5fee1387890e7c0e60f38"
+fix = "777d3fb72de5d2e4761f9594a1222b2f6f91884d"
+prompt = """
+Moon draws a warning as a triangle everywhere. Make `IconName::Warning` use the same picture as `IconName::Triangle`. All other icons keep their own.
+"""
+check = "cargo test -p icons --lib eval_check"
+warm = "cargo test -p icons --lib --no-run"
+
+[[files]]
+source = "check.rs"
+target = "crates/icons/src/icons.rs"
+mode = "append"
