@@ -7,7 +7,10 @@ use gpui::{
     div, point, px,
 };
 use theme::ActiveTheme as _;
-use ui::{DisplaySize, DisplayText, IconName, Kbd, h_flex, prelude::*, v_flex};
+use ui::{
+    DisplaySize, DisplayText, IconName, Kbd, StatusGlyph, StatusGlyphKind, UsageRing, h_flex,
+    prelude::*, v_flex,
+};
 
 use super::code_font;
 use crate::chat_style::{agent_loader, icon, tracked_upper};
@@ -16,7 +19,6 @@ pub type SceneHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
 pub const RADIUS_MD: f32 = 6.;
 pub const RADIUS_LG: f32 = 10.;
-pub const COMPOSER_MIN_HEIGHT: f32 = 96.;
 pub const COMPOSER_BAR_HEIGHT: f32 = 28.;
 pub const SEND_BUTTON_SIZE: f32 = 28.;
 pub const TOOL_LINE_HEIGHT: f32 = 28.;
@@ -60,6 +62,8 @@ pub fn send_enabled(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerState {
     Ready,
+    /// An old chat opened from the history.
+    Reading,
     SessionEnded,
     NeedsSignIn,
     NotInstalled,
@@ -68,9 +72,10 @@ pub enum ComposerState {
 pub fn composer_placeholder(state: ComposerState, agent_name: &str) -> SharedString {
     match state {
         ComposerState::Ready => ui_text::text!(
-            "Ask {agent} — @ to add context, / for commands",
+            "Ask {agent}. @ to add context, / for commands",
             agent = agent_name
         ),
+        ComposerState::Reading => ui_text::text!("Continue this chat"),
         ComposerState::SessionEnded => ui_text::text!("Session ended. Resume to continue."),
         ComposerState::NeedsSignIn => {
             ui_text::text!("Sign in to {agent} to start a session", agent = agent_name)
@@ -558,7 +563,6 @@ pub fn composer_frame(focused: bool, cx: &App) -> gpui::Div {
     };
     div()
         .w_full()
-        .min_h(px(COMPOSER_MIN_HEIGHT))
         .rounded(px(RADIUS_LG))
         .bg(moon.surface_elevated)
         .flex()
@@ -655,18 +659,76 @@ pub fn bar_glyph(id: &'static str, icon_name: IconName, cx: &App) -> gpui::State
         .child(icon(icon_name, px(14.), tertiary(cx)))
 }
 
-pub fn mention_glyph(cx: &App) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id("agent-mention")
-        .size(px(20.))
+/// "Agent ▾", for a composer too narrow for the segments.
+pub fn mode_label_menu(mode: AgentMode, cx: &App) -> gpui::Div {
+    let colors = cx.theme().colors();
+    composer_menu_label(mode_label(mode).into(), colors.text)
+}
+
+fn composer_menu_label(label: SharedString, color: Hsla) -> gpui::Div {
+    h_flex()
         .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.))
-        .text_size(px(13.))
-        .text_color(tertiary(cx))
-        .child("@")
+        .h(px(24.))
+        .px(px(6.))
+        .gap(px(4.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .child(label)
+        .child(icon(IconName::AgentArrowDown, px(12.), color))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeTone {
+    Warning,
+    Danger,
+}
+
+/// One line above the composer that names what is running out, with a way forward.
+pub fn composer_notice(
+    tone: NoticeTone,
+    text: SharedString,
+    detail: Option<SharedString>,
+    action: SceneButton,
+    cx: &App,
+) -> gpui::Div {
+    let colors = cx.theme().colors();
+    let status = cx.theme().status();
+    let (glyph, color, background) = match tone {
+        NoticeTone::Warning => (
+            StatusGlyphKind::WarningTriangle,
+            status.warning,
+            status.warning_background,
+        ),
+        NoticeTone::Danger => (
+            StatusGlyphKind::Error,
+            status.error,
+            status.error_background,
+        ),
+    };
+    h_flex()
+        .mb(px(8.))
+        .w_full()
+        .min_h(px(36.))
+        .py(px(4.))
+        .pl(px(10.))
+        .pr(px(6.))
+        .gap(px(8.))
+        .rounded(px(RADIUS_MD))
+        .bg(background)
+        .text_size(px(12.))
+        .text_color(colors.text)
+        .child(StatusGlyph::new(glyph).size(px(12.)).color(color))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .flex_wrap()
+                .gap_x(px(4.))
+                .child(text)
+                .children(detail.map(|detail| div().text_color(colors.text_muted).child(detail))),
+        )
+        .child(action)
 }
 
 pub fn composer_bar(
@@ -689,7 +751,10 @@ pub fn composer_bar(
 pub struct ComposerScene {
     pub draft: Option<SharedString>,
     pub placeholder: SharedString,
+    pub model: SharedString,
     pub mode: AgentMode,
+    /// Context used so far; `None` before the first message.
+    pub context: Option<f32>,
     pub focused: bool,
 }
 
@@ -712,12 +777,16 @@ impl RenderOnce for ComposerScene {
                 .child(composer_bar(
                     [
                         bar_glyph("agent-attach", IconName::Plus, cx).into_any_element(),
-                        mention_glyph(cx).into_any_element(),
+                        div().flex_1().into_any_element(),
+                        composer_menu_label(self.model, colors.text_muted).into_any_element(),
                     ],
-                    [
-                        mode_segment(self.mode, None, cx).into_any_element(),
-                        send_button(lit, cx).into_any_element(),
-                    ],
+                    [mode_label_menu(self.mode, cx).into_any_element()]
+                        .into_iter()
+                        .chain(
+                            self.context
+                                .map(|fraction| UsageRing::new(fraction).into_any_element()),
+                        )
+                        .chain([send_button(lit, cx).into_any_element()]),
                     cx,
                 )),
         )
@@ -1460,7 +1529,9 @@ pub fn empty_scene(project_name: &str, agent_name: &str, cx: &App) -> impl IntoE
         ComposerScene {
             draft: None,
             placeholder: composer_placeholder(ComposerState::Ready, agent_name),
+            model: SharedString::new_static("Sonnet 4.5"),
             mode: AgentMode::Agent,
+            context: None,
             focused: false,
         },
         cx,
@@ -1553,7 +1624,9 @@ pub fn working_scene(fixture: WorkingFixture, cx: &App) -> impl IntoElement {
         ComposerScene {
             draft: Some(fixture.draft),
             placeholder: composer_placeholder(ComposerState::Ready, &fixture.agent_name),
+            model: SharedString::new_static("Sonnet 4.5"),
             mode: AgentMode::Agent,
+            context: Some(0.62),
             focused: true,
         },
         cx,
@@ -1575,7 +1648,9 @@ pub fn error_scene(
         ComposerScene {
             draft: None,
             placeholder: composer_placeholder(ComposerState::SessionEnded, agent_name),
+            model: SharedString::new_static("gpt-5 codex"),
             mode: AgentMode::Agent,
+            context: None,
             focused: false,
         },
         cx,
@@ -1637,7 +1712,9 @@ pub fn provider_scene(
         ComposerScene {
             draft: None,
             placeholder: composer_placeholder(ComposerState::NeedsSignIn, signed_out_agent),
+            model: SharedString::new_static("Gemini 3 Pro"),
             mode: AgentMode::Agent,
+            context: None,
             focused: false,
         },
         cx,
@@ -1674,11 +1751,11 @@ mod tests {
     fn placeholder_names_the_selected_agent() {
         assert_eq!(
             composer_placeholder(ComposerState::Ready, "Claude Code").as_ref(),
-            "Ask Claude Code — @ to add context, / for commands"
+            "Ask Claude Code. @ to add context, / for commands"
         );
         assert_eq!(
             composer_placeholder(ComposerState::Ready, "Codex").as_ref(),
-            "Ask Codex — @ to add context, / for commands"
+            "Ask Codex. @ to add context, / for commands"
         );
         assert_eq!(
             composer_placeholder(ComposerState::SessionEnded, "Codex").as_ref(),

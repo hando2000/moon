@@ -1,132 +1,32 @@
 use crate::{
     AgentProfileId,
-    chat_style::{accent, hairline, popover_card, selected_row, text_faint, ui, wash},
-    session::{AgentStore, ContextSnapshot},
+    chat_style::{accent, hairline, popover_card, selected_row, text_faint, ui},
+    orbit::limits_label,
+    session::{AgentSession, AgentStore, ContextSnapshot},
+    turn_usage::TurnUsage,
 };
-use agent_harness::usage::UsageWindow;
+use agent_harness::usage::{PlanUsage, UsageWindow};
 use gpui::{
-    AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Render, SharedString, Styled,
-    Subscription, Window, canvas, div, point, px, relative,
+    AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
+    Window, div, px, relative,
 };
 use theme::ActiveTheme as _;
-use ui::prelude::*;
+use ui::{UsageRing, prelude::*};
 
-const CONTEXT_WARNING: f32 = 0.75;
-const CONTEXT_DANGER: f32 = 0.9;
-const USAGE_WARNING: f32 = 0.8;
-const USAGE_DANGER: f32 = 0.95;
-const USAGE_LABEL_WIDTH: f32 = 52.0;
-const USAGE_BAR_WIDTH: f32 = 88.0;
-const USAGE_PERCENT_WIDTH: f32 = 34.0;
-const USAGE_CARD_WIDTH: f32 = 350.0;
+/// A plan limit this full is named above the composer.
+const LIMIT_NOTICE: f32 = ui::USAGE_RING_WARNING_THRESHOLD;
+const USAGE_CARD_WIDTH: f32 = 300.0;
 const CARD_INSET: f32 = 4.0;
 const MENU_ITEM_RADIUS: f32 = 7.0;
 
-fn ring(fraction: f32, color: Hsla, cx: &App) -> impl IntoElement {
-    let track = text_faint(cx).opacity(0.25);
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let center = bounds.center();
-            let mut arc = |fraction: f32, color| {
-                if fraction <= 0.0 {
-                    return;
-                }
-                let steps = (64.0 * fraction).ceil().max(2.0) as usize;
-                let mut path = PathBuilder::stroke(px(1.8));
-                for i in 0..=steps {
-                    let angle = -std::f32::consts::FRAC_PI_2
-                        + std::f32::consts::TAU * fraction * i as f32 / steps as f32;
-                    let p = point(
-                        center.x + px(6.0 * angle.cos()),
-                        center.y + px(6.0 * angle.sin()),
-                    );
-                    if i == 0 {
-                        path.move_to(p);
-                    } else {
-                        path.line_to(p);
-                    }
-                }
-                if let Ok(path) = path.build() {
-                    window.paint_path(path, color);
-                }
-            };
-            arc(1.0, track);
-            arc(fraction.clamp(0.0, 1.0), color);
-        },
-    )
-    .size(px(16.0))
-}
-
-fn ring_chip_content(fraction: Option<f32>, arc: Hsla, text: Hsla, cx: &App) -> gpui::Div {
-    let label: SharedString = fraction
-        .map(|fraction| format!("{:.0}%", fraction * 100.0))
-        .unwrap_or_else(|| "–".into())
-        .into();
-    div()
-        .flex()
-        .items_center()
-        .gap(px(5.0))
-        .h(px(24.0))
-        .px(px(6.0))
-        .text_size(px(11.0))
-        .text_color(text)
-        .child(ring(fraction.unwrap_or(0.0), arc, cx))
-        .child(label)
-}
-
-pub(crate) fn context_chip(fraction: Option<f32>, cx: &App) -> gpui::Div {
-    let status = cx.theme().status();
-    let color = match fraction {
-        Some(fraction) if fraction >= CONTEXT_DANGER => status.error,
-        Some(fraction) if fraction >= CONTEXT_WARNING => status.warning,
-        Some(_) => cx.theme().colors().text_muted,
-        None => text_faint(cx),
-    };
-    ring_chip_content(fraction, color, color, cx)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UsageLevel {
-    Normal,
-    Warn,
-    Critical,
-}
-
-fn usage_level(fraction: f32) -> UsageLevel {
-    if fraction >= USAGE_DANGER {
-        UsageLevel::Critical
-    } else if fraction >= USAGE_WARNING {
-        UsageLevel::Warn
-    } else {
-        UsageLevel::Normal
+/// "46k", for the pair of counts beside a heading.
+fn short_count(count: u64) -> String {
+    match count {
+        0..1_000 => count.to_string(),
+        1_000..1_000_000 => format!("{}k", (count + 500) / 1_000),
+        _ => format!("{:.1}M", count as f64 / 1_000_000.),
     }
-}
-
-fn usage_color(level: UsageLevel, cx: &App) -> Hsla {
-    match level {
-        UsageLevel::Normal => accent(cx),
-        UsageLevel::Warn => cx.theme().status().warning,
-        UsageLevel::Critical => cx.theme().status().error,
-    }
-}
-
-fn usage_text_color(level: UsageLevel, cx: &App) -> Hsla {
-    match level {
-        UsageLevel::Normal => cx.theme().colors().text_muted,
-        _ => usage_color(level, cx),
-    }
-}
-
-pub(crate) fn usage_chip(fraction: Option<f32>, cx: &App) -> gpui::Div {
-    let level = fraction.map(usage_level);
-    let arc = usage_color(level.unwrap_or(UsageLevel::Normal), cx);
-    let text = match level {
-        Some(level) => usage_text_color(level, cx),
-        None => text_faint(cx),
-    };
-    ring_chip_content(fraction, arc, text, cx)
 }
 
 fn with_separators(count: u64) -> String {
@@ -141,41 +41,59 @@ fn with_separators(count: u64) -> String {
     grouped
 }
 
-pub(crate) fn context_details(context: Option<ContextSnapshot>) -> String {
-    match context.unwrap_or_default() {
-        ContextSnapshot {
-            tokens: Some(tokens),
-            window: Some(window),
-        } if window > 0 => format!(
-            "{}\n{}",
-            ui_text::text!(
-                "{used} / {total} tokens",
-                used = with_separators(tokens),
-                total = with_separators(window)
-            ),
+struct ContextDetails {
+    total: Option<SharedString>,
+    fraction: Option<f32>,
+    summary: SharedString,
+}
+
+fn context_details(context: Option<ContextSnapshot>) -> ContextDetails {
+    let context = context.unwrap_or_default();
+    let fraction = context.fraction().map(|fraction| fraction as f32);
+    let window = context.window.filter(|window| *window > 0);
+    let (total, summary) = match (context.tokens, window) {
+        (Some(tokens), Some(window)) => (
+            Some(format!("{} / {}", short_count(tokens), short_count(window)).into()),
             ui_text::text!(
                 "{count} tokens remaining",
                 count = with_separators(window.saturating_sub(tokens))
-            )
+            ),
         ),
-        ContextSnapshot {
-            tokens: Some(tokens),
-            ..
-        } => format!(
-            "{}\n{}",
-            ui_text::text!("{count} tokens used", count = with_separators(tokens)),
-            ui_text::text!("Context limit not reported")
+        (Some(tokens), None) => (
+            Some(short_count(tokens).into()),
+            ui_text::text!("This agent doesn't report its limit."),
         ),
-        ContextSnapshot {
-            window: Some(window),
-            ..
-        } if window > 0 => format!(
-            "{}\n{}",
-            ui_text::text!("{count} token capacity", count = with_separators(window)),
-            ui_text::text!("Waiting for context usage")
+        (None, Some(window)) => (
+            Some(short_count(window).into()),
+            ui_text::text!("Counted from the first reply."),
         ),
-        _ => ui_text::text!("Context usage not reported by this agent yet").to_string(),
+        (None, None) => (
+            None,
+            ui_text::text!("This agent hasn't reported its context yet."),
+        ),
+    };
+    ContextDetails {
+        total,
+        fraction,
+        summary,
     }
+}
+
+/// The fullest plan limit, once it is worth saying outside the popover.
+pub(crate) fn limit_notice(usage: &PlanUsage) -> Option<(SharedString, Option<SharedString>)> {
+    let fullest = usage
+        .windows
+        .iter()
+        .filter(|window| window.used_fraction >= LIMIT_NOTICE)
+        .max_by(|left, right| left.used_fraction.total_cmp(&right.used_fraction))?;
+    Some((
+        ui_text::text!(
+            "{limit} limit {percent}% used.",
+            limit = fullest.label,
+            percent = (fullest.used_fraction.min(1.) * 100.).round() as u32
+        ),
+        fullest.resets_at.and_then(resets_in).map(Into::into),
+    ))
 }
 
 fn tracked_upper(label: &str) -> String {
@@ -205,54 +123,70 @@ fn menu_separator(cx: &App) -> impl IntoElement {
         .h(px(1.))
         .mx(px(-CARD_INSET))
         .my(px(2.))
-        .bg(hairline(0.07, cx))
+        .bg(hairline(1., cx))
+}
+
+fn heading_row(title: SharedString, detail: Option<SharedString>, cx: &App) -> gpui::Div {
+    h_flex()
+        .justify_between()
+        .gap(px(8.))
+        .child(div().font_weight(FontWeight::MEDIUM).child(title))
+        .children(detail.map(|detail| {
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(ui(12.))
+                .text_color(cx.theme().colors().text_muted)
+                .child(detail)
+        }))
+}
+
+fn usage_bar(fraction: f32, cx: &App) -> gpui::Div {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let fill = UsageRing::arc_color(UsageRing::tone_for_fraction(fraction), cx);
+    div()
+        .w_full()
+        .h(px(4.))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(cx.theme().moon().surface_sunken)
+        .when(fraction > 0.0, |this| {
+            this.child(
+                div()
+                    .h_full()
+                    .w(relative(fraction.max(0.015)))
+                    .rounded_full()
+                    .bg(fill),
+            )
+        })
 }
 
 fn usage_meter(window: &UsageWindow, cx: &App) -> gpui::Div {
-    let fraction = window.used_fraction.clamp(0.0, 1.0);
-    let level = usage_level(fraction);
-    let fill = usage_color(level, cx).opacity(match level {
-        UsageLevel::Normal => 0.8,
-        _ => 0.9,
-    });
-    h_flex()
-        .h(px(16.))
-        .gap(px(8.))
-        .text_size(ui(11.5))
+    v_flex()
+        .gap(px(4.))
+        .text_size(ui(12.))
         .child(
-            div()
-                .w(px(USAGE_LABEL_WIDTH))
-                .flex_none()
-                .truncate()
-                .text_color(cx.theme().colors().text_muted)
-                .child(window.label.clone()),
+            h_flex()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(window.label.clone()),
+                )
+                .children(
+                    window
+                        .resets_at
+                        .and_then(resets_in)
+                        .map(|resets| div().text_color(text_faint(cx)).child(resets)),
+                )
+                .child(format!(
+                    "{}%",
+                    (window.used_fraction.clamp(0.0, 1.0) * 100.0).round() as u32
+                )),
         )
-        .child(
-            div()
-                .w(px(USAGE_BAR_WIDTH))
-                .flex_none()
-                .h(px(4.))
-                .rounded_full()
-                .overflow_hidden()
-                .bg(wash(0.08, cx))
-                .when(fraction > 0.0, |this| {
-                    this.child(
-                        div()
-                            .h_full()
-                            .w(relative(fraction.max(0.015)))
-                            .rounded_full()
-                            .bg(fill),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .w(px(USAGE_PERCENT_WIDTH))
-                .flex_none()
-                .text_right()
-                .text_color(usage_text_color(level, cx))
-                .child(format!("{}%", (fraction * 100.0).round() as u32)),
-        )
+        .child(usage_bar(window.used_fraction, cx))
 }
 
 fn meta_line(fragments: Vec<AnyElement>, cx: &App) -> gpui::Div {
@@ -299,72 +233,148 @@ fn resets_in(resets_at: chrono::DateTime<chrono::Utc>) -> Option<String> {
     )
 }
 
-pub struct ContextCard {
-    details: String,
-    focus_handle: FocusHandle,
-}
-
-impl ContextCard {
-    pub fn new(context: Option<ContextSnapshot>, cx: &mut Context<Self>) -> Self {
-        Self {
-            details: context_details(context),
-            focus_handle: cx.focus_handle(),
-        }
-    }
-}
-
-impl EventEmitter<DismissEvent> for ContextCard {}
-
-impl Focusable for ContextCard {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl Render for ContextCard {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        popover_card(cx)
-            .key_context("menu")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
-            .child(menu_heading(&ui_text::text!("Context window"), cx))
-            .child(
-                div()
-                    .px(px(8.))
-                    .pb(px(6.))
-                    .text_size(px(12.))
-                    .line_height(px(19.))
-                    .whitespace_nowrap()
-                    .text_color(cx.theme().colors().text_muted)
-                    .children(
-                        self.details
-                            .lines()
-                            .map(|line| div().child(SharedString::from(line.to_string()))),
-                    ),
-            )
-    }
-}
-
-pub struct UsageCard {
+/// Everything the context ring stands for: this chat's context, then the plan limits of its agent.
+pub(crate) struct UsageCard {
+    session: Entity<AgentSession>,
     store: Entity<AgentStore>,
     kind: AgentProfileId,
+    /// Moon measures the turns of an agent whose loop it runs.
+    last_turn: Option<Entity<TurnUsage>>,
+    showing_accounts: bool,
     focus_handle: FocusHandle,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl UsageCard {
-    pub fn new(store: Entity<AgentStore>, kind: AgentProfileId, cx: &mut Context<Self>) -> Self {
-        store.update(cx, |store, cx| {
-            store.refresh_plan_usage(&kind, true, cx);
-            store.refresh_accounts(&kind, cx);
+    pub(crate) fn new(
+        session: Entity<AgentSession>,
+        store: Entity<AgentStore>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let kind = session.read(cx).kind().clone();
+        if agent_spi::agent_registry(cx).has_plan_usage(&kind) {
+            store.update(cx, |store, cx| {
+                store.refresh_plan_usage(&kind, true, cx);
+                store.refresh_accounts(&kind, cx);
+            });
+        }
+        let last_turn = session.read(cx).is_native().then(|| {
+            let key = session.read(cx).change_session_key();
+            cx.new(|cx| TurnUsage::new(key, cx))
         });
         Self {
-            _subscription: cx.observe(&store, |_, _, cx| cx.notify()),
+            _subscriptions: [
+                cx.observe(&store, |_, _, cx| cx.notify()),
+                cx.observe(&session, |_, _, cx| cx.notify()),
+            ],
+            session,
             store,
             kind,
+            last_turn,
+            showing_accounts: false,
             focus_handle: cx.focus_handle(),
         }
+    }
+
+    /// Opens on the accounts, for "Switch account" above the composer.
+    pub(crate) fn showing_accounts(mut self) -> Self {
+        self.showing_accounts = true;
+        self
+    }
+
+    fn render_context(&self, cx: &App) -> impl IntoElement + use<> {
+        let details = context_details(self.session.read(cx).context());
+        v_flex()
+            .p(px(12.))
+            .gap(px(8.))
+            .child(heading_row(
+                ui_text::text!("Context in this chat"),
+                details.total,
+                cx,
+            ))
+            .children(details.fraction.map(|fraction| usage_bar(fraction, cx)))
+            .child(
+                div()
+                    .text_size(ui(12.))
+                    .text_color(text_faint(cx))
+                    .child(details.summary),
+            )
+    }
+
+    fn render_limits(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if !agent_spi::agent_registry(cx).has_plan_usage(&self.kind) {
+            return None;
+        }
+        let state = self.store.read(cx).plan_usage(&self.kind)?;
+        let message = match (&state.usage, &state.error) {
+            (_, Some(error)) => Some(error.clone()),
+            (None, None) if state.loading => Some(ui_text::text!("Loading…")),
+            _ => None,
+        };
+        let usage = state.usage.as_ref();
+        if message.is_none() && usage.is_none_or(|usage| usage.windows.is_empty()) {
+            return None;
+        }
+        let agent = agent_spi::agent_registry(cx).display_name(&self.kind);
+        Some(
+            v_flex()
+                .p(px(12.))
+                .gap(px(8.))
+                .child(heading_row(
+                    ui_text::text!("{agent} limits", agent = agent),
+                    usage
+                        .and_then(|usage| usage.plan_label.clone())
+                        .map(Into::into),
+                    cx,
+                ))
+                .children(
+                    usage
+                        .into_iter()
+                        .flat_map(|usage| &usage.windows)
+                        .map(|window| usage_meter(window, cx)),
+                )
+                .children(message.map(|message: SharedString| {
+                    div()
+                        .text_size(ui(12.))
+                        .text_color(cx.theme().colors().text_muted)
+                        .child(message)
+                }))
+                .children(self.render_accounts_summary(cx))
+                .into_any_element(),
+        )
+    }
+
+    fn render_accounts_summary(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let count = self.store.read(cx).accounts(&self.kind)?.accounts.len();
+        if count == 0 || self.showing_accounts {
+            return None;
+        }
+        let colors = cx.theme().colors();
+        let hover = colors.text;
+        Some(
+            h_flex()
+                .justify_between()
+                .text_size(ui(12.))
+                .child(div().text_color(text_faint(cx)).child(if count == 1 {
+                    ui_text::text!("1 account")
+                } else {
+                    ui_text::text!("{count} accounts", count = count)
+                }))
+                .child(
+                    div()
+                        .id("agent-switch-account")
+                        .cursor_pointer()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.text_muted)
+                        .hover(move |style| style.text_color(hover))
+                        .child(ui_text::text!("Switch account"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.showing_accounts = true;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 }
 
@@ -378,66 +388,28 @@ impl Focusable for UsageCard {
 
 impl Render for UsageCard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.theme().colors();
-        let state = self.store.read(cx).plan_usage(&self.kind);
-        let usage = state.and_then(|state| state.usage.clone());
-        let error = state.and_then(|state| state.error.clone());
-        let loading = state.is_some_and(|state| state.loading);
-        let agent_label = agent_spi::agent_registry(cx).display_name(&self.kind);
-        let plan_label = usage
-            .as_ref()
-            .and_then(|usage| usage.plan_label.clone())
-            .unwrap_or_else(|| agent_label.to_string());
         popover_card(cx)
             .key_context("menu")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
             .w(px(USAGE_CARD_WIDTH))
-            .child(menu_heading(&plan_label, cx))
-            .child(
-                v_flex()
-                    .px(px(8.))
-                    .pb(px(6.))
-                    .gap(px(2.))
-                    .children(
-                        usage
-                            .iter()
-                            .flat_map(|usage| usage.windows.iter())
-                            .map(|window| {
-                                usage_meter(window, cx).when_some(
-                                    window.resets_at.and_then(resets_in),
-                                    |this, resets| {
-                                        this.child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_color(text_faint(cx))
-                                                .child(resets),
-                                        )
-                                    },
-                                )
-                            }),
-                    )
-                    .when_some(error, |this, error| {
-                        this.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(colors.text_muted)
-                                .child(error),
-                        )
-                    })
-                    .when(loading && usage.is_none(), |this| {
-                        this.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(colors.text_muted)
-                                .child(ui_text::text!("Loading…")),
-                        )
-                    }),
+            .child(self.render_context(cx))
+            .children(
+                self.last_turn
+                    .clone()
+                    .map(|last_turn| v_flex().child(menu_separator(cx)).child(last_turn)),
             )
-            .children(self.render_accounts(cx).unwrap_or_default())
+            .children(
+                self.render_limits(cx)
+                    .map(|limits| v_flex().child(menu_separator(cx)).child(limits)),
+            )
+            .children(
+                self.showing_accounts
+                    .then(|| self.render_accounts(cx))
+                    .flatten()
+                    .unwrap_or_default(),
+            )
     }
 }
 
@@ -514,12 +486,13 @@ impl UsageCard {
                         )
                         .when(!meta.is_empty(), |this| this.child(meta_line(meta, cx))),
                 )
-                .child(
-                    v_flex()
+                .children(limits_label(&windows).map(|limits| {
+                    div()
                         .flex_none()
-                        .gap(px(2.))
-                        .children(windows.iter().map(|window| usage_meter(window, cx))),
-                )
+                        .text_size(ui(11.))
+                        .text_color(colors.text_muted)
+                        .child(limits)
+                }))
                 .when(!active, |this| {
                     this.on_click(cx.listener(move |this, _, _, cx| {
                         let account_id = account_id.clone();
@@ -566,57 +539,6 @@ impl UsageCard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{TestAppContext, VisualTestContext};
-    use ui::{PopoverMenu, PopoverMenuHandle};
-
-    struct Host {
-        card: PopoverMenuHandle<ContextCard>,
-    }
-
-    impl Render for Host {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            h_flex()
-                .size_full()
-                .items_start()
-                .child(
-                    div().debug_selector(|| "context-chip".into()).child(
-                        PopoverMenu::new("context")
-                            .with_handle(self.card.clone())
-                            .trigger(Button::new("context-trigger", "Context"))
-                            .menu(|_, cx| Some(cx.new(|cx| ContextCard::new(None, cx)))),
-                    ),
-                )
-                .child(div().w(px(600.)))
-                .child(div().debug_selector(|| "outside".into()).size(px(40.)))
-        }
-    }
-
-    #[gpui::test]
-    fn context_card_closes_on_a_click_elsewhere(cx: &mut TestAppContext) {
-        cx.update(workspace::AppState::test);
-        let card = PopoverMenuHandle::default();
-        let window = cx.add_window({
-            let card = card.clone();
-            move |_, _| Host { card }
-        });
-        let cx = &mut VisualTestContext::from_window(*window, cx);
-        cx.run_until_parked();
-        let chip = cx
-            .debug_bounds("context-chip")
-            .expect("chip is drawn")
-            .center();
-        cx.simulate_click(chip, gpui::Modifiers::none());
-        cx.run_until_parked();
-        assert!(card.is_deployed());
-
-        let outside = cx
-            .debug_bounds("outside")
-            .expect("outside area is drawn")
-            .center();
-        cx.simulate_click(outside, gpui::Modifiers::none());
-        cx.run_until_parked();
-        assert!(!card.is_deployed(), "clicking elsewhere closes the card");
-    }
 
     #[test]
     fn token_counts_are_grouped_by_thousands() {
@@ -624,31 +546,48 @@ mod tests {
         assert_eq!(with_separators(999), "999");
         assert_eq!(with_separators(5417), "5,417");
         assert_eq!(with_separators(1_048_576), "1,048,576");
+        assert_eq!(short_count(999), "999");
+        assert_eq!(short_count(46_200), "46k");
+        assert_eq!(short_count(1_048_576), "1.0M");
     }
 
     #[test]
     fn missing_usage_is_distinct_from_zero_and_overflow() {
-        assert!(context_details(None).contains("not reported"));
-        assert!(
-            context_details(Some(ContextSnapshot {
-                tokens: Some(0),
-                window: Some(200)
-            }))
-            .contains("200 tokens remaining")
-        );
-        assert!(
-            context_details(Some(ContextSnapshot {
-                tokens: Some(250),
-                window: Some(200)
-            }))
-            .contains("0 tokens remaining")
+        let details = |tokens, window| context_details(Some(ContextSnapshot { tokens, window }));
+        let missing = context_details(None);
+        assert!(missing.total.is_none() && missing.fraction.is_none());
+
+        let empty = details(Some(0), Some(200));
+        assert_eq!(empty.total.as_deref(), Some("0 / 200"));
+        assert_eq!(empty.summary.as_ref(), "200 tokens remaining");
+
+        assert_eq!(
+            details(Some(250), Some(200)).summary.as_ref(),
+            "0 tokens remaining"
         );
         assert_eq!(
-            context_details(Some(ContextSnapshot {
-                tokens: Some(5417),
-                window: Some(1_048_576)
-            })),
-            "5,417 / 1,048,576 tokens\n1,043,159 tokens remaining"
+            details(Some(46_000), Some(200_000)).summary.as_ref(),
+            "154,000 tokens remaining"
         );
+    }
+
+    #[test]
+    fn only_a_nearly_used_limit_leaves_the_popover() {
+        let usage = |fractions: &[(&str, f32)]| PlanUsage {
+            windows: fractions
+                .iter()
+                .map(|(label, used_fraction)| UsageWindow {
+                    label: (*label).into(),
+                    used_fraction: *used_fraction,
+                    resets_at: None,
+                })
+                .collect(),
+            plan_label: None,
+        };
+        assert_eq!(limit_notice(&usage(&[("5-hour", 0.74)])), None);
+        let (limit, resets) =
+            limit_notice(&usage(&[("5-hour", 0.76), ("Weekly", 0.84)])).expect("a limit is near");
+        assert_eq!(limit.as_ref(), "Weekly limit 84% used.");
+        assert_eq!(resets, None);
     }
 }

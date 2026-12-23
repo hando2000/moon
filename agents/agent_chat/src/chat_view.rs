@@ -12,6 +12,7 @@ mod mermaid;
 mod outline;
 mod persistence;
 mod queue_panel;
+mod reading;
 mod render_helpers;
 pub mod scene;
 mod search;
@@ -23,6 +24,7 @@ mod transcript_rows;
 
 pub(crate) use render_helpers::code_font;
 use render_helpers::*;
+pub(crate) use search::ChatMatch;
 use transcript::*;
 
 use crate::agent_chat_settings::AgentChatSendKey;
@@ -35,7 +37,7 @@ use crate::{
     model_picker::{ModelPicker, Selection, agent_icon},
     session::{AgentSession, AgentStore, Entry, PendingQuestion, Prompt, ToolEntry, ToolStatus},
     slash_commands::{CommandToken, app_command_for_text, contributed_command_for_text},
-    usage_rings::{ContextCard, UsageCard, context_chip, usage_chip},
+    usage_rings::{UsageCard, limit_notice},
 };
 use agent_harness::{ToolCall, UserInputAnswer, UserInputQuestion, view};
 use collections::{HashMap, HashSet};
@@ -210,6 +212,12 @@ impl EditorContextSnippet {
             _ => "",
         }
     }
+}
+
+/// The branch the project is on, which a chat remembers with each message sent.
+pub(crate) fn current_branch(project: &Entity<Project>, cx: &App) -> Option<String> {
+    let repository = project.read(cx).active_repository(cx)?;
+    Some(repository.read(cx).branch.as_ref()?.name().to_owned())
 }
 
 fn fence_for(text: &str) -> String {
@@ -428,6 +436,11 @@ pub struct ChatView {
     dismissed_command: Option<CommandToken>,
     command_scroll: ScrollHandle,
     model_picker: PopoverMenuHandle<ModelPicker>,
+    usage_card: PopoverMenuHandle<UsageCard>,
+    usage_opens_on_accounts: Rc<Cell<bool>>,
+    /// An old chat opened from the history. It starts no agent and has no tab until a message
+    /// is sent.
+    reading: bool,
     copied: Option<SharedString>,
     install_help: Option<usize>,
     revealed_turn: Option<usize>,
@@ -654,6 +667,9 @@ impl ChatView {
             dismissed_command: None,
             command_scroll: ScrollHandle::new(),
             model_picker: PopoverMenuHandle::default(),
+            usage_card: PopoverMenuHandle::default(),
+            usage_opens_on_accounts: Rc::default(),
+            reading: false,
             copied: None,
             install_help: None,
             revealed_turn: None,
@@ -1011,7 +1027,12 @@ impl ChatView {
         });
     }
 
-    fn rename_chat(&mut self, _: &RenameChat, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn rename_chat(
+        &mut self,
+        _: &RenameChat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.subagent.is_some() || self.rename_editor.is_some() {
             return;
         }
@@ -1066,7 +1087,7 @@ impl ChatView {
         if let Some(subagent) = &self.subagent {
             return subagent.title.clone();
         }
-        crate::session::display_title(&self.session.read(cx).metadata().title)
+        crate::session::chat_title(self.session.read(cx).metadata(), cx)
     }
 
     pub(crate) fn editor_is_composing(editor: &Editor, cx: &App) -> bool {
@@ -1208,6 +1229,7 @@ impl ChatView {
             _ if session.run_failed() && !session.is_working() => {
                 scene::ComposerState::SessionEnded
             }
+            _ if self.reading => scene::ComposerState::Reading,
             _ => scene::ComposerState::Ready,
         }
     }
@@ -1306,11 +1328,26 @@ impl ChatView {
             self.save_queued_edit(prompt, window, cx);
             return;
         }
+        self.send_prompt(prompt, window, cx);
+    }
+
+    pub(crate) fn send_prompt(
+        &mut self,
+        prompt: Prompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let branch = current_branch(&self.project, cx);
         self.session.update(cx, |session, cx| {
             session.bind_native_project(&self.project);
+            session.set_branch(branch);
             session.send_message(prompt, cx);
         });
         self.glide_to_bottom(cx);
+        if std::mem::take(&mut self.reading) {
+            self.start_lookups(cx);
+            self.leave_history(window, cx);
+        }
     }
 
     /// Sends what a plugin's or extension's slash command expands to, or shows why it failed.
@@ -1540,7 +1577,7 @@ impl ChatView {
             self.has_rendered = true;
             self.scanned_entries = 0;
             self.scanned_tail = None;
-            if self.subagent.is_none() {
+            if self.subagent.is_none() && !self.reading {
                 self.start_lookups(cx);
             }
         }
@@ -1706,15 +1743,16 @@ impl Render for ChatView {
                         .w_full()
                         .max_w(px(COMPOSER_WIDTH))
                         .px(px(12.))
-                        .pb(px(8.))
+                        .pb(px(12.))
                         .child(self.render_status_strip(cx))
                         .children(self.render_changes_card(cx))
                         .children(self.render_approval(cx))
                         .children(self.render_provider_issue(cx))
                         .children(self.render_todo_panel(cx))
                         .children(self.render_queue_panel(cx))
-                        .child(composer_area)
-                        .child(self.render_footer(cx)),
+                        .children(self.render_reading_notice(cx))
+                        .children(self.render_usage_notice(cx))
+                        .child(composer_area),
                 ),
             );
         root.child(self.render_with_side_pane(chat.into_any_element(), cx))
@@ -1746,6 +1784,7 @@ impl Item for ChatView {
         let renaming = self.rename_editor.is_some();
         let this = self.this.clone();
         h_flex()
+            .min_w_0()
             .gap_1()
             // A background tab's chat isn't rendered, so the tab itself receives the rename.
             .when(!params.selected, |this| {
@@ -1772,9 +1811,10 @@ impl Item for ChatView {
             .child(
                 div()
                     .relative()
+                    .min_w_0()
                     .child(
                         Label::new(self.title(cx))
-                            .single_line()
+                            .truncate()
                             .color(params.text_color())
                             .when(renaming, |this| this.alpha(0.)),
                     )
@@ -1806,11 +1846,7 @@ impl Item for ChatView {
                     }),
             )
             .when(needs_input, |this| {
-                this.child(
-                    Icon::new(IconName::AgentChatRoundLine)
-                        .size(IconSize::XSmall)
-                        .color(Color::Accent),
-                )
+                this.child(crate::orbit::scene::needs_you_dot(cx))
             })
             .when(!needs_input && is_working, |this| {
                 this.child(agent_loader("agent-chat-tab-working", 12.))

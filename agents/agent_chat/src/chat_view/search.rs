@@ -13,6 +13,10 @@ pub struct ChatMatch {
 }
 
 impl ChatMatch {
+    pub(crate) fn entry(&self) -> usize {
+        self.entry
+    }
+
     fn key(&self) -> (usize, usize) {
         (self.entry, self.range.start)
     }

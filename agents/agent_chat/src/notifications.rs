@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use crate::{
     AgentChatSettings,
-    agent_panel::open_chat,
+    chats::open_chat,
     session::{AgentStore, StoreEvent},
 };
 use gpui::{

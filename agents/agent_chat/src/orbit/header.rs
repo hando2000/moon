@@ -1,198 +1,272 @@
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Entity, IntoElement, ParentElement, RenderOnce,
-    SharedString, Window, point, px,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement,
+    SharedString, WeakEntity, Window, point, px,
 };
 use settings::Settings as _;
-use ui::{ContextMenu, IconName, PopoverMenu, prelude::*};
-
-use crate::{
-    AgentChatSettings,
-    chat_style::Chip,
-    model_picker::{ModelPicker, Selection},
-    session::{AgentSession, AgentStore},
-    turn_usage::TurnUsageCard,
-    usage_rings::ContextCard,
+use time::OffsetDateTime;
+use ui::{ContextMenu, IconName, PopoverMenu, prelude::*, right_click_menu};
+use util::ResultExt as _;
+use workspace::{
+    ItemHandle as _, SaveIntent,
+    item::{Item as _, TabContentParams},
+    pane::DraggedTab,
 };
 
-use super::model;
-use super::scene::{self, OrbitHeaderScene, OrbitHeaderSlots, UsageTone};
+use crate::{ChatPanel, ChatView, chat_style::Chip};
 
-#[derive(IntoElement)]
-pub(crate) struct OrbitHeader {
-    session: Option<Entity<AgentSession>>,
+use super::{chat_list::ChatList, model, scene};
+
+fn needs_you(view: &Entity<ChatView>, cx: &App) -> bool {
+    view.read(cx).session().read(cx).needs_input()
 }
 
-pub(crate) fn panel_header(session: Option<Entity<AgentSession>>) -> OrbitHeader {
-    OrbitHeader { session }
-}
-
-/// The model the header names. An agent with no catalog entry and no explicit choice runs its
-/// own default, so the header says so instead of repeating the agent's name.
-fn model_label(
-    session: &AgentSession,
-    store: Option<&Entity<AgentStore>>,
-    cx: &App,
-) -> SharedString {
-    let settings = session.settings();
-    let selection =
-        store.map(|store| Selection::resolve(store.read(cx).models(session.kind()), settings));
-    match (
-        selection.and_then(|selection| selection.model),
-        &settings.model,
-    ) {
-        (Some(model), _) => model.label.into(),
-        (None, Some(id)) => id.clone().into(),
-        (None, None) => ui_text::text!("Default model"),
-    }
-}
-
-fn header_scene(session: Option<&Entity<AgentSession>>, cx: &App) -> Option<OrbitHeaderScene> {
-    let registry = agent_spi::agent_registry(cx);
-    match session {
-        Some(session) => {
-            let session = session.read(cx);
-            let kind = session.kind().clone();
-            let store = AgentStore::try_global(cx);
-            let usage_fraction = session
-                .metadata()
-                .context
-                .and_then(|snapshot| snapshot.fraction())
-                .map(|fraction| (fraction as f32).clamp(0.0, 1.0));
-            Some(OrbitHeaderScene {
-                name: registry.display_name(&kind),
-                logo: Some(model::provider_logo(&kind, cx)),
-                model: Some(model_label(session, store.as_ref(), cx)),
-                usage_fraction,
-                usage_tone: usage_fraction.map_or(UsageTone::Calm, model::usage_tone),
+impl ChatPanel {
+    /// The one row above the chat: its name, or the tabs once there are two chats.
+    pub(crate) fn render_header(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chats: Vec<Entity<ChatView>> = self.pane().read(cx).items_of_type().collect();
+        let active = self.pane().read(cx).active_item_index();
+        let visible = scene::visible_tabs(f32::from(self.width(cx)), chats.len(), active);
+        let hidden = chats.len() - visible.len();
+        let frame = scene::header_frame(cx).id("orbit-header");
+        let frame = match chats.as_slice() {
+            [] => frame,
+            [chat] => {
+                let session = chat.read(cx).session().read(cx);
+                let meta = (!session.entries().is_empty()).then(|| {
+                    SharedString::from(crate::chats::format_time_ago(
+                        session.metadata().updated_at,
+                        OffsetDateTime::now_utc().unix_timestamp(),
+                    ))
+                });
+                let logo = model::provider_logo(session.kind(), cx);
+                let title = tab_title(chat, true, window, cx);
+                frame.child(scene::header_title(Some(logo), title, meta, cx))
+            }
+            chats => frame.children(visible.iter().filter_map(|index| {
+                let chat = chats.get(*index)?;
+                Some(self.render_tab(chat, *index, *index == active, window, cx))
+            })),
+        };
+        let hidden_needs_you = chats
+            .iter()
+            .enumerate()
+            .any(|(index, chat)| !visible.contains(&index) && needs_you(chat, cx));
+        let panel = cx.weak_entity();
+        frame
+            .when(hidden > 0, |this| {
+                this.child(div().flex_none().pl(px(8.)).child(chat_list_menu(
+                    panel.clone(),
+                    Chip::new(
+                        "orbit-header-overflow",
+                        4.,
+                        scene::header_overflow(hidden, hidden_needs_you, cx),
+                    ),
+                    Anchor::TopLeft,
+                )))
             })
-        }
-        None => {
-            let kind = super::default_provider(cx)?;
-            Some(OrbitHeaderScene {
-                name: registry.display_name(&kind),
-                logo: Some(model::provider_logo(&kind, cx)),
-                model: None,
-                usage_fraction: None,
-                usage_tone: UsageTone::Calm,
-            })
-        }
+            .child(scene::header_actions(
+                (hidden == 0)
+                    .then(|| {
+                        chat_list_menu(
+                            panel.clone(),
+                            Chip::new(
+                                "orbit-header-chats",
+                                6.,
+                                scene::header_action_icon(IconName::Menu, cx),
+                            ),
+                            Anchor::TopRight,
+                        )
+                    })
+                    .into_iter()
+                    .chain([
+                        overflow_menu(!chats.is_empty(), cx),
+                        close_button("orbit-header-close", cx),
+                    ]),
+            ))
+            .into_any_element()
     }
-}
 
-fn agent_menu(name: SharedString, cx: &App) -> AnyElement {
-    PopoverMenu::new("orbit-header-agent")
-        .trigger(
+    fn render_tab(
+        &self,
+        chat: &Entity<ChatView>,
+        index: usize,
+        active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = chat.entity_id();
+        let colors = cx.theme().colors();
+        let logo = model::provider_logo(chat.read(cx).session().read(cx).kind(), cx);
+        let logo_color = if active {
+            colors.text
+        } else {
+            colors.text_muted
+        };
+        let drop_background = colors.drop_target_background;
+        let dragged = DraggedTab {
+            pane: self.pane().clone(),
+            item: chat.boxed_clone(),
+            ix: index,
+            detail: 0,
+            is_active: active,
+        };
+        let tooltip = chat.read(cx).tab_tooltip_text(cx);
+        let close = active.then(|| {
             Chip::new(
-                "orbit-header-agent-trigger",
-                6.,
-                scene::header_agent_label(name, cx).px(px(4.)).h(px(24.)),
+                ("orbit-tab-close", index),
+                4.,
+                div()
+                    .size(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(IconName::Close)
+                            .size(IconSize::XSmall)
+                            .color(Color::Custom(colors.text_placeholder)),
+                    ),
             )
-            .tooltip(ui_text::text!("New session with another agent")),
-        )
-        .anchor(Anchor::TopLeft)
-        .menu(|window, cx| {
-            let registry = agent_spi::agent_registry(cx);
-            let agents = AgentChatSettings::get_global(cx).visible_agents(cx);
-            Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                agents.into_iter().fold(menu, |menu, kind| {
-                    let label = registry.display_name(&kind);
-                    menu.entry(label, None, move |window, cx| {
-                        let kind = kind.clone();
-                        super::with_workspace(window, cx, move |workspace, window, cx| {
-                            crate::chat_panel::open_new_chat_in_panel(workspace, kind, window, cx);
-                        });
+            .tooltip(ui_text::text!("Close chat"))
+            .on_click(cx.listener(move |this, _, window, cx| this.close_chat(id, window, cx)))
+        });
+        let tab = scene::header_tab_frame(("orbit-header-tab", id), active, cx)
+            .debug_selector(move || format!("orbit-tab-{index}"))
+            .child(scene::header_logo(Some(logo), logo_color))
+            .child(tab_title(chat, active, window, cx))
+            .when(active, |this| this.child(div().flex_1()).children(close))
+            .when_some(tooltip, |this, tooltip| {
+                this.tooltip(ui::Tooltip::text(tooltip))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.activate_chat(index, window, cx);
+            }))
+            .on_aux_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    if event.is_middle_click() {
+                        this.close_chat(id, window, cx);
+                    }
+                }),
+            )
+            .on_drag(dragged, |tab, _, _, cx| cx.new(|_| tab.clone()))
+            .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(drop_background))
+            .can_drop(crate::chat_panel::can_drop_in_panel)
+            .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                this.pane().clone().update(cx, |pane, cx| {
+                    pane.handle_tab_drop(dragged, index, false, window, cx)
+                });
+            }));
+        let panel = cx.weak_entity();
+        let chat = chat.downgrade();
+        right_click_menu(("orbit-tab-menu", id))
+            .trigger(move |_, _, _| tab)
+            .menu(move |window, cx| tab_menu(panel.clone(), chat.clone(), window, cx))
+            .into_any_element()
+    }
+
+    fn close_chat(&self, id: gpui::EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane().clone().update(cx, |pane, cx| {
+            pane.close_item_by_id(id, SaveIntent::Skip, window, cx)
+                .detach_and_log_err(cx);
+        });
+    }
+}
+
+/// The chat's own tab content, which also carries inline renaming.
+fn tab_title(
+    chat: &Entity<ChatView>,
+    active: bool,
+    window: &mut Window,
+    cx: &mut Context<ChatPanel>,
+) -> AnyElement {
+    chat.read(cx).tab_content(
+        TabContentParams {
+            detail: None,
+            selected: active,
+            preview: false,
+            deemphasized: false,
+            max_title_len: None,
+            truncate_title_middle: false,
+        },
+        window,
+        cx,
+    )
+}
+
+fn tab_menu(
+    panel: WeakEntity<ChatPanel>,
+    chat: WeakEntity<ChatView>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ContextMenu> {
+    let id = chat.entity_id();
+    ContextMenu::build(window, cx, move |menu, _, _| {
+        let close = {
+            let panel = panel.clone();
+            move |window: &mut Window, cx: &mut App| {
+                panel
+                    .update(cx, |panel, cx| panel.close_chat(id, window, cx))
+                    .log_err();
+            }
+        };
+        let close_others = move |window: &mut Window, cx: &mut App| {
+            panel
+                .update(cx, |panel, cx| {
+                    panel.pane().clone().update(cx, |pane, cx| {
+                        pane.close_items(window, cx, SaveIntent::Skip, &move |item| item != id)
+                            .detach_and_log_err(cx);
                     })
                 })
-            }))
-        })
-        .into_any_element()
+                .log_err();
+        };
+        let rename = {
+            let chat = chat.clone();
+            move |window: &mut Window, cx: &mut App| {
+                chat.update(cx, |chat, cx| {
+                    chat.rename_chat(&crate::RenameChat, window, cx)
+                })
+                .log_err();
+            }
+        };
+        let open_in_tab = move |window: &mut Window, cx: &mut App| {
+            chat.update(cx, |chat, cx| {
+                chat.move_to_tab(&crate::MoveChatToTab, window, cx)
+            })
+            .log_err();
+        };
+        menu.entry(ui_text::text!("Rename"), None, rename)
+            .entry(ui_text::text!("Open in Tab"), None, open_in_tab)
+            .separator()
+            .entry(ui_text::text!("Close"), None, close)
+            .entry(ui_text::text!("Close Others"), None, close_others)
+    })
 }
 
-fn model_menu(
-    label: SharedString,
-    session: Entity<AgentSession>,
-    store: Entity<AgentStore>,
-    cx: &App,
-) -> AnyElement {
-    PopoverMenu::new("orbit-header-model")
-        .trigger(
-            Chip::new(
-                "orbit-header-model-trigger",
-                6.,
-                scene::header_model_label(label, cx).px(px(4.)).h(px(24.)),
-            )
-            .shrinkable()
-            .tooltip(ui_text::text!("Model")),
-        )
-        .anchor(Anchor::TopLeft)
-        .attach(Anchor::BottomLeft)
-        .offset(point(px(0.), px(6.)))
-        .menu(move |window, cx| {
-            let session = session.clone();
-            let store = store.clone();
-            Some(cx.new(|cx| ModelPicker::new(session, store, window, cx)))
-        })
-        .into_any_element()
-}
-
-fn usage_menu(
-    fraction: f32,
-    tone: UsageTone,
-    session: Entity<AgentSession>,
-    cx: &App,
-) -> AnyElement {
-    PopoverMenu::new("orbit-header-usage")
-        .trigger(
-            Chip::new(
-                "orbit-header-usage-trigger",
-                6.,
-                scene::header_usage(fraction, tone, cx)
-                    .px(px(4.))
-                    .h(px(24.)),
-            )
-            .tooltip(ui_text::text!("Context used by this session")),
-        )
-        .anchor(Anchor::TopRight)
-        .attach(Anchor::BottomRight)
-        .offset(point(px(0.), px(6.)))
-        .menu(move |_window, cx| {
-            let context = session.read(cx).metadata().context;
-            Some(cx.new(|cx| ContextCard::new(context, cx)))
-        })
-        .into_any_element()
-}
-
-/// Moon measures the turns of an agent whose loop it runs, so its popover has more to say.
-fn turn_usage_menu(
-    fraction: Option<f32>,
-    tone: UsageTone,
-    session: Entity<AgentSession>,
-    cx: &App,
-) -> AnyElement {
-    let label = match fraction {
-        Some(fraction) => scene::header_usage(fraction, tone, cx),
-        None => scene::header_action_icon(IconName::Info, cx),
+fn chat_list_menu(panel: WeakEntity<ChatPanel>, trigger: Chip, anchor: Anchor) -> AnyElement {
+    let attach = match anchor {
+        Anchor::TopLeft => Anchor::BottomLeft,
+        _ => Anchor::BottomRight,
     };
-    PopoverMenu::new("orbit-header-turn-usage")
-        .trigger(
-            Chip::new(
-                "orbit-header-turn-usage-trigger",
-                6.,
-                label.px(px(4.)).h(px(24.)),
-            )
-            .tooltip(ui_text::text!("Usage of the last turn")),
+    div()
+        .debug_selector(|| "orbit-chat-list".into())
+        .child(
+            PopoverMenu::new("orbit-chat-list")
+                .trigger(trigger.tooltip(ui_text::text!("All chats")))
+                .anchor(anchor)
+                .attach(attach)
+                .offset(point(px(0.), px(6.)))
+                .menu(move |window, cx| {
+                    let panel = panel.upgrade()?;
+                    Some(cx.new(|cx| ChatList::new(panel, window, cx)))
+                }),
         )
-        .anchor(Anchor::TopRight)
-        .attach(Anchor::BottomRight)
-        .offset(point(px(0.), px(6.)))
-        .menu(move |_window, cx| {
-            let session = session.read(cx).change_session_key();
-            Some(cx.new(|cx| TurnUsageCard::new(session, cx)))
-        })
         .into_any_element()
 }
 
-fn overflow_menu(has_session: bool, cx: &App) -> AnyElement {
+pub(crate) fn overflow_menu(has_chat: bool, cx: &App) -> AnyElement {
     PopoverMenu::new("orbit-header-menu")
         .trigger(
             Chip::new(
@@ -207,16 +281,14 @@ fn overflow_menu(has_session: bool, cx: &App) -> AnyElement {
         .offset(point(px(0.), px(6.)))
         .menu(move |window, cx| {
             Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                menu.entry(ui_text::text!("New Session"), None, |window, cx| {
-                    super::with_workspace(window, cx, |workspace, window, cx| {
-                        super::open_new_session(workspace, window, cx);
-                    });
+                menu.submenu(ui_text::text!("New Chat"), |menu, _, cx| {
+                    new_chat_entries(menu, cx)
                 })
-                .when(has_session, |menu| {
+                .when(has_chat, |menu| {
                     menu.entry(ui_text::text!("Open in Tab"), None, |window, cx| {
                         super::with_workspace(window, cx, |workspace, window, cx| {
                             let active_chat = workspace
-                                .panel::<crate::ChatPanel>(cx)
+                                .panel::<ChatPanel>(cx)
                                 .and_then(|panel| panel.read(cx).active_chat(cx));
                             if let Some(view) = active_chat {
                                 crate::chat_panel::move_chat_to_tab(workspace, view, window, cx);
@@ -224,85 +296,43 @@ fn overflow_menu(has_session: bool, cx: &App) -> AnyElement {
                         });
                     })
                 })
+                .entry(ui_text::text!("Chat History"), None, |window, cx| {
+                    super::with_workspace(window, cx, crate::history::open);
+                })
                 .separator()
                 .entry(ui_text::text!("Agent Settings"), None, |window, cx| {
-                    crate::agent_panel::open_agent_chat_settings(window, cx);
+                    crate::chats::open_agent_chat_settings(window, cx);
                 })
             }))
         })
         .into_any_element()
 }
 
-fn header_actions(has_session: bool, cx: &App) -> AnyElement {
-    h_flex()
-        .flex_none()
-        .gap(px(8.))
+pub(crate) fn new_chat_entries(menu: ContextMenu, cx: &App) -> ContextMenu {
+    let registry = agent_spi::agent_registry(cx);
+    let agents = crate::AgentChatSettings::get_global(cx).visible_agents(cx);
+    agents.into_iter().fold(menu, |menu, kind| {
+        let label = registry.display_name(&kind);
+        menu.entry(label, None, move |window, cx| {
+            let kind = kind.clone();
+            super::with_workspace(window, cx, move |workspace, window, cx| {
+                crate::chat_panel::open_new_chat_in_panel(workspace, kind, window, cx);
+            });
+        })
+    })
+}
+
+pub(crate) fn close_button(id: &'static str, cx: &App) -> AnyElement {
+    div()
+        .debug_selector(move || id.into())
         .child(
-            Chip::new(
-                "orbit-header-sessions",
-                6.,
-                scene::header_action_icon(IconName::Menu, cx),
-            )
-            .tooltip(ui_text::text!("Sessions"))
-            .on_click(|_event, window, cx| {
-                window.dispatch_action(Box::new(crate::ToggleFocus), cx);
-            }),
-        )
-        .child(overflow_menu(has_session, cx))
-        .child(
-            div().debug_selector(|| "orbit-header-close".into()).child(
-                Chip::new(
-                    "orbit-header-close",
-                    6.,
-                    scene::header_action_icon(IconName::Close, cx),
-                )
+            Chip::new(id, 6., scene::header_action_icon(IconName::Close, cx))
                 .tooltip(ui_text::text!("Close"))
                 .on_click(|_event, window, cx| {
                     super::with_workspace(window, cx, |workspace, window, cx| {
-                        workspace.close_panel::<crate::ChatPanel>(window, cx);
+                        workspace.close_panel::<ChatPanel>(window, cx);
                     });
                 }),
-            ),
         )
         .into_any_element()
-}
-
-impl RenderOnce for OrbitHeader {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Some(header_scene) = header_scene(self.session.as_ref(), cx) else {
-            return div().into_any_element();
-        };
-        let store = AgentStore::try_global(cx);
-        let slots = OrbitHeaderSlots {
-            agent: Some(agent_menu(header_scene.name.clone(), cx)),
-            model: self
-                .session
-                .clone()
-                .zip(store)
-                .zip(header_scene.model.clone())
-                .map(|((session, store), label)| model_menu(label, session, store, cx)),
-            usage: self.session.clone().and_then(|session| {
-                if session.read(cx).is_native() {
-                    Some(turn_usage_menu(
-                        header_scene.usage_fraction,
-                        header_scene.usage_tone,
-                        session,
-                        cx,
-                    ))
-                } else {
-                    header_scene
-                        .usage_fraction
-                        .map(|fraction| usage_menu(fraction, header_scene.usage_tone, session, cx))
-                }
-            }),
-            actions: Some(header_actions(self.session.is_some(), cx)),
-        };
-        scene::orbit_header(header_scene, slots).into_any_element()
-    }
-}
-
-/// The 32px title strip the panel shows under the header while one session fills it.
-pub(crate) fn session_strip(session: &Entity<AgentSession>, cx: &App) -> gpui::Div {
-    let title = crate::session::display_title(&session.read(cx).metadata().title);
-    scene::session_strip(title, None, cx)
 }

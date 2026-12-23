@@ -4,7 +4,7 @@ use gpui::{
 };
 use std::time::Duration;
 use theme::ActiveTheme as _;
-use ui::{Clickable, IconName, IconSize, Toggleable, Tooltip, prelude::*};
+use ui::{Clickable, IconName, Toggleable, Tooltip, prelude::*};
 
 const WORKING_ANIMATION_FPS: f32 = 12.;
 
@@ -26,11 +26,6 @@ pub(crate) fn ink(alpha: f32, cx: &App) -> Hsla {
 /// `border.subtle` (`border_variant`) at the caller's alpha.
 pub(crate) fn hairline(alpha: f32, cx: &App) -> Hsla {
     cx.theme().colors().border_variant.opacity(alpha)
-}
-
-/// Harvest wash. Callers pass the strength.
-pub(crate) fn wash(alpha: f32, cx: &App) -> Hsla {
-    cx.theme().moon().accent_agent.opacity(alpha)
 }
 
 pub(crate) fn page(cx: &App) -> Hsla {
@@ -68,10 +63,6 @@ pub(crate) fn icon(name: IconName, size: Pixels, color: Hsla) -> gpui::Svg {
         .flex_none()
         .size(size)
         .text_color(color)
-}
-
-pub(crate) fn icon_size_px(pixels: f32, window: &Window) -> IconSize {
-    IconSize::Custom(rems(pixels / f32::from(window.rem_size())))
 }
 
 /// Opaque so the trays tucked behind the composer stay hidden.

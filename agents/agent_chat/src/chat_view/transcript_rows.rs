@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent_panel::open_agent_chat_settings;
+use crate::chats::open_agent_chat_settings;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ErrorKind {

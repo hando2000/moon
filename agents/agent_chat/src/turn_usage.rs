@@ -1,19 +1,17 @@
 use agent_changes::{SessionKey, StoredTurnRecord};
 use agent_spi::{TurnRecord, UsageSource};
 use gpui::{
-    App, ClipboardItem, Context, DismissEvent, EventEmitter, FocusHandle, Focusable, FontWeight,
-    IntoElement, ParentElement, Render, SharedString, Styled, Task, Window, div, px, relative,
+    App, ClipboardItem, Context, FontWeight, IntoElement, ParentElement, Render, SharedString,
+    Styled, Task, Window, div, px, relative,
 };
 use theme::ActiveTheme as _;
 use ui::prelude::*;
 use util::ResultExt as _;
 
 use crate::{
-    chat_style::{popover_card, text_faint, ui},
+    chat_style::{text_faint, ui},
     chat_view::scene::{SceneButton, SceneButtonStyle},
 };
-
-const CARD_WIDTH: f32 = 340.;
 
 enum State {
     Loading,
@@ -21,15 +19,14 @@ enum State {
     Failed(SharedString),
 }
 
-/// What the last measured turn of a native session used.
-pub(crate) struct TurnUsageCard {
+/// What the last measured turn of a native session used, as one part of the usage popover.
+pub(crate) struct TurnUsage {
     state: State,
     step_limit: u32,
-    focus_handle: FocusHandle,
     _load: Task<()>,
 }
 
-impl TurnUsageCard {
+impl TurnUsage {
     pub(crate) fn new(session: SessionKey, cx: &mut Context<Self>) -> Self {
         let records = agent_changes::agent_changes(cx)
             .map(|tracker| tracker.read(cx).turn_records(&session, cx));
@@ -55,17 +52,8 @@ impl TurnUsageCard {
                 .cloned()
                 .unwrap_or_default()
                 .validated_max_steps(),
-            focus_handle: cx.focus_handle(),
             _load: load,
         }
-    }
-}
-
-impl EventEmitter<DismissEvent> for TurnUsageCard {}
-
-impl Focusable for TurnUsageCard {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
     }
 }
 
@@ -141,7 +129,7 @@ fn total(
     label: SharedString,
     value: String,
     note: SharedString,
-    cx: &Context<TurnUsageCard>,
+    cx: &Context<TurnUsage>,
 ) -> gpui::Div {
     v_flex()
         .flex_1()
@@ -159,7 +147,7 @@ fn total(
         .child(note)
 }
 
-impl TurnUsageCard {
+impl TurnUsage {
     fn render_record(
         &self,
         stored: &StoredTurnRecord,
@@ -315,14 +303,14 @@ impl TurnUsageCard {
                             SceneButtonStyle::Secondary,
                         )
                         .on_click(Some(std::rc::Rc::new(|window, cx| {
-                            crate::agent_panel::open_agent_chat_settings(window, cx);
+                            crate::chats::open_agent_chat_settings(window, cx);
                         }))),
                     ),
             )
     }
 }
 
-impl Render for TurnUsageCard {
+impl Render for TurnUsage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let message = match &self.state {
             State::Loading => Some(ui_text::text!("Loading…")),
@@ -333,20 +321,14 @@ impl Render for TurnUsageCard {
                 error = error
             )),
         };
-        let card = popover_card(cx)
-            .key_context("menu")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
-            .w(px(CARD_WIDTH));
         match (&self.state, message) {
             (State::Loaded(Some(stored)), _) => {
                 let stored = stored.clone();
-                card.child(self.render_record(&stored, cx))
+                div().child(self.render_record(&stored, cx))
             }
-            (_, message) => card.child(
+            (_, message) => div().child(
                 div()
-                    .p(px(8.))
+                    .p(px(12.))
                     .text_size(px(12.))
                     .text_color(cx.theme().colors().text_muted)
                     .children(message),

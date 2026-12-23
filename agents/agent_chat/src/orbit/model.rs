@@ -1,20 +1,13 @@
-use agent_spi::{
-    AgentProfileId, ContextSnapshot, ProviderAvailability, SessionHandle, SessionPhase,
-};
+use agent_harness::usage::UsageWindow;
+use agent_spi::{AgentProfileId, ProviderAvailability, SessionHandle, SessionPhase};
 use gpui::App;
 use ui::IconName;
 
-use super::scene::{MAX_RAIL_AVATARS, OrbitAvatarState, UsageTone};
+use super::scene::{MAX_RAIL_AVATARS, OrbitAvatarState};
 
 /// Q8 / BR-20. Subagents are not sessions, so they never increment this.
 #[cfg(test)]
 pub(crate) const DEFAULT_CONCURRENT_SESSIONS: u8 = 4;
-
-/// How full a usage ring is before it leaves the calm tone (C.9.1).
-const USAGE_WARNING: f32 = 0.75;
-const USAGE_DANGER: f32 = 0.90;
-/// Below this, the rail draws the focused session's context instead of a quota arc (07 §11).
-const QUOTA_ARC_MIN: f32 = 0.5;
 
 #[derive(Clone, Debug)]
 pub(crate) struct RailEntry {
@@ -140,73 +133,21 @@ pub(crate) fn arrange_providers(
     (entries, overflow)
 }
 
-/// The arc drawn on the rail. Quota under 50% stays in the tooltip; context is the arc then.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum UsageArc {
-    Quota(f32),
-    Context(f32),
-    TrackOnly,
-}
-
-pub(crate) fn displayed_usage_arc(quota: Option<f32>, context: Option<f32>) -> UsageArc {
-    if let Some(quota) = quota.filter(|fraction| *fraction >= QUOTA_ARC_MIN) {
-        return UsageArc::Quota(quota.clamp(0.0, 1.0));
-    }
-    if let Some(context) = context {
-        return UsageArc::Context(context.clamp(0.0, 1.0));
-    }
-    UsageArc::TrackOnly
-}
-
-pub(crate) fn usage_arc_fraction(arc: UsageArc) -> f32 {
-    match arc {
-        UsageArc::Quota(fraction) | UsageArc::Context(fraction) => fraction,
-        UsageArc::TrackOnly => 0.0,
-    }
-}
-
-pub(crate) fn usage_tooltip(
-    context: Option<ContextSnapshot>,
-    quota_fraction: Option<f32>,
-    quota_label: Option<&str>,
-) -> String {
-    let context_clause = match context {
-        Some(ContextSnapshot {
-            tokens: Some(tokens),
-            window: Some(window),
-        }) if window > 0 => {
-            let fraction = (tokens as f32 / window as f32).clamp(0.0, 1.0);
-            format!(
-                "Context {:.0}% · {tokens} / {window} tokens",
-                fraction * 100.0
-            )
-        }
-        Some(snapshot) => match snapshot.fraction() {
-            Some(fraction) => {
-                format!("Context {:.0}%", (fraction as f32).clamp(0.0, 1.0) * 100.0)
-            }
-            None => "Context".to_string(),
-        },
-        None => "Context".to_string(),
-    };
-    let label = quota_label
-        .filter(|label| !label.is_empty())
-        .unwrap_or("5-hour limit");
-    let quota_clause = match quota_fraction {
-        Some(fraction) => format!("{label} {:.0}%", fraction.clamp(0.0, 1.0) * 100.0),
-        None => format!("{label} unavailable"),
-    };
-    format!("{context_clause} · {quota_clause}")
-}
-
-pub(crate) fn usage_tone(fraction: f32) -> UsageTone {
-    if fraction >= USAGE_DANGER {
-        UsageTone::Danger
-    } else if fraction >= USAGE_WARNING {
-        UsageTone::Warning
-    } else {
-        UsageTone::Calm
-    }
+/// "5-hour 27% · Weekly 12%". `None` for an agent that reports no limits.
+pub(crate) fn limits_label(windows: &[UsageWindow]) -> Option<String> {
+    (!windows.is_empty()).then(|| {
+        windows
+            .iter()
+            .map(|window| {
+                format!(
+                    "{} {:.0}%",
+                    window.label,
+                    window.used_fraction.clamp(0.0, 1.0) * 100.0
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    })
 }
 
 /// The one-color provider mark. `brand_rgb` is ignored on purpose (BR-18, 07 §16).
@@ -431,38 +372,17 @@ mod tests {
     }
 
     #[test]
-    fn usage_ring_warns_at_the_design_thresholds() {
-        assert_eq!(usage_tone(0.5), UsageTone::Calm);
-        assert_eq!(usage_tone(0.75), UsageTone::Warning);
-        assert_eq!(usage_tone(0.9), UsageTone::Danger);
-    }
-
-    #[test]
-    fn quota_under_half_does_not_replace_the_context_arc() {
+    fn limits_label_names_every_window() {
+        let window = |label: &str, used_fraction| UsageWindow {
+            label: label.into(),
+            used_fraction,
+            resets_at: None,
+        };
         assert_eq!(
-            displayed_usage_arc(Some(0.4), Some(0.25)),
-            UsageArc::Context(0.25)
+            limits_label(&[window("5-hour", 0.27), window("Weekly", 1.2)]).as_deref(),
+            Some("5-hour 27% · Weekly 100%")
         );
-        assert_eq!(displayed_usage_arc(Some(0.4), None), UsageArc::TrackOnly);
-        assert_eq!(
-            displayed_usage_arc(Some(0.8), Some(0.25)),
-            UsageArc::Quota(0.8)
-        );
-    }
-
-    #[test]
-    fn usage_tooltip_names_context_and_the_quota_window() {
-        let text = usage_tooltip(
-            Some(ContextSnapshot {
-                tokens: Some(124_000),
-                window: Some(200_000),
-            }),
-            Some(0.41),
-            None,
-        );
-        assert!(text.contains("Context 62%"), "{text}");
-        assert!(text.contains("124000 / 200000 tokens"), "{text}");
-        assert!(text.contains("5-hour limit 41%"), "{text}");
+        assert_eq!(limits_label(&[]), None);
     }
 
     #[gpui::test]

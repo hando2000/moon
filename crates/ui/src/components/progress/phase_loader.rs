@@ -1,13 +1,16 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::f32::consts::PI;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use documented::Documented;
-use gpui::{Hsla, PathBuilder, Role, canvas, point};
+use gpui::{Hsla, PathBuilder, Role, WindowId, canvas, point};
 
-use crate::{LoopBudget, LoopKind, LoopLease, MoonDuration, prelude::*};
+use crate::{LoopBudget, LoopKind, LoopLease, lerp_hsla, prelude::*};
 
-/// Total duration of one full indeterminate 8-phase cycle (150ms × 8 = 1.2s).
-pub const PHASE_LOADER_CYCLE: Duration = Duration::from_millis(1200);
+/// Total duration of one full indeterminate 16-phase cycle (150ms × 16 = 2.4s).
+pub const PHASE_LOADER_CYCLE: Duration = Duration::from_millis(2400);
 
 const INDETERMINATE_MIN_LIT: f32 = 0.12;
 const INDETERMINATE_MAX_LIT: f32 = 0.84;
@@ -38,23 +41,14 @@ impl PhaseGeometry {
 
     /// Computes continuous indeterminate lunar geometry for a normalized cycle position `[0.0, 1.0)`.
     ///
-    /// Sweeps waxing crescent -> first quarter -> waxing gibbous -> waning gibbous -> last quarter
-    /// -> waning crescent while intentionally skipping Full (Full means complete).
+    /// Swells waxing crescent -> first quarter -> waxing gibbous and back on a cosine curve, so the
+    /// terminator glides with no jump between frames or cycles. Intentionally skips Full (Full means
+    /// complete); reaching waning phases would need Full or New to flip the lit limb without a jump.
     pub fn for_indeterminate(cycle_fraction: f32) -> Self {
-        let normalized = cycle_fraction.rem_euclid(1.0);
         let span = INDETERMINATE_MAX_LIT - INDETERMINATE_MIN_LIT;
-        if normalized < 0.5 {
-            let phase = normalized * 2.0;
-            Self {
-                waxing: true,
-                lit_fraction: INDETERMINATE_MIN_LIT + span * phase,
-            }
-        } else {
-            let phase = (normalized - 0.5) * 2.0;
-            Self {
-                waxing: false,
-                lit_fraction: INDETERMINATE_MAX_LIT - span * phase,
-            }
+        Self {
+            waxing: true,
+            lit_fraction: INDETERMINATE_MIN_LIT + span * indeterminate_swell(cycle_fraction),
         }
     }
 
@@ -98,6 +92,25 @@ impl PhaseLoaderVariant {
             Self::Custom(color) => color,
         }
     }
+
+    /// The illuminated color while looping. Agent light warms from gold at the crescent to
+    /// moonlight white at the gibbous and back, in step with the phase; other variants hold
+    /// their [`Self::lit_color`].
+    pub fn indeterminate_lit_color(self, size: Pixels, cycle_fraction: f32, cx: &App) -> Hsla {
+        match self {
+            Self::Agent => lerp_hsla(
+                cx.theme().moon().accent_agent,
+                cx.theme().moon().terminator_light,
+                indeterminate_swell(cycle_fraction),
+            ),
+            _ => self.lit_color(size, cx),
+        }
+    }
+}
+
+/// `0.0` at the thin crescent, `1.0` at the gibbous, easing on a cosine so nothing jumps.
+fn indeterminate_swell(cycle_fraction: f32) -> f32 {
+    0.5 - 0.5 * (2.0 * PI * cycle_fraction.rem_euclid(1.0)).cos()
 }
 
 /// Operating mode of [`PhaseLoader`].
@@ -116,14 +129,44 @@ pub enum PhaseLoaderMode {
     Error,
 }
 
-struct PhaseLoaderLoopState {
+/// One clock and one [`LoopLease`] per window, shared by every looping [`PhaseLoader`] in it, so
+/// they wax and wane in step and take a single slot of the [`LoopBudget`] however many are shown.
+struct PhaseLoaderClock {
     started_at: Instant,
-    lease: Option<LoopLease>,
+    lease: RefCell<Option<LoopLease>>,
+}
+
+thread_local! {
+    static CLOCKS: RefCell<HashMap<WindowId, Weak<PhaseLoaderClock>>> =
+        RefCell::new(HashMap::new());
+}
+
+impl PhaseLoaderClock {
+    /// The window's clock, started fresh once the last loader holding it is gone.
+    fn for_window(window: &Window) -> Rc<Self> {
+        let window_id = window.window_handle().window_id();
+        CLOCKS.with_borrow_mut(|clocks| {
+            clocks.retain(|_, clock| clock.strong_count() > 0);
+            if let Some(clock) = clocks.get(&window_id).and_then(Weak::upgrade) {
+                return clock;
+            }
+            let clock = Rc::new(Self {
+                started_at: Instant::now(),
+                lease: RefCell::new(None),
+            });
+            clocks.insert(window_id, Rc::downgrade(&clock));
+            clock
+        })
+    }
+}
+
+struct PhaseLoaderLoopState {
+    clock: Rc<PhaseLoaderClock>,
 }
 
 /// Lunar phase progress indicator replacing generic spinning loaders.
 ///
-/// Indeterminate loops always acquire a [`LoopLease`] from [`LoopBudget`], enforcing at most
+/// Indeterminate loops share one [`LoopLease`] per window from [`LoopBudget`], enforcing at most
 /// 2 concurrent loops at 30fps and halting immediately on window blur or Reduce Motion.
 #[derive(IntoElement, Documented, RegisterComponent)]
 pub struct PhaseLoader {
@@ -267,40 +310,50 @@ impl RenderOnce for PhaseLoader {
         } else {
             theme.colors().text_muted.opacity(0.18)
         };
-        let lit_color = self.variant.lit_color(self.size, cx);
         let error_color = theme.status().error;
 
-        let geometry = match self.mode {
+        // Cycle position while looping; `None` holds the static first quarter.
+        let cycle_fraction = match self.mode {
             PhaseLoaderMode::Indeterminate => {
                 if let Some(override_fraction) = self.phase_override {
-                    PhaseGeometry::for_indeterminate(override_fraction)
+                    Some(override_fraction)
                 } else if cx.reduce_motion() {
-                    PhaseGeometry::FIRST_QUARTER
+                    None
                 } else {
                     let loop_kind = self.loop_kind;
-                    let state = window.use_keyed_state(
-                        (self.id.clone(), "phase_loader_loop"),
-                        cx,
-                        |window, cx| PhaseLoaderLoopState {
-                            started_at: Instant::now(),
-                            lease: LoopBudget::acquire(window, cx, loop_kind),
-                        },
-                    );
-                    state.update(cx, |state, cx| {
-                        if state.lease.is_none() {
-                            state.lease = LoopBudget::acquire(window, cx, loop_kind);
-                        }
-                        if let Some(lease) = &state.lease {
-                            lease.request_frame_if_due(window);
-                            let cycle_ms = (MoonDuration::PHASE_STEP.as_secs_f32() * 8.0).max(0.1);
-                            let elapsed = state.started_at.elapsed().as_secs_f32() / cycle_ms;
-                            PhaseGeometry::for_indeterminate(elapsed)
-                        } else {
-                            PhaseGeometry::FIRST_QUARTER
-                        }
+                    let clock = window
+                        .use_keyed_state((self.id.clone(), "phase_loader_loop"), cx, |window, _| {
+                            PhaseLoaderLoopState {
+                                clock: PhaseLoaderClock::for_window(window),
+                            }
+                        })
+                        .read(cx)
+                        .clock
+                        .clone();
+                    let mut lease = clock.lease.borrow_mut();
+                    if lease.as_ref().is_none_or(|lease| !lease.is_active()) {
+                        *lease = LoopBudget::acquire(window, cx, loop_kind);
+                    }
+                    lease.as_ref().map(|lease| {
+                        lease.request_frame_if_due(window);
+                        clock.started_at.elapsed().as_secs_f32() / PHASE_LOADER_CYCLE.as_secs_f32()
                     })
                 }
             }
+            _ => None,
+        };
+        let lit_color = match cycle_fraction {
+            Some(fraction) => self
+                .variant
+                .indeterminate_lit_color(self.size, fraction, cx),
+            None => self.variant.lit_color(self.size, cx),
+        };
+
+        let geometry = match self.mode {
+            PhaseLoaderMode::Indeterminate => cycle_fraction.map_or(
+                PhaseGeometry::FIRST_QUARTER,
+                PhaseGeometry::for_indeterminate,
+            ),
             PhaseLoaderMode::Determinate(progress) | PhaseLoaderMode::Paused(progress) => {
                 PhaseGeometry::for_determinate(progress)
             }
@@ -445,10 +498,12 @@ impl Component for PhaseLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MoonDuration;
+    use gpui::{Entity, Rgba};
 
     #[test]
     fn indeterminate_cycle_skips_full_and_stays_visible() {
-        assert_eq!(PHASE_LOADER_CYCLE, MoonDuration::PHASE_STEP * 8);
+        assert_eq!(PHASE_LOADER_CYCLE, MoonDuration::PHASE_STEP * 16);
 
         for step in 0..100 {
             let fraction = step as f32 / 100.0;
@@ -466,7 +521,37 @@ mod tests {
         }
 
         assert!(PhaseGeometry::for_indeterminate(0.1).waxing);
-        assert!(!PhaseGeometry::for_indeterminate(0.6).waxing);
+        assert!(PhaseGeometry::for_indeterminate(0.6).waxing);
+    }
+
+    #[test]
+    fn indeterminate_cycle_moves_without_jumps() {
+        // 30fps over the 2.4s cycle, plus one step past the wrap.
+        let steps = 72;
+        let mut previous = PhaseGeometry::for_indeterminate(0.0);
+        for step in 1..=steps + 1 {
+            let geometry = PhaseGeometry::for_indeterminate(step as f32 / steps as f32);
+            assert_eq!(
+                geometry.waxing, previous.waxing,
+                "lit limb flipped at step {step}"
+            );
+            assert!(
+                (geometry.lit_fraction - previous.lit_fraction).abs() < 0.04,
+                "terminator jumped at step {step}: {} -> {}",
+                previous.lit_fraction,
+                geometry.lit_fraction
+            );
+            previous = geometry;
+        }
+
+        assert!(
+            (PhaseGeometry::for_indeterminate(0.0).lit_fraction - INDETERMINATE_MIN_LIT).abs()
+                < 1e-5
+        );
+        assert!(
+            (PhaseGeometry::for_indeterminate(0.5).lit_fraction - INDETERMINATE_MAX_LIT).abs()
+                < 1e-5
+        );
     }
 
     #[test]
@@ -480,6 +565,138 @@ mod tests {
 
         let done = PhaseGeometry::for_determinate(1.0);
         assert!((done.lit_fraction - 1.0).abs() < 1e-5);
+    }
+
+    #[gpui::test]
+    fn indeterminate_loop_keeps_ticking_when_a_render_lands_before_the_30fps_slot(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+
+        struct Loading;
+        impl gpui::Render for Loading {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                PhaseLoader::new("loading")
+            }
+        }
+
+        let (_view, cx) = cx.add_window_view(|_, _| Loading);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "the first frame is requested"
+            );
+            assert_eq!(LoopBudget::frames_requested(window), 1);
+
+            // A redraw well inside 33ms must still leave a tick waiting, or the loop stalls.
+            window.draw(cx).clear(cx);
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "a throttled render keeps a tick queued"
+            );
+            assert_eq!(LoopBudget::frames_requested(window), 1);
+        });
+
+        std::thread::sleep(Duration::from_millis(40));
+        cx.update(|window, cx| {
+            assert!(window.simulate_next_frame(cx) > 0);
+            assert_eq!(
+                LoopBudget::frames_requested(window),
+                2,
+                "the waiting tick redraws once due"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn every_loader_in_a_window_shares_one_lease_and_keeps_its_view_moving(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::Cell;
+
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+
+        struct Loaders {
+            prefix: &'static str,
+            renders: Rc<Cell<usize>>,
+        }
+        impl gpui::Render for Loaders {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                h_flex()
+                    .child(PhaseLoader::new((self.prefix, 0usize)))
+                    .child(
+                        PhaseLoader::new((self.prefix, 1usize)).variant(PhaseLoaderVariant::Agent),
+                    )
+            }
+        }
+        struct Root {
+            title_bar: Entity<Loaders>,
+            chat: Entity<Loaders>,
+        }
+        impl gpui::Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                v_flex()
+                    .child(self.title_bar.clone())
+                    .child(self.chat.clone())
+            }
+        }
+
+        let title_bar_renders = Rc::new(Cell::new(0));
+        let chat_renders = Rc::new(Cell::new(0));
+        let (_root, cx) = cx.add_window_view({
+            let title_bar_renders = title_bar_renders.clone();
+            let chat_renders = chat_renders.clone();
+            move |_, cx| Root {
+                title_bar: cx.new(|_| Loaders {
+                    prefix: "title",
+                    renders: title_bar_renders,
+                }),
+                chat: cx.new(|_| Loaders {
+                    prefix: "chat",
+                    renders: chat_renders,
+                }),
+            }
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                LoopBudget::active_loops(window),
+                1,
+                "four loaders across two views take one loop slot"
+            );
+        });
+        let (title_before, chat_before) = (title_bar_renders.get(), chat_renders.get());
+
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(40));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+        assert!(
+            title_bar_renders.get() >= title_before + 3,
+            "the title bar loaders keep moving"
+        );
+        assert!(
+            chat_renders.get() >= chat_before + 3,
+            "the chat loaders keep moving"
+        );
     }
 
     #[gpui::test]
@@ -514,6 +731,28 @@ mod tests {
                 );
                 assert_eq!(human_color, cx.theme().moon().accent_human);
                 assert_eq!(agent_color, cx.theme().moon().accent_agent);
+
+                let agent = PhaseLoaderVariant::Agent;
+                let gold = agent.indeterminate_lit_color(px(14.0), 0.0, cx);
+                let moonlight = agent.indeterminate_lit_color(px(14.0), 0.5, cx);
+                let between = agent.indeterminate_lit_color(px(14.0), 0.25, cx);
+                assert_eq!(
+                    Rgba::from(gold),
+                    Rgba::from(cx.theme().moon().accent_agent),
+                    "the thin agent crescent is gold in {theme_name}"
+                );
+                assert_eq!(
+                    Rgba::from(moonlight),
+                    Rgba::from(cx.theme().moon().terminator_light),
+                    "the agent gibbous is moonlight in {theme_name}"
+                );
+                assert_ne!(between, gold);
+                assert_ne!(between, moonlight);
+                assert_eq!(
+                    PhaseLoaderVariant::Human.indeterminate_lit_color(px(14.0), 0.5, cx),
+                    human_color,
+                    "human light holds its color in {theme_name}"
+                );
             });
         }
     }

@@ -645,22 +645,10 @@ impl ChatView {
                         .w_full()
                         .max_w(px(COMPOSER_WIDTH))
                         .px(px(12.))
-                        .pt(px(8.))
-                        .pb(px(8.))
-                        .child(self.render_pill(window, cx))
-                        .child(
-                            h_flex()
-                                .h(px(24.))
-                                .px(px(10.))
-                                .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(8.))
-                                        .children(self.render_agent_update(cx)),
-                                )
-                                .children(self.render_move_to_panel(cx)),
-                        ),
+                        .pb(px(12.))
+                        .child(self.render_status_strip(cx))
+                        .children(self.render_usage_notice(cx))
+                        .child(self.render_pill(window, cx)),
                 ),
             )
             .into_any_element()

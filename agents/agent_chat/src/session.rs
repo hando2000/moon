@@ -21,8 +21,8 @@ use agent_harness::{ToolCall, ToolDiff, TurnSettings};
 #[cfg(test)]
 pub(crate) use agent_spi::SavedTranscript;
 pub use agent_spi::{
-    ChatListPrefs, ChatOutcome, ContextSnapshot, Prompt, RunSettings, SavedMessage,
-    SerializedEntry, SessionMetadata, ToolStatus,
+    ChatListPrefs, ContextSnapshot, Prompt, RunSettings, SavedMessage, SerializedEntry,
+    SessionMetadata, ToolStatus,
 };
 pub(crate) use conversation::create_session_conversations;
 pub(crate) use directory::create_session_directory;
@@ -69,6 +69,9 @@ pub(crate) const USAGE_FORCED_MIN_INTERVAL: Duration = Duration::from_secs(30);
 pub(crate) const CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub(crate) const NEW_CHAT_TITLE: &str = "New chat";
 pub(crate) const FORKED_NOTICE: &str = "Forked from \"{title}\"";
+/// About 12k tokens: room to work in any model Moon runs.
+pub(crate) const DIGEST_MAX_CHARS: usize = 48_000;
+pub(crate) const FRESH_NOTICE: &str = "Continues \"{title}\" without its tool output";
 pub(crate) const SIDE_CHAT_NOTICE: &str = "Side chat of \"{title}\"";
 pub(crate) const CONTINUED_NOTICE: &str = "Continued from a saved {source} chat";
 pub(crate) const KEEPS_LIMITS_NOTICE: &str =
@@ -102,6 +105,15 @@ pub(crate) fn display_title(title: &str) -> SharedString {
         ui_text::SharedString::new_static(placeholder)
     } else {
         SharedString::from(title.to_owned())
+    }
+}
+
+/// A chat with no messages goes by its agent's name, so two of them can be told apart.
+pub(crate) fn chat_title(metadata: &SessionMetadata, cx: &App) -> SharedString {
+    if metadata.title.is_empty() {
+        agent_spi::agent_registry(cx).display_name(&metadata.kind)
+    } else {
+        display_title(&metadata.title)
     }
 }
 
@@ -187,6 +199,35 @@ pub(super) fn fork_title(parent_title: &str, sessions: &[SessionMetadata]) -> St
         .map(|number| format!("{base} ({number})"))
         .find(|title| !sessions.iter().any(|session| session.title == *title))
         .unwrap_or_default()
+}
+
+/// What was said, without the tool output that fills a context window. The newest messages win.
+pub(super) fn conversation_digest(entries: &[SerializedEntry]) -> Option<String> {
+    let mut room = DIGEST_MAX_CHARS;
+    let mut messages: Vec<SerializedEntry> = entries
+        .iter()
+        .rev()
+        .filter(|entry| {
+            matches!(
+                entry,
+                SerializedEntry::User { .. } | SerializedEntry::Assistant { .. }
+            )
+        })
+        .take_while(|entry| {
+            let length = match entry {
+                SerializedEntry::User { text, .. } | SerializedEntry::Assistant { text, .. } => {
+                    text.chars().count()
+                }
+                _ => 0,
+            };
+            let fits = length <= room;
+            room = room.saturating_sub(length);
+            fits
+        })
+        .cloned()
+        .collect();
+    messages.reverse();
+    fork_context(&messages)
 }
 
 pub(super) fn fork_context(entries: &[SerializedEntry]) -> Option<String> {

@@ -590,7 +590,6 @@
     "approval_reminder_minutes": 10,
     "show_advanced_permission_modes": false,
     "enabled": true,
-    "dock": "right",
     "chat_panel_dock": "right",
     "send_with": "enter",
     "compact_transcript": false,

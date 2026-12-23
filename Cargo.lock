@@ -218,7 +218,6 @@ dependencies = [
  "moon_notify",
  "parking_lot",
  "paths",
- "picker",
  "plugin_agent_antigravity",
  "plugin_agent_claude",
  "plugin_agent_codex",

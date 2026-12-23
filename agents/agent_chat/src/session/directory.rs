@@ -16,7 +16,7 @@ use crate::{
     agent_chat_settings::{AgentChatAgentKey, SessionLimitBehavior},
 };
 
-use super::{AgentStore, display_title};
+use super::{AgentStore, chat_title};
 
 struct ActiveDirectoryBridge {
     directory: WeakEntity<SessionDirectory>,
@@ -312,7 +312,7 @@ impl AgentSessionDirectory for ChatSessionDirectory {
                 SessionSummary {
                     handle: SessionHandle(metadata.id.clone().into()),
                     provider: metadata.kind.clone(),
-                    title: display_title(&metadata.title),
+                    title: chat_title(metadata, cx),
                     phase,
                     pending_review: AgentStore::pending_review_count(&metadata.id, cx),
                     finished_while_away: metadata.unseen,
@@ -369,7 +369,7 @@ impl AgentSessionDirectory for ChatSessionDirectory {
                 });
             if let Some(loaded) = store.read(cx).loaded_session(handle.0.as_ref()) {
                 workspace.update(cx, |workspace, cx| {
-                    crate::agent_panel::open_chat(workspace, loaded, window, cx);
+                    crate::chats::open_chat(workspace, loaded, window, cx);
                 });
                 if let Some(tool_use_id) = tool_use_id {
                     window.dispatch_action(
@@ -389,7 +389,7 @@ impl AgentSessionDirectory for ChatSessionDirectory {
                     if let Ok(loaded) = opening.await {
                         weak_workspace
                             .update_in(cx, |workspace, window, cx| {
-                                crate::agent_panel::open_chat(workspace, loaded, window, cx);
+                                crate::chats::open_chat(workspace, loaded, window, cx);
                                 if let Some(tool_use_id) = tool_use_id {
                                     window.dispatch_action(
                                         Box::new(moon_actions::agent::FocusToolRow {

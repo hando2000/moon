@@ -1,3 +1,4 @@
+mod chat_list;
 mod header;
 mod model;
 mod rail;
@@ -13,8 +14,8 @@ use workspace::{MultiWorkspace, Panel, Workspace};
 
 use crate::{AgentChatSettings, session::AgentSession};
 
-pub(crate) use header::{panel_header, session_strip};
-pub(crate) use model::provider_logo;
+pub(crate) use header::{close_button, overflow_menu};
+pub(crate) use model::{limits_label, provider_logo};
 use rail::OrbitRail;
 pub(crate) use scene::{EDITOR_MIN_PX, PANEL_MIN_PX, PANEL_WIDTH_PX};
 
@@ -23,14 +24,14 @@ pub(crate) fn init(cx: &mut App) {
         workspace
             .register_action(
                 |workspace, _: &moon_actions::agent::NewSession, window, cx| {
-                    if crate::agent_panel::agent_chat_enabled(cx) {
+                    if crate::chats::agent_chat_enabled(cx) {
                         open_new_session(workspace, window, cx);
                     }
                 },
             )
             .register_action(
                 |workspace, _: &moon_actions::agent::ToggleOrbit, window, cx| {
-                    if crate::agent_panel::agent_chat_enabled(cx) {
+                    if crate::chats::agent_chat_enabled(cx) {
                         toggle_orbit(workspace, window, cx);
                     }
                 },
@@ -124,12 +125,16 @@ pub(crate) fn open_session_with(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(session) = crate::agent_panel::create_session(workspace, kind, window, cx) else {
+    if let Some(session) = crate::chats::empty_chat(workspace, &kind, cx) {
+        crate::chats::open_chat(workspace, session, window, cx);
+        return;
+    }
+    let Some(session) = crate::chats::create_session(workspace, kind, window, cx) else {
         return;
     };
     let mode = AgentChatSettings::get_global(cx).default_mode;
     session.update(cx, |session, cx| session.set_agent_mode(mode, cx));
-    crate::agent_panel::open_chat(workspace, session, window, cx);
+    crate::chats::open_chat(workspace, session, window, cx);
 }
 
 pub(crate) fn default_provider(cx: &App) -> Option<AgentProfileId> {
@@ -156,12 +161,6 @@ pub(crate) fn focused_session(workspace: &Workspace, cx: &App) -> Option<Entity<
         .panel::<crate::ChatPanel>(cx)
         .and_then(|panel| panel.read(cx).active_chat(cx))
         .map(|chat| chat.read(cx).session().clone())
-}
-
-pub(crate) fn focused_session_id(window: &Window, cx: &App) -> Option<String> {
-    let multi = window.root::<MultiWorkspace>().flatten()?;
-    let workspace = multi.read(cx).workspace().clone();
-    focused_session(&workspace.read(cx), cx).map(|session| session.read(cx).metadata().id.clone())
 }
 
 pub(crate) fn focused_provider(window: &Window, cx: &App) -> Option<AgentProfileId> {
