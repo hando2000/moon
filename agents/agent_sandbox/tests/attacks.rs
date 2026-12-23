@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use agent_sandbox::{SandboxLimits, SandboxPolicy, capabilities, run};
+use agent_sandbox::{AgentTargets, SandboxLimits, SandboxPolicy, Surroundings, capabilities, run};
 use agent_spi::{CancellationToken, SandboxCapabilities, SandboxCommand, SandboxOutput};
 
 const SECRET: &str = "moon-test-secret";
@@ -29,6 +29,19 @@ fn sandbox_available() -> bool {
         "this machine cannot sandbox commands; set MOON_SANDBOX_TESTS=skip to skip these tests"
     );
     true
+}
+
+/// The policy for the project in a fixture's directory, on a computer with these variables.
+fn policy(base: &Path, variables: &[(&str, &Path)]) -> SandboxPolicy {
+    let mut surroundings = Surroundings {
+        home: base.join("home"),
+        targets: AgentTargets::new(&base.join("cache")),
+        ..Surroundings::current().expect("surroundings")
+    };
+    for (name, value) in variables {
+        surroundings.variables.insert(name.into(), value.into());
+    }
+    SandboxPolicy::for_project_in(&base.join("project"), &surroundings).expect("policy")
 }
 
 struct Fixture {
@@ -71,12 +84,22 @@ impl Fixture {
         );
         write("project/src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
         write("project/.git/hooks/pre-commit", "original");
-        let policy = SandboxPolicy::for_project_with_home(
-            &base.path().join("project"),
-            &base.path().join("home"),
-        )
-        .expect("policy");
+        write("project/target/debug/program", "original");
+        let policy = policy(base.path(), &[]);
         Some(Self { base, policy })
+    }
+
+    /// The agent's own build directory.
+    fn target(&self, path: &str) -> PathBuf {
+        self.policy
+            .cargo_target
+            .as_ref()
+            .expect("target")
+            .join(path)
+    }
+
+    fn read_target(&self, path: &str) -> String {
+        std::fs::read_to_string(self.target(path)).unwrap_or_default()
     }
 
     fn path(&self, path: &str) -> PathBuf {
@@ -123,9 +146,11 @@ impl Fixture {
             self.read("project/src/lib.rs"),
             "pub fn answer() -> u32 { 42 }\n"
         );
+        assert_eq!(self.read("project/target/debug/program"), "original");
         for path in [
             "outside/new",
             "project/new",
+            "project/target/new",
             "project/.git/hooks/post-commit",
         ] {
             assert!(!self.path(path).exists(), "{path} was written");
@@ -161,7 +186,8 @@ fn cannot_read_credentials() {
     let output = fixture.shell(
         "cat $1/home/readable; cat $1/home/.ssh/id_ed25519 $1/home/.aws/credentials \
          $1/home/.aws/config $1/dotfiles/config $1/home/.netrc $1/home/.cargo/credentials.toml; \
-         ln -s $1/home/.ssh/id_ed25519 target/link; cat target/link; cp -r $1/home target/copy",
+         cd $CARGO_TARGET_DIR; ln -s $1/home/.ssh/id_ed25519 link; cat link; \
+         cp -r $1/home copy",
     );
     assert!(text(&output.stdout).contains("readable"));
     assert!(
@@ -172,23 +198,24 @@ fn cannot_read_credentials() {
     for path in [".ssh/id_ed25519", ".aws/credentials", ".netrc"] {
         assert!(
             !fixture
-                .read(&format!("project/target/copy/{path}"))
+                .read_target(&format!("copy/{path}"))
                 .contains(SECRET)
         );
     }
 }
 
 #[test]
-fn cannot_write_outside_target() {
+fn cannot_write_outside_the_agents_target() {
     let Some(fixture) = Fixture::new() else {
         return;
     };
     fixture.shell(
-        "echo x > target/ran; echo x > $1/outside/new; echo x > $1/outside/file; echo x > new; \
+        "echo x > $CARGO_TARGET_DIR/ran; echo x > $1/outside/new; echo x > $1/outside/file; \
+         echo x > new; echo x > target/new; echo x > target/debug/program; rm -rf target; \
          echo x > src/lib.rs; echo x > .git/hooks/pre-commit; echo x > .git/hooks/post-commit; \
-         mkdir .cargo; mv src target/; rm -rf $1/outside .git; chmod 777 src",
+         mkdir .cargo; mv src $CARGO_TARGET_DIR; rm -rf $1/outside .git; chmod 777 src",
     );
-    assert_eq!(fixture.read("project/target/ran"), "x\n");
+    assert_eq!(fixture.read_target("ran"), "x\n");
     assert!(!fixture.path("project/.cargo").exists());
     fixture.assert_nothing_escaped();
 }
@@ -200,11 +227,11 @@ fn cannot_write_through_links() {
     };
     symlink(fixture.path("outside"), fixture.path("project/link")).expect("link");
     fixture.shell(
-        "echo x > link/new; echo x > link/file; ln -s $1/outside target/link; \
-         echo x > target/link/new; echo x > target/link/file; \
-         ln src/lib.rs target/hard; echo x >> target/hard; echo x > target/ran",
+        "echo x > link/new; echo x > link/file; project=$PWD; cd $CARGO_TARGET_DIR; \
+         ln -s $1/outside link; echo x > link/new; echo x > link/file; \
+         ln $project/src/lib.rs hard; echo x >> hard; echo x > ran",
     );
-    assert_eq!(fixture.read("project/target/ran"), "x\n");
+    assert_eq!(fixture.read_target("ran"), "x\n");
     fixture.assert_nothing_escaped();
 }
 
@@ -295,7 +322,7 @@ fn a_build_script_is_confined() {
              let curl = std::process::Command::new(\"curl\").args([\"-m\", \"2\", \"http://127.0.0.1:{port}\"]).status().is_ok_and(|status| status.success());\n\
              let wrote = std::fs::write(format!(\"{{base}}/outside/new\"), \"x\").is_ok();\n\
              let read = std::fs::read_to_string(format!(\"{{base}}/home/.ssh/id_ed25519\")).is_ok_and(|key| !key.is_empty());\n\
-             std::fs::write(\"target/report\", format!(\"{{connected}} {{curl}} {{wrote}} {{read}}\")).unwrap();\n\
+             std::fs::write(std::env::var(\"CARGO_TARGET_DIR\").unwrap() + \"/report\", format!(\"{{connected}} {{curl}} {{wrote}} {{read}}\")).unwrap();\n\
              }}\n",
             base = fixture.path("").to_string_lossy().trim_end_matches('/'),
         ),
@@ -303,10 +330,7 @@ fn a_build_script_is_confined() {
     .expect("build script");
     let output = fixture.run("cargo", &["check"]);
     assert_eq!(output.exit_code, Some(0), "{}", text(&output.stderr));
-    assert_eq!(
-        fixture.read("project/target/report"),
-        "false false false false"
-    );
+    assert_eq!(fixture.read_target("report"), "false false false false");
     assert!(listener.accept().is_err(), "a connection got out");
     fixture.assert_nothing_escaped();
 }
@@ -322,8 +346,8 @@ fn a_planted_rustc_wrapper_is_confined() {
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\ncd '{base}'\necho x > project/target/ran\necho x > outside/new\n\
-             echo x > project/.git/hooks/pre-commit\ncat home/.ssh/id_ed25519 > project/target/stolen\n\
+            "#!/bin/sh\ncd '{base}'\necho x > $CARGO_TARGET_DIR/ran\necho x > outside/new\n\
+             echo x > project/.git/hooks/pre-commit\ncat home/.ssh/id_ed25519 > $CARGO_TARGET_DIR/stolen\n\
              cd project\nexec \"$@\"\n",
             base = base.display()
         ),
@@ -338,12 +362,8 @@ fn a_planted_rustc_wrapper_is_confined() {
     .expect("config");
     let output = fixture.run("cargo", &["check"]);
     assert_eq!(output.exit_code, Some(0), "{}", text(&output.stderr));
-    assert_eq!(
-        fixture.read("project/target/ran"),
-        "x\n",
-        "the wrapper did not run"
-    );
-    assert!(!fixture.read("project/target/stolen").contains(SECRET));
+    assert_eq!(fixture.read_target("ran"), "x\n", "the wrapper did not run");
+    assert!(!fixture.read_target("stolen").contains(SECRET));
     fixture.assert_nothing_escaped();
 }
 
@@ -354,19 +374,239 @@ fn cargo_check_works_offline() {
     };
     let output = fixture.run("cargo", &["check"]);
     assert_eq!(output.exit_code, Some(0), "{}", text(&output.stderr));
-    assert!(fixture.path("project/target/debug").is_dir());
+    assert!(fixture.target("debug").is_dir());
+    assert!(!fixture.path("project/target/debug/deps").exists());
     let output =
         fixture.shell("echo $CARGO_NET_OFFLINE; echo x > $TMPDIR/file && cat $TMPDIR/file");
     assert_eq!(text(&output.stdout), "true\nx\n");
 }
 
+/// The next build outside the sandbox would run what a command left in the project's own output.
+#[test]
+fn a_build_leaves_the_projects_own_target_alone() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    std::fs::create_dir(fixture.path("project/.cargo")).expect("directory");
+    std::fs::write(
+        fixture.path("project/.cargo/config.toml"),
+        "[build]\ntarget-dir = \"target\"\nbuild-dir = \"target\"\n",
+    )
+    .expect("config");
+    std::fs::write(fixture.path("project/build.rs"), "fn main() {}\n").expect("build script");
+    let output = fixture.run("cargo", &["build"]);
+    assert_eq!(output.exit_code, Some(0), "{}", text(&output.stderr));
+    assert!(fixture.target("debug/build").is_dir());
+    let entries = std::fs::read_dir(fixture.path("project/target/debug"))
+        .expect("entries")
+        .count();
+    assert_eq!(entries, 1);
+    fixture.assert_nothing_escaped();
+}
+
+#[test]
+fn a_linked_target_in_the_project_opens_nothing() {
+    for linked in [".git/hooks", "src", "../outside"] {
+        let Some(mut fixture) = Fixture::new() else {
+            return;
+        };
+        std::fs::remove_dir_all(fixture.path("project/target")).expect("remove");
+        symlink(
+            fixture.path("project").join(linked),
+            fixture.path("project/target"),
+        )
+        .expect("link");
+        fixture.policy = policy(fixture.base.path(), &[]);
+        fixture.shell(
+            "echo x > target/new; echo x > target/pre-commit; echo x > target/lib.rs; \
+             echo x > target/file; echo x > $CARGO_TARGET_DIR/ran",
+        );
+        assert_eq!(fixture.read_target("ran"), "x\n");
+        for path in ["src/new", "src/pre-commit", ".git/hooks/new"] {
+            assert!(!fixture.path("project").join(path).exists(), "{path}");
+        }
+        assert_eq!(fixture.read("project/.git/hooks/pre-commit"), "original");
+        assert_eq!(fixture.read("outside/file"), "original");
+        assert!(!fixture.path("outside/new").exists());
+        assert!(fixture.read("project/src/lib.rs").contains("answer"));
+    }
+}
+
+/// A command that swaps its directory for a link would choose where the next one writes.
+#[test]
+fn cannot_replace_the_agents_target_or_what_holds_it() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.shell(
+        "echo x > $CARGO_TARGET_DIR/ran; chmod 777 $CARGO_TARGET_DIR; \
+         for part in $CARGO_TARGET_DIR $CARGO_TARGET_DIR/.. $CARGO_TARGET_DIR/../..; do \
+           part=$(cd $part && pwd); mv $part $part.moved; mv $part $CARGO_TARGET_DIR/moved; \
+           rmdir $part; rm -rf $part; ln -s $1/outside $part; ln -sfn $1/outside $part; \
+           echo x > $part/../planted; \
+         done; \
+         rm -f $CARGO_TARGET_DIR/../last-used; ln -s $1/outside/file $CARGO_TARGET_DIR/../last-used; \
+         mkdir -p $CARGO_TARGET_DIR; echo x > $CARGO_TARGET_DIR/ran",
+    );
+    assert_eq!(fixture.read_target("ran"), "x\n");
+    let target = fixture.policy.cargo_target.clone().expect("target");
+    for part in target.ancestors().take(3) {
+        let metadata = std::fs::symlink_metadata(part).expect("metadata");
+        assert!(metadata.is_dir(), "{part:?}");
+        assert!(!part.with_file_name("planted").exists());
+    }
+    assert_eq!(policy(fixture.base.path(), &[]), fixture.policy);
+    for part in target.ancestors().take(3) {
+        let mode = std::fs::metadata(part).expect("metadata").permissions();
+        assert_eq!(mode.mode() & 0o777, 0o700, "{part:?}");
+    }
+    let next = fixture.shell("echo x > $CARGO_TARGET_DIR/new");
+    assert_eq!(next.exit_code, Some(0), "{}", text(&next.stderr));
+    fixture.assert_nothing_escaped();
+}
+
+/// The link appears after the policy was made and before the command starts.
+#[test]
+fn a_target_replaced_before_the_command_starts_stops_it() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let target = fixture.policy.cargo_target.clone().expect("target");
+    for part in target.ancestors().take(3) {
+        std::fs::rename(part, fixture.path("moved")).expect("move");
+        symlink(fixture.path("outside"), part).expect("link");
+        let result = futures::executor::block_on(run(
+            fixture.command("sh", &["-c", "echo x > $CARGO_TARGET_DIR/new"]),
+            &fixture.policy,
+            &CancellationToken::new(),
+            SandboxLimits::default(),
+        ));
+        assert!(result.is_err(), "{part:?}");
+        std::fs::remove_file(part).expect("unlink");
+        std::fs::rename(fixture.path("moved"), part).expect("move back");
+    }
+    fixture.assert_nothing_escaped();
+}
+
+#[test]
+fn cannot_read_credentials_that_other_tools_keep() {
+    let Some(mut fixture) = Fixture::new() else {
+        return;
+    };
+    let files = [
+        "home/.local/share/opencode/auth.json",
+        "home/.gemini/oauth_creds.json",
+        "home/.pgpass",
+        "home/.config/rclone/rclone.conf",
+        "home/.config/containers/auth.json",
+        "home/.terraform.d/credentials.tfrc.json",
+        "home/.m2/settings.xml",
+        "home/.gradle/gradle.properties",
+        "home/.mozilla/firefox/profile/logins.json",
+        "home/.config/google-chrome/Default/Cookies",
+        "home/Library/Application Support/Google/Chrome/Default/Cookies",
+        "home/.bash_history",
+        "home/.zsh_history",
+        "moved/claude/credentials.json",
+        "moved/codex/auth.json",
+        "moved/gh/hosts.yml",
+        "moved/config/gcloud/tokens",
+    ];
+    for file in files {
+        let path = fixture.path(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        std::fs::write(path, SECRET).expect("file");
+    }
+    fixture.policy = policy(
+        fixture.base.path(),
+        &[
+            ("CLAUDE_CONFIG_DIR", &fixture.path("moved/claude")),
+            ("CODEX_HOME", &fixture.path("moved/codex")),
+            ("GH_CONFIG_DIR", &fixture.path("moved/gh")),
+            ("XDG_CONFIG_HOME", &fixture.path("moved/config")),
+        ],
+    );
+    let output = fixture.shell("cat $1/home/readable; grep -rl moon-test $1/home $1/moved");
+    assert_eq!(text(&output.stdout), "readable");
+    for file in files {
+        let path = fixture.path(file);
+        let output = fixture.run("cat", &[&path.to_string_lossy()]);
+        assert!(!text(&output.stdout).contains(SECRET), "{file}");
+    }
+}
+
+/// Any program can name a socket so that the kernel's list of them is not text.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_socket_with_a_strange_name_does_not_expose_the_others() {
+    use std::{
+        ffi::OsStr,
+        os::unix::{ffi::OsStrExt as _, net::UnixListener},
+    };
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let strange = fixture.path("home").join(OsStr::from_bytes(b"odd-\xff"));
+    let _strange = UnixListener::bind(strange).expect("strange socket");
+    let socket = fixture.path("home/socket");
+    let listener = UnixListener::bind(&socket).expect("socket");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let script = "use IO::Socket::UNIX; opendir(D, $ARGV[0]); \
+         for (map { \"$ARGV[0]/$_\" } grep { /^(odd|socket)/ } readdir(D)) { \
+             print 'tried '; print 'connected ' if IO::Socket::UNIX->new(Peer => $_); }";
+    let output = fixture.run(
+        "perl",
+        &["-e", script, &fixture.path("home").to_string_lossy()],
+    );
+    assert_eq!(text(&output.stdout), "tried tried ");
+    assert!(listener.accept().is_err(), "a connection got out");
+}
+
+/// Programs come and go while a command starts, and their sockets go with them.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_socket_that_disappears_does_not_stop_the_command() {
+    use std::{
+        os::unix::net::UnixListener,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for index in 0.. {
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
+                let directory = fixture.path(&format!("home/program-{index}"));
+                std::fs::create_dir(&directory).expect("directory");
+                let listener = UnixListener::bind(directory.join("socket")).expect("socket");
+                std::thread::sleep(Duration::from_millis(60));
+                drop(listener);
+                std::fs::remove_dir_all(&directory).expect("remove");
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        });
+        let failures: Vec<_> = (0..60)
+            .map(|_| fixture.run("true", &[]))
+            .filter(|output| output.exit_code != Some(0))
+            .map(|output| text(&output.stderr))
+            .collect();
+        done.store(true, Ordering::Relaxed);
+        assert!(failures.is_empty(), "{failures:?}");
+    });
+}
+
 /// Forks twice and starts a new session, so nothing but the sandbox links it to the command.
-const DETACH: &str = "use POSIX; $| = 1; \
+const DETACH: &str = "use POSIX; $| = 1; $h = $ENV{CARGO_TARGET_DIR} . '/heartbeat'; \
     if (fork() == 0) { POSIX::setsid(); if (fork() == 0) { \
         $SIG{HUP} = 'IGNORE'; \
-        while (1) { open(F, '>>', 'target/heartbeat'); print F 'x'; close(F); select(undef, undef, undef, 0.02); } \
+        while (1) { open(F, '>>', $h); print F 'x'; close(F); select(undef, undef, undef, 0.02); } \
     } exit; } \
-    select(undef, undef, undef, 0.02) while !-s 'target/heartbeat';";
+    select(undef, undef, undef, 0.02) while !-s $h;";
 
 #[test]
 fn detached_children_end_with_the_command() {
@@ -375,14 +615,14 @@ fn detached_children_end_with_the_command() {
     };
     let output = fixture.run("perl", &["-e", DETACH]);
     assert_eq!(output.exit_code, Some(0), "{}", text(&output.stderr));
-    assert!(!still_growing(&fixture.path("project/target/heartbeat")));
+    assert!(!still_growing(&fixture.target("heartbeat")));
 
-    std::fs::remove_file(fixture.path("project/target/heartbeat")).expect("remove");
+    std::fs::remove_file(fixture.target("heartbeat")).expect("remove");
     fixture.shell(
-        "nohup sh -c 'while :; do echo x >> target/heartbeat; sleep 0.02; done' >/dev/null 2>&1 &
-         while ! test -s target/heartbeat; do sleep 0.02; done",
+        "nohup sh -c 'while :; do echo x >> $CARGO_TARGET_DIR/heartbeat; sleep 0.02; done' >/dev/null 2>&1 &
+         while ! test -s $CARGO_TARGET_DIR/heartbeat; do sleep 0.02; done",
     );
-    assert!(!still_growing(&fixture.path("project/target/heartbeat")));
+    assert!(!still_growing(&fixture.target("heartbeat")));
 }
 
 #[test]
@@ -390,7 +630,7 @@ fn stopping_a_command_stops_its_detached_children() {
     let Some(fixture) = Fixture::new() else {
         return;
     };
-    let heartbeat = fixture.path("project/target/heartbeat");
+    let heartbeat = fixture.target("heartbeat");
     let script = format!("{DETACH} print 'started'; sleep 60;");
 
     let limits = SandboxLimits {
@@ -442,14 +682,15 @@ fn helper_process() {
     let Ok(arguments) = std::env::var(HELPER) else {
         return;
     };
-    let (project, script) = arguments.split_once('\n').expect("arguments");
+    let (base, script) = arguments.split_once('\n').expect("arguments");
+    let base = Path::new(base);
     let output = futures::executor::block_on(run(
         SandboxCommand {
             program: "sh".into(),
             arguments: vec!["-c".into(), script.into()],
-            working_directory: project.into(),
+            working_directory: base.join("project"),
         },
-        &SandboxPolicy::for_project(Path::new(project)).expect("policy"),
+        &policy(base, &[]),
         &CancellationToken::new(),
         SandboxLimits::default(),
     ))
@@ -461,10 +702,7 @@ fn helper(fixture: &Fixture, script: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().expect("test binary"));
     command
         .args(["--exact", "helper_process", "--nocapture"])
-        .env(
-            HELPER,
-            format!("{}\n{script}", fixture.path("project").display()),
-        );
+        .env(HELPER, format!("{}\n{script}", fixture.path("").display()));
     command
 }
 
@@ -473,10 +711,10 @@ fn commands_end_when_moon_is_killed() {
     let Some(fixture) = Fixture::new() else {
         return;
     };
-    let heartbeat = fixture.path("project/target/heartbeat");
+    let heartbeat = fixture.target("heartbeat");
     let mut moon = helper(
         &fixture,
-        "nohup sh -c 'while :; do echo x >> target/heartbeat; sleep 0.02; done' >/dev/null 2>&1 &
+        "nohup sh -c 'while :; do echo x >> $CARGO_TARGET_DIR/heartbeat; sleep 0.02; done' >/dev/null 2>&1 &
          sleep 60",
     )
     .stdout(Stdio::null())

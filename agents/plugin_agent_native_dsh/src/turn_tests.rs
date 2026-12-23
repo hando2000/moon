@@ -492,6 +492,93 @@ async fn a_broken_stream_keeps_history_and_a_rejected_request_does_not(cx: &gpui
     assert!(!text.contains("too long"), "{text}");
 }
 
+fn refuse(script: &Script) {
+    script.push(Err(RequestRejected {
+        provider: "Test",
+        status: 400,
+    }
+    .into()));
+}
+
+#[gpui::test]
+async fn a_late_refusal_keeps_what_the_turn_did(cx: &gpui::TestAppContext) {
+    cx.executor().allow_parking();
+    let script = Script::new([
+        say("Hello"),
+        call("first", "echo", json!({"output": "read"})),
+        call("second", "echo", json!({"output": "too much"})),
+    ]);
+    refuse(&script);
+    script.push(Ok(say("Going on").into_iter().map(Ok).collect()));
+    let agent = echo_loop(&script);
+    Turn::default().run(&agent, "one").await;
+    let events = Turn::default().run(&agent, "two").await;
+    assert_eq!(ending(&events).1, DoneStatus::Errored);
+
+    let events = Turn::default().run(&agent, "three").await;
+    assert_eq!(ending(&events).1, DoneStatus::Completed);
+    let messages = script.sent(4);
+    assert_provider_accepts(&messages);
+    let text = format!("{messages:?}");
+    for kept in ["one", "Hello", "two", "three"] {
+        assert!(text.contains(kept), "{kept} is missing: {text}");
+    }
+    let results = results(&messages);
+    assert_eq!(results[0], ("first", "read", false));
+    assert_eq!((results[1].0, results[1].2), ("second", true));
+    assert!(results[1].1.contains("refused"), "{results:?}");
+}
+
+#[gpui::test]
+async fn a_chat_whose_history_is_refused_goes_on_without_it(cx: &gpui::TestAppContext) {
+    cx.executor().allow_parking();
+    let script = Script::new([say("Hello"), say("Again")]);
+    let agent = echo_loop(&script);
+    Turn::default().run(&agent, "one").await;
+    Turn::default().run(&agent, "two").await;
+
+    // The first refusal can be the new prompt's fault, so nothing is dropped for it.
+    refuse(&script);
+    let events = Turn::default().run(&agent, "three").await;
+    assert_eq!(ending(&events).1, DoneStatus::Errored);
+    assert_eq!(script.count(), 3);
+
+    // Whatever is left out, this prompt is refused, so the history comes back.
+    for _ in 0..4 {
+        refuse(&script);
+    }
+    let events = Turn::default().run(&agent, "too long").await;
+    assert_eq!(ending(&events).1, DoneStatus::Errored);
+    assert_eq!(script.count(), 7);
+    assert_eq!(script.sent(6).len(), 1);
+
+    for _ in 0..3 {
+        refuse(&script);
+    }
+    script.push(Ok(say("Fresh").into_iter().map(Ok).collect()));
+    let events = Turn::default().run(&agent, "four").await;
+    assert_eq!(ending(&events).1, DoneStatus::Completed);
+    assert!(format!("{:?}", script.sent(7)).contains("Again"));
+    let said = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    assert!(said.contains("left out"), "{said}");
+
+    script.push(Ok(say("Fine").into_iter().map(Ok).collect()));
+    Turn::default().run(&agent, "five").await;
+    let messages = script.sent(11);
+    assert_provider_accepts(&messages);
+    assert!(
+        matches!(&messages[0], ModelMessage::User(prompt) if prompt == "four"),
+        "{messages:?}"
+    );
+    assert_eq!(messages.len(), 3);
+}
+
 #[gpui::test]
 async fn usage_comes_from_the_provider_or_is_marked_as_estimated(cx: &gpui::TestAppContext) {
     cx.executor().allow_parking();

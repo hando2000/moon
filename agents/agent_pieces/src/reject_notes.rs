@@ -78,15 +78,9 @@ fn read_symbol_name<'a>(path: &str, output: &'a str) -> Option<&'a str> {
 }
 
 fn describe(note: &OverlayNote) -> String {
-    let chat = note
-        .session
-        .as_ref()
-        .and_then(|session| session.split_once('/'))
-        .map(|(provider, _)| format!(" of a chat with {provider}"))
-        .unwrap_or_default();
     let turn = match note.turn_no {
-        Some(turn) => format!("turn {turn}{chat}"),
-        None => format!("an earlier turn{chat}"),
+        Some(turn) => format!("turn {turn} of a chat"),
+        None => "an earlier turn".to_string(),
     };
     // Written as a JSON string, so that the note cannot end its own quotation.
     let body = serde_json::Value::from(note.body.as_str());

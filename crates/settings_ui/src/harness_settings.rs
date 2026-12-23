@@ -1,6 +1,6 @@
 //! The groups on the Agents page about what Moon adds around its own agent's model.
 
-use std::{path::Path, rc::Rc};
+use std::rc::Rc;
 
 use agent_changes::PieceStats;
 use agent_pieces::{
@@ -174,6 +174,16 @@ fn measured_line(measurements: &Measurements, piece: &PieceId) -> (SharedString,
     } else {
         ui_text::text!("· {turns} turns", turns = stats.turns)
     };
+    if stats.applied == 0 && stats.timed_out > 0 {
+        return (
+            ui_text::text!(
+                "Too slow for {timed_out} of {runs} results, so nothing was added",
+                timed_out = stats.timed_out,
+                runs = stats.runs
+            ),
+            turns,
+        );
+    }
     if stats.applied == 0 {
         return (ui_text::text!("Nothing added yet"), turns);
     }
@@ -210,7 +220,9 @@ fn sandbox_description(
             Color::Warning,
         ),
         Some(SandboxCapabilities::FilesystemAndNetwork) if enabled => (
-            ui_text::text!("For DeepSeek's commands. No network. Writes limited to target/."),
+            ui_text::text!(
+                "For DeepSeek's commands. No network. They build in a folder of their own and can't write to the project."
+            ),
             Color::Placeholder,
         ),
         Some(SandboxCapabilities::FilesystemAndNetwork) => (
@@ -223,9 +235,7 @@ fn sandbox_description(
 }
 
 fn protected_names() -> SharedString {
-    agent_sandbox::protected_paths::protected_entries(Path::new(""))
-        .iter()
-        .map(|path| path.to_string_lossy())
+    agent_sandbox::protected_paths::protected_names()
         .collect::<Vec<_>>()
         .join("  ")
         .into()
@@ -614,7 +624,7 @@ impl SettingsWindow {
                     )
                     .child(description(
                         ui_text::text!(
-                            "Protected paths. Edits here always ask, except in chats with Full access."
+                            "Protected paths. Edits here always ask, and so do edits to code that runs during a build and to scripts that hooks or CI run, except in chats with Full access."
                         ),
                         Color::Placeholder,
                         cx,
