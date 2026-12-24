@@ -73,7 +73,14 @@ pub(crate) struct ActiveRun {
     pub(crate) stop_acknowledged: Option<tokio::sync::oneshot::Receiver<()>>,
     pub(crate) stop_timeout: Option<Task<()>>,
     pub(crate) permission: tokio::sync::watch::Sender<PermissionMode>,
+    pub(super) starting_turn: Option<StartingTurn>,
     pub(crate) _events: Task<()>,
+}
+
+/// Messages for an idle agent, held until the files are saved as they were before its next turn.
+pub(super) struct StartingTurn {
+    number: u64,
+    prompts: Vec<Prompt>,
 }
 
 impl ActiveRun {
@@ -137,6 +144,7 @@ pub struct AgentSession {
         agent_changes::TurnId,
         agent_changes::SessionKey,
     )>,
+    followups_started: u64,
     pub(super) working: bool,
     pub(super) compacting: bool,
     pub(super) background_tasks: Vec<BackgroundTask>,
@@ -275,6 +283,7 @@ impl AgentSession {
             store: None,
             rate_limit_timer: None,
             tracked_turn: None,
+            followups_started: 0,
             working: false,
             compacting: false,
             background_tasks: Vec::new(),
@@ -1171,6 +1180,83 @@ impl AgentSession {
             self.run = None;
             self.restart_on_next_send = false;
         }
+        if let Some(run) = &mut self.run {
+            if let Some(starting) = &mut run.starting_turn {
+                starting.prompts.push(prompt);
+                cx.notify();
+                return;
+            }
+            if new_turn && let Some(tracker) = agent_changes::agent_changes(cx) {
+                self.start_followup_turn(tracker, prompt, cx);
+                return;
+            }
+        }
+        self.steer_or_start_run(prompt, new_turn, cx);
+    }
+
+    /// The agent stays running between turns, so a follow-up message begins a turn of its own.
+    fn start_followup_turn(
+        &mut self,
+        tracker: gpui::Entity<agent_changes::AgentChangeTracker>,
+        prompt: Prompt,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
+        let turn_prompt = self.turn_prompt();
+        self.followups_started += 1;
+        let number = self.followups_started;
+        let Some(run) = &mut self.run else {
+            return;
+        };
+        run.starting_turn = Some(StartingTurn {
+            number,
+            prompts: vec![prompt],
+        });
+        let key = self.change_session_key();
+        let begin = tracker.update(cx, |tracker, cx| {
+            tracker.begin_turn(key.clone(), &[self.metadata.cwd.clone().into()], cx)
+        });
+        cx.spawn(async move |this, cx| {
+            let begun = begin.await;
+            let turn = begun.as_ref().ok().copied();
+            let used = this
+                .update(cx, |session, cx| {
+                    let Some(starting) = session.run.as_mut().and_then(|run| {
+                        run.starting_turn
+                            .take_if(|starting| starting.number == number)
+                    }) else {
+                        return false;
+                    };
+                    let turn = match begun {
+                        Ok(turn) => turn,
+                        Err(error) => {
+                            session.fail_run(snapshot_failed(&error), cx);
+                            return false;
+                        }
+                    };
+                    if let Some(prompt) = turn_prompt {
+                        tracker
+                            .update(cx, |tracker, cx| tracker.describe_turn(turn, prompt, cx))
+                            .detach_and_log_err(cx);
+                    }
+                    session.tracked_turn = Some((tracker.clone(), turn, key));
+                    for (index, prompt) in starting.prompts.into_iter().enumerate() {
+                        session.steer_or_start_run(prompt, index == 0, cx);
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if let Some(turn) = turn.filter(|_| !used) {
+                tracker.update(cx, |tracker, cx| {
+                    tracker.end_turn(turn, agent_changes::TurnEnd::Interrupted, cx)
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn steer_or_start_run(&mut self, prompt: Prompt, new_turn: bool, cx: &mut Context<Self>) {
         if let Some(run) = &self.run {
             let mut text = prompt.text.clone();
             self.reject_reasons.attach(&mut text, Vec::new());
@@ -1232,6 +1318,14 @@ impl AgentSession {
         let Some(run) = &mut self.run else {
             return;
         };
+        if run.starting_turn.take().is_some() {
+            self.working = false;
+            self.transcript.mark_last_message_undelivered();
+            self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
+            self.save_entries_soon(cx);
+            cx.notify();
+            return;
+        }
         let (acknowledge, acknowledged) = tokio::sync::oneshot::channel();
         if in_place
             && !run.stopping()
@@ -1498,28 +1592,36 @@ impl AgentSession {
         let saved_reasons = saved_reject_reasons(&self.metadata.cwd, cx);
         let events = cx.spawn(async move |this, cx| {
             let _ide_tools = ide_tools;
-            if let Some((tracker,key,task)) = baseline {
+            if let Some((tracker, key, task)) = baseline {
                 let turn = match task.await {
                     Ok(turn) => turn,
                     Err(error) => {
-                        this.update(cx, |session,cx| session.fail_run(format!("Could not save the pre-edit snapshot. Check disk space and retry. {error}"),cx)).log_err();
+                        this.update(cx, |session, cx| {
+                            session.fail_run(snapshot_failed(&error), cx)
+                        })
+                        .log_err();
                         return;
                     }
                 };
-                let started = this.update(cx, |session,cx| {
+                let started = this.update(cx, |session, cx| {
                     if let Some(prompt) = turn_prompt {
                         tracker
                             .update(cx, |tracker, cx| tracker.describe_turn(turn, prompt, cx))
                             .detach_and_log_err(cx);
                     }
-                    session.tracked_turn=Some((tracker,turn,key));
+                    session.tracked_turn = Some((tracker, turn, key));
                     if !session.project_is_trusted(cx) || interrupt_for_start.is_cancelled() {
-                        session.fail_run("Session stopped before launch. Check folder trust and retry.".into(),cx);
+                        session.fail_run(
+                            "Session stopped before launch. Check folder trust and retry.".into(),
+                            cx,
+                        );
                         return false;
                     }
                     true
                 });
-                if !matches!(started,Ok(true)) { return; }
+                if !matches!(started, Ok(true)) {
+                    return;
+                }
             }
             let saved_reasons = match saved_reasons {
                 Some(saved_reasons) => saved_reasons.await.log_err().unwrap_or_default(),
@@ -1533,13 +1635,18 @@ impl AgentSession {
             environment.tools.extend_from_slice(&turn_pieces.tools);
             cx.update(|cx| add_extension_tools(&mut environment, cx));
             let environment = Arc::new(environment);
-            let Ok(run) = this.update(cx, |session,cx| {
-                session.reject_reasons.attach(&mut request.prompt, saved_reasons);
+            let Ok(run) = this.update(cx, |session, cx| {
+                session
+                    .reject_reasons
+                    .attach(&mut request.prompt, saved_reasons);
                 spawn_agent_work(cx, async move {
-            agent_loop
-                .execute_run(profile_id, request, environment, controls)
-                .await
-        })}) else {return;};
+                    agent_loop
+                        .execute_run(profile_id, request, environment, controls)
+                        .await
+                })
+            }) else {
+                return;
+            };
             let stream = match run.await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(error)) => {
@@ -1586,6 +1693,7 @@ impl AgentSession {
             stop_acknowledged: None,
             stop_timeout: None,
             permission: permission_tx,
+            starting_turn: None,
             _events: events,
         });
         cx.notify();
@@ -1674,7 +1782,15 @@ impl AgentSession {
             self.apply_phase_event(super::phase::PhaseEvent::Done, cx);
         }
         self.finish_tracked_turn(agent_changes::TurnEnd::Interrupted, cx);
-        self.run = None;
+        // The agent ended before it got these messages, so the next run takes them.
+        if let Some(starting) = self.run.take().and_then(|run| run.starting_turn) {
+            for prompt in starting.prompts {
+                match &mut self.prompt_after_stop {
+                    Some(pending) => pending.merge(prompt),
+                    None => self.prompt_after_stop = Some(prompt),
+                }
+            }
+        }
         self.background_tasks.clear();
         self.known_tasks.clear();
         self.cancel_approvals(cx);
@@ -1739,4 +1855,8 @@ impl AgentSession {
         cx.notify();
         vec![std::mem::replace(&mut self.save_task, Task::ready(()))]
     }
+}
+
+fn snapshot_failed(error: &anyhow::Error) -> String {
+    format!("Could not save the pre-edit snapshot. Check disk space and retry. {error}")
 }

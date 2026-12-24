@@ -86,6 +86,7 @@ async fn a_background_subagent_runs_after_the_turn_that_spawned_it(cx: &mut Test
             stop_acknowledged: None,
             stop_timeout: None,
             permission: tokio::sync::watch::channel(PermissionMode::Ask).0,
+            starting_turn: None,
             _events: Task::ready(()),
         });
         for event in [
