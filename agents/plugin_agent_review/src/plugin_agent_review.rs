@@ -1,8 +1,12 @@
+mod checks_dialog;
 mod editor_hunks;
 mod markers;
+mod reading;
 mod review_panel;
 pub mod review_scene;
 mod rewind_dialog;
+mod rules_dialog;
+mod verifier;
 
 use std::{
     cell::RefCell,
@@ -103,6 +107,8 @@ pub(crate) struct ReviewState {
     background: Vec<Task<()>>,
     last_reject: Option<LastReject>,
     pub(crate) last_rewind: Option<rewind_dialog::LastRewind>,
+    pub(crate) verifier: Option<WeakEntity<verifier::Verifier>>,
+    pub(crate) signals: RefCell<verifier::SignalCache>,
     #[cfg(test)]
     samples: Vec<Duration>,
     #[cfg(test)]
@@ -196,6 +202,7 @@ impl Plugin for ReviewPlugin {
                 state.background.clear();
                 state.installs.clear();
                 state.editors.clear();
+                state.verifier = None;
                 notices
             };
             for notice in notices.into_iter().flatten() {
@@ -264,7 +271,29 @@ impl Plugin for ReviewPlugin {
             | ChangeEvent::KeptFileNeedsAttention { .. } => {}
         });
         context.effects().retain_subscription(events);
-        context.provide_foreground(&AGENT_CHANGES_SERVICE, tracker)?;
+        context.provide_foreground(&AGENT_CHANGES_SERVICE, tracker.clone())?;
+        match open_verifier(&tracker, cx) {
+            Ok(verifier) => {
+                let events = cx.subscribe(&tracker, {
+                    let verifier = verifier.clone();
+                    move |_, event, cx| {
+                        verifier.update(cx, |verifier, cx| verifier.tracker_changed(event, cx))
+                    }
+                });
+                context.effects().retain_subscription(events);
+                let opened = verifier.clone();
+                let projects = cx.observe_new::<project::Project>(move |_, _, cx| {
+                    let project = cx.weak_entity();
+                    opened.update(cx, |verifier, _| verifier.add_project(project));
+                });
+                context.effects().retain_subscription(projects);
+                #[cfg(not(test))]
+                verifier::clean_up_copies_daily(&verifier, cx);
+                state.borrow_mut().verifier = Some(verifier.downgrade());
+            }
+            // Review works without it.
+            Err(error) => log::error!("agents' changes can't be checked: {error:#}"),
+        }
         review_panel::register(context.effects(), cx);
 
         workspace_spi::register_commit_guard(context.effects(), cx, |paths, cx| {
@@ -277,17 +306,31 @@ impl Plugin for ReviewPlugin {
                 .map(|hunk| hunk.path.clone())
                 .collect::<HashSet<_>>()
                 .len();
+            let close = hunks
+                .iter()
+                .filter(|hunk| verifier::assess(hunk, cx).attention == reading::Attention::Close)
+                .count();
             Some(GuardBlock {
                 title: ui_text::text!(
                     id = "review.commit_guard.title",
                     "Review agent changes before committing"
                 ),
-                detail: ui_text::text!(
-                    id = "review.commit_guard.detail",
-                    "{count} unreviewed agent changes across {files} files.",
-                    count = hunks.len(),
-                    files = files
-                ),
+                detail: if close == 0 {
+                    ui_text::text!(
+                        id = "review.commit_guard.detail",
+                        "{count} unreviewed agent changes across {files} files.",
+                        count = hunks.len(),
+                        files = files
+                    )
+                } else {
+                    ui_text::text!(
+                        id = "review.commit_guard.detail_close",
+                        "{count} unreviewed agent changes across {files} files, {close} of them worth reading closely.",
+                        count = hunks.len(),
+                        files = files,
+                        close = close
+                    )
+                },
                 primary: Box::new(OpenReview { session_id: None }),
             })
         });
@@ -600,6 +643,26 @@ fn open_tracker(
         let _ = state;
         open_disk_tracker(cx)
     }
+}
+
+fn open_verifier(
+    tracker: &Entity<AgentChangeTracker>,
+    cx: &mut App,
+) -> Result<Entity<verifier::Verifier>> {
+    #[cfg(test)]
+    let (data, run) = (
+        // Tests that check something replace the verifier with one of their own.
+        tempfile::tempdir()?.keep(),
+        verifier::tests::unconfined(),
+    );
+    #[cfg(not(test))]
+    let (data, run) = (paths::data_dir().clone(), agent_evidence::sandboxed());
+    let store = std::sync::Arc::new(agent_evidence::EvidenceStore::open(
+        &agent_evidence::database_path(&data),
+    )?);
+    let ledger = tracker.read(cx).ledger();
+    let copies = data.join("agent-checks");
+    Ok(cx.new(|cx| verifier::Verifier::new(store, ledger, copies, run, cx)))
 }
 
 fn install_actions(cx: &mut App) {

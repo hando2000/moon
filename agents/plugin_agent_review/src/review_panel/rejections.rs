@@ -43,6 +43,7 @@ struct SavedReason {
 }
 
 struct NewReason {
+    decision: DecisionId,
     hunk: AgentHunk,
     abs_path: std::path::PathBuf,
     project_root: std::path::PathBuf,
@@ -72,6 +73,20 @@ async fn store_reason(
     cx: &mut gpui::AsyncApp,
 ) -> Result<(Option<NoteId>, Option<anyhow::Error>)> {
     let session = reason.hunk.session.clone();
+    let explained = cx.update(|cx| {
+        agent_changes(cx).map(|tracker| {
+            tracker.read(cx).explain_reject(
+                reason.decision,
+                reason.hunk.id,
+                reason.text.clone(),
+                cx,
+            )
+        })
+    });
+    if let Some(Err(error)) = futures::future::OptionFuture::from(explained).await {
+        // The history only feeds the person's own rules, so the agent is still told.
+        log::error!("could not keep a reject reason in the history: {error:#}");
+    }
     if let Some(note) = reason.replaces {
         forget_reason(&session, note, cx).await?;
     }
@@ -242,6 +257,7 @@ impl ReviewPanel {
         let project = workspace.read(cx).project().read(cx);
         let path = &card.hunk.path;
         Ok(Some(NewReason {
+            decision: card.decision,
             abs_path: project
                 .absolute_path(path, cx)
                 .context("the file is not in this project any more")?,

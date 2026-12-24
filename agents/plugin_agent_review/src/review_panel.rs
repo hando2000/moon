@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod evidence_tests;
+mod reading_order;
 mod rejections;
 #[cfg(test)]
 mod turn_tests;
@@ -14,6 +17,7 @@ use agent_changes::{
     SessionKey, agent_changes,
 };
 use agent_spi::{SessionHandle, session_directory};
+use anyhow::{Context as _, Result, ensure};
 use editor::Editor;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -28,14 +32,15 @@ use project::ProjectPath;
 use ui::{Button, ButtonSize, ButtonStyle, IconName, prelude::*};
 use util::ResultExt as _;
 
+use reading_order::{Frame, ReadingOrder};
 use rejections::{HunkSymbol, RejectedHunk};
 use turns::TurnReview;
+pub(crate) use turns::changed_row;
 
 use crate::review_scene::{
-    AUTO_CLOSE_DELAY, DiffHunkScene, FileMark, FileRowStatus, HunkHandlers, HunkPhase,
-    REVIEW_DONE_TOAST, ReviewBody, ReviewFileRow, ReviewHandlers, ReviewStats, ReviewTabScene,
-    SceneHandler, accept_fade_duration, diff_lines, reject_collapse_duration, review_tab,
-    transition_progress,
+    AUTO_CLOSE_DELAY, FileMark, FileRowStatus, HunkPhase, REVIEW_DONE_TOAST, ReviewBody,
+    ReviewFileRow, ReviewHandlers, ReviewStats, ReviewTabScene, SceneHandler, accept_fade_duration,
+    reject_collapse_duration, review_tab, transition_progress,
 };
 use crate::{NextTurn, PrevTurn, UndoRewind};
 use workspace::{Workspace, item::Item};
@@ -256,6 +261,8 @@ pub(crate) struct ReviewPanel {
     /// `None` for a change outside every symbol, or while the lookup runs.
     symbols: HashMap<HunkId, Option<HunkSymbol>>,
     symbol_session: Option<agent_symbols::SymbolSession>,
+    order: ReadingOrder,
+    verifier_subscription: Option<Subscription>,
 }
 
 impl ReviewPanel {
@@ -287,6 +294,8 @@ impl ReviewPanel {
             rejected: Vec::new(),
             symbols: HashMap::new(),
             symbol_session: None,
+            order: ReadingOrder::default(),
+            verifier_subscription: None,
         }
     }
 
@@ -318,6 +327,11 @@ impl ReviewPanel {
             );
             panel.update(cx, |panel, _| {
                 panel.tracker_subscription = Some(subscription)
+            });
+        }
+        if let Some(verifier) = crate::verifier::verifier(cx) {
+            panel.update(cx, |panel, cx| {
+                panel.verifier_subscription = Some(cx.observe(&verifier, |_, _, cx| cx.notify()));
             });
         }
         panel
@@ -441,7 +455,8 @@ impl ReviewPanel {
 
     fn select_first_pending(&mut self, cx: &App) {
         let hunks = self.hunks(cx);
-        if let Some(hunk) = preferred_hunk(hunks.as_slice()) {
+        self.order.reveal = true;
+        if let Some(hunk) = self.first_waiting(&hunks) {
             self.selected_path = Some(hunk.path.clone());
             self.selected_hunk = Some(hunk.id);
         } else {
@@ -634,27 +649,16 @@ impl ReviewPanel {
             log::error!("cannot send review feedback: the target hunk is no longer available");
             return;
         };
-        let Some(directory) = session_directory(cx) else {
-            log::error!("cannot send review feedback: agent session directory is unavailable");
-            return;
-        };
-        let api = directory.read(cx).0.clone();
-        let session = SessionHandle(hunk.session.session_id.clone());
-        if !api
-            .sessions(cx)
-            .iter()
-            .any(|candidate| candidate.handle == session)
-        {
-            log::error!("cannot send review feedback: agent session is no longer available");
-            return;
-        }
         let message = format!(
             "Review feedback for {} (hunk {}):\n{}",
             hunk.path.path.as_ref().as_unix_str(),
             hunk.id.0,
             feedback.trim()
         );
-        api.send_message(&session, message, cx);
+        if let Err(error) = send_to_agent(&hunk.session, message, cx) {
+            log::error!("cannot send review feedback: {error:#}");
+            return;
+        }
         self.feedback_editor.update(cx, |editor, cx| {
             editor.set_text("", window, cx);
         });
@@ -690,12 +694,14 @@ impl ReviewPanel {
         if let Some(target) = actionable.get(target_index) {
             self.selected_hunk = Some(target.id);
             self.selected_path = Some(target.path.clone());
+            self.order.reveal = true;
         }
     }
 
     fn navigate_file(&mut self, next: bool, cx: &App) {
         let hunks = self.hunks(cx);
         let mut files: Vec<_> = hunks.iter().map(|hunk| hunk.path.clone()).collect();
+        files.sort();
         files.dedup();
         if files.is_empty() {
             return;
@@ -712,6 +718,7 @@ impl ReviewPanel {
         let Some(path) = files.get(target_index) else {
             return;
         };
+        self.order.reveal = true;
         self.selected_path = Some(path.clone());
         self.selected_hunk = hunks
             .iter()
@@ -766,6 +773,7 @@ impl ReviewPanel {
                     if let Some(next) = next {
                         self.selected_hunk = Some(next.id);
                         self.selected_path = Some(next.path);
+                        self.order.reveal = true;
                     }
                 }
                 Err(error) => log::error!("accept review hunk failed: {error:#}"),
@@ -822,6 +830,20 @@ impl ReviewPanel {
             });
         }
     }
+}
+
+fn send_to_agent(session: &SessionKey, message: String, cx: &mut App) -> Result<()> {
+    let directory = session_directory(cx).context("agent chats are turned off")?;
+    let api = directory.read(cx).0.clone();
+    let session = SessionHandle(session.session_id.clone());
+    ensure!(
+        api.sessions(cx)
+            .iter()
+            .any(|candidate| candidate.handle == session),
+        "this agent's chat is closed, so it can't be told"
+    );
+    api.send_message(&session, message, cx);
+    Ok(())
 }
 
 impl EventEmitter<()> for ReviewPanel {}
@@ -1006,107 +1028,74 @@ impl Render for ReviewPanel {
             select_file.push(Some(Self::handler(cx, move |this, _, cx| {
                 this.selected_path = Some(path.clone());
                 this.selected_hunk = first_hunk;
+                this.order.reveal = true;
                 cx.notify();
             })));
         }
 
         let mut stats = review_stats(&hunks);
         stats.note = self.turns.check_note();
-        let mut hunk_scenes = Vec::new();
-        let mut hunk_handlers = Vec::new();
-        if let Some(file_hunks) = selected_path.as_ref().and_then(|path| files.get(path)) {
-            let file_name = selected_path
-                .as_ref()
-                .and_then(|path| path.path.file_name().map(|name| name.to_owned()))
-                .unwrap_or_default();
-            let mut file_hunks = file_hunks.clone();
-            self.find_symbols(&file_hunks, cx);
-            file_hunks.extend(
-                rejected
+        let mut numbers: HashMap<HunkId, usize> = HashMap::new();
+        for (path, file_hunks) in &files {
+            let mut in_file: Vec<_> = file_hunks.iter().collect();
+            in_file.extend(rejected.iter().filter(|card| {
+                card.path == *path && file_hunks.iter().all(|hunk| hunk.id != card.id)
+            }));
+            in_file.sort_by_key(|hunk| (hunk.baseline_range.start, hunk.id.0));
+            numbers.extend(
+                in_file
                     .iter()
-                    .filter(|card| {
-                        selected_path.as_ref() == Some(&card.path)
-                            && file_hunks.iter().all(|hunk| hunk.id != card.id)
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>(),
+                    .enumerate()
+                    .map(|(index, hunk)| (hunk.id, index + 1)),
             );
-            file_hunks.sort_by_key(|hunk| (hunk.baseline_range.start, hunk.id.0));
-            for (index, hunk) in file_hunks.iter().enumerate() {
-                let is_card = rejected.iter().any(|card| card.id == hunk.id);
-                let phase = self.hunk_phase(hunk, now, reduce_motion);
-                let Some(phase) = (if is_card {
-                    Some(HunkPhase::Rejected)
-                } else {
-                    phase
-                }) else {
-                    continue;
-                };
-                let rejection = (phase == HunkPhase::Rejected)
-                    .then(|| self.rejection_scene(hunk.id))
-                    .flatten();
-                let reason_input = rejection
-                    .as_ref()
-                    .and_then(|_| self.reason_input(hunk.id, window, cx));
-                let heading = self
-                    .symbols
-                    .get(&hunk.id)
-                    .and_then(Option::as_ref)
-                    .map(|symbol| symbol.heading.clone());
-                let lines = if matches!(phase, HunkPhase::Accepted | HunkPhase::Rejected) {
-                    Vec::new()
-                } else {
-                    agent_changes(cx)
-                        .and_then(|tracker| tracker.read(cx).hunk_text(hunk.id, cx))
-                        .map(|text| {
-                            diff_lines(&text.before, &text.after, hunk.baseline_range.start.row + 1)
-                        })
-                        .unwrap_or_default()
-                };
-                let id = hunk.id;
-                hunk_scenes.push(DiffHunkScene {
-                    id: format!("review-hunk-{}", id.0).into(),
-                    agent: registry.display_name(&hunk.session.provider),
-                    agent_icon: Some(registry.icon(&hunk.session.provider)),
-                    show_avatar: false,
-                    title: hunk_title_in(
-                        review_hunk_title(&file_name, index + 1, &hunk.status),
-                        heading,
-                        &hunk.status,
-                    ),
-                    stats: None,
-                    lines,
-                    phase,
-                    selected: selected_hunk == Some(id),
-                    reduce_motion,
-                    rejection,
-                });
-                hunk_handlers.push(HunkHandlers {
-                    accept: Some(Self::handler(cx, move |this, _, cx| {
-                        this.decide(id, true, cx)
-                    })),
-                    reject: Some(Self::handler(cx, move |this, _, cx| {
-                        this.decide(id, false, cx)
-                    })),
-                    keep_mine: Some(Self::handler(cx, move |this, _, cx| {
-                        this.resolve(id, Resolution::KeepMine, cx)
-                    })),
-                    take_agent: Some(Self::handler(cx, move |this, _, cx| {
-                        this.resolve(id, Resolution::TakeAgent, cx)
-                    })),
-                    select: is_actionable(&hunk.status).then(|| {
-                        Self::handler(cx, move |this, _, cx| {
-                            this.selected_hunk = Some(id);
-                            cx.notify();
-                        })
-                    }),
-                    open_review: None,
-                    undo: is_card
-                        .then(|| Self::handler(cx, move |this, _, cx| this.undo_rejection(id, cx))),
-                    reason_input: reason_input.map(Into::into),
-                });
-            }
         }
+        let mut listed = hunks.clone();
+        listed.extend(
+            rejected
+                .iter()
+                .filter(|card| hunks.iter().all(|hunk| hunk.id != card.id))
+                .cloned(),
+        );
+        let frame = Frame {
+            now,
+            reduce_motion,
+            selected: selected_hunk,
+        };
+        let (cards, section_handlers, hunk_handlers) = if self.order.by_file {
+            listed.retain(|hunk| selected_path.as_ref() == Some(&hunk.path));
+            listed.sort_by_key(|hunk| (hunk.baseline_range.start, hunk.id.0));
+            self.find_symbols(&listed, cx);
+            let mut scenes = Vec::new();
+            let mut hunk_handlers = Vec::new();
+            for hunk in &listed {
+                let number = numbers.get(&hunk.id).copied().unwrap_or(1);
+                if let Some((scene, handlers)) = self.hunk_card(hunk, number, frame, window, cx) {
+                    if self.order.reveal && selected_hunk == Some(hunk.id) {
+                        self.order.scroll.scroll_to_item(scenes.len());
+                    }
+                    scenes.push(scene);
+                    hunk_handlers.push(handlers);
+                }
+            }
+            self.order.reveal = false;
+            (ReviewBody::Hunks(scenes), Vec::new(), hunk_handlers)
+        } else {
+            listed.sort_by(|left, right| {
+                (&left.path, left.baseline_range.start, left.id.0).cmp(&(
+                    &right.path,
+                    right.baseline_range.start,
+                    right.id.0,
+                ))
+            });
+            let (sections, section_handlers, hunk_handlers) =
+                self.sections(&listed, &numbers, frame, window, cx);
+            (
+                ReviewBody::Sections(sections),
+                section_handlers,
+                hunk_handlers,
+            )
+        };
+        let (verdict, check_handlers) = self.check_scene(cx).unzip();
         if !self.transitions.is_empty() {
             window.request_animation_frame();
         }
@@ -1128,7 +1117,7 @@ impl Render for ReviewPanel {
         } else if settled {
             ReviewBody::Complete
         } else {
-            ReviewBody::Hunks(hunk_scenes)
+            cards
         };
         let turns = self.turns_scene();
         let mut select_turn = Vec::new();
@@ -1148,6 +1137,7 @@ impl Render for ReviewPanel {
             stats,
             why: self.turns.why(),
             check: self.turns.check(),
+            verdict,
             body,
             error: self.batch_error.clone().map(SharedString::from),
             hints: ReviewTabScene::default_hints(),
@@ -1169,6 +1159,9 @@ impl Render for ReviewPanel {
             })),
             undo_rewind: Some(Rc::new(|_, cx| cx.dispatch_action(&UndoRewind))),
             hunks: hunk_handlers,
+            sections: section_handlers,
+            check: check_handlers.unwrap_or_default(),
+            scroll: Some(self.order.scroll.clone()),
             undo: Some(Self::handler(cx, |this, _, cx| this.undo_review(cx))),
             commit: Some(Rc::new(|window, cx| {
                 match cx.build_action("git_panel::OpenCommitWithDraft", None) {
@@ -1204,10 +1197,10 @@ impl Render for ReviewPanel {
                 }
                 cx.stop_propagation();
             }))
-            .on_action(cx.listener(|this, _: &RejectHunk, _, cx| {
+            .on_action(cx.listener(|this, _: &RejectHunk, window, cx| {
                 this.note_interaction();
                 if let Some(hunk) = this.selected_actionable_hunk(cx) {
-                    this.decide(hunk.id, false, cx);
+                    this.reject_with_related(hunk.id, window, cx);
                 }
                 cx.stop_propagation();
             }))
@@ -1923,7 +1916,7 @@ mod tests {
                     scene.id = format!("cell-{index}").into();
                     cells = cells.child(diff_hunk(
                         &scene,
-                        &HunkHandlers::default(),
+                        &crate::review_scene::HunkHandlers::default(),
                         HunkSurface::Editor,
                         cx,
                     ));
