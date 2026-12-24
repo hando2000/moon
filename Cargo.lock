@@ -162,6 +162,7 @@ dependencies = [
  "anyhow",
  "collections",
  "futures",
+ "globset",
  "gpui",
  "imara-diff",
  "libc",
@@ -170,6 +171,7 @@ dependencies = [
  "parking_lot",
  "project",
  "proptest",
+ "regex",
  "serde_json",
  "sha2 0.10.9",
  "sqlez",
@@ -298,6 +300,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent_evidence"
+version = "0.1.0"
+dependencies = [
+ "agent_changes",
+ "agent_sandbox",
+ "agent_spi",
+ "anyhow",
+ "collections",
+ "futures",
+ "ignore",
+ "log",
+ "parking_lot",
+ "regex",
+ "serde_json",
+ "sha2 0.10.9",
+ "smol",
+ "sqlez",
+ "tempfile",
+]
+
+[[package]]
 name = "agent_harness"
 version = "0.1.0"
 dependencies = [
@@ -387,6 +410,7 @@ dependencies = [
  "futures",
  "libc",
  "log",
+ "parking_lot",
  "paths",
  "proc-macro2",
  "sha2 0.10.9",
@@ -9844,12 +9868,14 @@ name = "plugin_agent_review"
 version = "0.1.0"
 dependencies = [
  "agent_changes",
+ "agent_evidence",
  "agent_sandbox",
  "agent_spi",
  "agent_symbols",
  "anyhow",
  "assets",
  "editor",
+ "futures",
  "gpui",
  "language",
  "log",
@@ -9860,6 +9886,7 @@ dependencies = [
  "paths",
  "plugin_agent_fake",
  "project",
+ "regex",
  "serde_json",
  "settings",
  "smallvec",

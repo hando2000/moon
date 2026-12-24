@@ -22,14 +22,16 @@ use util::ResultExt as _;
 
 use crate::{
     AgentChangeTracker, AgentHunk, BaselineSource, ChangeEvent, ChangeTrackerBackend,
-    ConflictSource, DecisionId, HunkFilter, HunkId, HunkStatus, HunkText, KeptFileIssue, NewNote,
-    NoteId, OverlayNote, PieceStats, Resolution, ReviewEpoch, RewindFailed, RewindFile,
-    RewindOutcome, RewindPlan, SessionKey, StoredTurnRecord, TurnEnd, TurnId, TurnSummary,
+    ConflictSource, DecidedChange, DecisionId, FileWithout, HunkFilter, HunkId, HunkStatus,
+    HunkText, KeptFileIssue, NewNote, NoteId, OverlayNote, PieceStats, Resolution, ReviewEpoch,
+    RewindFailed, RewindFile, RewindOutcome, RewindPlan, SessionKey, StoredTurnRecord, TurnEnd,
+    TurnId, TurnStart, TurnSummary, Verdict,
     baseline::TurnBaselines,
     checkpoints::{
         COMMAND_FILE_LIMIT, FileState, MISSING, NotCapturedReason, Outsider, SettledFile,
         content_hash, plan_rewind, read_state,
     },
+    history::DecisionKey,
     layers::{FileDecision, FileLayers},
     ledger::{Ledger, LedgerSnapshot, StoredSession, crash_point},
     review::{LayerId, Origin, ReviewStatus},
@@ -360,6 +362,17 @@ impl State {
         })
     }
 
+    /// Whether a decision that leaves `after` undoes everything about a file an agent created.
+    fn leaves_no_file(&self, path: &Path, after: &FileLayers) -> bool {
+        after.current().is_empty()
+            && self.files.get(path).is_some_and(|file| {
+                after.layers().iter().all(|layer| {
+                    file.info.get(&layer.id).is_some_and(|info| info.created)
+                        && layer.review.baseline().is_empty()
+                })
+            })
+    }
+
     /// Queue a save of the file; the receiver gets its outcome.
     fn queue_save(
         &mut self,
@@ -504,6 +517,8 @@ pub struct DiskBackend {
     resolver: Rc<dyn PathResolver>,
     state: Rc<RefCell<State>>,
     writes: mpsc::UnboundedSender<LedgerWrite>,
+    /// Sets this opening of the ledger apart in the decision history.
+    run: String,
     /// The latest recorded agent write, turn end or rewind. Each one waits for the one before,
     /// so two writes to a file are never applied out of order.
     last_agent_write: LastStep,
@@ -646,6 +661,13 @@ impl DiskBackend {
             resolver,
             state: Rc::new(RefCell::new(state)),
             writes,
+            run: format!(
+                "{:x}-{:x}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_nanos()),
+                std::process::id()
+            ),
             last_agent_write: Rc::default(),
             write_hooks: RefCell::new(Arc::new(WriteHooks::default())),
             trash: Arc::new(crate::ledger::move_to_trash),
@@ -946,6 +968,84 @@ impl DiskBackend {
                 mode: None,
             })
             .collect())
+    }
+
+    /// The changes at `places` as the history keeps them.
+    fn decided(
+        &self,
+        ids: &[HunkId],
+        places: &[(PathBuf, LayerId, usize)],
+        verdict: Verdict,
+    ) -> Vec<(HunkId, DecidedChange)> {
+        let state = self.state.borrow();
+        let decided_at = unix_now();
+        ids.iter()
+            .zip(places)
+            .filter_map(|(id, (path, layer, index))| {
+                let file = state.files.get(path)?;
+                let session = &file.info.get(layer)?.session;
+                let review = &file
+                    .layers
+                    .layers()
+                    .iter()
+                    .find(|entry| entry.id == *layer)?
+                    .review;
+                let (before, after) = review.hunk_text(*index)?;
+                let row = review.hunks().get(*index)?.current_lines.start as u32;
+                let turn = state
+                    .turn_files
+                    .iter()
+                    .filter(|(_, (owner, files))| owner == session && files.contains(path))
+                    .map(|(turn, _)| turn.0)
+                    .max();
+                Some((
+                    *id,
+                    DecidedChange {
+                        abs_path: path.clone(),
+                        row,
+                        before,
+                        after,
+                        verdict,
+                        reason: None,
+                        provider: session.provider.to_string().into(),
+                        session: session.session_id.clone(),
+                        turn,
+                        decided_at,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// The history is a by-product: when it cannot be written, the decision still stands.
+    fn remember_decided(
+        &self,
+        id: DecisionId,
+        changes: Vec<(HunkId, DecidedChange)>,
+        cx: &App,
+    ) -> Task<()> {
+        let key = DecisionKey::new(&self.run, id);
+        let recorded = self.query(cx, move |ledger| ledger.record_decided(&key, &changes));
+        cx.background_spawn(async move {
+            recorded.await.log_err();
+        })
+    }
+
+    fn remember_rejected(
+        &self,
+        decided: Task<Result<DecisionId>>,
+        changes: Vec<(HunkId, DecidedChange)>,
+        cx: &mut Context<AgentChangeTracker>,
+    ) -> Task<Result<DecisionId>> {
+        let ledger = self.ledger.clone();
+        let run = self.run.clone();
+        cx.background_spawn(async move {
+            let id = decided.await?;
+            ledger
+                .record_decided(&DecisionKey::new(&run, id), &changes)
+                .log_err();
+            Ok(id)
+        })
     }
 
     fn ensure_rejectable(&self, places: &[(PathBuf, LayerId, usize)]) -> Result<()> {
@@ -1296,13 +1396,7 @@ impl Handles {
                     } = file;
                     let delete = match existence {
                         Some((_, exists_after)) => !exists_after,
-                        None => state.files.get(path).is_some_and(|file| {
-                            decision.after.current().is_empty()
-                                && decision.after.layers().iter().all(|layer| {
-                                    file.info.get(&layer.id).is_some_and(|info| info.created)
-                                        && layer.review.baseline().is_empty()
-                                })
-                        }),
+                        None => state.leaves_no_file(path, &decision.after),
                     };
                     (
                         path.clone(),
@@ -2443,6 +2537,61 @@ impl ChangeTrackerBackend for DiskBackend {
         })
     }
 
+    fn without(&self, ids: &[HunkId]) -> Result<Vec<FileWithout>> {
+        let places = self.locate(ids)?;
+        self.ensure_rejectable(&places)?;
+        let files = self.plan(&places, |layers, layer, indices| {
+            layers.reject(layer, indices)
+        })?;
+        let state = self.state.borrow();
+        Ok(files
+            .into_iter()
+            .map(|file| {
+                let after = file.decision.after;
+                FileWithout {
+                    text: (!state.leaves_no_file(&file.path, &after))
+                        .then(|| after.current().to_owned()),
+                    abs_path: file.path,
+                }
+            })
+            .collect())
+    }
+
+    fn unfinished_elsewhere(&self, session: &SessionKey, cx: &App) -> Vec<AgentHunk> {
+        let working: HashSet<SessionKey> = self
+            .state
+            .borrow()
+            .turns
+            .values()
+            .map(|(owner, _)| owner.clone())
+            .filter(|owner| owner != session)
+            .collect();
+        if working.is_empty() {
+            return Vec::new();
+        }
+        self.hunks(HunkFilter::PendingOnly, cx)
+            .into_iter()
+            .filter(|hunk| working.contains(&hunk.session))
+            .collect()
+    }
+
+    fn turn_start(&self, turn: TurnId, cx: &App) -> Task<Result<TurnStart>> {
+        self.query(cx, move |ledger| ledger.turn_start(turn))
+    }
+
+    fn explain_reject(
+        &self,
+        decision: DecisionId,
+        hunk: HunkId,
+        reason: String,
+        cx: &App,
+    ) -> Task<Result<()>> {
+        let key = DecisionKey::new(&self.run, decision);
+        self.query(cx, move |ledger| {
+            ledger.explain_decided(&key, hunk, &reason)
+        })
+    }
+
     fn open_review_epoch(
         &self,
         session: SessionKey,
@@ -2480,11 +2629,13 @@ impl ChangeTrackerBackend for DiskBackend {
         ensure!(!ids.is_empty(), "no hunks given");
         let places = self.locate(ids)?;
         self.check_epoch(epoch, &places)?;
+        let decided = self.decided(ids, &places, Verdict::Accepted);
         let files = self.plan(&places, |layers, layer, indices| {
             layers.accept(layer, indices)
         })?;
         // Accept never changes a file's text, so it needs no disk write and completes now.
         let id = self.state.borrow_mut().commit(&self.saver, epoch, &files)?;
+        self.remember_decided(id, decided, cx).detach();
         cx.emit(ChangeEvent::DecisionApplied { id });
         self.emit_changed(files.into_iter().map(|file| file.path).collect(), cx);
         Ok(id)
@@ -2501,12 +2652,16 @@ impl ChangeTrackerBackend for DiskBackend {
             let places = self.locate(ids)?;
             self.check_epoch(epoch, &places)?;
             self.ensure_rejectable(&places)?;
-            self.plan(&places, |layers, layer, indices| {
+            let files = self.plan(&places, |layers, layer, indices| {
                 layers.reject(layer, indices)
-            })
+            })?;
+            Ok((files, self.decided(ids, &places, Verdict::Rejected)))
         })();
         match planned {
-            Ok(files) => self.handles().apply(Some(epoch), files, None, "reject", cx),
+            Ok((files, decided)) => {
+                let applied = self.handles().apply(Some(epoch), files, None, "reject", cx);
+                self.remember_rejected(applied, decided, cx)
+            }
             Err(error) => Task::ready(Err(error)),
         }
     }
@@ -2524,22 +2679,37 @@ impl ChangeTrackerBackend for DiskBackend {
             if matches!(how, Resolution::RestoreBaseline) {
                 self.ensure_rejectable(&places)?;
             }
-            self.plan(&places, |layers, layer, indices| {
+            let files = self.plan(&places, |layers, layer, indices| {
                 let index = indices.first().copied().context("no hunk given")?;
                 layers.resolve(layer, index, how)
-            })
+            })?;
+            // Keeping their own text is not a verdict on the agent's, which it no longer shows.
+            let decided = match how {
+                Resolution::RestoreBaseline => self.decided(&[id], &places, Verdict::Rejected),
+                Resolution::KeepMine | Resolution::TakeAgent => Vec::new(),
+            };
+            Ok((files, decided))
         })();
         match planned {
-            Ok(files) => self
-                .handles()
-                .apply(Some(epoch), files, None, "resolve", cx),
+            Ok((files, decided)) => {
+                let applied = self
+                    .handles()
+                    .apply(Some(epoch), files, None, "resolve", cx);
+                self.remember_rejected(applied, decided, cx)
+            }
             Err(error) => Task::ready(Err(error)),
         }
     }
 
     fn undo(&self, id: DecisionId, cx: &mut Context<AgentChangeTracker>) -> Task<Result<()>> {
         let task = self.handles().undo(id, cx);
-        cx.background_spawn(async move { task.await.map(|_| ()) })
+        let ledger = self.ledger.clone();
+        let key = DecisionKey::new(&self.run, id);
+        cx.background_spawn(async move {
+            task.await?;
+            ledger.forget_decided(&key).log_err();
+            Ok(())
+        })
     }
 
     fn undo_last(

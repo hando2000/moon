@@ -1,4 +1,10 @@
-use std::path::{Component, Path, PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Component, Path, PathBuf},
+    sync::LazyLock,
+};
+
+use parking_lot::RwLock;
 
 use crate::build_code;
 
@@ -53,6 +59,30 @@ pub enum ProtectedPath {
     /// Git hooks, CI, or a script that one of them runs.
     Automation,
     AgentSettings,
+    /// The person locked this test, so that an agent cannot change what counts as right.
+    LockedTest,
+}
+
+/// Tests the person locked, by project root, as folded paths relative to it.
+static LOCKED_TESTS: LazyLock<RwLock<HashMap<PathBuf, HashSet<PathBuf>>>> =
+    LazyLock::new(RwLock::default);
+
+/// Replaces the locked tests of the project at `root`, a real path. `tests` are relative to it.
+pub fn set_locked_tests<'a>(root: &Path, tests: impl IntoIterator<Item = &'a Path>) {
+    let tests: HashSet<PathBuf> = tests.into_iter().map(folded).collect();
+    let mut locked = LOCKED_TESTS.write();
+    if tests.is_empty() {
+        locked.remove(root);
+    } else {
+        locked.insert(root.to_path_buf(), tests);
+    }
+}
+
+fn is_locked_test(root: &Path, relative: &Path) -> bool {
+    LOCKED_TESTS
+        .read()
+        .get(root)
+        .is_some_and(|tests| tests.contains(relative))
 }
 
 /// Classifies a resolved path inside the project by its name and by what the project's own
@@ -66,6 +96,9 @@ pub fn classify_path(root: &Path, path: &Path) -> Option<ProtectedPath> {
 /// The part of [`classify_path`] that needs no files.
 pub fn classify_name(root: &Path, path: &Path) -> Option<ProtectedPath> {
     let relative = folded(path.strip_prefix(root).ok()?);
+    if is_locked_test(root, &relative) {
+        return Some(ProtectedPath::LockedTest);
+    }
     let names = relative
         .components()
         .map(|component| component.as_os_str().to_string_lossy())
@@ -189,6 +222,27 @@ mod tests {
         ] {
             assert_eq!(classify_path(root, &root.join(path)), expected, "{path}");
         }
+    }
+
+    #[test]
+    fn a_locked_test_is_protected_until_it_is_unlocked() {
+        let root = Path::new("/locked-tests");
+        let test = Path::new("tests/retry.rs");
+        set_locked_tests(root, [test]);
+        for path in ["tests/retry.rs", "Tests/Retry.rs"] {
+            assert_eq!(
+                classify_path(root, &root.join(path)),
+                Some(ProtectedPath::LockedTest),
+                "{path}"
+            );
+        }
+        assert_eq!(classify_path(root, &root.join("tests/other.rs")), None);
+        assert_eq!(
+            classify_name(Path::new("/other"), &Path::new("/other").join(test)),
+            None
+        );
+        set_locked_tests(root, []);
+        assert_eq!(classify_path(root, &root.join(test)), None);
     }
 
     #[test]

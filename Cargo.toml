@@ -17,6 +17,7 @@ members = [
     "agents/agent_spi",
     "agents/agent_symbols",
     "agents/agent_changes",
+    "agents/agent_evidence",
     "agents/agent_eval",
     "agents/agent_ui",
     "crates/askpass",
@@ -242,6 +243,7 @@ agent_pieces = { path = "agents/agent_pieces" }
 agent_spi = { path = "agents/agent_spi" }
 agent_symbols = { path = "agents/agent_symbols" }
 agent_changes = { path = "agents/agent_changes" }
+agent_evidence = { path = "agents/agent_evidence" }
 agent_ui = { path = "agents/agent_ui" }
 moon_metrics = { path = "crates/moon_metrics" }
 moon_notify = { path = "crates/moon_notify" }

@@ -14,7 +14,7 @@ use sha2::{Digest as _, Sha256};
 use sqlez::connection::Connection;
 
 use crate::{
-    DecisionId, SessionKey, TurnId,
+    DecisionId, FileWithout, SessionKey, TurnId, TurnStart,
     baseline::{SHADOW_FILE_LIMIT, SHADOW_TOTAL_LIMIT},
     ledger::{BlobKey, Ledger, StoredSession, path_text},
 };
@@ -543,7 +543,7 @@ impl Ledger {
         self.checkpoints_error.as_deref()
     }
 
-    fn ensure_checkpoints(&self) -> Result<()> {
+    pub(crate) fn ensure_checkpoints(&self) -> Result<()> {
         if let Some(error) = &self.checkpoints_error {
             bail!("checkpoints are off: {error}");
         }
@@ -814,6 +814,31 @@ impl Ledger {
                 "{SELECT_CHECKPOINTS} WHERE turn_files.turn_id = ?"
             ))?(turn)?;
         Ok(rows.into_iter().map(checkpoint).collect())
+    }
+
+    /// What the files a turn changed held when it began.
+    pub fn turn_start(&self, turn: TurnId) -> Result<TurnStart> {
+        self.ensure_checkpoints()?;
+        let mut start = TurnStart::default();
+        for (abs_path, checkpoint) in self.checkpoints_of(turn.0)? {
+            if checkpoint.not_captured.is_some() {
+                start.unknown.push(abs_path);
+            } else if checkpoint.before_hash == MISSING {
+                start.files.push(FileWithout {
+                    abs_path,
+                    text: None,
+                });
+            } else {
+                let text = self.text_blob(&BlobKey(checkpoint.before_hash))?;
+                start.files.push(FileWithout {
+                    abs_path,
+                    text: Some(text),
+                });
+            }
+        }
+        start.files.sort_by(|a, b| a.abs_path.cmp(&b.abs_path));
+        start.unknown.sort();
+        Ok(start)
     }
 
     /// The other session that left exactly this content in the file since `turn` began, if any.
