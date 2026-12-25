@@ -51,7 +51,7 @@ use workspace::{
 
 const DEBUG_PANEL_KEY: &str = "DebugPanel";
 /// Where "Learn about debug configs" goes; the same page the old Debugger Docs button opened.
-const DEBUG_CONFIGS_DOCS_URL: &str = "https://github.com/handonn2000/moon";
+const DEBUG_CONFIGS_DOCS_URL: &str = "https://github.com/hando2000/moon";
 
 pub struct DebugPanel {
     active_session: Option<Entity<DebugSession>>,
@@ -669,7 +669,7 @@ impl DebugPanel {
         let documentation_button = || {
             IconButton::new("debug-open-documentation", IconName::CircleHelp)
                 .icon_size(IconSize::Small)
-                .on_click(move |_, _, cx| cx.open_url("https://github.com/handonn2000/moon"))
+                .on_click(move |_, _, cx| cx.open_url("https://github.com/hando2000/moon"))
                 .tooltip(Tooltip::text(ui_text::text!("Open Documentation")))
         };
 

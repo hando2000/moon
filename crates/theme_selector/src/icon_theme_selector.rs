@@ -333,7 +333,7 @@ impl PickerDelegate for IconThemeSelectorDelegate {
                                 .color(Color::Muted),
                         )
                         .on_click(|_event, _window, cx| {
-                            cx.open_url("https://github.com/handonn2000/moon");
+                            cx.open_url("https://github.com/hando2000/moon");
                         }),
                 )
                 .child(

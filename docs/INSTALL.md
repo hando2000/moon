@@ -9,7 +9,7 @@ Moon targets macOS (Apple Silicon / `aarch64`). Release builds are ad-hoc signed
 Installing with `curl` does not go through a web browser, so macOS does not attach a `com.apple.quarantine` attribute:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hando2000/moon/main/script/install.sh | sh
 ```
 
 - Downloads `Moon-aarch64.tar.gz` and `SHA256SUMS.txt` from the latest GitHub Release (or pin a release with `MOON_VERSION=0.1.0`).
@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/instal
 To uninstall:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/hando2000/moon/main/script/install.sh | sh -s -- --uninstall
 ```
 
 ### Homebrew

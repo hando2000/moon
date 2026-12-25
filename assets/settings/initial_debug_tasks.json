@@ -1,7 +1,7 @@
 // Some example tasks for common languages.
 //
 // For more documentation on how to configure debug tasks,
-// see: https://github.com/handonn2000/moon
+// see: https://github.com/hando2000/moon
 [
   {
     "label": "Debug active Python file",

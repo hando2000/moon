@@ -23,7 +23,7 @@
 Moon is a Rust code editor that draws its whole UI on the GPU. It runs the coding agents you already use, Claude Code, Codex, OpenCode, Antigravity, Grok and DeepSeek, side by side in one window. Every edit an agent makes is tracked hunk by hunk, and you accept or reject it before it is yours.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hando2000/moon/main/script/install.sh | sh
 ```
 
 ## Why Moon
@@ -138,15 +138,15 @@ Moon runs on macOS with Apple Silicon (`aarch64`). Builds are ad-hoc signed, not
 ### Install script (recommended)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hando2000/moon/main/script/install.sh | sh
 ```
 
-The script downloads `Moon-aarch64.tar.gz` from the latest [GitHub Release](https://github.com/handonn2000/moon/releases), checks its SHA-256 (and its minisign signature if `minisign` is installed), installs `Moon.app` into `/Applications` (or `~/Applications` if `/Applications` is not writable) and links the CLI to `~/.local/bin/moon`.
+The script downloads `Moon-aarch64.tar.gz` from the latest [GitHub Release](https://github.com/hando2000/moon/releases), checks its SHA-256 (and its minisign signature if `minisign` is installed), installs `Moon.app` into `/Applications` (or `~/Applications` if `/Applications` is not writable) and links the CLI to `~/.local/bin/moon`.
 
 To install a specific version, set `MOON_VERSION`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | MOON_VERSION=0.5.0 sh
+curl -fsSL https://raw.githubusercontent.com/hando2000/moon/main/script/install.sh | MOON_VERSION=0.4.0 sh
 ```
 
 If `moon` is not found in your terminal afterwards, add `~/.local/bin` to your `PATH`:
@@ -170,7 +170,7 @@ The cask installs `Moon.app`, links the `moon` CLI and clears the quarantine fla
 
 ### Manual download (DMG)
 
-1. Download `Moon-aarch64.dmg` from the [Releases page](https://github.com/handonn2000/moon/releases).
+1. Download `Moon-aarch64.dmg` from the [Releases page](https://github.com/hando2000/moon/releases).
 2. Open the DMG and drag `Moon.app` into `/Applications`.
 3. Clear the quarantine flag before the first launch (see below).
 
@@ -200,7 +200,7 @@ Moon checks GitHub Releases at launch and every 12 hours, downloads a new versio
 #### Installed with the script
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/hando2000/moon/main/script/install.sh | sh -s -- --uninstall
 ```
 
 This removes `Moon.app` (from `/Applications` or `~/Applications`) and the `~/.local/bin/moon` CLI link. Your settings and data are kept.
@@ -243,7 +243,7 @@ This does not touch the agent CLIs themselves or their sign-ins.
 Install the [build prerequisites](docs/INSTALL.md#development-build): Rust via rustup, Xcode command line tools and Homebrew `lld`. The repository pins the Rust toolchain.
 
 ```sh
-git clone https://github.com/handonn2000/moon.git
+git clone https://github.com/hando2000/moon.git
 cd moon
 make run
 ```

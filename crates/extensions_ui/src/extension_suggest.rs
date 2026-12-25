@@ -121,7 +121,7 @@ const SUGGESTIONS_BY_LANGUAGE: &[LanguageSuggestion] = &[LanguageSuggestion {
     ],
     title: "Emmet is available for this file",
     description: "Emmet expands abbreviations such as `ul>li*3` into HTML and `m10` into CSS.",
-    docs_url: "https://github.com/handonn2000/moon",
+    docs_url: "https://github.com/hando2000/moon",
     install_message: "Install Emmet",
 }];
 

@@ -3,9 +3,9 @@ AppId={#AppId}
 AppName={#AppName}
 AppVerName={#AppDisplayName}
 AppPublisher=handonn2000
-AppPublisherURL=https://github.com/handonn2000/moon
-AppSupportURL=https://github.com/handonn2000/moon/issues
-AppUpdatesURL=https://github.com/handonn2000/moon/releases
+AppPublisherURL=https://github.com/hando2000/moon
+AppSupportURL=https://github.com/hando2000/moon/issues
+AppUpdatesURL=https://github.com/hando2000/moon/releases
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 DisableReadyPage=yes
@@ -1591,7 +1591,7 @@ begin
     exit;
   RegWriteStringValue(HKCU, 'Software\{#RegValueName}', StaleInstallDirValue, ExtractFileDir(ExpandConstant('{src}')));
   if MsgBox(CustomMessage('UpdateNeedsReinstall'), mbInformation, MB_YESNO) = IDYES then
-    ShellExec('open', 'https://github.com/handonn2000/moon/releases/latest', '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
+    ShellExec('open', 'https://github.com/hando2000/moon/releases/latest', '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
   Abort;
 end;
 

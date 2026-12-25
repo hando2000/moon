@@ -449,13 +449,13 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action(
                     ui_text::text!("Documentation"),
                     super::OpenBrowser {
-                        url: "https://github.com/handonn2000/moon/tree/main/docs".into(),
+                        url: "https://github.com/hando2000/moon/tree/main/docs".into(),
                     },
                 ),
                 MenuItem::action(
                     ui_text::text!("Moon Repository"),
                     super::OpenBrowser {
-                        url: "https://github.com/handonn2000/moon".into(),
+                        url: "https://github.com/hando2000/moon".into(),
                     },
                 ),
             ],

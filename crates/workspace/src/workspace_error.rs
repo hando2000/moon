@@ -198,7 +198,7 @@ impl WorkspaceError for PortalError {
     fn primary_action(&self) -> ErrorAction {
         ErrorAction::link(
             ui_text::text!("See docs"),
-            "https://github.com/handonn2000/moon",
+            "https://github.com/hando2000/moon",
         )
     }
 }

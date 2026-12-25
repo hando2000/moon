@@ -1376,7 +1376,7 @@ pub mod simple_message_notification {
                     ErrorSeverity::Critical
                 }
                 fn primary_action(&self) -> ErrorAction {
-                    ErrorAction::link("See Docs", "https://github.com/handonn2000/moon")
+                    ErrorAction::link("See Docs", "https://github.com/hando2000/moon")
                 }
             }
 
@@ -1393,7 +1393,7 @@ pub mod simple_message_notification {
                 fn primary_action(&self) -> ErrorAction {
                     ErrorAction::link(
                         "Update Moon",
-                        "https://github.com/handonn2000/moon/releases",
+                        "https://github.com/hando2000/moon/releases",
                     )
                 }
                 fn secondary_action(&self) -> Option<ErrorAction> {

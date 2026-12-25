@@ -2850,7 +2850,7 @@ impl RemoteServerProjects {
                                                     .size(IconSize::XSmall),
                                             )
                                             .on_click(|_, _, cx| {
-                                                cx.open_url("https://github.com/handonn2000/moon");
+                                                cx.open_url("https://github.com/hando2000/moon");
                                             }),
                                     ),
                             )

@@ -5,8 +5,8 @@ set -eu
 # browser (so macOS does not attach a quarantine attribute).
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | sh -s -- --uninstall
+#   curl -fsSL https://raw.githubusercontent.com/hando2000/moon/main/script/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/hando2000/moon/main/script/install.sh | sh -s -- --uninstall
 #
 # Optional environment variables:
 #   MOON_VERSION=0.1.0        Install a specific release tag (default: latest)
@@ -398,7 +398,7 @@ main() {
     platform="$(uname -s)"
     arch="$(uname -m)"
     channel="${MOON_CHANNEL:-${ZED_CHANNEL:-stable}}"
-    repo="handonn2000/moon"
+    repo="hando2000/moon"
     raw_version="${MOON_VERSION:-${ZED_VERSION:-latest}}"
     version="${raw_version#v}"
     bundle_path="${MOON_BUNDLE_PATH:-${ZED_BUNDLE_PATH:-}}"
