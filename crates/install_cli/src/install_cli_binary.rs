@@ -18,7 +18,7 @@ actions!(
 );
 
 const CANT_INSTALL_DOCS_URL: &str =
-    "https://github.com/handonn2000/moon/blob/main/docs/INSTALL.md#command-line";
+    "https://github.com/hando2000/moon/blob/main/docs/INSTALL.md#command-line";
 
 /// Attempts to install the CLI symlink. Returns the installed path on success,
 /// or `None` if the user dismissed the macOS administrator authentication

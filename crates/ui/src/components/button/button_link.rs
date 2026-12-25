@@ -91,7 +91,7 @@ impl Component for ButtonLink {
             .child(
                 example_group(vec![single_example(
                     "Simple",
-                    ButtonLink::new("Moon", "https://github.com/handonn2000/moon").into_any_element(),
+                    ButtonLink::new("Moon", "https://github.com/hando2000/moon").into_any_element(),
                 )])
                 .vertical(),
             )

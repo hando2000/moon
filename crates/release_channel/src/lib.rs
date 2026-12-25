@@ -7,7 +7,7 @@ use std::{env, str::FromStr, sync::LazyLock};
 use gpui::{App, Global};
 use semver::Version;
 
-const MOON_DOCS_URL: &str = "https://github.com/handonn2000/moon";
+const MOON_DOCS_URL: &str = "https://github.com/hando2000/moon";
 
 /// stable | dev
 pub static RELEASE_CHANNEL_NAME: LazyLock<String> = LazyLock::new(|| {
@@ -246,12 +246,12 @@ mod tests {
     fn test_docs_url_for_release_channel() {
         assert_eq!(
             ReleaseChannel::Dev.docs_url("settings"),
-            "https://github.com/handonn2000/moon"
+            "https://github.com/hando2000/moon"
         );
         assert_eq!(
             ReleaseChannel::Stable.docs_url("settings"),
-            "https://github.com/handonn2000/moon"
+            "https://github.com/hando2000/moon"
         );
-        assert_eq!(ReleaseChannel::Stable.docs_url(""), "https://github.com/handonn2000/moon");
+        assert_eq!(ReleaseChannel::Stable.docs_url(""), "https://github.com/hando2000/moon");
     }
 }

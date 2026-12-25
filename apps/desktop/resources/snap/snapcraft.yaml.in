@@ -10,15 +10,15 @@ description: |
 grade: stable
 confinement: classic
 compression: lzo
-website: https://github.com/handonn2000/moon/
-source-code: https://github.com/handonn2000/moon
-issues: https://github.com/handonn2000/moon/issues
-contact: https://github.com/handonn2000/moon/issues
+website: https://github.com/hando2000/moon/
+source-code: https://github.com/hando2000/moon
+issues: https://github.com/hando2000/moon/issues
+contact: https://github.com/hando2000/moon/issues
 
 parts:
   moon:
     plugin: dump
-    source: "https://github.com/handonn2000/moon/releases/download/v$RELEASE_VERSION/moon-linux-x86_64.tar.gz"
+    source: "https://github.com/hando2000/moon/releases/download/v$RELEASE_VERSION/moon-linux-x86_64.tar.gz"
 
     organize:
       # These renames seem to not be necessary, but it's tidier.

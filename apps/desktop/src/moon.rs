@@ -89,7 +89,7 @@ use workspace::{
 use workspace::{CloseProject, CloseWindow, RestoreBanner, with_active_or_new_workspace};
 use workspace::{Pane, notifications::DetachAndPromptErr};
 
-const DOCS_URL: &str = "https://github.com/handonn2000/moon/tree/main/docs";
+const DOCS_URL: &str = "https://github.com/hando2000/moon/tree/main/docs";
 
 actions!(
     moon,
@@ -498,7 +498,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
 fn initialize_file_watcher(window: &mut Window, cx: &mut Context<Workspace>) {
     if let Err(e) = fs::fs_watcher::global(|_| {}) {
         let message = ui_text::text!(
-            "inotify_init returned {error}\n\nThis may be due to system-wide limits on inotify instances. For troubleshooting see: https://github.com/handonn2000/moon",
+            "inotify_init returned {error}\n\nThis may be due to system-wide limits on inotify instances. For troubleshooting see: https://github.com/hando2000/moon",
             error = e
         );
         let prompt = window.prompt(
@@ -511,7 +511,7 @@ fn initialize_file_watcher(window: &mut Window, cx: &mut Context<Workspace>) {
         cx.spawn(async move |_, cx| {
             if prompt.await == Ok(0) {
                 cx.update(|cx| {
-                    cx.open_url("https://github.com/handonn2000/moon");
+                    cx.open_url("https://github.com/hando2000/moon");
                     cx.quit();
                 });
             }
@@ -525,7 +525,7 @@ fn initialize_file_watcher(window: &mut Window, cx: &mut Context<Workspace>) {
 fn initialize_file_watcher(window: &mut Window, cx: &mut Context<Workspace>) {
     if let Err(e) = fs::fs_watcher::global(|_| {}) {
         let message = ui_text::text!(
-            "ReadDirectoryChangesW initialization failed: {error}\n\nThis may occur on network filesystems and WSL paths. For troubleshooting see: https://github.com/handonn2000/moon",
+            "ReadDirectoryChangesW initialization failed: {error}\n\nThis may occur on network filesystems and WSL paths. For troubleshooting see: https://github.com/hando2000/moon",
             error = e
         );
         let prompt = window.prompt(
@@ -538,7 +538,7 @@ fn initialize_file_watcher(window: &mut Window, cx: &mut Context<Workspace>) {
         cx.spawn(async move |_, cx| {
             if prompt.await == Ok(0) {
                 cx.update(|cx| {
-                    cx.open_url("https://github.com/handonn2000/moon");
+                    cx.open_url("https://github.com/hando2000/moon");
                     cx.quit()
                 });
             }
@@ -556,14 +556,14 @@ fn show_software_emulation_warning_if_needed(
         let (graphics_api, docs_url, open_url) = if cfg!(target_os = "windows") {
             (
                 "DirectX",
-                "https://github.com/handonn2000/moon",
-                "https://github.com/handonn2000/moon",
+                "https://github.com/hando2000/moon",
+                "https://github.com/hando2000/moon",
             )
         } else {
             (
                 "Vulkan",
-                "https://github.com/handonn2000/moon",
-                "https://github.com/handonn2000/moon",
+                "https://github.com/hando2000/moon",
+                "https://github.com/hando2000/moon",
             )
         };
         let message = ui_text::text!(

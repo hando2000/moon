@@ -100,7 +100,7 @@ impl Component for ListBulletItem {
                 "With Link",
                 ListBulletItem::new("")
                     .child(Label::new("Create a Moon account by"))
-                    .child(ButtonLink::new("visiting the website", "https://github.com/handonn2000/moon"))
+                    .child(ButtonLink::new("visiting the website", "https://github.com/hando2000/moon"))
                     .into_any_element(),
             ),
         ];

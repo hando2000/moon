@@ -1695,61 +1695,61 @@ impl ExtensionsPage {
                     ui_text::text!(
                         "Basedpyright (Python language server) support is built-in to Moon!"
                     ),
-                    "https://github.com/handonn2000/moon".into(),
+                    "https://github.com/hando2000/moon".into(),
                 ),
                 Feature::ExtensionRuff => self.render_feature_upsell_banner(
                     ui_text::text!("Ruff (linter for Python) support is built-in to Moon!"),
-                    "https://github.com/handonn2000/moon".into(),
+                    "https://github.com/hando2000/moon".into(),
                 ),
                 Feature::ExtensionTailwind => self.render_feature_upsell_banner(
                     ui_text::text!("Tailwind CSS support is built-in to Moon!"),
-                    "https://github.com/handonn2000/moon".into(),
+                    "https://github.com/hando2000/moon".into(),
                 ),
                 Feature::ExtensionTy => self.render_feature_upsell_banner(
                     ui_text::text!("Ty (Python language server) support is built-in to Moon!"),
-                    "https://github.com/handonn2000/moon".into(),
+                    "https://github.com/hando2000/moon".into(),
                 ),
                 Feature::Git => self.render_feature_upsell_banner(
                     ui_text::text!(
                         "Moon comes with basic Git support—more features are coming in the future."
                     ),
-                    "https://github.com/handonn2000/moon".into(),
+                    "https://github.com/hando2000/moon".into(),
                 ),
                 Feature::LanguageBash => self.render_feature_upsell_banner(
                     ui_text::text!("Shell support is built-in to Moon!"),
-                    "https://github.com/handonn2000/moon".into(),
+                    "https://github.com/hando2000/moon".into(),
                 ),
                 Feature::LanguageC => self.render_feature_upsell_banner(
                     ui_text::text!("C support is built-in to Moon!"),
-                    "https://github.com/handonn2000/moon".into(),
+                    "https://github.com/hando2000/moon".into(),
                 ),
                 Feature::LanguageCpp => self.render_feature_upsell_banner(
                     ui_text::text!("C++ support is built-in to Moon!"),
-                    "https://github.com/handonn2000/moon".into(),
+                    "https://github.com/hando2000/moon".into(),
                 ),
                 Feature::LanguageGo => self.render_feature_upsell_banner(
                     ui_text::text!("Go support is built-in to Moon!"),
-                    "https://github.com/handonn2000/moon".into(),
+                    "https://github.com/hando2000/moon".into(),
                 ),
                 Feature::LanguagePython => self.render_feature_upsell_banner(
                     ui_text::text!("Python support is built-in to Moon!"),
-                    "https://github.com/handonn2000/moon".into(),
+                    "https://github.com/hando2000/moon".into(),
                 ),
                 Feature::LanguageReact => self.render_feature_upsell_banner(
                     ui_text::text!("React support is built-in to Moon!"),
-                    "https://github.com/handonn2000/moon".into(),
+                    "https://github.com/hando2000/moon".into(),
                 ),
                 Feature::LanguageRust => self.render_feature_upsell_banner(
                     ui_text::text!("Rust support is built-in to Moon!"),
-                    "https://github.com/handonn2000/moon".into(),
+                    "https://github.com/hando2000/moon".into(),
                 ),
                 Feature::LanguageTypescript => self.render_feature_upsell_banner(
                     ui_text::text!("Typescript support is built-in to Moon!"),
-                    "https://github.com/handonn2000/moon".into(),
+                    "https://github.com/hando2000/moon".into(),
                 ),
                 Feature::OpenIn => self.render_feature_upsell_banner(
                     ui_text::text!("Moon supports linking to a source line on GitHub and others."),
-                    "https://github.com/handonn2000/moon".into(),
+                    "https://github.com/hando2000/moon".into(),
                 ),
             };
             container = container.child(banner);

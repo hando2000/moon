@@ -1962,12 +1962,12 @@ mod tests {
 [core]
     repositoryformatversion = 0
 [remote "origin"]
-    url = git@github.com:handonn2000/moon.git
+    url = git@github.com:hando2000/moon.git
     fetch = +refs/heads/*:refs/remotes/origin/*
 "#;
         assert_eq!(
             parse_git_origin_url(config).as_deref(),
-            Some("git@github.com:handonn2000/moon.git")
+            Some("git@github.com:hando2000/moon.git")
         );
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1976,7 +1976,7 @@ mod tests {
         std_fs::write(repo.join(".git/config"), config).unwrap();
         assert_eq!(
             read_git_remote_origin(&repo).as_deref(),
-            Some("git@github.com:handonn2000/moon.git")
+            Some("git@github.com:hando2000/moon.git")
         );
 
         // Linked worktree with `.git` file + `commondir`
@@ -1992,7 +1992,7 @@ mod tests {
         std_fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
         assert_eq!(
             read_git_remote_origin(&worktree).as_deref(),
-            Some("git@github.com:handonn2000/moon.git")
+            Some("git@github.com:hando2000/moon.git")
         );
     }
 

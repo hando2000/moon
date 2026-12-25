@@ -695,7 +695,7 @@ fn run() -> Result<()> {
 
     anyhow::ensure!(
         args.dev_server_token.is_none(),
-        "Dev servers were removed in v0.157.x please upgrade to SSH remoting: https://github.com/handonn2000/moon"
+        "Dev servers were removed in v0.157.x please upgrade to SSH remoting: https://github.com/hando2000/moon"
     );
 
     rayon::ThreadPoolBuilder::new()

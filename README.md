@@ -9,6 +9,7 @@
   </p>
   <p>
     <a href="#install">Install</a> ·
+    <a href="https://github.com/hando2000/moon/releases/latest">Latest release</a> ·
     <a href="#why-moon">Why Moon</a> ·
     <a href="#a-quick-tour">Tour</a> ·
     <a href="#build-a-plugin">Build a plugin</a> ·
@@ -23,7 +24,7 @@
 Moon is a Rust code editor that draws its whole UI on the GPU. It runs the coding agents you already use, Claude Code, Codex, OpenCode, Antigravity, Grok and DeepSeek, side by side in one window. Every edit an agent makes is tracked hunk by hunk, and you accept or reject it before it is yours.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hando2000/moon/main/script/install.sh | sh
 ```
 
 ## Why Moon
@@ -133,20 +134,20 @@ Moon inherits Zed's GPU renderer and keeps it honest:
 
 ## Install
 
-Moon runs on macOS with Apple Silicon (`aarch64`). Builds are ad-hoc signed, not notarized with an Apple Developer ID, so the install methods below avoid the browser on purpose. See [docs/INSTALL.md](docs/INSTALL.md) for details.
+Download the [latest release for Apple Silicon Macs](https://github.com/hando2000/moon/releases/latest) or run the installer below. Moon uses ad-hoc signing and has no Apple notarization. See the [installation guide](docs/INSTALL.md) for verification and first-launch instructions.
 
 ### Install script (recommended)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hando2000/moon/main/script/install.sh | sh
 ```
 
-The script downloads `Moon-aarch64.tar.gz` from the latest [GitHub Release](https://github.com/handonn2000/moon/releases), checks its SHA-256 (and its minisign signature if `minisign` is installed), installs `Moon.app` into `/Applications` (or `~/Applications` if `/Applications` is not writable) and links the CLI to `~/.local/bin/moon`.
+The script downloads `Moon-aarch64.tar.gz` from the latest [GitHub Release](https://github.com/hando2000/moon/releases/latest), checks its SHA-256 (and its minisign signature if `minisign` is installed), installs `Moon.app` into `/Applications` (or `~/Applications` if `/Applications` is not writable) and links the CLI to `~/.local/bin/moon`.
 
 To install a specific version, set `MOON_VERSION`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | MOON_VERSION=0.5.0 sh
+curl -fsSL https://raw.githubusercontent.com/hando2000/moon/main/script/install.sh | MOON_VERSION=0.4.0 sh
 ```
 
 If `moon` is not found in your terminal afterwards, add `~/.local/bin` to your `PATH`:
@@ -158,7 +159,7 @@ source ~/.zshrc
 
 ### Homebrew
 
-The cask in [`packaging/homebrew/moon.rb`](packaging/homebrew/moon.rb) is published as the [`handonn2000/homebrew-moon`](https://github.com/handonn2000/homebrew-moon) tap:
+Moon now lives at [`hando2000/moon`](https://github.com/hando2000/moon). The [Homebrew tap](https://github.com/handonn2000/homebrew-moon) keeps its original name, `handonn2000/moon`. If you already use this tap, you can keep it.
 
 ```sh
 brew tap handonn2000/moon
@@ -166,11 +167,11 @@ brew trust handonn2000/moon
 brew install --cask moon
 ```
 
-The cask installs `Moon.app`, links the `moon` CLI and clears the quarantine flag for you.
+The cask installs `Moon.app` and links the `moon` CLI. If it installs Moon 0.2.0, choose **Moon → Check for Updates** once to get the latest release.
 
 ### Manual download (DMG)
 
-1. Download `Moon-aarch64.dmg` from the [Releases page](https://github.com/handonn2000/moon/releases).
+1. Download `Moon-aarch64.dmg` from the [latest release](https://github.com/hando2000/moon/releases/latest).
 2. Open the DMG and drag `Moon.app` into `/Applications`.
 3. Clear the quarantine flag before the first launch (see below).
 
@@ -200,7 +201,7 @@ Moon checks GitHub Releases at launch and every 12 hours, downloads a new versio
 #### Installed with the script
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/hando2000/moon/main/script/install.sh | sh -s -- --uninstall
 ```
 
 This removes `Moon.app` (from `/Applications` or `~/Applications`) and the `~/.local/bin/moon` CLI link. Your settings and data are kept.
@@ -243,9 +244,15 @@ This does not touch the agent CLIs themselves or their sign-ins.
 Install the [build prerequisites](docs/INSTALL.md#development-build): Rust via rustup, Xcode command line tools and Homebrew `lld`. The repository pins the Rust toolchain.
 
 ```sh
-git clone https://github.com/handonn2000/moon.git
+git clone https://github.com/hando2000/moon.git
 cd moon
 make run
+```
+
+If you cloned Moon before the move from `handonn2000/moon`, run this inside your existing checkout to update an HTTPS remote. For SSH, use `git@github.com:hando2000/moon.git` as the URL.
+
+```sh
+git remote set-url origin https://github.com/hando2000/moon.git
 ```
 
 Choose **Open folder** to start coding. You can skip agent setup entirely. To revisit the start screen, run **Show Welcome** from the command palette.
@@ -330,6 +337,10 @@ make check
 make test
 make visual CARD=Orbit   # macOS: compare one design card with its goldens
 ```
+
+### Pull request checks
+
+[GitHub Actions](https://github.com/hando2000/moon/actions) runs the checks on Blacksmith. Pull requests to `main` need both `check_rings` and `ci-ok`. For Rust changes, the Linux job verifies that bubblewrap can create namespaces before it runs the sandbox and permission tests.
 
 ## Where to look
 

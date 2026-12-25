@@ -321,7 +321,7 @@ pub struct ReleaseAsset {
     pub signature_url: Option<String>,
 }
 
-const GITHUB_RELEASES_API_URL: &str = "https://api.github.com/repos/handonn2000/moon/releases";
+const GITHUB_RELEASES_API_URL: &str = "https://api.github.com/repos/hando2000/moon/releases";
 
 #[derive(Deserialize)]
 struct GitHubRelease {
@@ -514,9 +514,9 @@ pub fn release_notes_url(cx: &mut App) -> Option<String> {
             let mut current_version = auto_updater.current_version.clone();
             current_version.pre = semver::Prerelease::EMPTY;
             current_version.build = semver::BuildMetadata::EMPTY;
-            format!("https://github.com/handonn2000/moon/releases/tag/v{current_version}")
+            format!("https://github.com/hando2000/moon/releases/tag/v{current_version}")
         }
-        ReleaseChannel::Dev => "https://github.com/handonn2000/moon/commits/main/".to_string(),
+        ReleaseChannel::Dev => "https://github.com/hando2000/moon/commits/main/".to_string(),
     };
     Some(url)
 }
@@ -2102,7 +2102,7 @@ mod tests {
             let version = Version::new(0, 1, 0);
             release_channel::init_test(version.clone(), ReleaseChannel::Stable, cx);
             let http = FakeHttpClient::create(|request| async move {
-                assert_eq!(request.uri().to_string(), "https://api.github.com/repos/handonn2000/moon/releases/tags/v0.1.0");
+                assert_eq!(request.uri().to_string(), "https://api.github.com/repos/hando2000/moon/releases/tags/v0.1.0");
                 let release = serde_json::json!({
                     "tag_name": "v0.1.0",
                     "assets": [{"name": "OtherEditor-aarch64.dmg", "browser_download_url": "https://test.example/other"}]

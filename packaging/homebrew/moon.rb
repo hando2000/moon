@@ -5,10 +5,10 @@ cask "moon" do
   # SHA-256 of Moon-aarch64.dmg from the v0.2.0 GitHub Release.
   sha256 "2ae970a213d4573b98c0b0ff9ae8fc96eef8aba706a802bfebb92f2dddafaec7"
 
-  url "https://github.com/handonn2000/moon/releases/download/v#{version}/Moon-#{arch}.dmg"
+  url "https://github.com/hando2000/moon/releases/download/v#{version}/Moon-#{arch}.dmg"
   name "Moon"
   desc "Agent-native code editor"
-  homepage "https://github.com/handonn2000/moon"
+  homepage "https://github.com/hando2000/moon"
 
   depends_on arch: :arm64
   depends_on :macos

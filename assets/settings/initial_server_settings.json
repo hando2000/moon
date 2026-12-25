@@ -1,7 +1,7 @@
 // Server-specific settings
 //
 // For a full list of overridable settings, and general information on settings,
-// see the documentation: https://github.com/handonn2000/moon
+// see the documentation: https://github.com/hando2000/moon
 {
   "lsp": {},
 }

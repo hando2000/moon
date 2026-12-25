@@ -1520,7 +1520,7 @@ impl SshSocket {
                 "AMD64" => RemoteArch::X86_64,
                 "ARM64" => RemoteArch::Aarch64,
                 arch => anyhow::bail!(
-                    "Prebuilt remote servers are not yet available for windows-{arch}. See https://github.com/handonn2000/moon"
+                    "Prebuilt remote servers are not yet available for windows-{arch}. See https://github.com/hando2000/moon"
                 ),
             },
         })
