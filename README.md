@@ -146,7 +146,7 @@ The script downloads `Moon-aarch64.tar.gz` from the latest [GitHub Release](http
 To install a specific version, set `MOON_VERSION`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | MOON_VERSION=0.4.0 sh
+curl -fsSL https://raw.githubusercontent.com/handonn2000/moon/main/script/install.sh | MOON_VERSION=0.5.0 sh
 ```
 
 If `moon` is not found in your terminal afterwards, add `~/.local/bin` to your `PATH`:
