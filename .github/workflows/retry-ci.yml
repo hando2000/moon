@@ -12,10 +12,10 @@ permissions:
   pull-requests: read
 jobs:
   retry:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: Re-run jobs that never got a runner
         env:
           GH_TOKEN: ${{ github.token }}

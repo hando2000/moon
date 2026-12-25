@@ -16,7 +16,7 @@ env:
   RUST_BACKTRACE: '1'
 jobs:
   changes:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
       contents: read
@@ -28,7 +28,7 @@ jobs:
       visual: ${{ steps.changes.outputs.visual }}
       crates: ${{ steps.changes.outputs.crates }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           fetch-depth: 0
       - name: Check visible Zed links
@@ -76,9 +76,9 @@ jobs:
           fi
           RESULT="$result" python3 -c 'import json, os; d=json.loads(os.environ["RESULT"]); f=open(os.environ["GITHUB_OUTPUT"], "a"); [print(f"{k}={json.dumps(v, separators=chr(44)+chr(58))}", file=f) for k,v in d.items()]'
   release_metadata:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: Check desktop release notes
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/desktop/Cargo.toml | head -1)
@@ -92,7 +92,7 @@ jobs:
        needs.changes.outputs.crates != '[]' ||
        needs.changes.outputs.desktop == 'true' ||
        needs.changes.outputs.visual == 'true')
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 120
     env:
       RUST: ${{ needs.changes.outputs.rust }}
@@ -132,13 +132,13 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     name: Sandbox tests (Linux)
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     env:
       CC: clang
       CXX: clang++
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: Install Linux dependencies
         run: ./script/linux
       - name: Install bubblewrap and allow user namespaces
@@ -157,13 +157,13 @@ jobs:
   check_linux:
     if: github.event_name == 'workflow_dispatch'
     name: cargo check (Linux)
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 90
     env:
       CC: clang
       CXX: clang++
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: Install Linux dependencies
         run: ./script/linux
       - name: Install the pinned Rust toolchain
@@ -178,7 +178,7 @@ jobs:
   check_windows:
     if: github.event_name == 'workflow_dispatch'
     name: cargo check (Windows)
-    runs-on: windows-2022
+    runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -194,13 +194,13 @@ jobs:
   boot_tests:
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
     name: Boot and plugin lifecycle tests
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 90
     env:
       CC: clang
       CXX: clang++
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: Install Linux dependencies
         run: ./script/linux
       - name: Install the pinned Rust toolchain
@@ -219,7 +219,7 @@ jobs:
   plugin_lints:
     if: github.event_name == 'workflow_dispatch'
     name: Plugin lints (Dylint)
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 90
     env:
       CC: clang
@@ -236,7 +236,7 @@ jobs:
         -A notify_in_render
         -A owned_string_into_shared
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: Install Linux dependencies
         run: ./script/linux
       - name: Install the pinned Rust toolchains
@@ -259,7 +259,7 @@ jobs:
     name: ${{ needs.changes.outputs.stack_middle == 'true' && 'ci-ok (macOS skipped)' || 'ci-ok' }}
     if: always()
     needs: [changes, release_metadata, macos, sandbox_linux, check_linux, check_windows, boot_tests, plugin_lints]
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
       - name: Check job results
         env:
