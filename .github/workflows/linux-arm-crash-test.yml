@@ -29,7 +29,7 @@ env:
   CARGO_INCREMENTAL: '0'
 jobs:
   build_and_run:
-    runs-on: ubuntu-22.04-arm
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
     timeout-minutes: 300
     env:
       INPUT_REF: ${{ inputs.ref }}
@@ -37,7 +37,7 @@ jobs:
       INPUT_ICF: ${{ inputs.icf }}
       INPUT_OPT_LEVEL: ${{ inputs.opt_level }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           ref: ${{ inputs.ref }}
       - name: Install Linux dependencies

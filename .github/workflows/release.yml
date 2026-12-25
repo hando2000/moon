@@ -32,13 +32,13 @@ env:
   CARGO_INCREMENTAL: '0'
 jobs:
   prepare:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     outputs:
       mac: ${{ steps.platforms.outputs.mac }}
       linux: ${{ steps.platforms.outputs.linux }}
       windows: ${{ steps.platforms.outputs.windows }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: Check that the tag matches the crate version
         if: github.event_name == 'push'
         run: |
@@ -84,7 +84,7 @@ jobs:
       matrix:
         arch: ${{ fromJSON(needs.prepare.outputs.mac) }}
     # Intel builds are cross-compiled on the Apple Silicon runner.
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
@@ -195,7 +195,7 @@ jobs:
   bundle_windows:
     needs: prepare
     if: needs.prepare.outputs.windows == 'true'
-    runs-on: windows-2022
+    runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
@@ -220,9 +220,9 @@ jobs:
       contents: write
     needs: bundle_mac
     if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: Fetch tags for the changelog link
         run: git fetch --quiet --tags --force --depth=1 origin
       - uses: actions/download-artifact@v4
