@@ -18,6 +18,7 @@ anyhow.workspace = true
 dirs.workspace = true
 futures.workspace = true
 log.workspace = true
+parking_lot.workspace = true
 paths.workspace = true
 proc-macro2.workspace = true
 sha2.workspace = true

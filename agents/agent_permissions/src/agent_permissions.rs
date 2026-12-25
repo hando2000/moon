@@ -1988,7 +1988,9 @@ impl agent_spi::PermissionGate for PermissionBroker {
                     agent_spi::PermissionKind::Edit { .. },
                     agent_spi::PermissionDecision::AllowOnce,
                 ) => {
-                    if protected.is_some()
+                    // What a command runs does not depend on a test the person locked.
+                    if protected
+                        .is_some_and(|path| path != protected_paths::ProtectedPath::LockedTest)
                         && let Some((root, store)) = &self.allowlist
                         && let Err(error) = store.suspend(root)
                     {

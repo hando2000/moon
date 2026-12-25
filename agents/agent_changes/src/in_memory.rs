@@ -174,10 +174,10 @@ impl crate::contract_tests::TrackerContract for MemoryTracker {
 }
 
 use crate::{
-    AgentChangeTracker, AgentHunk, BaselineSource, ChangeEvent, ChangeTrackerBackend, HunkFilter,
-    HunkId, HunkStatus, HunkText, NewNote, NoteId, OverlayNote, PieceStats, Resolution,
+    AgentChangeTracker, AgentHunk, BaselineSource, ChangeEvent, ChangeTrackerBackend, FileWithout,
+    HunkFilter, HunkId, HunkStatus, HunkText, NewNote, NoteId, OverlayNote, PieceStats, Resolution,
     RewindFailed, RewindOutcome, RewindPlan, SessionKey, StoredTurnRecord, TurnEnd, TurnId,
-    TurnPrompt, TurnSummary,
+    TurnPrompt, TurnStart, TurnSummary,
     checkpoints::{
         Checkpoint, FileState, NotedFile, RewindInput, clean_note_text, line_changes, plan_rewind,
         summarize_pieces,
@@ -811,8 +811,42 @@ impl ChangeTrackerBackend for InMemoryBackend {
             .map(|entry| entry.hunk.clone())
             .collect()
     }
-    fn hunk_text(&self, _id: HunkId, _cx: &App) -> Option<HunkText> {
-        None
+    fn hunk_text(&self, id: HunkId, _cx: &App) -> Option<HunkText> {
+        let state = self.state.borrow();
+        let document = &state.hunks.get(&id)?.document;
+        Some(HunkText {
+            before: document.baseline.clone(),
+            after: document.current.clone(),
+        })
+    }
+    fn without(&self, ids: &[HunkId]) -> Result<Vec<FileWithout>> {
+        let state = self.state.borrow();
+        ids.iter()
+            .map(|id| {
+                let entry = state.hunks.get(id).ok_or_else(|| anyhow!("unknown hunk"))?;
+                Ok(FileWithout {
+                    abs_path: entry.path.clone(),
+                    text: Some(entry.document.baseline.clone()),
+                })
+            })
+            .collect()
+    }
+    fn turn_start(&self, turn: TurnId, _cx: &App) -> Task<Result<TurnStart>> {
+        let state = self.state.borrow();
+        let Some(turn) = state.history.iter().find(|entry| entry.id == turn) else {
+            return Task::ready(Err(anyhow!("unknown turn")));
+        };
+        Task::ready(Ok(TurnStart {
+            files: turn
+                .files
+                .keys()
+                .map(|path| FileWithout {
+                    abs_path: path.clone(),
+                    text: turn.start.get(path).cloned(),
+                })
+                .collect(),
+            unknown: Vec::new(),
+        }))
     }
     fn open_review_epoch(
         &self,

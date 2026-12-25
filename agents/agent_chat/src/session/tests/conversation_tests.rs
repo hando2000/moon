@@ -492,3 +492,77 @@ async fn a_turn_tells_why_and_which_checks_ran(cx: &mut TestAppContext) {
         ]
     );
 }
+
+#[cfg(unix)]
+#[gpui::test]
+async fn an_agent_that_stays_running_gets_a_turn_for_each_message(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let chats = Chats::new(cx);
+    let script = chats.directory.path().join("patient-claude");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+printf '{"type":"system","subtype":"init","model":"m","tools":[],"cwd":"/tmp","session_id":"sess-patient"}\n'
+while read -r line; do
+  printf '%s\n' "$line" >> "$0.heard"
+  printf '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[]}}\n'
+  printf '{"type":"result","subtype":"success","result":"ok","errors":[],"usage":{"input_tokens":1,"output_tokens":1},"session_id":"sess-patient"}\n'
+done
+"#,
+    )
+    .expect("write fixture");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("make fixture executable");
+    let session = chats.store.update(cx, |store, cx| {
+        store.harnesses.insert(
+            plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+            Arc::new(ClaudeHarness::new().with_executable(script.clone())),
+        );
+        store.create_session(
+            plugin_agent_claude::CLAUDE_CODE_PROFILE_ID,
+            chats.directory.path().to_path_buf(),
+            cx,
+        )
+    });
+    let say = |text: &str, cx: &mut TestAppContext| {
+        session.update(cx, |session, cx| session.send_message(text, cx));
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| !session.is_working())
+        });
+    };
+    say("plant the oak", cx);
+    say("paint the bridge", cx);
+
+    let titles = |turns: &[TurnSummary]| {
+        turns
+            .iter()
+            .map(|turn| {
+                assert!(turn.outcome.is_some(), "turn {} ended", turn.turn_no);
+                let prompt = turn.prompt.as_ref().expect("the turn's message");
+                (turn.turn_no, prompt.title.to_string())
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut turns = chats.turns(&session, cx).await;
+    turns.sort_by_key(|turn| turn.turn_no);
+    assert_eq!(
+        titles(&turns),
+        [
+            (1, "plant the oak".to_string()),
+            (2, "paint the bridge".to_string())
+        ]
+    );
+
+    session.update(cx, |session, cx| {
+        session.send_message("burn the bridge", cx);
+        session.stop(cx);
+        assert!(!session.is_working());
+    });
+    cx.run_until_parked();
+    say("mend the fence", cx);
+    let turns = chats.turns(&session, cx).await;
+    assert!(turns.iter().all(|turn| turn.outcome.is_some()));
+    let heard = std::fs::read_to_string(script.with_extension("heard")).expect("what it heard");
+    assert!(!heard.contains("burn the bridge"), "{heard}");
+    assert!(heard.contains("mend the fence"), "{heard}");
+}

@@ -10,8 +10,8 @@ use project::{ProjectPath, WorktreeId};
 use util::rel_path::RelPath;
 
 use crate::{
-    AgentChangeTracker, BaselineSource, ConflictSource, HunkFilter, HunkStatus, HunkText,
-    Resolution, SessionKey, TurnEnd,
+    AgentChangeTracker, BaselineSource, ConflictSource, FileWithout, HunkFilter, HunkId,
+    HunkStatus, HunkText, Resolution, SessionKey, TurnEnd, Verdict,
     disk_backend::{
         DiskBackend, Keeper, PathResolver, WriteHooks, replace_if_unchanged, write_files,
     },
@@ -2019,4 +2019,144 @@ async fn an_undo_cut_with_an_unmatched_file_removes_the_created_file(cx: &mut Te
     harness.backend.flushed().await;
     assert_eq!(harness.read("new.rs"), None);
     assert_eq!(harness.read("a.txt").as_deref(), Some("other\n"));
+}
+
+#[gpui::test]
+async fn rejected_text_stays_gone_after_a_restart(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\n"), ("b.txt", "x\ny\nz\n")]);
+    let mut harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "a\nAGENT\nc\n", cx)
+        .await;
+    harness
+        .agent_writes(&claude, "b.txt", "x\nAGENT\nz\n", cx)
+        .await;
+    harness.reject_all(&claude, cx).await.expect("reject");
+
+    // An edit after the decision keeps a restart from recognizing its result in every file.
+    fs::write(harness.path("b.txt"), "x\ny, and more by the person\nz\n").expect("person edit");
+    harness.restart(cx).await;
+
+    assert_eq!(harness.read("a.txt").as_deref(), Some("a\nb\nc\n"));
+}
+
+#[gpui::test]
+async fn decisions_are_kept_with_their_text_and_reason(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\nd\ne\n")]);
+    let mut harness = Harness::new(directory, root, cx);
+    let claude = session("claude");
+    let turn = harness.begin_turn(&claude, cx).await;
+    harness
+        .agent_writes(&claude, "a.txt", "A\nb\nc\nd\nE\n", cx)
+        .await;
+    let hunks = harness.hunks(HunkFilter::Session(claude.clone()), cx);
+    let (first, second) = (hunks[0].id, hunks[1].id);
+    let rejected = harness
+        .tracker
+        .update(cx, |tracker, cx| {
+            let epoch = tracker.open_review_epoch(claude.clone(), cx);
+            tracker.accept(epoch, &[first], cx).expect("accept");
+            tracker.reject(epoch, &[second], cx)
+        })
+        .await
+        .expect("reject");
+    harness
+        .tracker
+        .read_with(cx, |tracker, cx| {
+            tracker.explain_reject(rejected, second, "keep it small".into(), cx)
+        })
+        .await
+        .expect("explain");
+    cx.run_until_parked();
+
+    let history = harness
+        .backend
+        .ledger
+        .decided_changes(&harness.root)
+        .expect("history");
+    let verdicts: Vec<_> = history
+        .iter()
+        .map(|change| (change.verdict, change.row, change.after.as_str()))
+        .collect();
+    assert_eq!(verdicts.len(), 2);
+    assert!(verdicts.contains(&(Verdict::Accepted, 0, "A\n")));
+    assert!(verdicts.contains(&(Verdict::Rejected, 4, "E\n")));
+    let reasons: Vec<_> = history
+        .iter()
+        .filter_map(|change| change.reason.as_deref())
+        .collect();
+    assert_eq!(reasons, ["keep it small"]);
+    assert!(history.iter().all(|change| change.turn == Some(turn.0)));
+
+    harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.undo(rejected, cx))
+        .await
+        .expect("undo");
+    harness.restart(cx).await;
+    let history = harness
+        .backend
+        .ledger
+        .decided_changes(&harness.root)
+        .expect("history");
+    assert_eq!(history.len(), 1, "an undone decision is no lesson");
+}
+
+#[gpui::test]
+async fn a_change_can_be_left_out_without_touching_the_file(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, root) = repository(&[("a.txt", "a\nb\nc\nd\ne\n")]);
+    let harness = Harness::new(directory, root, cx);
+    let (claude, codex) = (session("claude"), session("codex"));
+    let turn = harness.begin_turn(&claude, cx).await;
+    let written = "A\nb\nc\nd\nE\n";
+    harness.agent_writes(&claude, "a.txt", written, cx).await;
+    harness.agent_writes(&claude, "new.txt", "new\n", cx).await;
+    let hunks = harness.hunks(HunkFilter::Session(claude.clone()), cx);
+    let without = |ids: &[HunkId], cx: &mut TestAppContext| {
+        harness
+            .tracker
+            .read_with(cx, |tracker, _| tracker.without(ids))
+            .expect("without")
+    };
+    let text = |text: Option<&str>, name: &str| FileWithout {
+        abs_path: harness.path(name),
+        text: text.map(str::to_owned),
+    };
+    assert_eq!(
+        without(&[hunks[0].id], cx),
+        [text(Some("a\nb\nc\nd\nE\n"), "a.txt")]
+    );
+    assert_eq!(without(&[hunks[2].id], cx), [text(None, "new.txt")]);
+    assert_eq!(harness.read("a.txt").as_deref(), Some(written));
+
+    let elsewhere = |session: &SessionKey, cx: &mut TestAppContext| {
+        harness.tracker.read_with(cx, |tracker, cx| {
+            tracker.unfinished_elsewhere(session, cx).len()
+        })
+    };
+    assert_eq!(elsewhere(&codex, cx), 3);
+    assert_eq!(elsewhere(&claude, cx), 0);
+    harness
+        .tracker
+        .update(cx, |tracker, cx| tracker.end_turn(turn, TurnEnd::Done, cx));
+    harness.backend.flushed().await;
+    assert_eq!(elsewhere(&codex, cx), 0);
+
+    let start = harness
+        .tracker
+        .read_with(cx, |tracker, cx| tracker.turn_start(turn, cx))
+        .await
+        .expect("turn start");
+    assert_eq!(
+        start.files,
+        [
+            text(Some("a\nb\nc\nd\ne\n"), "a.txt"),
+            text(None, "new.txt")
+        ]
+    );
 }

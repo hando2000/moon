@@ -160,6 +160,34 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         SELECT turns.turn_no FROM turns WHERE turns.id = overlay_notes.turn_id
     );
     "#,
+    // Without references to sessions or turns, because these outlive both.
+    r#"
+    CREATE TABLE decided_changes (
+        id INTEGER PRIMARY KEY,
+        decision TEXT NOT NULL,
+        hunk TEXT NOT NULL,
+        abs_path TEXT NOT NULL,
+        start_row INTEGER NOT NULL,
+        before_text TEXT NOT NULL,
+        after_text TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        reason TEXT,
+        provider TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        turn_id INTEGER,
+        decided_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX decided_changes_by_decision ON decided_changes(decision);
+    CREATE TABLE review_rules (
+        id INTEGER PRIMARY KEY,
+        project_root TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        pattern TEXT NOT NULL,
+        message TEXT NOT NULL,
+        ignored TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    ) STRICT;
+    "#,
 ];
 
 /// The review itself needs only these. A failure in a later migration leaves them as they were,

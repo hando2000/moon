@@ -9,6 +9,10 @@ Moon's desktop manifest starts at version 0.1.0. See [NOTICE](../../NOTICE) for 
 - Added Claude Opus 5.6, Fable 5.2, Sonnet 5.6, Sonnet 5.5 and Haiku 5.5 to the model picker. Newer models that Claude Code reports show their version, such as "Opus 5.6".
 - Improved agent updates: Moon checks the default agent when it opens, at most every 12 hours, and offers new models without a restart.
 - Fixed Claude Code and other agents installed with Homebrew never updating from Moon.
+- Added checks to Review: choose a command, and Moon runs it after each agent turn in a sandboxed copy of the project, shows what the turn broke, and can send the failures to the agent. Try these changes leaves out one change at a time to show which ones a test guards.
+- Improved the order of Review: changes are grouped into Read closely, Skim and Folded with the reason for each, and changes that need each other to build can be rejected together.
+- Added locked tests, which Moon checks with your version and asks before an agent edits, and your own review rules, which you can try on changes you already accepted or rejected.
+- Fixed later messages to an agent that stays running not counting as turns, so their changes could not be rewound on their own.
 
 ## 0.4.0 - 2026-12-23
 

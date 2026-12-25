@@ -68,6 +68,9 @@ fn approval_reason(why: ApprovalReason, protected: Option<ProtectedPath>) -> (Sh
                 Some(ProtectedPath::AgentSettings) => ui_text::text!(
                     "Protected path. Editors and agents take their settings from here, so edits ask every time."
                 ),
+                Some(ProtectedPath::LockedTest) => ui_text::text!(
+                    "You locked this test, so edits ask every time. Moon checks with your version either way."
+                ),
                 Some(ProtectedPath::Build) | None => ui_text::text!(
                     "Protected file. Build tools run or read it on the next build or check, so edits ask every time."
                 ),

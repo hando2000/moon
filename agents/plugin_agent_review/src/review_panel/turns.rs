@@ -34,7 +34,7 @@ impl TurnReview {
     }
 
     /// The turn that the Why block and the rewind button are about.
-    fn turn_in_focus(&self) -> Option<&TurnSummary> {
+    pub(super) fn turn_in_focus(&self) -> Option<&TurnSummary> {
         self.selected_turn()
             .or_else(|| self.turns.iter().rev().find(|turn| turn.files > 0))
             .or_else(|| self.turns.last())
@@ -166,6 +166,7 @@ impl ReviewPanel {
                 .then_with(|| left.baseline_range.start.cmp(&right.baseline_range.start))
                 .then_with(|| left.id.0.cmp(&right.id.0))
         });
+        self.sort_for_reading(&mut hunks, cx);
         hunks
     }
 
@@ -392,7 +393,7 @@ impl ReviewPanel {
 
 /// Where the changed text starts in a file: the row, and what it says. `near` tells apart several
 /// places with the same text.
-pub(super) fn changed_row(file: &str, changed: &str, near: u32) -> Option<(u32, String)> {
+pub(crate) fn changed_row(file: &str, changed: &str, near: u32) -> Option<(u32, String)> {
     let lines: Vec<&str> = file.lines().collect();
     let changed: Vec<&str> = changed.lines().collect();
     let near = near as usize;

@@ -584,6 +584,7 @@ async fn an_agent_with_work_pending_is_not_ended(cx: &mut TestAppContext) {
             stop_acknowledged: None,
             stop_timeout: None,
             permission: tokio::sync::watch::channel(PermissionMode::Ask).0,
+            starting_turn: None,
             _events: Task::ready(()),
         });
         session.enqueue(Prompt::text("later"), cx);

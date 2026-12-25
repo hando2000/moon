@@ -55,5 +55,6 @@ agent.state.needs_you	Cần bạn
 composer.placeholder	Hỏi Claude Code — @ để thêm ngữ cảnh, / cho lệnh
 review.commit_guard.title	Kiểm tra thay đổi của agent trước khi commit
 review.commit_guard.detail	Còn {count} thay đổi của agent ở {files} file chưa được duyệt.
+review.commit_guard.detail_close	Còn {count} thay đổi của agent ở {files} file chưa được duyệt, trong đó {close} thay đổi nên đọc kỹ.
 review.format_guard.reason	Thay đổi của agent đang chờ duyệt.
 review.commit_guard.action	Xem lại thay đổi

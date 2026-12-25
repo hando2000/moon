@@ -191,6 +191,7 @@ impl ExternalHunkSource for AgentHunkSource {
             selected: true,
             reduce_motion: cx.reduce_motion(),
             rejection: None,
+            reading: None,
         };
         let handler = |shown: &ShownHunk, action: fn(&ShownHunk, &mut App)| -> SceneHandler {
             let shown = shown.clone();

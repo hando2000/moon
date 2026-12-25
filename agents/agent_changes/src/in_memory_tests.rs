@@ -54,7 +54,8 @@ fn conflicting_undo_does_not_change_state() {
 async fn service_decisions_are_atomic_and_scoped_to_epochs(cx: &mut gpui::TestAppContext) {
     use crate::in_memory::InMemoryBackend;
     use crate::{
-        AgentChangeTracker, AgentHunk, BaselineSource, HunkFilter, HunkId, HunkStatus, SessionKey,
+        AgentChangeTracker, AgentHunk, BaselineSource, HunkFilter, HunkId, HunkStatus, HunkText,
+        SessionKey,
     };
     use gpui::AppContext;
     use std::{path::PathBuf, rc::Rc};
@@ -98,6 +99,13 @@ async fn service_decisions_are_atomic_and_scoped_to_epochs(cx: &mut gpui::TestAp
     let tracker = cx.update(|cx| cx.new(|_| AgentChangeTracker::new(backend.clone())));
     assert_eq!(
         tracker.read_with(cx, |tracker, cx| tracker.hunk_text(HunkId(0), cx)),
+        Some(HunkText {
+            before: "original\n".into(),
+            after: "agent\nhuman\n".into(),
+        })
+    );
+    assert_eq!(
+        tracker.read_with(cx, |tracker, cx| tracker.hunk_text(HunkId(9), cx)),
         None
     );
     let first = tracker.update(cx, |tracker, cx| {

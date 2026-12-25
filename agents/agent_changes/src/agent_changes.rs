@@ -24,6 +24,7 @@ mod conversation;
 pub mod disk_backend;
 #[cfg(test)]
 mod disk_backend_tests;
+mod history;
 pub mod in_memory;
 #[cfg(test)]
 mod in_memory_tests;
@@ -44,6 +45,9 @@ pub use checkpoints::{
 pub use conversation::{
     CheckRun, RejectReason, SESSION_CONVERSATIONS, SessionConversations,
     SessionConversationsBackend, TurnAccount, session_conversations,
+};
+pub use history::{
+    CompiledRule, DecidedChange, ReviewRule, RuleDraft, RuleId, RuleKind, RuleReplay, Verdict,
 };
 
 #[derive(Clone, Debug)]
@@ -118,6 +122,20 @@ pub struct AgentHunk {
 pub struct HunkText {
     pub before: String,
     pub after: String,
+}
+/// What a file would hold without some of its changes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileWithout {
+    pub abs_path: PathBuf,
+    /// `None` when the file would not exist.
+    pub text: Option<String>,
+}
+/// The files a turn changed, as they were when it began.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TurnStart {
+    pub files: Vec<FileWithout>,
+    /// Files the turn changed whose earlier text Moon does not have.
+    pub unknown: Vec<PathBuf>,
 }
 #[derive(Clone, Debug)]
 pub enum HunkFilter {
@@ -218,6 +236,28 @@ pub trait ChangeTrackerBackend: 'static {
     /// Returns exact before/after text for one hunk, or `None` when the backend cannot provide it.
     fn hunk_text(&self, _id: HunkId, _cx: &App) -> Option<HunkText> {
         None
+    }
+    /// The affected files as they would be if `ids` were rejected together. Writes nothing.
+    fn without(&self, _ids: &[HunkId]) -> Result<Vec<FileWithout>> {
+        anyhow::bail!("this change tracker cannot leave changes out")
+    }
+    /// Pending changes of the other sessions whose agents are working right now, which are likely
+    /// to be half done.
+    fn unfinished_elsewhere(&self, _session: &SessionKey, _cx: &App) -> Vec<AgentHunk> {
+        Vec::new()
+    }
+    fn turn_start(&self, _turn: TurnId, _cx: &App) -> Task<Result<TurnStart>> {
+        no_checkpoints()
+    }
+    /// Keep why the person rejected a change with the decision, in the history on this computer.
+    fn explain_reject(
+        &self,
+        _decision: DecisionId,
+        _hunk: HunkId,
+        _reason: String,
+        _cx: &App,
+    ) -> Task<Result<()>> {
+        no_checkpoints()
     }
     fn open_review_epoch(
         &self,
@@ -384,6 +424,24 @@ impl AgentChangeTracker {
     }
     pub fn hunk_text(&self, id: HunkId, cx: &App) -> Option<HunkText> {
         self.0.hunk_text(id, cx)
+    }
+    pub fn without(&self, ids: &[HunkId]) -> Result<Vec<FileWithout>> {
+        self.0.without(ids)
+    }
+    pub fn unfinished_elsewhere(&self, session: &SessionKey, cx: &App) -> Vec<AgentHunk> {
+        self.0.unfinished_elsewhere(session, cx)
+    }
+    pub fn turn_start(&self, turn: TurnId, cx: &App) -> Task<Result<TurnStart>> {
+        self.0.turn_start(turn, cx)
+    }
+    pub fn explain_reject(
+        &self,
+        decision: DecisionId,
+        hunk: HunkId,
+        reason: String,
+        cx: &App,
+    ) -> Task<Result<()>> {
+        self.0.explain_reject(decision, hunk, reason, cx)
     }
     pub fn pending_count(&self, filter: HunkFilter, cx: &App) -> usize {
         self.hunks(filter, cx)
