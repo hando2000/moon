@@ -133,6 +133,9 @@ members = [
     "agents/plugin_code_graph",
     "agents/plugin_extension_agents",
     "agents/plugin_ide_agent_tools",
+    "agents/plugin_studio",
+    "agents/studio_core",
+    "agents/studio_engine",
     "crates/project",
     "crates/project_debugger",
     "crates/project_benchmarks",
@@ -357,6 +360,9 @@ plugin_agent_review = { path = "agents/plugin_agent_review" }
 plugin_code_graph = { path = "agents/plugin_code_graph" }
 plugin_extension_agents = { path = "agents/plugin_extension_agents" }
 plugin_ide_agent_tools = { path = "agents/plugin_ide_agent_tools" }
+plugin_studio = { path = "agents/plugin_studio" }
+studio_core = { path = "agents/studio_core" }
+studio_engine = { path = "agents/studio_engine" }
 plugin_moon_bar = { path = "crates/plugin_moon_bar" }
 project = { path = "crates/project" }
 project_debugger = { path = "crates/project_debugger" }

@@ -155,6 +155,7 @@ plugin_code_graph.workspace = true
 plugin_extension_agents.workspace = true
 plugin_home.workspace = true
 plugin_ide_agent_tools.workspace = true
+plugin_studio.workspace = true
 plugin_moon_bar.workspace = true
 profiling.workspace = true
 project.workspace = true

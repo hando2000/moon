@@ -1,0 +1,10 @@
+{
+  "studios": [],
+  "agents": [],
+  "main_agent": {
+    "models": [],
+    "threads_at_once": 1,
+    "switch_model_at_limit": false,
+    "project_rules": []
+  }
+}

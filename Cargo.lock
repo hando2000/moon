@@ -7598,6 +7598,7 @@ dependencies = [
  "plugin_home",
  "plugin_ide_agent_tools",
  "plugin_moon_bar",
+ "plugin_studio",
  "pretty_assertions",
  "profiling",
  "project",
@@ -10028,6 +10029,45 @@ dependencies = [
  "text",
  "theme",
  "ui",
+ "util",
+ "workspace",
+ "workspace_spi",
+]
+
+[[package]]
+name = "plugin_studio"
+version = "0.1.0"
+dependencies = [
+ "agent_harness",
+ "agent_spi",
+ "anyhow",
+ "buffer_diff",
+ "chrono",
+ "editor",
+ "futures",
+ "fuzzy_nucleo",
+ "gpui",
+ "image",
+ "language",
+ "log",
+ "markdown",
+ "menu",
+ "moon_actions",
+ "moon_kernel",
+ "multi_buffer",
+ "notifications",
+ "paths",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "studio_core",
+ "studio_engine",
+ "theme",
+ "theme_settings",
+ "ui",
+ "ui_input",
+ "ui_text",
  "util",
  "workspace",
  "workspace_spi",
@@ -12744,6 +12784,55 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "studio_core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "rand 0.9.4",
+ "serde",
+ "serde_json",
+ "sqlez",
+ "tempfile",
+]
+
+[[package]]
+name = "studio_engine"
+version = "0.1.0"
+dependencies = [
+ "agent_changes",
+ "agent_evidence",
+ "agent_harness",
+ "agent_sandbox",
+ "agent_spi",
+ "anyhow",
+ "async-trait",
+ "futures",
+ "gpui",
+ "gpui_tokio",
+ "libc",
+ "log",
+ "node_runtime",
+ "parking_lot",
+ "paths",
+ "plugin_agent_claude",
+ "plugin_agent_codex",
+ "rand 0.9.4",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shlex 1.3.0",
+ "studio_core",
+ "studio_engine",
+ "sysinfo",
+ "tempfile",
+ "tokio",
+ "util",
+ "which",
 ]
 
 [[package]]
