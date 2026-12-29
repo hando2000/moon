@@ -676,5 +676,8 @@
     "policy": "agent_only",
     "long_run_seconds": 20
   },
+  "studio": {
+    "enabled": false
+  },
   "ui_language": "system"
 }
