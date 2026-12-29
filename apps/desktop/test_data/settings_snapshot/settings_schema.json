@@ -1950,6 +1950,17 @@
       ],
       "description": "Sound settings."
     },
+    "studio": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StudioSettingsContent"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Moon Studio settings."
+    },
     "ui_language": {
       "anyOf": [
         {
@@ -10898,6 +10909,19 @@
         "all"
       ]
     },
+    "StudioSettingsContent": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Whether Moon Studio is on. It is still being built.\n\nDefault: false"
+        }
+      },
+      "additionalProperties": false
+    },
     "UiLanguage": {
       "type": "string",
       "enum": [
@@ -12857,6 +12881,17 @@
             }
           ],
           "description": "Sound settings."
+        },
+        "studio": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StudioSettingsContent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Moon Studio settings."
         },
         "ui_language": {
           "anyOf": [
