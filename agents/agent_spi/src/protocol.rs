@@ -225,6 +225,10 @@ pub struct RunRequest {
     /// The agent doesn't keep this run as a saved chat.
     #[serde(default)]
     pub ephemeral: bool,
+    /// Set for a run that has no person beside it. `permission` and `agent_options` are then
+    /// ignored, and an adapter that cannot do every part of the profile refuses the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Box<crate::RunProfile>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -875,6 +879,11 @@ pub trait Harness: Send + Sync {
             models,
             source: "live",
         })
+    }
+
+    /// What this CLI can do for a [`crate::RunProfile`]. Runs with a profile are refused otherwise.
+    fn run_profile_support(&self) -> crate::RunProfileSupport {
+        crate::RunProfileSupport::default()
     }
 
     async fn commands(&self, _cwd: &Path) -> std::result::Result<Vec<SlashCommand>, HarnessError> {

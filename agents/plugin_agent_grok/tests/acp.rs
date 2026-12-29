@@ -50,6 +50,7 @@ fn request(prompt: &str) -> RunRequest {
         agent_options: Default::default(),
         drop_prompt: None,
         ephemeral: false,
+        profile: None,
     }
 }
 

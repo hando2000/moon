@@ -613,6 +613,7 @@ fn start_agents(agent_shell_env_rx: Option<oneshot::Receiver<()>>, cx: &mut App)
     log_failure("IDE agent tools", plugin_ide_agent_tools::init(cx));
     log_failure("native agent", plugin_agent_native_dsh::init(cx));
     log_failure("Code graph", plugin_code_graph::init(cx));
+    log_failure("Studio", plugin_studio::init(cx));
     refresh_settings_agent_providers(cx);
     if let Some(changes) = agent_spi::agent_registry_changes(cx) {
         cx.observe(&changes, |_, cx| refresh_settings_agent_providers(cx))

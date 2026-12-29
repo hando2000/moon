@@ -1553,6 +1553,7 @@ impl AgentSession {
             agent_options: AgentChatSettings::get_global(cx).agent_options(&self.metadata.kind),
             drop_prompt,
             ephemeral: false,
+            profile: None,
         };
         let (steering_tx, steering_rx) = tokio::sync::mpsc::channel(32);
         let interrupt = CancellationToken::new();

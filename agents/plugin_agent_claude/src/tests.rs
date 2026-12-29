@@ -202,6 +202,7 @@ fn auto_compact_limit_turns_on_claude_auto_compaction_at_that_window() {
         agent_options: Default::default(),
         drop_prompt: None,
         ephemeral: false,
+        profile: None,
     };
     assert!(flag_settings(&request).is_empty());
     request.auto_compact_tokens = Some(150_000);
@@ -240,6 +241,7 @@ fn chrome_is_connected_only_when_asked() {
         )]),
         drop_prompt: None,
         ephemeral: false,
+        profile: None,
     };
     let harness = ClaudeHarness::new();
     let args = |request: &RunRequest| -> Vec<String> {
@@ -276,6 +278,7 @@ fn ephemeral_runs_keep_no_saved_session() {
         agent_options: Default::default(),
         drop_prompt: None,
         ephemeral: false,
+        profile: None,
     };
     let harness = ClaudeHarness::new();
     let persists = |request: &RunRequest| {

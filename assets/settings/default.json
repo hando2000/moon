@@ -103,6 +103,8 @@
   "notifications": { "toast_limit": 3, "system_when_inactive": true },
   "sound": { "policy": "agent_only", "long_run_seconds": 20 },
   "ui_language": "system",
+  // Moon Studio, which is still being built. Restart Moon after changing this.
+  "studio": { "enabled": false },
   // Agent chat settings
   "agent_chat": {
     "default_mode": "edit",
