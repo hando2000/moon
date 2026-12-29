@@ -18,8 +18,8 @@ ring = "plugin"
 | --- | --- | --- | --- |
 | `kernel` | The plugin registry, service keys, effect scopes | Ring 0 crates only (`gpui`, `collections`, `util`, ...) | `moon_kernel` |
 | `spi` | Traits and value types that plugins and hosts share | Anything except `host`, `plugin` and `app` crates | `agent_spi`, `agent_chat_settings_content` |
-| `host` | Libraries plugins build on that need more than SPIs | Anything except `plugin` and `app` crates | `workspace_spi`, `agent_harness`, `extension_host`, `project_debugger`, `terminal_view`, `search` |
-| `plugin` | A feature that an app starts | Kernel, SPI, host and ordinary crates; never another plugin | `agent_chat`, `git_ui`, `debugger_ui`, `plugin_agent_*` |
+| `host` | Libraries plugins build on that need more than SPIs | Anything except `plugin` and `app` crates | `workspace_spi`, `agent_harness`, `extension_host`, `project_debugger`, `studio_engine`, `terminal_view`, `search` |
+| `plugin` | A feature that an app starts | Kernel, SPI, host and ordinary crates; never another plugin | `agent_chat`, `git_ui`, `debugger_ui`, `plugin_agent_*`, `plugin_studio` |
 | `app` | A composition root that wires plugins together | Anything; nothing may depend on an app | `moon`, `remote_server` |
 
 Crates with no ring are ordinary libraries, most of them inherited from Zed. Two kinds must
@@ -70,6 +70,18 @@ A reversible plugin must leave nothing behind when it stops:
 
 Settings namespaces and agent id spellings are registered at link time with `inventory`, not
 through the kernel, because settings files and saved chats are parsed before any plugin starts.
+
+## Moon Studio
+
+Studio is three crates (ADR-34 in `docs/adr/architecture-decisions.md`):
+
+- `studio_core`: data, state machine, policy, storage and prompts. An ordinary library with no
+  ring. It must not depend on `gpui`, `tokio` or anything that touches a process or the network.
+- `studio_engine` (host): runs agents, git, the tool server and the recorder. It has no UI and must
+  not depend on `workspace`.
+- `plugin_studio` (plugin): the screens. It holds no rules of its own.
+
+The setting `studio.enabled` is `false` by default, and `plugin_studio::init` then registers nothing.
 
 ## Optional project stores
 
