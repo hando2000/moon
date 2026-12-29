@@ -1,0 +1,76 @@
+{
+  "projects": {
+    "kayak": {
+      "threads": [
+        { "number": 1, "name": "Booking calendar", "state": "Done", "route": ["plan", "ui_ux_design", "build", "test", "release"], "summary": "Customers pick a day and a boat on one page." },
+        { "number": 2, "name": "Email confirmation", "state": "Done", "route": ["plan", "solution_design", "build", "test", "release"], "summary": "Every booking sends one email with the day and the boat." },
+        { "number": 3, "name": "Waiver form", "state": "Ready", "route": ["plan", "solution_design", "ui_ux_design", "build", "test", "release"], "summary": "Customers type their name and tick a box before paying. The name, the date and the booking number are saved." },
+        { "number": 4, "name": "Season prices", "state": "Working", "route": ["plan", "solution_design", "ui_ux_design", "build", "test", "release"], "summary": "Build is writing the price table." },
+        { "number": 5, "name": "Gift cards", "state": "Later", "route": ["plan", "solution_design", "ui_ux_design", "build", "test", "release"], "summary": "Saved: sell gift cards that pay for a trip." }
+      ],
+      "earlier": [
+        ["Person", "Prices should depend on the season."],
+        ["Main Agent", "Started #4 Season prices. It needs new data, so it goes through Solution Design."],
+        ["Main Agent", "#3 Waiver form is ready for you to look at."]
+      ]
+    },
+    "bakery": {
+      "threads": [
+        { "number": 1, "name": "Giá bánh theo cỡ", "state": "Done", "route": ["plan", "solution_design", "ui_ux_design", "build", "test", "release"], "summary": "Mỗi loại bánh có giá riêng cho từng cỡ." },
+        { "number": 2, "name": "Danh sách khách quen", "state": "Done", "route": ["plan", "solution_design", "ui_ux_design", "build", "test", "release"], "summary": "Lưu tên, số điện thoại và địa chỉ của khách quen." },
+        { "number": 3, "name": "Công nợ khách quen", "state": "Ready", "route": ["plan", "solution_design", "ui_ux_design", "build", "test", "release"], "summary": "Trang công nợ hiện tổng nợ của từng khách. Mọi kiểm tra đều đạt." },
+        { "number": 4, "name": "Thống kê theo tuần", "state": "Working", "route": ["plan", "ui_ux_design", "build", "test", "release"], "summary": "Build đang viết bảng doanh thu theo tuần." },
+        { "number": 5, "name": "Nhắc sinh nhật khách", "state": "Later", "route": ["plan", "solution_design", "build", "test", "release"], "summary": "Để sau: nhắc trước sinh nhật khách ba ngày." }
+      ],
+      "earlier": [
+        ["Person", "Tôi muốn xem mỗi tuần bán được bao nhiêu."],
+        ["Main Agent", "Đã chạy #4 Thống kê theo tuần. Việc này đổi một màn hình nên có UI/UX Design."],
+        ["Main Agent", "#3 Công nợ khách quen đã xong, chờ bạn xem."]
+      ]
+    }
+  },
+  "messages": [
+    { "id": "e01", "project": "kayak", "text": "Search finds nothing when I type a name with a capital letter." },
+    { "id": "e02", "project": "kayak", "text": "Opening the boat list takes about six seconds now that we have 200 boats. Make it quick." },
+    { "id": "e03", "project": "kayak", "text": "Every boat already has a seat count. Let customers filter the boat list by it." },
+    { "id": "e04", "project": "kayak", "text": "I want a damage log: staff write down what broke on which boat, with a date and a photo, and can look it up later." },
+    { "id": "e05", "project": "kayak", "text": "Every night at two, copy the day's bookings into our Google Sheet. Nobody needs to see anything in the app." },
+    { "id": "e06", "project": "kayak", "text": "The boat cards look cramped. More space and bigger photos please, everything else stays as it is." },
+    { "id": "e07", "project": "kayak", "text": "Look into whether booking by text message is worth having. I'm not sure anyone would use it." },
+    { "id": "e08", "project": "kayak", "text": "Before we open:\n- the phone number in the footer is wrong, it has to end in 40\n- let customers sort the boat list by length, we already store the length\n- a French version, but that can wait until next year" },
+    { "id": "e09", "project": "kayak", "text": "At some point I'd like a map that shows where each boat is. Not now, just don't let me forget." },
+    { "id": "e10", "project": "kayak", "text": "Go ahead with the gift cards." },
+    { "id": "e11", "project": "kayak", "text": "The weekend one.", "changed": { "4": { "state": "Needs you" } }, "cards": [
+      { "number": 41, "thread": 4, "question": "A public holiday can fall on a weekend. Which price counts then?", "options": [
+        { "label": "Weekend price", "consequence": "The holiday changes nothing on a Saturday or Sunday.", "recommended": false },
+        { "label": "Holiday price", "consequence": "The holiday price replaces the weekend price.", "recommended": true }] }] },
+    { "id": "e12", "project": "kayak", "text": "#4 also has to cover the school holidays in autumn." },
+    { "id": "e13", "project": "kayak", "text": "What does the waiver form keep about a customer?" },
+    { "id": "e14", "project": "kayak", "text": "Never work on more than two threads at once from now on." },
+    { "id": "e15", "project": "kayak", "text": "Any idea where to get a good lunch near the river?" },
+    { "id": "v01", "project": "bakery", "text": "Ngày giao trong file Excel xuất ra bị lệch một ngày so với trên màn hình." },
+    { "id": "v02", "project": "bakery", "text": "Đoạn tính tiền đang bị chép ở ba chỗ, gom lại thành một giúp tôi, kết quả phải y như cũ." },
+    { "id": "v03", "project": "bakery", "text": "Ở danh sách đơn, cho tôi chọn nhiều đơn rồi bấm một lần là đánh dấu đã giao hết. Trạng thái đã giao thì có sẵn rồi." },
+    { "id": "v04", "project": "bakery", "text": "Thêm trang quản lý nguyên liệu: còn bao nhiêu bột, đường, bơ, thứ nào sắp hết thì hiện cảnh báo." },
+    { "id": "v05", "project": "bakery", "text": "Có đơn mới thì tự nhắn vào nhóm Zalo của tiệm. Trong app không cần thêm màn hình nào." },
+    { "id": "v06", "project": "bakery", "text": "Chữ trên phiếu giao nhỏ quá, người giao đọc không ra. Phóng to và giãn dòng ra, nội dung giữ nguyên." },
+    { "id": "v07", "project": "bakery", "text": "Tìm hiểu giúp tôi có đáng làm một app riêng cho khách tự đặt bánh không, hay cứ để họ nhắn tin như bây giờ." },
+    { "id": "v08", "project": "bakery", "text": "#3 đang cộng cả đơn đã hủy vào tổng nợ, sai rồi, sửa lại đi." },
+    { "id": "v09", "project": "bakery", "text": "Dừng #4 lại đã. Còn #3 tới đâu rồi?" },
+    { "id": "v10", "project": "bakery", "text": "Tạm ngưng hết mọi việc nhé, tối tôi bật lại." },
+    { "id": "v11", "project": "bakery", "text": "Lấy cái thứ hai nhé.", "changed": { "4": { "state": "Needs you" }, "5": { "state": "Needs you", "summary": "Plan đang viết yêu cầu." } }, "cards": [
+      { "number": 51, "thread": 4, "question": "Một tuần bắt đầu từ ngày nào?", "options": [
+        { "label": "Thứ Hai", "consequence": "Cuối tuần nằm chung một cột.", "recommended": true },
+        { "label": "Chủ Nhật", "consequence": "Giống lịch treo ở tiệm.", "recommended": false }] },
+      { "number": 52, "thread": 5, "question": "Nhắc sinh nhật bằng cách nào?", "options": [
+        { "label": "Gửi email", "consequence": "Cần thêm email của từng khách.", "recommended": false },
+        { "label": "Hiện trong app", "consequence": "Người ở tiệm tự gọi cho khách.", "recommended": true }] }] },
+    { "id": "v12", "project": "bakery", "text": "Dạo này khách hay hỏi bánh ít đường." },
+    { "id": "v13", "project": "bakery", "text": "Bây giờ còn việc nào đang chạy dở không?" },
+    { "id": "v14", "project": "bakery", "text": "Nếu chọn cách thứ hai thì mấy tuần trước có bị tính lại không?", "changed": { "4": { "state": "Needs you" } }, "cards": [
+      { "number": 53, "thread": 4, "question": "Đơn đã hủy có tính vào doanh thu tuần không?", "options": [
+        { "label": "Không tính", "consequence": "Doanh thu chỉ gồm đơn đã giao. Chỉ áp dụng từ tuần này.", "recommended": true },
+        { "label": "Tính riêng một dòng", "consequence": "Thêm một dòng đơn hủy. Mọi tuần trước cũng được tính lại.", "recommended": false }] }] },
+    { "id": "v15", "project": "bakery", "text": "Từ giờ để Designer chạy bằng Claude Sonnet nhé." }
+  ]
+}
