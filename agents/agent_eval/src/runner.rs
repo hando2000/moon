@@ -480,6 +480,7 @@ async fn run_agent(
                 agent_options: Default::default(),
                 drop_prompt: None,
                 ephemeral: false,
+                profile: None,
             },
             Arc::new(environment),
             RunControls {

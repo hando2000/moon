@@ -126,6 +126,7 @@ async fn run_once(
         agent_options: Default::default(),
         drop_prompt: None,
         ephemeral: true,
+        profile: None,
     };
     let (steering_tx, steering) = tokio::sync::mpsc::channel(1);
     let (permission_tx, permission_changes) = tokio::sync::watch::channel(permission);

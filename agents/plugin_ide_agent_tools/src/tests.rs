@@ -212,6 +212,7 @@ async fn verify_editor_turn(
                 agent_options: Default::default(),
                 drop_prompt: None,
                 ephemeral: true,
+                profile: None,
             },
             Arc::new(SessionEnvironment::default()),
             RunControls {
@@ -694,6 +695,7 @@ async fn read_only_and_dont_ask_block_buffer_edits_and_git_staging(cx: &mut Test
                     agent_options: Default::default(),
                     drop_prompt: None,
                     ephemeral: true,
+                    profile: None,
                 },
                 Arc::new(SessionEnvironment::default()),
                 RunControls {

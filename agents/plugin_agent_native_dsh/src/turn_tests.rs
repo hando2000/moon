@@ -208,6 +208,7 @@ impl Turn {
                     agent_options: Default::default(),
                     drop_prompt: None,
                     ephemeral: self.ephemeral,
+                    profile: None,
                 },
                 Arc::new(environment),
                 RunControls {

@@ -538,6 +538,7 @@ async fn an_agent_fixes_a_compile_error(cx: &mut TestAppContext) {
                 agent_options: Default::default(),
                 drop_prompt: None,
                 ephemeral: false,
+                profile: None,
             },
             Arc::new(environment),
             RunControls {
