@@ -1,0 +1,7 @@
+{
+  "name": "studio-sample-apps-check",
+  "private": true,
+  "devDependencies": {
+    "playwright-core": "1.66.1"
+  }
+}

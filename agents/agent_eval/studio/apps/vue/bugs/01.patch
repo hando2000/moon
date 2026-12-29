@@ -1,0 +1,8 @@
+--- a/src/App.vue
++++ b/src/App.vue
+@@ -16,5 +16,4 @@
+   habits.value.push(habit);
+   name.value = "";
+-  error.value = "";
+ }
+ 

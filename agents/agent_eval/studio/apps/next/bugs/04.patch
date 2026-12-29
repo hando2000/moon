@@ -1,0 +1,9 @@
+--- a/app/page.js
++++ b/app/page.js
+@@ -49,5 +49,5 @@
+         </select>
+       </label>
+-      {shown.length === 0 ? (
++      {shown.length === 0 && expenses.length > 0 ? (
+         <p className="empty">{expenses.length === 0 ? "No expenses yet." : `Nothing under ${filter}.`}</p>
+       ) : (

@@ -1,0 +1,9 @@
+--- a/src/App.vue
++++ b/src/App.vue
+@@ -20,5 +20,5 @@
+ 
+ function toggle(index) {
+-  habits.value[index] = toggleHabit(habits.value[index]);
++  habits.value[index] = toggleHabit({ ...habits.value[index], done: false });
+ }
+ 

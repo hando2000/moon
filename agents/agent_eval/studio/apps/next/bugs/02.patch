@@ -1,0 +1,9 @@
+--- a/app/page.js
++++ b/app/page.js
+@@ -64,5 +64,5 @@
+         </table>
+       )}
+-      <p data-testid="total" className="total">Total: {formatAmount(total(shown))}</p>
++      <p data-testid="total" className="total">Total: {formatAmount(spent)}</p>
+       {spent > BUDGET && <p className="warning">Over the {formatAmount(BUDGET)} budget</p>}
+     </main>
