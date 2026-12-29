@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Time log</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Time log</h1>
+      <form id="form">
+        <input name="project" aria-label="Project" placeholder="Project" />
+        <input name="minutes" aria-label="Minutes" placeholder="Minutes" inputmode="numeric" />
+        <button type="submit">Log time</button>
+      </form>
+      <p id="error" class="error" role="alert"></p>
+      <p id="empty" class="empty" hidden>No time logged yet.</p>
+      <ul id="entries"></ul>
+      <p id="total" class="total"></p>
+    </main>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

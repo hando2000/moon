@@ -1,0 +1,9 @@
+--- a/public/app.js
++++ b/public/app.js
+@@ -35,5 +35,5 @@
+   const { project, minutes } = Object.fromEntries(new FormData(form));
+   const response = await fetch("/api/entries", { method: "POST", body: JSON.stringify({ project, minutes }) });
+-  document.querySelector("#error").textContent = response.ok ? "" : (await response.json()).error;
++  document.querySelector("#error").textContent = response.ok ? "" : (await response.json()).message ?? "";
+   if (response.ok) form.reset();
+   await refresh();

@@ -1,0 +1,8 @@
+--- a/src/styles.css
++++ b/src/styles.css
+@@ -8,4 +8,4 @@
+ li .title { font-weight: 600; margin: 0 8px; }
+ li .author { color: #666; }
+-li.finished .title { text-decoration: line-through; color: #777; }
++li.done .title { text-decoration: line-through; color: #777; }
+ .empty { color: #666; text-align: center; padding: 32px 0; }

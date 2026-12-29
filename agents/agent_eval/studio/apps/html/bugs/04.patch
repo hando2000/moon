@@ -1,0 +1,9 @@
+--- a/public/app.js
++++ b/public/app.js
+@@ -28,5 +28,5 @@
+   document.querySelector("#empty").hidden = entries.length > 0;
+   const sum = entries.reduce((total, entry) => total + entry.minutes, 0);
+-  document.querySelector("#total").textContent = `Total: ${duration(sum)}`;
++  if (entries.length) document.querySelector("#total").textContent = `Total: ${duration(sum)}`;
+ }
+ 

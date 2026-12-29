@@ -1,0 +1,9 @@
+--- a/src/App.vue
++++ b/src/App.vue
+@@ -65,5 +65,5 @@
+ .empty { color: #9aa0a6; text-align: center; padding: 32px 0; }
+ .meter { height: 12px; background: #2a3038; border-radius: 6px; overflow: hidden; margin-top: 16px; }
+-.fill { height: 100%; background: #4caf50; }
++.fill { background: #4caf50; }
+ ul { list-style: none; padding: 0; }
+ li { display: flex; align-items: center; gap: 12px; padding: 8px 0; border-bottom: 1px solid #2a3038; }

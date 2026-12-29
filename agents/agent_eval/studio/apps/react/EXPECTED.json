@@ -1,0 +1,38 @@
+{
+  "requirements": [
+    "R1",
+    "R2",
+    "R3",
+    "R4"
+  ],
+  "bugs": {
+    "01": {
+      "breaks": [
+        "R1"
+      ],
+      "kind": "behaviour",
+      "symptom": "The author field keeps its text after a book is added."
+    },
+    "02": {
+      "breaks": [
+        "R2"
+      ],
+      "kind": "behaviour",
+      "symptom": "The finished count describes the filtered rows, not the whole list."
+    },
+    "03": {
+      "breaks": [
+        "R2"
+      ],
+      "kind": "visual",
+      "symptom": "A finished title is not struck through."
+    },
+    "04": {
+      "breaks": [
+        "R4"
+      ],
+      "kind": "empty-state",
+      "symptom": "A new list reads 'No all books.' instead of the invitation."
+    }
+  }
+}

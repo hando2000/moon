@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Contacts</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Contacts</h1>
+      <form id="form">
+        <input name="name" aria-label="Name" placeholder="Name" />
+        <input name="email" aria-label="Email" placeholder="Email" />
+        <button type="submit">Save contact</button>
+      </form>
+      <p id="error" class="error" role="alert"></p>
+      <input id="search" type="search" aria-label="Search" placeholder="Search" />
+      <p id="empty" class="empty" hidden></p>
+      <ul id="contacts"></ul>
+    </main>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

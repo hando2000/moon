@@ -1,0 +1,9 @@
+--- a/src/main.jsx
++++ b/src/main.jsx
+@@ -40,5 +40,5 @@
+       </nav>
+       <p data-testid="summary">{summary(books)}</p>
+-      {books.length === 0 ? (
++      {books.length === 0 && filter !== "all" ? (
+         <p className="empty">No books yet. Add your first one above.</p>
+       ) : shown.length === 0 ? (

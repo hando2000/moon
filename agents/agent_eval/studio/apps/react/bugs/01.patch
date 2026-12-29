@@ -1,0 +1,8 @@
+--- a/src/main.jsx
++++ b/src/main.jsx
+@@ -21,5 +21,4 @@
+     setBooks(addBook(books, title, author));
+     setTitle("");
+-    setAuthor("");
+   }
+ 

@@ -1,0 +1,39 @@
+{
+  "requirements": [
+    "R1",
+    "R2",
+    "R3",
+    "R4"
+  ],
+  "bugs": {
+    "01": {
+      "breaks": [
+        "R2"
+      ],
+      "kind": "behaviour",
+      "symptom": "The list is shown in reverse name order."
+    },
+    "02": {
+      "breaks": [
+        "R3",
+        "R4"
+      ],
+      "kind": "behaviour",
+      "symptom": "A deleted contact stays on screen until reload, so deleting the last one never shows the empty message."
+    },
+    "03": {
+      "breaks": [
+        "R1"
+      ],
+      "kind": "visual",
+      "symptom": "The refusal message has the same colour as the page."
+    },
+    "04": {
+      "breaks": [
+        "R4"
+      ],
+      "kind": "empty-state",
+      "symptom": "A new contact book shows no empty message."
+    }
+  }
+}

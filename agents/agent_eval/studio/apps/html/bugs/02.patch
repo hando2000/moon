@@ -1,0 +1,9 @@
+--- a/public/app.js
++++ b/public/app.js
+@@ -20,5 +20,5 @@
+       remove.addEventListener("click", async () => {
+         await fetch(`/api/entries/${entry.id}`, { method: "DELETE" });
+-        await refresh();
++        item.remove();
+       });
+       item.append(name, time, remove);

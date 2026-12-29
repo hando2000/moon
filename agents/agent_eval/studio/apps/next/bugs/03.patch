@@ -1,0 +1,8 @@
+--- a/app/globals.css
++++ b/app/globals.css
+@@ -9,4 +9,4 @@
+ .total { text-align: right; font-weight: 700; }
+ .error { color: #b00020; }
+-.warning { background: #b00020; color: #fff; padding: 8px 12px; border-radius: 6px; }
++.warning { color: #fff; padding: 8px 12px; border-radius: 6px; }
+ .empty { color: #666; text-align: center; padding: 32px 0; }

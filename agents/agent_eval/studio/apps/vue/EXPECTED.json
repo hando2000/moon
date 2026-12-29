@@ -1,0 +1,39 @@
+{
+  "requirements": [
+    "R1",
+    "R2",
+    "R3",
+    "R4"
+  ],
+  "bugs": {
+    "01": {
+      "breaks": [
+        "R1"
+      ],
+      "kind": "behaviour",
+      "symptom": "The refusal message stays after a later habit is accepted."
+    },
+    "02": {
+      "breaks": [
+        "R2",
+        "R3"
+      ],
+      "kind": "behaviour",
+      "symptom": "Unticking does not take the streak back and leaves the habit counted as done."
+    },
+    "03": {
+      "breaks": [
+        "R3"
+      ],
+      "kind": "visual",
+      "symptom": "The progress bar fill has no height, so the bar always looks empty."
+    },
+    "04": {
+      "breaks": [
+        "R4"
+      ],
+      "kind": "empty-state",
+      "symptom": "With no habits the invitation is missing and an empty meter shows."
+    }
+  }
+}

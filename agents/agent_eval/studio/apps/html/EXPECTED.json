@@ -1,0 +1,42 @@
+{
+  "requirements": [
+    "R1",
+    "R2",
+    "R3",
+    "R4"
+  ],
+  "bugs": {
+    "01": {
+      "breaks": [
+        "R1"
+      ],
+      "kind": "behaviour",
+      "symptom": "Bad input is refused without any message."
+    },
+    "02": {
+      "breaks": [
+        "R3",
+        "R4"
+      ],
+      "kind": "behaviour",
+      "symptom": "Deleting removes the row but leaves the old total, and deleting the last one never shows the empty message."
+    },
+    "03": {
+      "breaks": [
+        "R2",
+        "R3",
+        "R4"
+      ],
+      "kind": "visual",
+      "symptom": "The total line is collapsed to no height, and the checks for the total, deleting and the empty log all read it."
+    },
+    "04": {
+      "breaks": [
+        "R3",
+        "R4"
+      ],
+      "kind": "empty-state",
+      "symptom": "An empty log shows no total, and deleting the last entry leaves the old total."
+    }
+  }
+}

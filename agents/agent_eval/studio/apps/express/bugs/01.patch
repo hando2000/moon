@@ -1,0 +1,9 @@
+--- a/public/app.js
++++ b/public/app.js
+@@ -7,5 +7,5 @@
+   const contacts = await (await fetch(`/api/contacts?q=${encodeURIComponent(query)}`)).json();
+   document.querySelector("#contacts").replaceChildren(
+-    ...contacts.map((contact) => {
++    ...contacts.toReversed().map((contact) => {
+       const item = document.createElement("li");
+       const name = document.createElement("strong");

@@ -1,0 +1,8 @@
+--- a/public/app.js
++++ b/public/app.js
+@@ -18,5 +18,4 @@
+       remove.addEventListener("click", async () => {
+         await fetch(`/api/contacts/${contact.id}`, { method: "DELETE" });
+-        await refresh();
+       });
+       item.append(name, email, remove);
