@@ -247,6 +247,7 @@ mod model_provider;
 mod permission;
 mod protocol;
 mod provider_status;
+mod run_profile;
 mod session_directory;
 mod session_phase;
 mod session_storage;
@@ -265,6 +266,7 @@ pub use model_provider::*;
 pub use permission::*;
 pub use protocol::*;
 pub use provider_status::*;
+pub use run_profile::*;
 pub use session_directory::*;
 pub use session_phase::*;
 pub use session_storage::*;
@@ -649,6 +651,29 @@ mod tests {
         assert_eq!(custom.legacy_meta_slug(), "test.custom-acp");
     }
 
+    #[test]
+    fn a_run_without_a_profile_is_saved_as_before() {
+        let saved = json!({
+            "prompt": "Hello",
+            "model": null,
+            "reasoning": null,
+            "modelOptions": {},
+            "cwd": "/work",
+            "permission": PermissionMode::default(),
+            "resume": null,
+            "ephemeral": false,
+        });
+        let request: RunRequest = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(request.profile, None);
+        assert_eq!(serde_json::to_value(&request).unwrap(), saved);
+
+        let harness = DummyHarness {
+            id: AgentProfileId::new_static("test.custom-acp"),
+            name: "Custom ACP",
+        };
+        assert_eq!(harness.run_profile_support(), RunProfileSupport::default());
+    }
+
     #[gpui::test]
     fn disposing_replaced_profile_keeps_new_registration(cx: &mut TestAppContext) {
         let registry = Arc::new(AgentRegistry::new());
@@ -855,6 +880,7 @@ mod tests {
             agent_options: Default::default(),
             drop_prompt: None,
             ephemeral: false,
+            profile: None,
         };
         let events: Vec<_> = agent_loop
             .execute_run(

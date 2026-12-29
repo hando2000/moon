@@ -99,6 +99,7 @@ fn request(permission: PermissionMode) -> RunRequest {
         agent_options: Default::default(),
         drop_prompt: None,
         ephemeral: true,
+        profile: None,
     }
 }
 

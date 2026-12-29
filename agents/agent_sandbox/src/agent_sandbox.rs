@@ -87,7 +87,8 @@ impl Surroundings {
             .unwrap_or_else(|| self.home.join(default))
     }
 
-    fn unreadable(&self) -> Vec<PathBuf> {
+    /// Credentials, histories and Moon's own data, which a confined command must not read.
+    pub fn unreadable(&self) -> Vec<PathBuf> {
         let mut unreadable = Vec::new();
         for path in PRIVATE_PATHS {
             unreadable.push(self.home.join(path));

@@ -1,0 +1,56 @@
+[package]
+name = "studio_engine"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/studio_engine.rs"
+doctest = false
+
+[dependencies]
+agent_changes.workspace = true
+agent_evidence.workspace = true
+agent_harness.workspace = true
+agent_sandbox.workspace = true
+agent_spi.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+gpui.workspace = true
+gpui_tokio.workspace = true
+log.workspace = true
+node_runtime.workspace = true
+parking_lot.workspace = true
+paths.workspace = true
+rand.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+shlex.workspace = true
+studio_core.workspace = true
+sysinfo.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+util.workspace = true
+which.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+plugin_agent_claude.workspace = true
+plugin_agent_codex.workspace = true
+studio_engine = { workspace = true, features = ["test-support"] }
+
+[package.metadata.moon]
+ring = "host"
+
+[features]
+test-support = ["gpui/test-support"]
