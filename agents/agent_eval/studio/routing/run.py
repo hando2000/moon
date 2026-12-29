@@ -148,7 +148,8 @@ class Turn:
         self.child = subprocess.Popen(command, cwd=bench.folder, env=environment(bench.options.rehearsal), start_new_session=True,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         bench.running.add(self)
-        threading.Thread(target=lambda: self.errors.extend(self.child.stderr.read().decode(errors="replace").splitlines()[-5:]), daemon=True).start()
+        self.reader = threading.Thread(target=lambda: self.errors.extend(self.child.stderr.read().decode(errors="replace").splitlines()[-5:]), daemon=True)
+        self.reader.start()
         self.timer = threading.Timer(bench.options.limit, lambda: (self.timed_out.set(), self.kill()))
         self.timer.start()
         self.last = 0
@@ -186,9 +187,16 @@ class Turn:
             pass
 
     def close(self):
+        """Lets the CLI clean up after itself first: killed at once, it leaves files in the person's home folder."""
+        try:
+            self.child.stdin.close()
+            self.child.wait(5)
+        except (BrokenPipeError, subprocess.TimeoutExpired):
+            pass
         self.timer.cancel()
         self.kill()
         self.child.wait()
+        self.reader.join(2)
         self.bench.running.discard(self)
 
 
