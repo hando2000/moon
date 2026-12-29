@@ -2,7 +2,7 @@
 """Sends each message of messages.json to Main Agent, one fresh CLI turn per message, and records the tool
 calls and the times. It never opens answers.json: grade.py does. Python 3.9, standard library only."""
 
-import argparse, json, math, os, platform, re, shutil, signal, subprocess, sys, tempfile, threading, time
+import argparse, glob, json, math, os, platform, re, shutil, signal, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROMPT = os.path.join(HERE, "../../../studio_core/assets/prompts/main_agent.md")
@@ -311,7 +311,8 @@ def codex_turn(bench, model, effort, project, text):
         opened = turn.ask("thread/start", {
             "isolatedDynamicTools": True, "environments": [], "ephemeral": True, "model": model, "approvalPolicy": "on-request", "approvalsReviewer": "user",
             "baseInstructions": bench.prompt, "developerInstructions": "", "dynamicTools": [dict(t, type="function") for t in load("tools.json")]}, on_frame)
-        record.update(ready=time.time() - turn.started, version=opened["thread"].get("cliVersion"))
+        # Codex takes the effort from the person's own config.toml, as it would for Moon.
+        record.update(ready=time.time() - turn.started, version=opened["thread"].get("cliVersion"), effort=opened.get("reasoningEffort"))
         turn.ask("turn/start", dict({"threadId": opened["thread"]["id"], "input": [{"type": "text", "text": text}]}, **({"effort": effort} if effort else {})), on_frame)
         for frame in turn.frames():
             on_frame(frame)
@@ -464,6 +465,11 @@ def main():
         return bench.run()
     finally:
         shutil.rmtree(bench.root, ignore_errors=True)
+        # Claude Code logs its MCP servers per folder. Only the ones named after our own folder go.
+        name = os.path.basename(bench.root).replace("_", "-")
+        for cache in ("~/Library/Caches", "~/.cache"):
+            for left in glob.glob(os.path.expanduser(cache + "/claude-cli-nodejs/*%s*" % name)):
+                shutil.rmtree(left, ignore_errors=True)
 
 
 if __name__ == "__main__":
