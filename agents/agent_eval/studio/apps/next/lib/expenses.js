@@ -3,7 +3,9 @@ export const BUDGET = 100;
 
 export function parseAmount(text) {
   const amount = Number(text);
-  return Number.isFinite(amount) && amount > 0 ? Math.round(amount * 100) / 100 : null;
+  // Checked after rounding, so that 0.004 does not become a row of $0.00.
+  const rounded = Math.round(amount * 100) / 100;
+  return Number.isFinite(rounded) && rounded > 0 ? rounded : null;
 }
 
 export function formatAmount(amount) {

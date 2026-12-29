@@ -27,6 +27,23 @@ function freePort() {
   });
 }
 
+// A page can answer 200 and still draw nothing, so it is opened in a real browser.
+async function renders(url) {
+  const { chromium } = await import("playwright-core");
+  const executablePath = process.env.CHROME;
+  const browser = await chromium.launch(executablePath ? { executablePath } : { channel: "chrome" });
+  try {
+    const page = await browser.newPage();
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto(url, { waitUntil: "load", timeout: 60_000 });
+    await page.locator("h1").waitFor({ timeout: 30_000 }).catch((error) => errors.push(error.message));
+    if (errors.length > 0) throw new Error(`the page does not draw\n${errors.join("\n")}`);
+  } finally {
+    await browser.close();
+  }
+}
+
 async function serves(directory) {
   const port = await freePort();
   const env = { ...process.env, PORT: String(port), NEXT_TELEMETRY_DISABLED: "1" };
@@ -37,13 +54,15 @@ async function serves(directory) {
   server.stderr.on("data", (chunk) => (output += chunk));
   try {
     const deadline = Date.now() + 90_000;
+    let ready = false;
     while (Date.now() < deadline && server.exitCode === null) {
       try {
         const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(30_000) });
-        if (response.ok) return;
+        ready = response.ok;
       } catch {
         // Not listening yet.
       }
+      if (ready) return await renders(`http://127.0.0.1:${port}/`);
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
     throw new Error(`no page on port ${port}\n${output}`);
@@ -75,6 +94,8 @@ function testBugs(directory) {
 
 const bugs = process.argv.includes("--bugs");
 let failed = 0;
+// The browser driver that opens the pages.
+if (!bugs) install(root);
 for (const app of APPS) {
   const directory = join(root, app);
   try {
@@ -85,7 +106,7 @@ for (const app of APPS) {
     } else {
       npm(directory, "test");
       await serves(directory);
-      console.log("  installs, tests pass, serves on PORT");
+      console.log("  installs, tests pass, draws its page from PORT");
     }
   } catch (error) {
     failed += 1;

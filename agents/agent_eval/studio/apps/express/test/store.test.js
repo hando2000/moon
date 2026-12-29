@@ -18,3 +18,11 @@ test("contacts are sorted, searchable and removable", () => {
   assert.equal(store.remove(store.search("ada")[0].id), true);
   assert.equal(store.search().length, 1);
 });
+
+test("case and order hold for names outside ASCII", () => {
+  const store = openStore();
+  store.add("Zed", "zed@example.com");
+  store.add("Ánh", "anh@example.com");
+  assert.deepEqual(store.search().map((contact) => contact.name), ["Ánh", "Zed"]);
+  assert.equal(store.search("ánh").length, 1);
+});

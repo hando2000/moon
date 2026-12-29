@@ -8,17 +8,19 @@
   "bugs": {
     "01": {
       "breaks": [
-        "R1"
-      ],
-      "kind": "behaviour",
-      "symptom": "Every expense is saved as Food."
-    },
-    "02": {
-      "breaks": [
+        "R1",
         "R3"
       ],
       "kind": "behaviour",
-      "symptom": "The total ignores the category filter."
+      "symptom": "Every expense is saved as Food, so showing Travel also lists nothing and totals $0.00."
+    },
+    "02": {
+      "breaks": [
+        "R2",
+        "R3"
+      ],
+      "kind": "behaviour",
+      "symptom": "The total ignores the category filter, so it is neither filtered nor the total of the rows on screen."
     },
     "03": {
       "breaks": [

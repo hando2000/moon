@@ -15,10 +15,11 @@
     },
     "02": {
       "breaks": [
-        "R3"
+        "R3",
+        "R4"
       ],
       "kind": "behaviour",
-      "symptom": "A deleted contact stays on screen until reload."
+      "symptom": "A deleted contact stays on screen until reload, so deleting the last one never shows the empty message."
     },
     "03": {
       "breaks": [

@@ -15,10 +15,11 @@
     },
     "02": {
       "breaks": [
-        "R2"
+        "R2",
+        "R3"
       ],
       "kind": "behaviour",
-      "symptom": "Unticking does not take the streak back; it counts again."
+      "symptom": "Unticking does not take the streak back and leaves the habit counted as done."
     },
     "03": {
       "breaks": [

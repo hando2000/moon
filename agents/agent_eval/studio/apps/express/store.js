@@ -5,10 +5,14 @@ export function openStore(path = ":memory:") {
   database.exec("CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE)");
   return {
     search(query = "") {
-      const statement = database.prepare(
-        "SELECT id, name, email FROM contacts WHERE instr(lower(name), lower(?)) OR instr(lower(email), lower(?)) ORDER BY name COLLATE NOCASE",
-      );
-      return statement.all(query, query);
+      // Matched and sorted here because SQLite folds the case of ASCII letters only.
+      const fold = (text) => text.normalize("NFC").toLowerCase();
+      const wanted = fold(query);
+      return database
+        .prepare("SELECT id, name, email FROM contacts")
+        .all()
+        .filter((contact) => fold(contact.name).includes(wanted) || fold(contact.email).includes(wanted))
+        .sort((left, right) => left.name.localeCompare(right.name, "vi", { sensitivity: "base" }));
     },
     add(name, email) {
       const cleanName = String(name ?? "").trim();
