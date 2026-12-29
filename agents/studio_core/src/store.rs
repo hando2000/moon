@@ -24,18 +24,17 @@ pub struct Layout {
 
 impl Layout {
     pub fn new(data_dir: &Path, temporary: &Path) -> Self {
-        // Two channels of Moon (release and dev) number their runs separately, so they must not
-        // share a directory. Spaces are dropped because many build tools break on them.
-        let channel: String = data_dir
-            .file_name()
-            .map(|name| name.to_string_lossy().to_lowercase())
-            .unwrap_or_default()
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .collect();
+        // Each data directory numbers its agent runs separately, so two Moons that run at the same
+        // time must not share drafts. The whole path is hashed because the last names can be equal,
+        // and with FNV-1a because `DefaultHasher` may change between builds.
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in data_dir.to_string_lossy().bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
         Self {
             root: data_dir.join("studio"),
-            temporary: temporary.join(format!("moon-studio-{channel}")),
+            temporary: temporary.join(format!("moon-studio-{hash:016x}")),
         }
     }
     pub fn database(&self) -> PathBuf {

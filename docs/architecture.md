@@ -76,7 +76,8 @@ through the kernel, because settings files and saved chats are parsed before any
 Studio is three crates (ADR-34 in `docs/adr/architecture-decisions.md`):
 
 - `studio_core`: data, state machine, policy, storage and prompts. An ordinary library with no
-  ring. It must not depend on `gpui`, `tokio` or anything that touches a process or the network.
+  ring. It must not depend directly on `gpui`, `tokio` or a crate for processes or the network;
+  `sqlez` does bring some of those in.
 - `studio_engine` (host): runs agents, git, the tool server and the recorder. It has no UI and must
   not depend on `workspace`.
 - `plugin_studio` (plugin): the screens. It holds no rules of its own.

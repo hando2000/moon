@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use sqlez::connection::Connection;
@@ -241,4 +241,16 @@ fn run_log_survives_a_line_cut_in_half() {
     };
     let whole = serde_json::to_string(&line).unwrap();
     assert_eq!(read(&format!("{whole}\n{}", &whole[..20])), vec![line]);
+}
+
+#[test]
+fn data_directories_with_the_same_last_name_do_not_share_scratch() {
+    let scratch =
+        |data_dir: &str| Layout::new(Path::new(data_dir), Path::new("/tmp")).scratch(AgentRunId(1));
+    assert_ne!(scratch("/one/data"), scratch("/two/data"));
+    // Written out, because the name has to stay the same from one build to the next.
+    assert_eq!(
+        scratch("/one/data"),
+        Path::new("/tmp/moon-studio-67fc5f565365b563/1")
+    );
 }

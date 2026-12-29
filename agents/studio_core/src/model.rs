@@ -140,8 +140,8 @@ pub enum CardState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub id: ProjectId,
-    /// Root of the git repository (`git rev-parse --show-toplevel`), canonicalized. The unique
-    /// key.
+    /// Root of the git repository (`git rev-parse --show-toplevel`), canonicalized. Unique together
+    /// with `app_dir`.
     pub root: PathBuf,
     /// The subdirectory the person opened, relative to `root`; empty for the root itself
     /// (`FR-SETUP-02.AC4`).

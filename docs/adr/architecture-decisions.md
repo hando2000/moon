@@ -159,7 +159,7 @@ Studio đi từ một tin nhắn tới nhánh đã merge bằng nhiều agent CL
 - Hệ quả: mất phần suy nghĩ của lượt dở, tối đa một step.
 
 **ADR-34 · Ba crate: `studio_core`, `studio_engine`, `plugin_studio`**
-- `studio_core` là thư viện thường: kiểu, máy trạng thái, chính sách, SQLite, cấu hình, prompt; không gpui, tokio, tiến trình hay mạng. `studio_engine` (host) chạy agent, tool server, git, recorder; không có UI và không phụ thuộc `workspace`. `plugin_studio` (plugin) là màn hình và đăng ký, không có logic nghiệp vụ.
+- `studio_core` là thư viện thường: kiểu, máy trạng thái, chính sách, SQLite, cấu hình, prompt; không phụ thuộc trực tiếp vào gpui, tokio hay crate nào để chạm tiến trình và mạng. `studio_engine` (host) chạy agent, tool server, git, recorder; không có UI và không phụ thuộc `workspace`. `plugin_studio` (plugin) là màn hình và đăng ký, không có logic nghiệp vụ.
 - Gộp hai crate đầu thì test máy trạng thái phải build gpui; gộp hai crate sau thì mỗi lần test engine kéo theo `workspace` và `editor`.
 - Hệ quả: ba `Cargo.toml` và một lớp `pub` giữa chúng.
 
