@@ -1,0 +1,7 @@
+--- a/public/style.css
++++ b/public/style.css
+@@ -8,3 +8,3 @@
+ li { display: flex; gap: 12px; align-items: center; background: #fff; padding: 10px; margin-bottom: 6px; }
+ .project { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+-.total { font-weight: 700; text-align: right; }
++.total { height: 0; overflow: hidden; font-weight: 700; text-align: right; }

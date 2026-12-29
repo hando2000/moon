@@ -1,0 +1,9 @@
+--- a/src/App.vue
++++ b/src/App.vue
+@@ -37,5 +37,5 @@
+     <p v-if="error" class="error" role="alert">{{ error }}</p>
+ 
+-    <p v-if="habits.length === 0" class="empty">Nothing to track yet. Add a habit to start a streak.</p>
++    <p v-if="habits.length === 0 && error" class="empty">Nothing to track yet. Add a habit to start a streak.</p>
+     <template v-else>
+       <div class="meter" role="progressbar" :aria-valuenow="percent">
