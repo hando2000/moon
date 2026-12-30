@@ -989,6 +989,17 @@ mod v1_contract_tests {
                 },
             );
             register_toast_anchor(&mut scope, cx, |_, _| None);
+            register_center_layer(
+                &mut scope,
+                cx,
+                CenterLayerSpec {
+                    id: "layer".into(),
+                    label: "Layer".into(),
+                    order: 0,
+                    build: Rc::new(|_, _, _| panic!("layer is not shown in this test")),
+                    status: None,
+                },
+            );
             register_commit_guard(&mut scope, cx, |_, _| None);
             register_format_guard(&mut scope, cx, |_, _| FormatDecision::Allow);
             register_moon_bar_provider(
@@ -1013,6 +1024,7 @@ mod v1_contract_tests {
                     created_at: std::time::Instant::now(),
                 },
             );
+            assert_eq!(workspace::center_layer::center_layers(cx).len(), 1);
             assert_eq!(edge_rails(cx).len(), 1);
             assert_eq!(
                 workspace::edge_rail::total_width_on(workspace::edge_rail::EdgeSide::Left, cx),
@@ -1031,6 +1043,7 @@ mod v1_contract_tests {
             );
             assert!(commit_guards(&[], cx).is_none());
             scope.dispose(cx);
+            assert!(workspace::center_layer::center_layers(cx).is_empty());
             assert!(edge_rails(cx).is_empty());
             assert_eq!(
                 workspace::edge_rail::total_width_on(workspace::edge_rail::EdgeSide::Left, cx),
@@ -1300,6 +1313,14 @@ pub fn edge_rails(cx: &App) -> Vec<Rc<EdgeRailSpec>> {
     cx.try_global::<V1Registry>()
         .map(|r| r.0.borrow().rails.values().cloned().collect())
         .unwrap_or_default()
+}
+pub use workspace::center_layer::{CenterLayerSpec, LayerStatus, notify_center_layers_changed};
+
+/// Registers a layer that covers the docks and panes, until `effects` is disposed.
+pub fn register_center_layer(effects: &mut EffectScope, cx: &mut App, spec: CenterLayerSpec) {
+    effects.effect(notify_center_layers_changed);
+    let subscription = workspace::center_layer::register_center_layer(cx, spec);
+    effects.retain_subscription(subscription);
 }
 pub fn register_toast_anchor(
     effects: &mut EffectScope,
