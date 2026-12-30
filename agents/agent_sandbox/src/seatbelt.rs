@@ -42,7 +42,7 @@ const BASE: &str = r#"(version 1)
   (subpath "/dev/fd"))
 "#;
 
-/// `localhost` is the loopback addresses, and also a socket bound to every address.
+/// Seatbelt's `localhost` is every address that this computer has, not only the loopback ones.
 const LOOPBACK: &str = r#"(allow system-socket)
 (allow network-bind (local ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))

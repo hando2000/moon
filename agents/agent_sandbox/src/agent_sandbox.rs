@@ -55,9 +55,9 @@ pub struct SandboxPolicy {
 pub enum Network {
     #[default]
     Off,
-    /// This computer's loopback only. Linux gives each command a loopback of its own, which is
-    /// also there when the network is off. macOS shares the computer's, so a command can reach
-    /// other services that listen on it.
+    /// This computer only. Linux gives each command a loopback of its own, which is also there
+    /// when the network is off. macOS shares the computer's and counts all of the computer's
+    /// addresses as `localhost`, so a command can reach other services that listen here.
     Loopback,
     Internet,
 }
@@ -750,8 +750,24 @@ mod tests {
         std::net::TcpStream::connect_timeout(&address, Duration::from_secs(3)).is_ok()
     }
 
-    /// Runs inside the sandbox: a server and a client on loopback, then a client of `OUTSIDE` and
-    /// a server that waits for someone to reach it from the network.
+    /// A public name server, which is certainly not this computer.
+    #[cfg(target_os = "macos")]
+    const ELSEWHERE: &str = "1.1.1.1";
+
+    /// Whether the public name server answers a question for `github.com` over UDP.
+    #[cfg(target_os = "macos")]
+    fn name_server_answers() -> bool {
+        let query = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x06github\x03com\0\0\x01\0\x01";
+        let Ok(socket) = std::net::UdpSocket::bind(("0.0.0.0", 0)) else {
+            return false;
+        };
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        socket.send_to(query, (ELSEWHERE, 53)).is_ok() && socket.recv_from(&mut [0; 512]).is_ok()
+    }
+
+    /// Runs inside the sandbox: servers and clients on loopback, then attempts to get out.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     #[ignore = "a process that loopback_is_open_and_the_network_is_closed starts"]
@@ -761,19 +777,35 @@ mod tests {
         let Ok(outside) = std::env::var("OUTSIDE") else {
             return;
         };
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("listen on loopback");
-        let mut client =
-            std::net::TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
-        let (mut server, _) = listener.accept().expect("accept");
-        client.write_all(b"ping").expect("write");
-        let mut received = [0; 4];
-        server.read_exact(&mut received).expect("read");
-        assert_eq!(&received, b"ping");
+        // Many development servers listen on every address and are visited on loopback.
+        for host in ["127.0.0.1", "0.0.0.0"] {
+            let listener = std::net::TcpListener::bind((host, 0)).expect("listen");
+            let port = listener.local_addr().expect("address").port();
+            let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            let (mut server, _) = listener.accept().expect("accept");
+            client.write_all(b"ping").expect("write");
+            let mut received = [0; 4];
+            server.read_exact(&mut received).expect("read");
+            assert_eq!(&received, b"ping");
+        }
 
         let outside: std::net::SocketAddr = outside.parse().expect("an address");
         assert!(!connects(outside), "reached {outside}");
 
-        if let Ok(listener) = std::net::TcpListener::bind(("0.0.0.0", 0)) {
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!name_server_answers(), "a datagram got out");
+            // Measured, and written down here so that a change is noticed: the computer's own
+            // address counts as `localhost`.
+            let own = std::env::var("OWN").expect("this computer's address");
+            assert!(connects(own.parse().expect("an address")), "{own}");
+        }
+
+        // Linux has a network of its own to listen in. macOS has the computer's, and one computer
+        // cannot show what another one can reach.
+        #[cfg(target_os = "linux")]
+        {
+            let listener = std::net::TcpListener::bind(("0.0.0.0", 0)).expect("listen");
             listener.set_nonblocking(true).expect("nonblocking");
             let port = listener.local_addr().expect("address").port();
             let written = std::env::var("PORT_FILE").expect("a file for the port");
@@ -803,15 +835,25 @@ mod tests {
         let port_file = root.join("port");
         let address = network_address();
         let listener = std::net::TcpListener::bind(("0.0.0.0", 0)).expect("listen");
-        let outside =
-            std::net::SocketAddr::new(address, listener.local_addr().expect("port").port());
-        assert!(connects(outside), "the control could not reach {outside}");
+        let own = std::net::SocketAddr::new(address, listener.local_addr().expect("port").port());
+        assert!(connects(own), "the control could not reach {own}");
+        #[cfg(target_os = "linux")]
+        let outside = own;
+        #[cfg(target_os = "macos")]
+        let outside = {
+            let outside: std::net::SocketAddr =
+                format!("{ELSEWHERE}:443").parse().expect("an address");
+            assert!(connects(outside), "this test needs a network");
+            assert!(name_server_answers(), "this test needs a network");
+            outside
+        };
 
         let program = std::env::current_exe().expect("the test program");
         let command = SandboxCommand {
             program: "env".into(),
             arguments: vec![
                 format!("OUTSIDE={outside}"),
+                format!("OWN={own}"),
                 format!("PORT_FILE={}", port_file.display()),
                 program.to_string_lossy().into_owned(),
                 "--exact".into(),
@@ -827,8 +869,8 @@ mod tests {
             ..SandboxPolicy::default()
         };
 
-        // Someone on the network tries to reach whatever the command listens on, once the
-        // command, which shares nothing else with this test, has written its port to a file.
+        // Someone on the network tries to reach what the command listens on, once the command,
+        // which shares nothing else with this test, has written its port to a file.
         let intruder = std::thread::spawn(move || {
             for _ in 0..500 {
                 if let Some(port) = std::fs::read_to_string(&port_file)

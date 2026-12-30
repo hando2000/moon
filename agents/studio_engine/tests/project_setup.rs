@@ -393,7 +393,7 @@ fn pp_06_a_command_writes_only_where_it_was_told() {
         ],
     );
     let script = "echo x > ../outside/file; echo x > ../extra/file; \
-                  test -w \"$HOME\" && echo home-is-writable; \
+                  (touch \"$HOME/moon-planted\") && echo home-is-writable && rm \"$HOME/moon-planted\"; \
                   (touch \"${CARGO_HOME:-$HOME/.cargo}/bin/planted\") && echo cargo-bin-is-writable; true";
     let mut command = ConfinedCommand::project(script.to_owned(), root.join("project"));
     command.writable.push(root.join("extra"));
