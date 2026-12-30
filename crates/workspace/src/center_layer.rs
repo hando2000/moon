@@ -181,10 +181,11 @@ impl Workspace {
 
     /// The one rule for going back to Code: the person has asked to see or use something in the
     /// docks or panes of the project on screen, by opening an item with focus, focusing a panel
-    /// or opening a dock. So nothing asked of a covered dock closes it. Restoring saved tabs, and
-    /// anything in a project that is off screen, asks for nothing.
+    /// or a pane, or opening a dock. So nothing asked of a covered dock closes it, and the focus
+    /// never stays on something covered. Restoring saved tabs, a pane that closes, and anything
+    /// in a project that is off screen ask for nothing.
     pub(crate) fn leave_center_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restoring_workspace || !self.owns_window_chrome() {
+        if !self.owns_window_chrome() {
             return;
         }
         // Even when this workspace has not caught up with what its window shows.
@@ -195,6 +196,74 @@ impl Workspace {
         } else if self.center_layer.shown.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// Where the workspace's focus was last in the layer that covers it.
+    pub(crate) fn layer_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+        let covering = self.center_layer.covering_focus_handle()?;
+        let remembered = self
+            .shown_registration(cx)
+            .and_then(|(id, _)| self.center_layer.layers.get(&id)?.focus.as_ref()?.upgrade());
+        Some(remembered.unwrap_or(covering))
+    }
+
+    /// Handles the focus having landed on something that was not drawn. That is where every way
+    /// of focusing a covered pane, dock or panel leaves it, whichever command took it there.
+    /// Returns false to leave the workspace's usual recovery to run.
+    pub(crate) fn recover_covered_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // Every workspace of the window is told. Where layers exist, one off screen stays put.
+        if !self.owns_window_chrome() {
+            return !center_layers(cx).is_empty();
+        }
+        if self.center_layer.shown.is_none() {
+            return false;
+        }
+        let asked_for = !self.restoring_workspace
+            && window
+                .focused(cx)
+                .is_some_and(|focused| self.is_focus_in_code(&focused, cx));
+        if asked_for {
+            self.leave_center_layer(window, cx);
+        } else {
+            let wrapper = &self.center_layer.focus_handle;
+            // Back to the last place in the layer that is still drawn.
+            let target = self
+                .layer_focus_handle(cx)
+                .into_iter()
+                .chain(window.focus_lost_restore_target(cx))
+                .find(|target| wrapper.contains(target, window))
+                .unwrap_or_else(|| wrapper.clone());
+            window.focus(&target, cx);
+        }
+        // Nothing redraws for a focus moved from here, and GPUI reports the next loss only once
+        // it has drawn this one somewhere. A notify made now, while drawing, is dropped.
+        cx.defer_in(window, |_, _, cx| cx.notify());
+        true
+    }
+
+    fn is_focus_in_code(&self, focus: &FocusHandle, cx: &App) -> bool {
+        let docks = self.all_docks();
+        let panels = docks.map(|dock| dock.read(cx).active_panel());
+        let panel_panes = panels
+            .into_iter()
+            .flatten()
+            .filter_map(|panel| panel.pane(cx));
+        docks.iter().any(|dock| dock.focus_handle(cx) == *focus)
+            || panels.into_iter().flatten().any(|panel| {
+                panel.activation_focus_handle(cx) == *focus
+                    || panel.panel_focus_handle(cx) == *focus
+            })
+            || self.panes.iter().cloned().chain(panel_panes).any(|pane| {
+                let pane = pane.read(cx);
+                pane.focus_handle(cx) == *focus
+                    || pane
+                        .active_item()
+                        .is_some_and(|item| item.item_focus_handle(cx) == *focus)
+            })
     }
 
     fn apply_center_layer(
@@ -250,12 +319,10 @@ impl Workspace {
             self.center_layer.code_focus = Some(focused.downgrade());
         } else if self.center_layer.focus_handle.contains(&focused, window)
             && let Some((registration_id, _)) = self.shown_registration(cx)
+            // Only what has been built: the entry is what says a view is on its way.
+            && let Some(layer) = self.center_layer.layers.get_mut(&registration_id)
         {
-            self.center_layer
-                .layers
-                .entry(registration_id)
-                .or_default()
-                .focus = Some(focused.downgrade());
+            layer.focus = Some(focused.downgrade());
         }
     }
 
@@ -310,6 +377,9 @@ impl Workspace {
                 this.apply_center_layer(wanted, window, cx);
             });
         }
+        // Kept up to date while drawing, so that switching projects, or switching from the title
+        // bar by keyboard, can come back to it.
+        self.remember_focus(window, cx);
         if !self.center_layer.layers.is_empty() {
             let registered: Vec<usize> = center_layers(cx).into_iter().map(|(id, _)| id).collect();
             self.center_layer
@@ -317,7 +387,14 @@ impl Workspace {
                 .retain(|id, _| registered.contains(id));
         }
 
-        let (registration_id, _) = self.shown_registration(cx)?;
+        let (registration_id, spec) = self.shown_registration(cx)?;
+        // Registered again while it was up, as a reloaded plugin does.
+        if !self.center_layer.layers.contains_key(&registration_id) {
+            self.center_layer
+                .layers
+                .insert(registration_id, BuiltLayer::default());
+            self.build_center_layer(registration_id, spec, window, cx);
+        }
         let view = self
             .center_layer
             .layers
@@ -352,8 +429,11 @@ impl Workspace {
 mod tests {
     use super::*;
     use crate::{
-        AppState, OpenMode, OpenOptions, ToggleAllDocks,
-        dock::{DockPosition, activate_panel_button, test::TestPanel, test::ToggleTestPanel},
+        ActivatePane, ActivatePaneLeft, AppState, FocusPreviousPart, OpenMode, OpenOptions,
+        SplitDirection, ToggleAllDocks, ToggleLeftDock,
+        dock::{
+            DockPosition, PanelEvent, activate_panel_button, test::TestPanel, test::ToggleTestPanel,
+        },
         item::test::TestItem,
         persistence::{
             WorkspaceDb,
@@ -365,7 +445,7 @@ mod tests {
         register_serializable_item,
         tests::init_test,
     };
-    use gpui::{Render, TestAppContext, VisualTestContext};
+    use gpui::{Action as _, Render, TestAppContext, VisualTestContext};
     use project::{FakeFs, Project};
     use std::cell::Cell;
     use util::path_list::PathList;
@@ -521,6 +601,14 @@ mod tests {
         assert!(is_focused(&editor, cx));
         show(&workspace, Some("studio"), cx);
 
+        let registration = cx.update(|_, cx| {
+            drop(registration);
+            register_center_layer(cx, spec("studio", 0, &built))
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(&workspace, cx).as_deref(), Some("studio"));
+        assert_eq!(built.count.get(), 2, "registered again while up");
+
         drop(registration);
         cx.update(|_, cx| notify_center_layers_changed(cx));
         cx.run_until_parked();
@@ -542,6 +630,18 @@ mod tests {
         RevealPanel,
         PanelButton,
         ToggleAllDocks,
+        /// As a panel does to reveal itself.
+        PanelActivates,
+        /// Cmd-1.
+        FirstPane,
+        /// Cmd-K, then the left arrow.
+        PaneOnTheLeft,
+        NextPane,
+        ToggleDockWhileRestoring,
+        FirstPaneWhileRestoring,
+        PreviousRegion,
+        ClosePane,
+        ClosePaneOntoAnother,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -552,6 +652,7 @@ mod tests {
         Panel,
         /// Where it was in Code.
         Editor,
+        LeftItem,
     }
 
     fn ask(
@@ -579,36 +680,68 @@ mod tests {
                 activate_panel_button(&dock.focus_handle(cx), &*action, window, cx);
             }
             Ask::ToggleAllDocks => workspace.toggle_all_docks(&ToggleAllDocks, window, cx),
+            Ask::PanelActivates => {
+                let panel = workspace.panel::<TestPanel>(cx).expect("a panel");
+                panel.update(cx, |_, cx| cx.emit(PanelEvent::Activate));
+            }
+            Ask::FirstPane | Ask::FirstPaneWhileRestoring => {
+                window.dispatch_action(ActivatePane(0).boxed_clone(), cx)
+            }
+            Ask::PaneOnTheLeft => window.dispatch_action(ActivatePaneLeft.boxed_clone(), cx),
+            Ask::NextPane => workspace.activate_next_pane(window, cx),
+            Ask::ToggleDockWhileRestoring => workspace.toggle_dock(DockPosition::Left, window, cx),
+            Ask::PreviousRegion => window.dispatch_action(FocusPreviousPart.boxed_clone(), cx),
+            Ask::ClosePane | Ask::ClosePaneOntoAnother => {
+                let pane = workspace.active_pane().clone();
+                let onto =
+                    (asked == Ask::ClosePaneOntoAnother).then(|| workspace.center.first_pane());
+                workspace.remove_pane(pane, onto, window, cx);
+            }
         }
         None
     }
 
     #[gpui::test]
     async fn center_layer_gives_way_only_when_code_is_asked_for(cx: &mut TestAppContext) {
-        let (workspace, _, cx) = workspace_with_item(cx).await;
-        let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let (workspace, left, cx) = workspace_with_item(cx).await;
+        let left = left.read_with(cx, |item, cx| item.focus_handle(cx));
+        let (panel, right) = workspace.update_in(cx, |workspace, window, cx| {
             workspace.register_action(|workspace, _: &ToggleTestPanel, window, cx| {
                 workspace.toggle_panel_focus::<TestPanel>(window, cx);
             });
             let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
             workspace.add_panel(panel.clone(), window, cx);
-            panel.focus_handle(cx)
+            let pane = workspace.active_pane().clone();
+            let pane = workspace.split_pane(pane, SplitDirection::Right, window, cx);
+            let right = cx.new(TestItem::new);
+            workspace.add_item(pane, Box::new(right.clone()), None, true, true, window, cx);
+            (panel.focus_handle(cx), right)
         });
         let _registration = register_studio(cx);
 
-        // What is asked, whether the dock is open beforehand, and where the focus ends up.
-        for (asked, open, expected) in [
-            (Ask::OpenItem, false, FocusAfter::Item),
-            (Ask::OpenItemWithoutFocus, false, FocusAfter::Layer),
-            (Ask::FocusPanel, false, FocusAfter::Panel),
-            (Ask::ToggleDock, false, FocusAfter::Panel),
-            (Ask::ToggleDock, true, FocusAfter::Panel),
-            (Ask::RevealPanel, false, FocusAfter::Editor),
-            (Ask::RevealPanel, true, FocusAfter::Editor),
-            (Ask::PanelButton, false, FocusAfter::Panel),
-            (Ask::PanelButton, true, FocusAfter::Panel),
-            (Ask::ToggleAllDocks, false, FocusAfter::Editor),
-            (Ask::ToggleAllDocks, true, FocusAfter::Editor),
+        // What is asked and how many times, whether the dock is open beforehand, and where the
+        // focus ends up. In Code it starts in the pane on the right.
+        for (asked, times, open, expected) in [
+            (Ask::OpenItem, 1, false, FocusAfter::Item),
+            (Ask::OpenItemWithoutFocus, 1, false, FocusAfter::Layer),
+            (Ask::FocusPanel, 1, false, FocusAfter::Panel),
+            (Ask::ToggleDock, 1, false, FocusAfter::Panel),
+            (Ask::ToggleDock, 1, true, FocusAfter::Panel),
+            (Ask::RevealPanel, 1, false, FocusAfter::Editor),
+            (Ask::RevealPanel, 1, true, FocusAfter::Editor),
+            (Ask::PanelButton, 1, false, FocusAfter::Panel),
+            (Ask::PanelButton, 1, true, FocusAfter::Panel),
+            (Ask::ToggleAllDocks, 1, false, FocusAfter::Editor),
+            (Ask::ToggleAllDocks, 1, true, FocusAfter::Editor),
+            (Ask::PanelActivates, 2, false, FocusAfter::Panel),
+            (Ask::FirstPane, 2, false, FocusAfter::LeftItem),
+            (Ask::PaneOnTheLeft, 1, false, FocusAfter::LeftItem),
+            (Ask::NextPane, 1, false, FocusAfter::LeftItem),
+            (Ask::ToggleDockWhileRestoring, 1, false, FocusAfter::Panel),
+            (Ask::FirstPaneWhileRestoring, 2, false, FocusAfter::Layer),
+            (Ask::PreviousRegion, 2, false, FocusAfter::Layer),
+            (Ask::ClosePane, 1, false, FocusAfter::Layer),
+            (Ask::ClosePaneOntoAnother, 1, false, FocusAfter::Layer),
         ] {
             let case = format!("{asked:?}, dock open: {open}");
             show(&workspace, None, cx);
@@ -617,7 +750,12 @@ mod tests {
                 if !open {
                     workspace.toggle_all_docks(&ToggleAllDocks, window, cx);
                 }
-                workspace.focus_center_pane(window, cx);
+                workspace.activate_item(&right, true, true, window, cx);
+                // Something to close: a split of its own, below.
+                if matches!(asked, Ask::ClosePane | Ask::ClosePaneOntoAnother) {
+                    let pane = workspace.active_pane().clone();
+                    workspace.split_pane(pane, SplitDirection::Down, window, cx);
+                }
             });
             cx.run_until_parked();
             let editor = cx
@@ -625,16 +763,26 @@ mod tests {
                 .expect("an editor");
             show(&workspace, Some("studio"), cx);
 
-            let opened = workspace.update_in(cx, |workspace, window, cx| {
-                ask(workspace, asked, window, cx)
-            });
-            cx.run_until_parked();
+            let restoring = matches!(
+                asked,
+                Ask::ToggleDockWhileRestoring | Ask::FirstPaneWhileRestoring
+            );
+            let mut opened = None;
+            for _ in 0..times {
+                opened = workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.set_restoring_workspace(restoring);
+                    ask(workspace, asked, window, cx)
+                });
+                cx.run_until_parked();
+            }
+            workspace.update(cx, |workspace, _| workspace.set_restoring_workspace(false));
 
             let stays = expected == FocusAfter::Layer;
             assert_eq!(shown(&workspace, cx).is_some(), stays, "{case}");
             let dock_is_open =
                 workspace.read_with(cx, |workspace, cx| workspace.left_dock().read(cx).is_open());
-            let asks_for_the_dock = !matches!(asked, Ask::OpenItem | Ask::OpenItemWithoutFocus);
+            let asks_for_the_dock = expected == FocusAfter::Panel
+                || matches!(asked, Ask::RevealPanel | Ask::ToggleAllDocks);
             assert_eq!(dock_is_open, open || asks_for_the_dock, "{case}");
             let focus = match expected {
                 FocusAfter::Layer => {
@@ -643,9 +791,33 @@ mod tests {
                 FocusAfter::Item => opened.expect("an item was opened"),
                 FocusAfter::Panel => panel.clone(),
                 FocusAfter::Editor => editor,
+                FocusAfter::LeftItem => left.clone(),
             };
             assert!(is_focused(&focus, cx), "{case}");
+            assert!(
+                cx.update(|window, cx| window.is_action_available(&ToggleLeftDock, cx)),
+                "{case}: the window's shortcuts are still heard"
+            );
         }
+
+        // Switching by keyboard, with the focus on the title bar, comes back to where it was.
+        let title = cx.update(|_, cx| {
+            cx.new(|cx| LayerView {
+                input: cx.focus_handle(),
+            })
+        });
+        let in_title = title.read_with(cx, |title, _| title.input.clone());
+        show(&workspace, None, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_titlebar_item(title.into(), window, cx);
+            workspace.focus_panel::<TestPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.focus(&in_title, cx));
+        cx.run_until_parked();
+        show(&workspace, Some("studio"), cx);
+        show(&workspace, None, cx);
+        assert!(is_focused(&panel, cx));
     }
 
     #[gpui::test]
@@ -663,6 +835,10 @@ mod tests {
         });
         let (built, _registration) = register_studio(cx);
         show(&first, Some("studio"), cx);
+        let input = built.view.borrow().as_ref().expect("built").clone();
+        let input = input.read_with(cx, |view, _| view.input.clone());
+        cx.update(|window, cx| window.focus(&input, cx));
+        cx.run_until_parked();
         let activate = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
             multi_workspace.update_in(cx, |multi_workspace, window, cx| {
                 multi_workspace.activate(workspace.clone(), None, window, cx)
@@ -697,10 +873,13 @@ mod tests {
         activate(&first, cx);
         assert_eq!(shown(&first, cx).as_deref(), Some("studio"));
         assert_eq!(built.count.get(), 2, "each workspace has its own view");
-        let wrapper = first.read_with(cx, |workspace, cx| workspace.focus_handle(cx));
-        assert!(is_focused(&wrapper, cx));
+        assert!(is_focused(&input, cx), "back where the typing was");
 
-        show(&first, None, cx);
+        cx.dispatch_action(ActivatePane(0));
+        cx.run_until_parked();
+        assert_eq!(shown(&first, cx), None);
+        let pane = first.read_with(cx, |workspace, cx| workspace.focus_handle(cx));
+        assert!(is_focused(&pane, cx));
         activate(&second, cx);
         assert_eq!(shown(&second, cx), None);
         assert!(cx.debug_bounds("center-layer").is_none());

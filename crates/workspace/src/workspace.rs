@@ -1726,6 +1726,9 @@ impl Workspace {
         }
 
         cx.on_focus_lost(window, |this, window, cx| {
+            if this.recover_covered_focus(window, cx) {
+                return;
+            }
             let focus_handle = window
                 .focus_lost_restore_target(cx)
                 .unwrap_or_else(|| this.fallback_focus_handle(window, cx));
@@ -4630,7 +4633,7 @@ impl Workspace {
     // Otherwise, focusing the center pane triggers dismiss_zoomed_items_to_reveal
     // which closes the zoomed dock.
     pub fn fallback_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
-        if let Some(focus_handle) = self.center_layer.covering_focus_handle() {
+        if let Some(focus_handle) = self.layer_focus_handle(cx) {
             return focus_handle;
         }
         self.all_docks()
@@ -5730,7 +5733,7 @@ impl Workspace {
                     pane.track_alternate_file_items();
                 });
                 serialize_workspace = *focus_changed || pane != self.active_pane();
-                if *focus_changed {
+                if *focus_changed && !self.restoring_workspace {
                     self.leave_center_layer(window, cx);
                 }
                 if pane == self.active_pane() {
@@ -6469,15 +6472,19 @@ impl Workspace {
     ) {
         let removing_active_pane = self.active_pane() == pane;
         self.panes.retain(|p| p != pane);
+        // Under a center layer the focus stays where it is.
+        let covered = self.shown_center_layer().is_some();
         if let Some(focus_on) = focus_on {
             if removing_active_pane {
                 self.set_active_pane(focus_on, window, cx);
             }
-            focus_on.update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
+            if !covered {
+                focus_on.update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
+            }
         } else if removing_active_pane {
             let fallback_pane = self.panes.last().unwrap().clone();
             self.set_active_pane(&fallback_pane, window, cx);
-            if !self.has_active_modal(window, cx) {
+            if !covered && !self.has_active_modal(window, cx) {
                 fallback_pane.update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
             }
         }
@@ -7864,6 +7871,7 @@ impl Workspace {
             // its first control rather than the toolbar container.
             parts.push(FocusablePart::toolbar(self.titlebar_focus_handle.clone()));
         }
+        let first_coverable = parts.len();
         if self.activity_bar_side(cx).is_some() {
             parts.push(FocusablePart::toolbar(
                 self.region_focus_handles.activity_bar.clone(),
@@ -7894,6 +7902,11 @@ impl Workspace {
             &self.right_dock,
             &self.region_focus_handles.right_dock,
         ));
+        // A center layer is the one region in place of everything it covers.
+        if let Some(layer) = self.center_layer.covering_focus_handle() {
+            parts.truncate(first_coverable);
+            parts.push(FocusablePart::landmark(layer.clone(), layer));
+        }
         // The status bar is an ARIA toolbar, so region navigation lands on its
         // first control rather than the toolbar container.
         parts.push(FocusablePart::toolbar(
