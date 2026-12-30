@@ -19,7 +19,7 @@ use agent_spi::{
     HarnessErrorKind, PermissionMode, RunControls, RunProfile, RunRequest, ToolCall,
     fixed_agent_mode,
 };
-use anyhow::{Context as _, Result};
+use anyhow::{Result, ensure};
 use futures::{
     FutureExt as _, StreamExt as _,
     channel::{mpsc, oneshot},
@@ -70,6 +70,8 @@ const CLOSING: Duration = Duration::from_secs(10);
 
 /// The words of `E-06`. The reason follows.
 const COULD_NOT_READ: &str = "Main Agent could not read this.";
+const ALREADY_STARTED: &str =
+    "It had already started something: look at the threads before you try again.";
 
 /// What the model writes, and the title it reads.
 fn studio_names(kind: StudioKind) -> (&'static str, &'static str) {
@@ -402,7 +404,7 @@ fn check_words(words: &str, message: &Message) -> Result<(), String> {
 }
 
 /// The order of `StudioKind` is the order of a route (`SBR-05`).
-fn check_route(route: &[StudioKind], setup: &Setup, without_test: bool) -> Result<(), String> {
+fn check_route(route: &[StudioKind], setup: &Setup) -> Result<(), String> {
     let kinds: Vec<_> = setup.studios.iter().map(|studio| studio.kind).collect();
     let available = names(kinds.iter().copied());
     if let Some(unknown) = route.iter().find(|kind| !kinds.contains(kind)) {
@@ -419,23 +421,29 @@ fn check_route(route: &[StudioKind], setup: &Setup, without_test: bool) -> Resul
         let problem = format!("The route needs {}.", studio_names(kind).0);
         require(route.contains(&kind), problem)?;
     }
-    require(
-        without_test || route.contains(&StudioKind::Test),
-        "The route needs test. Leave it out only when the new message says so, and copy those \
-         words into the reason in `left_out`.",
-    )
+    Ok(())
 }
 
 /// Only the person can leave Test out (`SBR-06`), so the reason has to be their words, and those
-/// words have to say it. In a language that is not here, Test simply runs.
+/// words have to say it: "skip the tests", but not "the test page does not load" or "do not skip
+/// the tests". In a language or a form that is not here, Test simply runs.
 fn person_left_out_test(left_out: &[LeftOut], message: &Message) -> bool {
-    const TEST: [&str; 9] = [
-        "test", "tests", "testing", "check", "checks", "checking", "qa", "kiểm", "thử",
-    ];
-    const WITHOUT: [&str; 14] = [
-        "skip", "without", "no", "not", "don", "dont", "leave", "omit", "bỏ", "khỏi", "không",
-        "đừng", "thôi", "miễn",
-    ];
+    const TEST: &str = "test tests testing checks qa kiểm thử";
+    const NOT: &str = "no not don't dont without không đừng khỏi";
+    const SKIP: &str = "skip omit out bỏ miễn thôi";
+    const BETWEEN: &str = "the any all a more to need run do write cần phải chạy phần bước qua";
+    let is = |word: &str, list: &str| list.split(' ').any(|each| each == word);
+    let says_so = |clause: &str| {
+        let words: Vec<_> = clause.split_whitespace().collect();
+        (0..words.len()).any(|index| {
+            let mut before = words[..index].iter().rev();
+            is(words[index], TEST)
+                && match before.find(|word| !is(word, BETWEEN)) {
+                    Some(word) if is(word, SKIP) => !before.any(|word| is(word, NOT)),
+                    word => word.is_some_and(|word| is(word, NOT)),
+                }
+        })
+    };
     left_out
         .iter()
         .filter(|left_out| left_out.studio == StudioKind::Test)
@@ -445,11 +453,10 @@ fn person_left_out_test(left_out: &[LeftOut], message: &Message) -> bool {
             quotes.chain([left_out.reason.as_str()])
         })
         .any(|quote| {
-            let lower = quote.to_lowercase();
-            let mut words = lower.split(|letter: char| !letter.is_alphanumeric());
-            is_quote(quote, message)
-                && words.clone().any(|word| TEST.contains(&word))
-                && words.any(|word| WITHOUT.contains(&word))
+            let lower = quote.to_lowercase().replace('’', "'");
+            let mut clauses =
+                lower.split(|letter: char| !(letter.is_alphanumeric() || " '".contains(letter)));
+            is_quote(quote, message) && clauses.any(says_so)
         })
 }
 
@@ -488,7 +495,12 @@ pub fn check(
                 !left_out.iter().any(|left| route.contains(&left.studio)),
                 "A Studio is in the route and in `left_out`.",
             )?;
-            check_route(route, setup, person_left_out_test(left_out, message))
+            check_route(route, setup)?;
+            require(
+                route.contains(&StudioKind::Test) || person_left_out_test(left_out, message),
+                "The route needs test. Leave it out only when the new message says so, and copy \
+                 those words into the reason in `left_out`.",
+            )
         }
         MainAgentCall::StartSession {
             thread,
@@ -503,10 +515,6 @@ pub fn check(
                 return require(route.is_empty(), problem);
             };
             let thread = find_thread(board, message.project, *number)?;
-            let without_test = thread
-                .left_out
-                .iter()
-                .any(|left_out| left_out.studio == StudioKind::Test && left_out.by_person);
             let is_saved = matches!(thread.state, ThreadState::Later { .. });
             match thread.state {
                 ThreadState::Later { .. } | ThreadState::Ready | ThreadState::Done { .. } => {
@@ -516,7 +524,18 @@ pub fn check(
                     )?;
                     let keeps_route = is_saved && route.is_empty();
                     let route = if keeps_route { &thread.route } else { route };
-                    check_route(route, setup, without_test)
+                    check_route(route, setup)?;
+                    // What the person left out holds for the work of that message. A saved thread
+                    // is still that work; a change to finished work is not.
+                    let without_test = is_saved
+                        && thread.left_out.iter().any(|left_out| {
+                            left_out.studio == StudioKind::Test && left_out.by_person
+                        });
+                    let problem = match is_saved {
+                        true => "The route needs test.",
+                        false => "Test always runs for a change to finished work.",
+                    };
+                    require(without_test || route.contains(&StudioKind::Test), problem)
                 }
                 ThreadState::Merging => Err(format!("#{number} is being merged.")),
                 _ => Err(format!(
@@ -831,15 +850,16 @@ pub async fn turn(
     turn
 }
 
-/// An empty folder that is private to Moon, so that a CLI finds no project and no instructions.
-fn empty_directory(server: &ToolServerHost) -> Result<String> {
-    let directory = server
-        .socket
-        .parent()
-        .context("the tool server has no folder")?
-        .join("main-agent");
-    std::fs::create_dir_all(&directory)?;
-    Ok(directory.to_string_lossy().into_owned())
+/// A new, empty folder for one turn, so that a CLI finds no project and no instructions. It goes
+/// away when it is dropped. `parent` is in Moon's cache, which only Moon writes: agents may write
+/// the temporary directory of the system.
+fn run_directory(parent: &Path) -> Result<tempfile::TempDir> {
+    std::fs::create_dir_all(parent)?;
+    ensure!(parent.symlink_metadata()?.is_dir(), "{parent:?} is a link");
+    let mut folder = tempfile::Builder::new();
+    #[cfg(unix)]
+    folder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    Ok(folder.prefix("turn-").tempdir_in(parent)?)
 }
 
 async fn run_once(
@@ -866,7 +886,9 @@ async fn run_once(
         log::error!("Cannot prepare a turn of Main Agent: {error:#}");
         Failure::new("Moon could not prepare the turn.", false)
     };
-    let cwd = empty_directory(server).map_err(cannot_start)?;
+    let directory =
+        run_directory(&paths::temp_dir().join("studio-main-agent")).map_err(cannot_start)?;
+    let cwd = directory.path().to_string_lossy().into_owned();
     let registration = server
         .serve(Some(run), Arc::new(tools))
         .map_err(cannot_start)?;
@@ -878,6 +900,8 @@ async fn run_once(
         environment: [
             (INSTANCE_VARIABLE.to_owned(), server.instance.clone()),
             (RUN_VARIABLE.to_owned(), run.0.to_string()),
+            // The prompt is plain text: Claude Code must not put a file in place of `@path`.
+            ("CLAUDE_CODE_DISABLE_ATTACHMENTS".to_owned(), "1".to_owned()),
         ]
         .into(),
         ..RunProfile::default()
@@ -913,7 +937,9 @@ async fn run_once(
         End::Outside(what) => {
             log.did(&format!("Stopped Main Agent: it used {what}"));
             let reason = "It used something that is not one of its tools, so Moon stopped it.";
-            return Err(Failure::new(reason, false));
+            let already = if started { ALREADY_STARTED } else { "" };
+            let reason = format!("{reason} {already}");
+            return Err(Failure::new(reason.trim(), false));
         }
         End::Done(DoneStatus::Completed) => {
             let text = redact_secrets(watch.reply.trim());
@@ -927,8 +953,7 @@ async fn run_once(
         End::Done(_) | End::Closed => why(agent, &watch.errors),
     };
     if started {
-        let reason = "It had already started something: look at the threads before you try again.";
-        return Err(Failure::new(reason, false));
+        return Err(Failure::new(ALREADY_STARTED, false));
     }
     Err(failure)
 }
@@ -1158,4 +1183,19 @@ impl Watch {
 
 fn offered() -> impl Iterator<Item = String> {
     main_agent_tools().into_iter().map(|tool| tool.name)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::run_directory;
+
+    #[test]
+    fn run_directory_is_made_in_a_real_folder_only() {
+        let root = tempfile::tempdir().expect("a folder");
+        let parent = root.path().join("turns");
+        assert!(run_directory(&parent).is_ok());
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&parent, &link).expect("a link");
+        assert!(run_directory(&link).is_err());
+    }
 }

@@ -3,7 +3,8 @@
 #![cfg(unix)]
 
 use std::{
-    path::Path,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -370,12 +371,20 @@ fn sbr_06_only_the_words_of_the_person_leave_test_out() {
         }))
     };
     let scene = Scene::new("Fix the total, skip the tests, khỏi cần kiểm thử");
-    for said in [
-        "skip the tests",
-        "They said \"skip the tests\".",
-        "khỏi cần kiểm thử",
+    scene.accepts("create_thread", left_out("They said \"skip the tests\"."));
+    for (said, leaves_out) in [
+        ("khỏi cần kiểm thử", true),
+        ("Don’t run any tests", true),
+        ("No, leave out the tests", true),
+        ("thôi bỏ qua bước kiểm thử", true),
+        ("The test page does not load", false),
+        ("Nút kiểm tra không hoạt động", false),
+        ("Make sure you do not skip the tests", false),
+        ("Fix the failing test, no new dependencies", false),
     ] {
-        scene.accepts("create_thread", left_out(said));
+        let scene = Scene::new(&format!("Fix the total. {said}"));
+        let checked = scene.check("create_thread", left_out(said));
+        assert_eq!(checked.is_ok(), leaves_out, "{said}: {checked:?}");
     }
     // Not their words, and their words about something else.
     for said in [
@@ -388,6 +397,22 @@ fn sbr_06_only_the_words_of_the_person_leave_test_out() {
     }
     let both = create(json!({ "left_out": [{ "studio": "test", "reason": "skip the tests" }] }));
     scene.refuses("create_thread", both, "in the route and in");
+
+    // It holds for the work of that message: until a saved thread starts, not for a later change.
+    let mut scene = Scene::new("Start it");
+    let start = |thread: i64| {
+        json!({ "thread": thread, "words": "Start it", "reason": "Asked.",
+                "route": ["build", "release"] })
+    };
+    scene.refuses("start_session", start(4), "The route needs test.");
+    for thread in scene.board.threads.values_mut() {
+        thread.left_out = row(json!([{ "studio": "test", "reason": "", "by_person": true }]));
+    }
+    scene.accepts("start_session", start(4));
+    for finished in [1, 2] {
+        let because = "Test always runs for a change to finished work.";
+        scene.refuses("start_session", start(finished), because);
+    }
 }
 
 // Covers: SBR-20
@@ -522,7 +547,9 @@ impl Bench {
             ])
             .arg(&program)
             .arg(format!(
-                "#!/bin/sh\nexport STUDIO_FAKE_SCRIPT='{0}'\nexec '{0}/{voice}' \"$@\" {more}\n",
+                "#!/bin/sh\nexport STUDIO_FAKE_SCRIPT='{0}'\n\
+                 echo \"$CLAUDE_CODE_DISABLE_ATTACHMENTS\" > '{0}/plain-prompts'\n\
+                 exec '{0}/{voice}' \"$@\" {more}\n",
                 folder.display()
             ))
             .args([Path::new(FAKE_CLI), &folder.join(voice)]);
@@ -654,6 +681,9 @@ async fn turn_ends_after_done() {
             played.took
         );
         assert_eq!(bench.processes_left(), 0, "{voice}");
+        // The CLI is told to leave the text of a prompt as it is.
+        let told = bench.root.path().join(voice).join("plain-prompts");
+        assert_eq!(std::fs::read_to_string(told).expect("a line"), "1\n");
 
         let lines = run_log::read(&played.log);
         assert_eq!(lines.len(), played.log.lines().count());
@@ -765,16 +795,20 @@ async fn e_06_a_broken_turn_is_tried_once_more_unless_it_started_something() {
             );
         }
 
-        let bench = Bench::new();
-        let started = json!([step("create_thread", create(json!({}))), { "crash": true }]);
-        let played = bench
-            .play(bench.harness(voice, "", &[started, say.clone()]), &scene)
-            .await;
-        assert!(
-            failed(&played).contains("already started something"),
-            "{voice}"
-        );
-        assert_eq!(played.calls.len(), 1, "{voice}");
+        let own_tool = json!({ "write": { "path": "own.txt", "text": "x" } });
+        for (end, reason) in [
+            (json!({ "crash": true }), ""),
+            (own_tool, "not one of its tools"),
+        ] {
+            let bench = Bench::new();
+            let started = json!([step("create_thread", create(json!({}))), end]);
+            let harness = bench.harness(voice, "", &[started, say.clone()]);
+            let played = bench.play(harness, &scene).await;
+            let sentence = failed(&played);
+            assert!(sentence.contains("already started something"), "{voice}");
+            assert!(sentence.contains(reason), "{voice}: {sentence}");
+            assert_eq!(played.calls.len(), 1, "{voice}");
+        }
     }
 }
 
@@ -836,6 +870,12 @@ impl Harness for Recorder {
         request: RunRequest,
         _controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        // A CLI finds nothing in its folder, and nobody else can put something there.
+        let folder = std::fs::metadata(&request.cwd).expect("the folder");
+        assert_eq!(folder.permissions().mode() & 0o777, 0o700);
+        let mut files = std::fs::read_dir(&request.cwd).expect("the folder");
+        assert!(files.next().is_none());
+        std::fs::write(Path::new(&request.cwd).join("left.txt"), "x").expect("a file");
         self.asked.lock().push(request);
         let done = AgentEvent::Done {
             status: DoneStatus::Completed,
@@ -866,20 +906,24 @@ async fn turn_refuses_a_harness_without_support() {
         support,
         ..Default::default()
     });
-    assert_eq!(
-        replied(&bench.play(harness.clone(), &scene).await),
-        "Hello."
-    );
-    let request = harness.asked.lock().remove(0);
+    for _ in 0..2 {
+        let played = bench.play(harness.clone(), &scene).await;
+        assert_eq!(replied(&played), "Hello.");
+    }
+    let mut asked = std::mem::take(&mut *harness.asked.lock());
+    // Each turn has its own folder, outside the temporary directory, and it is gone afterwards.
+    let folders: Vec<_> = asked.iter().map(|each| PathBuf::from(&each.cwd)).collect();
+    assert_ne!(folders[0], folders[1]);
+    for folder in folders {
+        assert!(folder.starts_with(paths::temp_dir().join("studio-main-agent")));
+        assert!(!folder.starts_with(std::env::temp_dir()) && !folder.exists());
+    }
+    let request = asked.remove(0);
     let profile = request.profile.expect("a profile");
     assert_eq!(profile.built_in_tools, BuiltInTools::None);
     assert!(profile.replaces_system_prompt && request.ephemeral && request.resume.is_none());
     assert_eq!(profile.instructions, main_agent_prompt());
     assert!(profile.extra_directories.is_empty());
-    assert_eq!(
-        std::fs::read_dir(&request.cwd).expect("the folder").count(),
-        0
-    );
 }
 
 /// One message of `agents/agent_eval/studio/routing`. `run.py --report` names the job in
