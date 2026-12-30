@@ -502,7 +502,12 @@ fn pp_06_a_command_cannot_move_or_change_what_is_locked() {
                   echo x > .git/inner/made; echo x > .GIT/made; echo x > made";
     let mut command = confined(script, &folder);
     command.writable.push(app.clone());
-    let named = ["vendored/.git", "unfetched", ".git/inner/file"];
+    let named = [
+        "apps/web/.git",
+        "vendored/.git",
+        "unfetched",
+        ".git/inner/file",
+    ];
     command.locked = named.map(|path| app.join(path)).to_vec();
     let result = run(command);
 
@@ -640,18 +645,37 @@ fn pp_06_the_secret_files_of_other_checkouts_cannot_be_read() {
     assert!(!result.output_tail.contains("OTHER-VALUE"), "{result:?}");
 }
 
+/// A folder of the worktree, as a project in one has. A command can replace it at any time.
 #[test]
-fn sbr_23_keys_at_the_top_are_masked_when_the_app_is_in_a_folder() {
+fn pp_06_a_project_in_a_folder_is_reached_through_its_worktree() {
     if !sandbox_available() {
         return;
     }
     let (_directory, root) = scratch();
-    write(
-        &root,
-        &[(".env", "TOKEN=s3cr3t-value\n"), ("apps/web/file", "")],
+    let (worktree, person) = (root.join("worktree"), root.join("person"));
+    let web = worktree.join("apps/web");
+    let files = [(".env", "TOKEN=s3cr3t-value\n"), ("apps/web/.git", "")];
+    write(&worktree, &files);
+    std::fs::create_dir(&person).expect("directory");
+    let from = |writable: &[&PathBuf], script: &str| {
+        let mut command = confined(script, &web);
+        command.packages = root.join("packages");
+        command.writable = writable.iter().map(|path| path.to_path_buf()).collect();
+        try_run(command)
+    };
+    // Not opened on its own, or it could not be renamed. The keys at the top are masked although
+    // the folder has a `.git` of its own.
+    let script = format!(
+        "cat ../../.env; mv ../web ../moved && ln -s {} ../web",
+        person.display()
     );
-    let result = run(confined("cat ../../.env", root.join("apps/web")));
+    let result = from(&[&worktree], &script).expect("command");
     assert_eq!(result.output_tail, "TOKEN=[secret]");
+    assert!(web.is_symlink());
+    for writable in [&[][..], &[&worktree], &[&web]] {
+        assert!(from(writable, "echo x > made").is_err(), "{writable:?}");
+    }
+    assert!(!person.join("made").exists());
 }
 
 #[test]
@@ -921,6 +945,14 @@ fn fr_setup_03_ac2_prepare_copies_the_listed_files_and_installs() {
     let result = prepared(&worktree, &project).expect("prepare");
     assert!(matches!(result, Prepared::InstallChanged), "{result:?}");
     assert!(!worktree.join("ran").exists());
+
+    // Nor where a link leads that an agent put in place of the project's folder.
+    install(&mut project, "true");
+    symlink(&project.root, worktree.join("app")).expect("link");
+    project.app_dir = "app".into();
+    assert!(prepared(&worktree, &project).is_err());
+    project.app_dir = PathBuf::new();
+    assert!(prepared(&worktree, &project).is_ok());
 
     project.setup.approved_at = None;
     assert!(prepared(&worktree, &project).is_err());

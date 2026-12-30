@@ -30,8 +30,12 @@ pub enum Reach {
 pub struct ConfinedCommand {
     /// Run by `/bin/sh -c`.
     pub command: String,
+    /// Where it starts. Also writable, unless it lies inside one of `writable`: then the command
+    /// reaches it through that one.
     pub directory: PathBuf,
-    /// Besides `directory`. The `.git` at the root of any of them stays read-only.
+    /// Folders that nothing confined can replace, by their real paths, as `directory` is too. For a
+    /// command in a worktree always the whole worktree. The `.git` at the root of the outermost ones
+    /// stays read-only.
     pub writable: Vec<PathBuf>,
     /// More files and folders inside those that stay read-only. For a command that runs in the
     /// person's own checkout: the `.git` of its submodules, the whole folder of one that was not
@@ -236,11 +240,17 @@ fn policy(command: &ConfinedCommand) -> Result<SandboxPolicy> {
         );
         anyhow::Ok(path)
     };
-    let directory = open(&command.directory)?;
-    let mut writable = vec![directory.clone()];
-    for path in &command.writable {
-        writable.push(open(path)?);
+    let mut writable = Vec::new();
+    for path in command.writable.iter().chain([&command.directory]) {
+        let real = open(path)?;
+        // An agent can put a link where a folder of its worktree was.
+        ensure!(real == *path, "{} leads through a link", path.display());
+        writable.push(real);
     }
+    // Only the outermost ones are opened by name. What lies inside can still become a link before
+    // the sandbox starts, and then leads nowhere that the command may write.
+    let all = writable.clone();
+    writable.retain(|path| !all.iter().any(|it| it != path && path.starts_with(it)));
 
     let mut read_only = Vec::new();
     let mut pinned = Vec::new();
@@ -260,7 +270,7 @@ fn policy(command: &ConfinedCommand) -> Result<SandboxPolicy> {
     std::fs::create_dir_all(&command.packages)
         .with_context(|| format!("Cannot create {}", command.packages.display()))?;
     let packages = open(&command.packages)?;
-    let mut readable = vec![directory];
+    let mut readable = Vec::new();
     if installs {
         writable.push(packages);
     } else {

@@ -1009,6 +1009,9 @@ pub async fn prepare(
     unreadable: &[PathBuf],
     stop: CancellationToken,
 ) -> Result<Prepared> {
+    let worktree = &worktree
+        .canonicalize()
+        .context("Cannot open the worktree")?;
     let setup = &project.setup;
     for file in &setup.copied_files {
         commands::copy_file(&project.root, worktree, file)
@@ -1023,16 +1026,14 @@ pub async fn prepare(
         "The install command has not been approved"
     );
     let directory = worktree.join(&project.app_dir);
-    let confined = |line: &str, directory: &Path| {
-        let mut command = ConfinedCommand::project(
-            line.to_owned(),
-            directory.to_path_buf(),
-            packages.to_path_buf(),
-        );
+    let confined = |line: &str| {
+        let mut command =
+            ConfinedCommand::project(line.to_owned(), directory.clone(), packages.to_path_buf());
+        command.writable.push(worktree.clone());
         command.unreadable = unreadable.to_vec();
         command
     };
-    let head = confined("git rev-parse HEAD", &directory);
+    let head = confined("git rev-parse HEAD");
     let head = commands::run(head, String::new(), stop.clone()).await?;
     ensure!(
         head.exit_code == Some(0),
@@ -1057,9 +1058,7 @@ pub async fn prepare(
         return Ok(Prepared::InstallChanged);
     }
     if !install.command.is_empty() {
-        let mut command = confined(&install.command, &directory);
-        command.writable.push(worktree.to_path_buf());
-        if let Some(result) = step(command).await? {
+        if let Some(result) = step(confined(&install.command)).await? {
             return Ok(Prepared::InstallFailed(result));
         }
     }
