@@ -6,14 +6,16 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use editor::{Editor, EditorEvent, HighlightKey, actions::Paste};
+use editor::{Editor, EditorEvent, EditorMode, HighlightKey, actions::Paste};
 use gpui::{
     App, ClipboardEntry, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
     Image, ImageFormat, IntoElement, Render, Subscription, Task, Window, img,
 };
+use language::Buffer;
+use multi_buffer::MultiBuffer;
 use serde::{Deserialize, Serialize};
 use studio_core::model::{ModelChoice, ProjectId, ThreadId};
-use ui::{ContextMenu, IconPosition, PopoverMenu, Tooltip, prelude::*};
+use ui::{ContextMenu, IconPosition, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*};
 use util::ResultExt as _;
 
 use crate::parts::{file_label, model_icon, model_label};
@@ -31,11 +33,9 @@ pub struct DraftKey {
 
 impl DraftKey {
     fn file(self, directory: &Path) -> PathBuf {
-        let name = match self.thread {
-            Some(thread) => format!("{}-{}.json", self.project.0, thread.0),
-            None => format!("{}.json", self.project.0),
-        };
-        directory.join("drafts").join(name)
+        let thread = self.thread.map(|thread| format!("-{}", thread.0));
+        let thread = thread.unwrap_or_default();
+        directory.join(format!("drafts/{}{thread}.json", self.project.0))
     }
 }
 
@@ -46,31 +46,22 @@ pub struct Draft {
     pub attachments: Vec<PathBuf>,
 }
 
-impl Draft {
-    fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.attachments.is_empty()
-    }
-}
-
 // Drafts are read and written where they are asked for: each is one small file, and a write that
 // ran later could bring back a message that was already sent.
 fn read_draft(file: &Path) -> Draft {
-    match std::fs::read(file) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .context("a saved draft cannot be read")
-            .log_err()
-            .unwrap_or_default(),
-        Err(error) => {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                log::error!("studio: cannot open a saved draft: {error}");
-            }
-            Draft::default()
-        }
+    if !file.exists() {
+        return Draft::default();
     }
+    std::fs::read(file)
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
+        .context("a saved draft cannot be read")
+        .log_err()
+        .unwrap_or_default()
 }
 
 fn write_draft(file: &Path, draft: &Draft) -> Result<()> {
-    if draft.is_empty() {
+    if *draft == Draft::default() {
         return match std::fs::remove_file(file) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
@@ -85,19 +76,12 @@ fn write_draft(file: &Path, draft: &Draft) -> Result<()> {
     Ok(())
 }
 
-fn is_readable_image(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "webp"
-            )
-        })
-}
-
 fn check_attachment(path: &Path) -> Result<PathBuf, SharedString> {
-    if !is_readable_image(path) {
+    let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
+    if !["png", "jpg", "jpeg", "gif", "webp"]
+        .map(Into::into)
+        .contains(&extension)
+    {
         return Err(ui_text::text!(
             "{name} is not a PNG, JPEG, GIF or WebP image, so the model cannot read it.",
             name = file_label(path)
@@ -163,9 +147,12 @@ pub enum ComposerEvent {
 
 pub struct Composer {
     editor: Entity<Editor>,
+    placeholder: SharedString,
     /// Holds the drafts and the pasted images.
     directory: PathBuf,
     key: Option<DraftKey>,
+    /// The draft of this field as this window last read or wrote it.
+    saved: Draft,
     /// Waits for a pause in typing before the draft is written.
     save: Option<Task<()>>,
     attachments: Vec<PathBuf>,
@@ -174,7 +161,10 @@ pub struct Composer {
     staging: usize,
     /// The first is in use. Empty hides the chooser.
     models: Vec<ModelChoice>,
-    _subscriptions: [Subscription; 2],
+    /// The list under the model's name.
+    pub(crate) model_menu: PopoverMenuHandle<ContextMenu>,
+    edited: Subscription,
+    _quit: Subscription,
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -192,9 +182,47 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (editor, edited) = Self::new_editor("", &placeholder, window, cx);
+        let quit = cx.on_app_quit(|this, cx| {
+            this.save_draft(cx);
+            std::future::ready(())
+        });
+        cx.on_release(|this, cx| this.save_draft(cx)).detach();
+        Self {
+            editor,
+            placeholder,
+            directory,
+            key: None,
+            saved: Draft::default(),
+            save: None,
+            attachments: Vec::new(),
+            error: None,
+            staging: 0,
+            models: Vec::new(),
+            model_menu: PopoverMenuHandle::default(),
+            edited,
+            _quit: quit,
+        }
+    }
+
+    /// Every field gets an editor of its own, so that neither its undo history nor a half-typed
+    /// word can follow the person to another field.
+    fn new_editor(
+        text: &str,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<Editor>, Subscription) {
         let editor = cx.new(|cx| {
-            let mut editor = Editor::auto_height(1, MAX_LINES, window, cx);
-            editor.set_placeholder_text(&placeholder, window, cx);
+            let buffer = cx.new(|cx| Buffer::local(text, cx));
+            let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+            let mode = EditorMode::AutoHeight {
+                min_lines: 1,
+                max_lines: Some(MAX_LINES),
+            };
+            let mut editor = Editor::new(mode, buffer, None, window, cx);
+            editor.set_placeholder_text(placeholder, window, cx);
+            editor.move_to_end(&Default::default(), window, cx);
             editor
         });
         let edited = cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| {
@@ -203,22 +231,7 @@ impl Composer {
                 cx.notify();
             }
         });
-        let quit = cx.on_app_quit(|this, cx| {
-            this.save_draft(cx);
-            std::future::ready(())
-        });
-        cx.on_release(|this, cx| this.save_draft(cx)).detach();
-        Self {
-            editor,
-            directory,
-            key: None,
-            save: None,
-            attachments: Vec::new(),
-            error: None,
-            staging: 0,
-            models: Vec::new(),
-            _subscriptions: [edited, quit],
-        }
+        (editor, edited)
     }
 
     pub fn text(&self, cx: &App) -> String {
@@ -238,6 +251,7 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.placeholder = SharedString::new(placeholder);
         self.editor.update(cx, |editor, cx| {
             editor.set_placeholder_text(placeholder, window, cx)
         });
@@ -268,9 +282,14 @@ impl Composer {
         let draft = key
             .map(|key| read_draft(&key.file(&self.directory)))
             .unwrap_or_default();
-        self.attachments = draft.attachments;
+        let focused = self.editor.focus_handle(cx).is_focused(window);
+        (self.editor, self.edited) = Self::new_editor(&draft.text, &self.placeholder, window, cx);
+        if focused {
+            window.focus(&self.editor.focus_handle(cx), cx);
+        }
+        self.attachments = draft.attachments.clone();
+        self.saved = draft;
         self.error = None;
-        self.set_text(&draft.text, window, cx);
         cx.notify();
     }
 
@@ -289,7 +308,14 @@ impl Composer {
             text: self.editor.read(cx).text(cx),
             attachments: self.attachments.clone(),
         };
-        write_draft(&key.file(&self.directory), &draft).log_err();
+        // A window that only showed a draft must not write over what another one wrote since.
+        if draft != self.saved
+            && write_draft(&key.file(&self.directory), &draft)
+                .log_err()
+                .is_some()
+        {
+            self.saved = draft;
+        }
     }
 
     fn is_composing(&self, cx: &App) -> bool {
@@ -333,7 +359,6 @@ impl Composer {
             let results = task.await;
             this.update(cx, |this, cx| {
                 this.staging = this.staging.saturating_sub(1);
-                // The person has moved to another field: its draft must not get these files.
                 if this.key == key {
                     for result in results {
                         match result {
@@ -345,6 +370,16 @@ impl Composer {
                         }
                     }
                     this.save_draft(cx);
+                } else if let Some(key) = key {
+                    // The person has moved on: the files go to the draft they were added to.
+                    let file = key.file(&this.directory);
+                    let mut draft = read_draft(&file);
+                    for path in results.into_iter().flatten() {
+                        if !draft.attachments.contains(&path) {
+                            draft.attachments.push(path);
+                        }
+                    }
+                    write_draft(&file, &draft).log_err();
                 }
                 cx.notify();
             })
@@ -386,7 +421,6 @@ impl Composer {
                 ClipboardEntry::String(_) => {}
             }
         }
-        files.retain(|path| is_readable_image(path));
         if images.is_empty() && files.is_empty() {
             return false;
         }
@@ -468,6 +502,7 @@ impl Composer {
         let composer = cx.entity().downgrade();
         Some(
             PopoverMenu::new("studio-model")
+                .with_handle(self.model_menu.clone())
                 .trigger(
                     Button::new("studio-model-chip", model_label(&current.model))
                         .label_size(LabelSize::Small)
@@ -582,14 +617,51 @@ mod tests {
     use gpui::{ClipboardItem, EntityInputHandler as _, TestAppContext, VisualTestContext};
 
     use super::*;
-    use crate::chat::tests::init;
+    use crate::chat::tests::{init, sent_by, text};
 
     const KEY: DraftKey = DraftKey {
         project: ProjectId(1),
         thread: None,
     };
+    const OTHER: DraftKey = DraftKey {
+        project: ProjectId(2),
+        thread: None,
+    };
 
     type Sent = Rc<RefCell<Vec<(String, usize)>>>;
+
+    fn set_key(composer: &Entity<Composer>, key: Option<DraftKey>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            composer.update(cx, |composer, cx| composer.set_key(key, window, cx))
+        });
+    }
+
+    /// The word an input method is still putting together.
+    fn compose(composer: &Entity<Composer>, word: &str, cx: &mut VisualTestContext) {
+        let editor = composer.read_with(cx, |composer, _| composer.editor.clone());
+        editor.update_in(cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, word, None, window, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// The files on the field and the sentence under them.
+    fn files(
+        composer: &Entity<Composer>,
+        cx: &mut VisualTestContext,
+    ) -> (Vec<PathBuf>, Option<SharedString>) {
+        composer.read_with(cx, |composer, _| {
+            (composer.attachments().to_vec(), composer.error().cloned())
+        })
+    }
+
+    fn paste_files(paths: Vec<PathBuf>, cx: &mut VisualTestContext) {
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths.into()))],
+        });
+        cx.simulate_keystrokes("ctrl-v");
+        cx.run_until_parked();
+    }
 
     fn open(
         directory: PathBuf,
@@ -597,16 +669,9 @@ mod tests {
     ) -> (Entity<Composer>, Sent, &mut VisualTestContext) {
         let (composer, cx) =
             cx.add_window_view(|window, cx| Composer::new("Write".into(), directory, window, cx));
-        let sent = Sent::default();
+        let sent = sent_by(&composer, cx);
         cx.update(|window, cx| {
             window.activate_window();
-            let sent = sent.clone();
-            cx.subscribe(&composer, move |_, event: &ComposerEvent, _| {
-                if let ComposerEvent::Send { text, attachments } = event {
-                    sent.borrow_mut().push((text.clone(), attachments.len()));
-                }
-            })
-            .detach();
             composer.update(cx, |composer, cx| {
                 composer.set_key(Some(KEY), window, cx);
                 window.focus(&composer.focus_handle(cx), cx);
@@ -627,56 +692,72 @@ mod tests {
         cx.simulate_input("two");
         cx.simulate_keystrokes("enter");
         assert_eq!(*sent.borrow(), [("one\ntwo".to_string(), 0)]);
-        assert_eq!(composer.read_with(cx, |composer, cx| composer.text(cx)), "");
-    }
+        assert_eq!(text(&composer, cx), "");
 
-    #[gpui::test]
-    fn fr_chat_01_ac1_enter_while_composing_does_not_send(cx: &mut TestAppContext) {
-        let directory = init("composing", cx);
-        let (composer, sent, cx) = open(directory, cx);
-        let editor = composer.read_with(cx, |composer, _| composer.editor.clone());
-        editor.update_in(cx, |editor, window, cx| {
-            editor.replace_and_mark_text_in_range(None, "tie", None, window, cx);
-        });
-        cx.run_until_parked();
+        // Enter while a word is still being composed does not send.
+        compose(&composer, "tie", cx);
         cx.simulate_keystrokes("enter");
-        assert!(sent.borrow().is_empty());
-        assert_eq!(
-            composer.read_with(cx, |composer, cx| composer.text(cx)),
-            "tie"
-        );
+        assert_eq!(sent.borrow().len(), 1);
+        assert_eq!(text(&composer, cx), "tie");
+        let editor = composer.read_with(cx, |composer, _| composer.editor.clone());
         editor.update_in(cx, |editor, window, cx| editor.unmark_text(window, cx));
         cx.simulate_keystrokes("enter");
-        assert_eq!(*sent.borrow(), [("tie".to_string(), 0)]);
+        assert_eq!(sent.borrow()[1], ("tie".to_string(), 0));
     }
 
     #[gpui::test]
     fn fr_chat_01_ac4_drafts_stay_across_projects_and_restarts(cx: &mut TestAppContext) {
         let directory = init("drafts", cx);
+        let picture = directory.join("a.png");
+        std::fs::write(&picture, [1]).expect("a picture");
         let (composer, _, cx) = open(directory.clone(), cx);
-        let other = DraftKey {
-            project: ProjectId(2),
-            thread: None,
-        };
         cx.simulate_input("half a thought");
-        cx.update(|window, cx| {
-            composer.update(cx, |composer, cx| composer.set_key(Some(other), window, cx))
+        // The person moves on while the image is still being checked.
+        composer.update(cx, |composer, cx| {
+            composer.attach(vec![picture.clone()], cx)
         });
-        assert_eq!(composer.read_with(cx, |composer, cx| composer.text(cx)), "");
+        set_key(&composer, Some(OTHER), cx);
+        assert_eq!(text(&composer, cx), "");
         cx.simulate_input("another");
         cx.executor().advance_clock(SAVE_DELAY * 2);
         cx.run_until_parked();
 
         // What a new window, or Moon opened again, would read.
         assert_eq!(read_draft(&KEY.file(&directory)).text, "half a thought");
-        assert_eq!(read_draft(&other.file(&directory)).text, "another");
-        cx.update(|window, cx| {
-            composer.update(cx, |composer, cx| composer.set_key(Some(KEY), window, cx))
-        });
-        assert_eq!(
-            composer.read_with(cx, |composer, cx| composer.text(cx)),
-            "half a thought"
-        );
+        assert_eq!(read_draft(&KEY.file(&directory)).attachments, [picture]);
+        assert_eq!(read_draft(&OTHER.file(&directory)).text, "another");
+        set_key(&composer, Some(KEY), cx);
+        assert_eq!(text(&composer, cx), "half a thought");
+    }
+
+    #[gpui::test]
+    fn fr_chat_01_ac4_nothing_follows_the_person_to_another_field(cx: &mut TestAppContext) {
+        let (composer, _, cx) = open(init("follow", cx), cx);
+        cx.simulate_input("ready to go");
+        set_key(&composer, Some(OTHER), cx);
+        compose(&composer, "tie", cx);
+        set_key(&composer, Some(KEY), cx);
+        // The field keeps the focus, and typing adds to its own draft.
+        cx.simulate_input(" now");
+        assert_eq!(text(&composer, cx), "ready to go now");
+        // More undos than there was typing here.
+        for _ in 0..8 {
+            cx.dispatch_action(editor::actions::Undo);
+        }
+        assert_eq!(text(&composer, cx), "ready to go");
+    }
+
+    #[gpui::test]
+    fn fr_chat_01_ac4_a_window_that_typed_nothing_keeps_the_draft(cx: &mut TestAppContext) {
+        let directory = init("windows", cx);
+        let (idle, _, first) = open(directory.clone(), cx);
+        let mut first = first.clone();
+        let (written, _, second) = open(directory.clone(), &mut first);
+        second.simulate_input("a long thought");
+        // Closing a window saves its draft the way a change of project does.
+        set_key(&written, None, second);
+        set_key(&idle, None, &mut first);
+        assert_eq!(read_draft(&KEY.file(&directory)).text, "a long thought");
     }
 
     #[gpui::test]
@@ -690,29 +771,22 @@ mod tests {
         let path = composer.read_with(cx, |composer, _| composer.attachments()[0].clone());
         assert_eq!(std::fs::read(path).expect("the image"), [1, 2, 3]);
         assert!(cx.debug_bounds("studio-attachments").is_some());
-        assert_eq!(composer.read_with(cx, |composer, cx| composer.text(cx)), "");
 
         composer.update(cx, |composer, cx| composer.remove_attachment(0, cx));
         cx.run_until_parked();
         assert!(cx.debug_bounds("studio-attachments").is_none());
+        assert_eq!(text(&composer, cx), "");
 
         // An image alone is a message.
         cx.simulate_keystrokes("ctrl-v");
         cx.run_until_parked();
         cx.simulate_keystrokes("enter");
         assert_eq!(*sent.borrow(), [(String::new(), 1)]);
-    }
 
-    #[gpui::test]
-    fn fr_chat_05_text_is_pasted_as_before(cx: &mut TestAppContext) {
-        let directory = init("paste-text", cx);
-        let (composer, _, cx) = open(directory, cx);
+        // Text is pasted as before.
         cx.write_to_clipboard(ClipboardItem::new_string("plain words".into()));
         cx.simulate_keystrokes("ctrl-v");
-        assert_eq!(
-            composer.read_with(cx, |composer, cx| composer.text(cx)),
-            "plain words"
-        );
+        assert_eq!(text(&composer, cx), "plain words");
     }
 
     #[gpui::test]
@@ -725,27 +799,25 @@ mod tests {
         let small = directory.join("small.PNG");
         std::fs::write(&small, [0]).expect("a small file");
         let (composer, _, cx) = open(directory.clone(), cx);
+        let unreadable =
+            "notes.pdf is not a PNG, JPEG, GIF or WebP image, so the model cannot read it.";
         for (path, sentence) in [
             (large, "large.png is larger than 20 MB."),
-            (
-                directory.join("notes.pdf"),
-                "notes.pdf is not a PNG, JPEG, GIF or WebP image, so the model cannot read it.",
-            ),
+            (directory.join("notes.pdf"), unreadable),
             (directory.join("gone.png"), "gone.png cannot be read."),
         ] {
-            composer.update(cx, |composer, cx| composer.attach(vec![path], cx));
-            cx.run_until_parked();
-            composer.read_with(cx, |composer, _| {
-                assert!(composer.attachments().is_empty());
-                assert_eq!(composer.error().map(|error| error.as_ref()), Some(sentence));
-            });
+            // Pasted files are checked as dropped ones are.
+            paste_files(vec![path], cx);
+            assert_eq!(files(&composer, cx), (Vec::new(), Some(sentence.into())));
             assert!(cx.debug_bounds("studio-attachment-error").is_some());
         }
         composer.update(cx, |composer, cx| composer.attach(vec![small.clone()], cx));
         cx.run_until_parked();
-        composer.read_with(cx, |composer, _| {
-            assert_eq!(composer.attachments(), [small]);
-            assert!(composer.error().is_none());
-        });
+        assert_eq!(files(&composer, cx), (vec![small.clone()], None));
+
+        // One file of two is refused: the other is kept, and the person is told.
+        composer.update(cx, |composer, cx| composer.remove_attachment(0, cx));
+        paste_files(vec![small.clone(), directory.join("notes.pdf")], cx);
+        assert_eq!(files(&composer, cx), (vec![small], Some(unreadable.into())));
     }
 }

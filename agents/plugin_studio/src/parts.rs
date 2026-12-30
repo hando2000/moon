@@ -84,10 +84,6 @@ impl Status {
             label: label.into(),
         }
     }
-
-    pub fn needs_person(&self) -> bool {
-        self.mark == Mark::NeedsYou
-    }
 }
 
 fn local_day(at: Millis) -> Option<NaiveDate> {
@@ -231,7 +227,7 @@ pub fn status_mark(id: impl Into<ElementId>, mark: Mark, cx: &App) -> AnyElement
 }
 
 pub fn status_color(status: &Status, cx: &App) -> Hsla {
-    if status.needs_person() {
+    if status.mark == Mark::NeedsYou {
         cx.theme().moon().accent_agent_text
     } else {
         cx.theme().colors().text_muted
@@ -326,6 +322,25 @@ pub fn main_agent_block(text: SharedString, cx: &App) -> Div {
         })
 }
 
+/// One message, drawn by who it is from. The chat and a thread show it the same way.
+pub(crate) fn message_block(
+    from: MessageFrom,
+    text: SharedString,
+    attachments: &[SharedString],
+    cx: &App,
+) -> Div {
+    match from {
+        MessageFrom::Person => person_block(text, attachments, cx),
+        MessageFrom::MainAgent => main_agent_block(text, cx),
+        // Moon's own messages may carry nothing but a card.
+        MessageFrom::Moon => v_flex()
+            .w_full()
+            .text_size(rems_from_px(13_f32))
+            .text_color(cx.theme().colors().text_muted)
+            .when(!text.is_empty(), |this| this.child(text)),
+    }
+}
+
 fn provider_icon(provider: &str) -> IconName {
     if provider.contains("claude") {
         IconName::AgentClaude
@@ -391,7 +406,13 @@ pub fn agent_line(line: &AgentLine, cx: &App) -> Div {
                         .text_color(colors.text)
                         .child(line.name.clone()),
                 )
-                .child(div().text_color(colors.text_muted).child(line.text.clone())),
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w_full()
+                        .text_color(colors.text_muted)
+                        .child(line.text.clone()),
+                ),
         )
 }
 

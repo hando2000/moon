@@ -15,10 +15,7 @@ use util::ResultExt as _;
 use crate::{
     composer::{Composer, ComposerEvent, DraftKey},
     layer::CardContent,
-    parts::{
-        self, Status, file_label, main_agent_block, person_block, project_name, status_mark,
-        thread_status,
-    },
+    parts::{self, Status, file_label, message_block, project_name, status_mark, thread_status},
 };
 
 const COLUMN_WIDTH: f32 = 720.;
@@ -114,22 +111,15 @@ pub fn card_line(board: &Board, card: &Card) -> CardLine {
 }
 
 fn answered_text(card: &Card) -> SharedString {
-    match (&card.body, &card.answer) {
-        (CardBody::Question { options, .. }, Some(CardAnswer::Option { index })) => {
-            ui_text::text!(
-                "You answered: {answer}",
-                answer = options
-                    .get(*index)
-                    .map(|option| option.label.as_str())
-                    .unwrap_or_default()
-            )
-        }
-        (_, Some(CardAnswer::Text { text })) => {
-            ui_text::text!("You answered: {answer}", answer = text)
-        }
-        (_, Some(CardAnswer::Merge)) => ui_text::text!("Merged"),
-        _ => ui_text::text!("Answered"),
-    }
+    let answer = match (&card.body, &card.answer) {
+        (CardBody::Question { options, .. }, Some(CardAnswer::Option { index })) => options
+            .get(*index)
+            .map_or("", |option| option.label.as_str()),
+        (_, Some(CardAnswer::Text { text })) => text,
+        (_, Some(CardAnswer::Merge)) => return ui_text::text!("Merged"),
+        _ => return ui_text::text!("Answered"),
+    };
+    ui_text::text!("You answered: {answer}", answer = answer)
 }
 
 /// The messages of the project's chat, oldest first. What was typed in a thread's pane stays
@@ -203,7 +193,7 @@ fn project_card(board: &Board, project: ProjectId, rows: &[ChatRow]) -> Option<C
 pub enum ChatAction {
     OpenThread(ThreadId),
     TryAgain(MessageId),
-    OpenMainAgentSetup,
+    SwitchModel,
     UseExample(SharedString),
     JumpToLatest,
 }
@@ -378,18 +368,7 @@ fn row_element(
     });
     let colors = cx.theme().colors();
     let message = row.message.0 as usize;
-    let body = match row.from {
-        MessageFrom::Person => person_block(row.text.clone(), &row.attachments, cx),
-        MessageFrom::MainAgent => main_agent_block(row.text.clone(), cx),
-        MessageFrom::Moon => v_flex().w_full().when(!row.text.is_empty(), |this| {
-            this.child(
-                div()
-                    .text_size(rems_from_px(13_f32))
-                    .text_color(colors.text_muted)
-                    .child(row.text.clone()),
-            )
-        }),
-    };
+    let body = message_block(row.from, row.text.clone(), &row.attachments, cx);
     v_flex()
         .w_full()
         .items_center()
@@ -437,7 +416,7 @@ fn row_element(
                                     ui_text::text!("Switch model"),
                                 )
                                 .label_size(LabelSize::Small)
-                                .on_click(emit(handler, ChatAction::OpenMainAgentSetup)),
+                                .on_click(emit(handler, ChatAction::SwitchModel)),
                             ),
                     )
                 })
@@ -706,10 +685,6 @@ impl ChatView {
         &self.composer
     }
 
-    pub fn rows(&self) -> &[ChatRow] {
-        &self.rows
-    }
-
     pub fn set_project(
         &mut self,
         project: Option<ProjectId>,
@@ -749,7 +724,7 @@ impl ChatView {
         self.refresh(cx);
     }
 
-    fn now(&self) -> Millis {
+    pub(crate) fn now(&self) -> Millis {
         self.now
             .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
     }
@@ -865,7 +840,10 @@ impl ChatView {
             ChatAction::TryAgain(message) => {
                 self.send_command(Command::TryMessageAgain(*message), cx)
             }
-            ChatAction::OpenMainAgentSetup => cx.emit(ChatEvent::OpenMainAgentSetup),
+            ChatAction::SwitchModel => {
+                let menu = self.composer.read(cx).model_menu.clone();
+                menu.show(window, cx);
+            }
             ChatAction::UseExample(example) => {
                 self.composer.update(cx, |composer, cx| {
                     composer.set_text(example, window, cx);
@@ -886,14 +864,13 @@ impl Render for ChatView {
         let project_card = self
             .project
             .and_then(|project| project_card(board, project, &self.rows));
-        let name = project.map(project_name).unwrap_or_default();
         let engine = self.engine.clone();
         let card_element = self.card.clone().map(|card| -> CardElement {
             Rc::new(move |id, window, cx| card(id, &engine, window, cx))
         });
         let this = cx.entity().downgrade();
         let scene = ChatScene {
-            project: name,
+            project: project.map(project_name).unwrap_or_default(),
             rows: self.rows.clone(),
             list: self.list.clone(),
             composer: self.composer.clone().into(),
@@ -939,6 +916,10 @@ pub(crate) mod tests {
         }
         std::fs::create_dir_all(&directory).expect("a test directory");
         cx.update(|cx| {
+            // A test that opens several windows sets the app up once.
+            if cx.has_global::<SettingsStore>() {
+                return;
+            }
             let store = SettingsStore::test(cx);
             cx.set_global(store);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
@@ -967,11 +948,7 @@ pub(crate) mod tests {
         // Every window gets its own drafts.
         static WINDOWS: AtomicUsize = AtomicUsize::new(0);
         let number = WINDOWS.fetch_add(1, Ordering::Relaxed);
-        let directory =
-            std::env::temp_dir().join(format!("studio-test-{}-w{number}", std::process::id()));
-        if directory.exists() {
-            std::fs::remove_dir_all(&directory).expect("the old test directory goes");
-        }
+        let directory = init(&format!("w{number}"), cx);
         let engine = cx.update(|cx| StudioEngine::from_board(board, sample::setup(), cx));
         let (layer, cx) =
             cx.add_window_view(|window, cx| StudioLayer::new(engine, directory, slots, window, cx));
@@ -1000,16 +977,17 @@ pub(crate) mod tests {
         layer.read_with(cx, |layer, cx| layer.chat().read(cx).composer().clone())
     }
 
-    fn sent_by(
+    /// What a field sends: the text and the number of files with it.
+    pub(crate) fn sent_by(
         composer: &Entity<Composer>,
         cx: &mut VisualTestContext,
-    ) -> Rc<RefCell<Vec<String>>> {
+    ) -> Rc<RefCell<Vec<(String, usize)>>> {
         let sent = Rc::new(RefCell::new(Vec::new()));
         cx.update(|_, cx| {
             let sent = sent.clone();
             cx.subscribe(composer, move |_, event: &ComposerEvent, _| {
-                if let ComposerEvent::Send { text, .. } = event {
-                    sent.borrow_mut().push(text.clone());
+                if let ComposerEvent::Send { text, attachments } = event {
+                    sent.borrow_mut().push((text.clone(), attachments.len()));
                 }
             })
             .detach();
@@ -1017,9 +995,12 @@ pub(crate) mod tests {
         sent
     }
 
+    pub(crate) fn text(composer: &Entity<Composer>, cx: &mut VisualTestContext) -> String {
+        composer.read_with(cx, |composer, cx| composer.text(cx))
+    }
+
     #[gpui::test]
     fn chat_draws_every_state_of_scr_01_and_scr_02(cx: &mut TestAppContext) {
-        init("every-state", cx);
         for (board, expected, hidden) in [
             (
                 sample::empty(),
@@ -1048,10 +1029,8 @@ pub(crate) mod tests {
             ),
         ] {
             let (_, cx) = open(board, cx);
-            for selector in ["studio-sidebar", "studio-page-studios", "studio-composer"] {
-                assert!(cx.debug_bounds(selector).is_some(), "{selector}");
-            }
-            for selector in expected {
+            let always = ["studio-sidebar", "studio-page-studios", "studio-composer"];
+            for selector in always.into_iter().chain(expected) {
                 assert!(cx.debug_bounds(selector).is_some(), "{selector}");
             }
             for selector in hidden {
@@ -1090,7 +1069,6 @@ pub(crate) mod tests {
 
     #[gpui::test]
     fn chat_pane_sits_beside_at_1280_and_lies_over_when_narrower(cx: &mut TestAppContext) {
-        init("narrow", cx);
         let (_, cx) = open(sample::sent(), cx);
         click("studio-sidebar-thread-3", cx);
         for (width, over) in [(1440., false), (1280., false), (1100., true)] {
@@ -1105,44 +1083,53 @@ pub(crate) mod tests {
     // Covers: E-06
     #[gpui::test]
     fn fr_chat_01_ac2_a_message_says_whether_it_is_being_read(cx: &mut TestAppContext) {
-        init("reading", cx);
         for (state, shown, hidden) in [
             (MessageState::Pending, "studio-reading", "studio-failed"),
             (MessageState::Failed, "studio-failed", "studio-reading"),
         ] {
             let mut board = sample::empty();
             let id = sample::message(&mut board, MessageFrom::Person, "Add invoices");
-            if let Some(message) = board.messages.get_mut(&id) {
-                message.state = state;
-            }
-            let (_, cx) = open(board, cx);
+            board.messages.entry(id).and_modify(|it| it.state = state);
+            let (layer, cx) = open(board, cx);
             assert!(cx.debug_bounds("studio-message-1").is_some());
-            assert!(cx.debug_bounds(shown).is_some(), "{shown}");
             assert!(cx.debug_bounds(hidden).is_none(), "{hidden}");
+            let line = cx.debug_bounds(shown).expect(shown);
+            if state != MessageState::Failed {
+                continue;
+            }
+            // "Switch model" opens the models of the field. The line is searched for it.
+            let composer = composer_of(&layer, cx);
+            let menu = composer.read_with(cx, |composer, _| composer.model_menu.clone());
+            let mut at = point(line.left(), line.center().y);
+            while at.x < line.right() && !menu.is_deployed() {
+                cx.simulate_click(at, Modifiers::none());
+                cx.run_until_parked();
+                at.x += px(16.);
+            }
+            assert!(menu.is_deployed(), "no model to switch to");
+            assert_eq!(layer.read_with(cx, |layer, _| layer.pane()), None);
         }
     }
 
     #[gpui::test]
     fn fr_chat_01_ac3_a_second_message_goes_out_while_the_first_is_read(cx: &mut TestAppContext) {
-        init("second", cx);
         let mut board = sample::empty();
         let id = sample::message(&mut board, MessageFrom::Person, "Add invoices");
-        if let Some(message) = board.messages.get_mut(&id) {
-            message.state = MessageState::Pending;
-        }
+        let pending = |it: &mut Message| it.state = MessageState::Pending;
+        board.messages.entry(id).and_modify(pending);
         let (layer, cx) = open(board, cx);
         let composer = composer_of(&layer, cx);
         let sent = sent_by(&composer, cx);
-        cx.simulate_input("and totals");
-        cx.simulate_keystrokes("enter");
-        cx.simulate_input("and a reminder");
-        cx.simulate_keystrokes("enter");
-        assert_eq!(*sent.borrow(), ["and totals", "and a reminder"]);
+        for text in ["and totals", "and a reminder"] {
+            cx.simulate_input(text);
+            cx.simulate_keystrokes("enter");
+        }
+        let expected = ["and totals", "and a reminder"].map(|text| (text.to_string(), 0));
+        assert_eq!(*sent.borrow(), expected);
     }
 
     #[gpui::test]
     fn fr_chat_02_a_row_opens_its_thread_and_messages_say_so(cx: &mut TestAppContext) {
-        init("beside", cx);
         let (layer, cx) = open(sample::sent(), cx);
         let chat = layer.read_with(cx, |layer, _| layer.chat().clone());
         let beside = |cx: &mut VisualTestContext| {
@@ -1163,7 +1150,6 @@ pub(crate) mod tests {
 
     #[gpui::test]
     fn fr_chat_05_chosen_model_goes_first_and_the_others_stay(cx: &mut TestAppContext) {
-        init("model", cx);
         let (layer, cx) = open(sample::empty(), cx);
         let chosen = sample::setup().main_agent.models[1].clone();
         let command = layer.read_with(cx, |layer, cx| {
@@ -1187,9 +1173,8 @@ pub(crate) mod tests {
             rows[1].threads[2].status.label.clone()
         };
         assert_eq!(status(&board), "Plan, 1 of 6");
-        if let Some(thread) = board.threads.get_mut(&sample::INVOICES) {
-            thread.state = ThreadState::Done { at: sample::NOW };
-        }
+        let done = |it: &mut Thread| it.state = ThreadState::Done { at: sample::NOW };
+        board.threads.entry(sample::INVOICES).and_modify(done);
         assert_eq!(status(&board), "Done today");
         let rows = chat_rows(&board, sample::PROJECT, sample::NOW);
         assert_eq!(rows[1].threads[4].status.label, "Saved today");
@@ -1200,9 +1185,8 @@ pub(crate) mod tests {
         let mut board = sample::sent();
         let before = chat_rows(&board, sample::PROJECT, sample::NOW).len();
         let id = sample::message(&mut board, MessageFrom::Moon, "Your uncommitted changes.");
-        if let Some(message) = board.messages.get_mut(&id) {
-            message.thread = Some(sample::INVOICES);
-        }
+        let typed_there = |it: &mut Message| it.thread = Some(sample::INVOICES);
+        board.messages.entry(id).and_modify(typed_there);
         assert_eq!(
             chat_rows(&board, sample::PROJECT, sample::NOW).len(),
             before
@@ -1211,36 +1195,27 @@ pub(crate) mod tests {
 
     #[gpui::test]
     fn fr_chat_09_ac1_an_example_fills_the_field_and_sends_nothing(cx: &mut TestAppContext) {
-        init("example", cx);
         let (layer, cx) = open(sample::empty(), cx);
         let composer = composer_of(&layer, cx);
         let sent = sent_by(&composer, cx);
         click("studio-example-1", cx);
-        assert_eq!(
-            composer.read_with(cx, |composer, cx| composer.text(cx)),
-            examples()[1].as_ref()
-        );
+        assert_eq!(text(&composer, cx), examples()[1].as_ref());
         assert!(sent.borrow().is_empty());
         cx.simulate_keystrokes("enter");
-        assert_eq!(*sent.borrow(), [examples()[1].to_string()]);
+        assert_eq!(*sent.borrow(), [(examples()[1].to_string(), 0)]);
     }
 
     #[gpui::test]
     fn fr_chat_09_ac2_what_is_missing_takes_the_place_of_the_examples(cx: &mut TestAppContext) {
-        init("not-ready", cx);
         let (layer, cx) = open(sample::empty(), cx);
-        cx.update(|_, cx| {
-            let chat = layer.read(cx).chat().clone();
-            chat.update(cx, |chat, cx| {
-                chat.set_not_ready(
-                    Some(NotReady {
-                        sentence: "No agent CLI is signed in.".into(),
-                        button: "Set up".into(),
-                        on_click: Rc::new(|_, _| {}),
-                    }),
-                    cx,
-                )
-            });
+        let chat = layer.read_with(cx, |layer, _| layer.chat().clone());
+        chat.update(cx, |chat, cx| {
+            let not_ready = NotReady {
+                sentence: "No agent CLI is signed in.".into(),
+                button: "Set up".into(),
+                on_click: Rc::new(|_, _| {}),
+            };
+            chat.set_not_ready(Some(not_ready), cx)
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("studio-not-ready").is_some());
@@ -1251,7 +1226,6 @@ pub(crate) mod tests {
 
     #[gpui::test]
     fn chat_scrolled_up_stays_and_offers_the_latest(cx: &mut TestAppContext) {
-        init("scroll", cx);
         let mut board = sample::empty();
         for index in 0..60 {
             sample::message(&mut board, MessageFrom::Person, &format!("Message {index}"));
@@ -1278,11 +1252,8 @@ pub(crate) mod tests {
         sample::message(&mut board, MessageFrom::MainAgent, "Done.");
         // As the engine does once a project has many messages: the oldest one leaves.
         board.messages.remove(&MessageId(1));
-        cx.update(|_, cx| {
-            chat.update(cx, |chat, cx| {
-                chat.set_rows(chat_rows(&board, sample::PROJECT, sample::NOW), cx)
-            })
-        });
+        let rows = chat_rows(&board, sample::PROJECT, sample::NOW);
+        chat.update(cx, |chat, cx| chat.set_rows(rows, cx));
         cx.run_until_parked();
         assert_eq!(
             chat.read_with(cx, |chat, _| chat.list.logical_scroll_top().item_ix),
@@ -1307,14 +1278,12 @@ pub(crate) mod tests {
         };
         // Several threads: the reply itself says why.
         assert_eq!(shown(&board), [false; 5]);
-        if let Some(message) = board.messages.get_mut(&reply) {
-            message.created_threads = vec![sample::INVOICES];
-            message.text = "I started it.".into();
-        }
+        let message = board.messages.get_mut(&reply).expect("the reply");
+        message.created_threads = vec![sample::INVOICES];
+        message.text = "I started it.".into();
         assert_eq!(shown(&board), [true]);
-        if let Some(message) = board.messages.get_mut(&reply) {
-            message.text = "The request is clear, so it starts in Plan.".into();
-        }
+        board.messages.get_mut(&reply).expect("the reply").text =
+            "The request is clear, so it starts in Plan.".into();
         assert_eq!(shown(&board), [false]);
     }
 
@@ -1357,11 +1326,19 @@ pub(crate) mod tests {
 
     #[gpui::test]
     fn fr_ses_06_ac2_a_session_opens_and_closes(cx: &mut TestAppContext) {
-        init("session", cx);
-        let (_, cx) = open(sample::stuck(), cx);
+        let mut board = sample::stuck();
+        for run in board.agent_runs.values_mut() {
+            let long = "The amounts still stay the same. ".repeat(8);
+            run.outcome
+                .iter_mut()
+                .for_each(|it| it.summary = long.clone());
+        }
+        let (_, cx) = open(board, cx);
         click("studio-sidebar-thread-2", cx);
         // The session that waits is open from the start.
         let detail = cx.debug_bounds("studio-session-detail").expect("open");
+        // What an agent said is read in full, on as many rows as it takes.
+        assert!(detail.size.height > px(150.), "{detail:?}");
         let head = point(detail.center().x, detail.top() - px(16.));
         cx.simulate_click(head, Modifiers::none());
         cx.run_until_parked();
@@ -1379,7 +1356,6 @@ pub(crate) mod tests {
 
     #[gpui::test]
     fn chat_card_of_the_thread_beside_is_one_line(cx: &mut TestAppContext) {
-        init("card-beside", cx);
         let slots = Slots {
             card: Some(Rc::new(|_, _, _, _| {
                 div()

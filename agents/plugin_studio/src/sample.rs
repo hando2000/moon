@@ -46,16 +46,12 @@ pub fn setup() -> Setup {
         studios: Vec::new(),
         agents: Vec::new(),
         main_agent: MainAgentSetup {
-            models: vec![
-                ModelChoice {
-                    provider: "claude-code".into(),
-                    model: "claude-opus-5-6".into(),
-                },
-                ModelChoice {
-                    provider: "codex".into(),
-                    model: "gpt-6.3-astra".into(),
-                },
-            ],
+            models: [(CLAUDE, "claude-opus-5-6"), (CODEX, "gpt-6.3-astra")]
+                .map(|(provider, model)| ModelChoice {
+                    provider: provider.into(),
+                    model: model.into(),
+                })
+                .to_vec(),
             threads_at_once: 4,
             switch_model_at_limit: true,
             project_rules: Vec::new(),
@@ -108,19 +104,21 @@ fn thread(
     state: ThreadState,
     route: &[StudioKind],
 ) {
-    let reason = if route.first() == Some(&StudioKind::Research) {
-        "It is still a question, so it starts in Research."
+    let (reason, left_out) = if route.first() == Some(&StudioKind::Research) {
+        (
+            "It is still a question, so it starts in Research.",
+            Vec::new(),
+        )
     } else {
-        "The request is clear, so it starts in Plan."
-    };
-    let left_out = if route.first() == Some(&StudioKind::Research) {
-        Vec::new()
-    } else {
-        vec![LeftOutStudio {
+        let research = LeftOutStudio {
             studio: StudioKind::Research,
             reason: "the request is clear".into(),
             by_person: false,
-        }]
+        };
+        (
+            "The request is clear, so it starts in Plan.",
+            vec![research],
+        )
     };
     board.threads.insert(
         id,
@@ -245,11 +243,9 @@ fn card(
             project: PROJECT,
             thread: Some(thread),
             session: None,
-            state: if answered {
-                CardState::Answered
-            } else {
-                CardState::Open
-            },
+            state: answer
+                .as_ref()
+                .map_or(CardState::Open, |_| CardState::Answered),
             body,
             answer,
             opened_at: NOW - 3 * MINUTE + id.0,
@@ -258,26 +254,27 @@ fn card(
         },
     );
     let message = message(board, MessageFrom::Moon, "");
-    if let Some(message) = board.messages.get_mut(&message) {
-        message.card = Some(id);
-    }
+    board
+        .messages
+        .entry(message)
+        .and_modify(|it| it.card = Some(id));
 }
 
 fn question_body() -> CardBody {
     CardBody::Question {
         question: "How should an invoice round time?".into(),
-        options: vec![
-            CardOption {
-                label: "Round the day".into(),
-                consequence: "20, 10 and 35 minutes become 75.".into(),
-                recommended: true,
-            },
-            CardOption {
-                label: "Round every entry".into(),
-                consequence: "The same three entries become 90.".into(),
-                recommended: false,
-            },
-        ],
+        options: [
+            ("Round the day", "20, 10 and 35 minutes become 75."),
+            ("Round every entry", "The same three entries become 90."),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (label, consequence))| CardOption {
+            label: label.into(),
+            consequence: consequence.into(),
+            recommended: index == 0,
+        })
+        .collect(),
     }
 }
 
@@ -312,46 +309,25 @@ const EXPLORED: &[StudioKind] = &[
 fn with_list(states: [ThreadState; 4]) -> Board {
     let mut board = empty();
     let [reminder, totals, invoices, calendar] = states;
-    thread(
-        &mut board,
-        REMINDER,
-        5,
-        "Long timer reminder",
-        reminder,
-        SHORT,
-    );
-    thread(&mut board, TOTALS, 6, "Monthly totals", totals, SHORT);
-    thread(
-        &mut board,
-        INVOICES,
-        7,
-        "Monthly invoices",
-        invoices,
-        DESIGNED,
-    );
-    thread(
-        &mut board,
-        CALENDAR,
-        8,
-        "Import from calendar",
-        calendar,
-        EXPLORED,
-    );
-    thread(
-        &mut board,
-        CSV,
-        9,
-        "CSV for the accountant",
-        ThreadState::Later {
-            reason: LaterReason::SavedByRequest,
-        },
-        SHORT,
-    );
+    let later = ThreadState::Later {
+        reason: LaterReason::SavedByRequest,
+    };
+    for (id, number, name, state, route) in [
+        (REMINDER, 5, "Long timer reminder", reminder, SHORT),
+        (TOTALS, 6, "Monthly totals", totals, SHORT),
+        (INVOICES, 7, "Monthly invoices", invoices, DESIGNED),
+        (CALENDAR, 8, "Import from calendar", calendar, EXPLORED),
+        (CSV, 9, "CSV for the accountant", later, SHORT),
+    ] {
+        thread(&mut board, id, number, name, state, route);
+    }
     message(&mut board, MessageFrom::Person, LIST);
     let reply = message(&mut board, MessageFrom::MainAgent, REPLY);
-    if let Some(reply) = board.messages.get_mut(&reply) {
-        reply.created_threads = vec![REMINDER, TOTALS, INVOICES, CALENDAR, CSV];
-    }
+    let created = vec![REMINDER, TOTALS, INVOICES, CALENDAR, CSV];
+    board
+        .messages
+        .entry(reply)
+        .and_modify(|it| it.created_threads = created);
     let research = session(&mut board, CALENDAR, Research, At::Running(4));
     let task = "Read how calendars export meetings";
     run(&mut board, research, "Researcher", CLAUDE, "", task);
@@ -360,12 +336,7 @@ fn with_list(states: [ThreadState; 4]) -> Board {
 
 /// Board A2: the list was just sent and four threads started.
 pub fn sent() -> Board {
-    let mut board = with_list([
-        ThreadState::Working,
-        ThreadState::Working,
-        ThreadState::Working,
-        ThreadState::Working,
-    ]);
+    let mut board = with_list(std::array::from_fn(|_| ThreadState::Working));
     for thread in [REMINDER, TOTALS, INVOICES] {
         let plan = session(&mut board, thread, Plan, At::Running(2));
         let task = "Write the requirements";
@@ -384,14 +355,8 @@ fn waiting_for_person() -> Board {
     let checked = "2 requirements, each with a check";
     session(&mut board, TOTALS, Plan, At::Done(30, 12, checked));
     let design = session(&mut board, TOTALS, UiUxDesign, At::Running(6));
-    run(
-        &mut board,
-        design,
-        "Designer",
-        CLAUDE,
-        "",
-        "Draw the month screen",
-    );
+    let task = "Draw the month screen";
+    run(&mut board, design, "Designer", CLAUDE, "", task);
     let plan = session(&mut board, INVOICES, Plan, At::Waits(20));
     let wrote = "Wrote 6 requirements, each with a check.";
     run(&mut board, plan, "Product Manager", CLAUDE, wrote, "");

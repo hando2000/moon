@@ -16,8 +16,8 @@ use crate::{
     chat::{ChatEvent, ChatView, card_line},
     composer::{Composer, ComposerEvent, DraftKey},
     parts::{
-        SessionAction, SessionHandler, main_agent_block, pane_header, person_block, section_label,
-        session_row, session_rows, studio_file, studio_name, thread_status,
+        SessionAction, SessionHandler, main_agent_block, message_block, pane_header, person_block,
+        section_label, session_row, session_rows, studio_file, studio_name, thread_status,
     },
     sidebar::{SIDEBAR_WIDTH, SidebarAction, SidebarScene, groups, render_sidebar},
 };
@@ -114,7 +114,6 @@ pub struct StudioLayer {
     pane_view: Option<(PaneTarget, AnyView)>,
     pane_scroll: ScrollHandle,
     open_sessions: BTreeSet<StudioKind>,
-    now: Option<Millis>,
     _subscriptions: Vec<Subscription>,
     _clock: Task<()>,
 }
@@ -165,19 +164,19 @@ impl StudioLayer {
                 },
             ),
             cx.subscribe(&thread_composer, |this, _, event: &ComposerEvent, cx| {
-                if let ComposerEvent::Send { text, attachments } = event {
-                    let thread = this.pane.and_then(PaneTarget::thread);
-                    if let (Some(project), Some(thread)) = (this.project, thread) {
-                        let command = Command::SendMessage {
-                            project,
-                            thread: Some(thread),
-                            beside: Some(thread),
-                            text: text.clone(),
-                            attachments: attachments.clone(),
-                        };
-                        this.engine
-                            .update(cx, |engine, cx| engine.send(command, cx));
-                    }
+                if let ComposerEvent::Send { text, attachments } = event
+                    && let Some(project) = this.project
+                    && let Some(thread) = this.pane.and_then(PaneTarget::thread)
+                {
+                    let command = Command::SendMessage {
+                        project,
+                        thread: Some(thread),
+                        beside: Some(thread),
+                        text: text.clone(),
+                        attachments: attachments.clone(),
+                    };
+                    this.engine
+                        .update(cx, |engine, cx| engine.send(command, cx));
                 }
             }),
         ];
@@ -204,7 +203,6 @@ impl StudioLayer {
             pane_view: None,
             pane_scroll: ScrollHandle::new(),
             open_sessions: BTreeSet::new(),
-            now: None,
             _subscriptions: subscriptions,
             _clock: clock,
         }
@@ -216,10 +214,6 @@ impl StudioLayer {
 
     pub fn thread_composer(&self) -> &Entity<Composer> {
         &self.thread_composer
-    }
-
-    pub fn page(&self) -> Page {
-        self.page
     }
 
     pub fn pane(&self) -> Option<PaneTarget> {
@@ -244,14 +238,8 @@ impl StudioLayer {
 
     /// Fixes the time, so that tests and pictures do not change from minute to minute.
     pub fn set_now(&mut self, now: Millis, cx: &mut Context<Self>) {
-        self.now = Some(now);
         self.chat.update(cx, |chat, cx| chat.set_now(now, cx));
         cx.notify();
-    }
-
-    fn now(&self) -> Millis {
-        self.now
-            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
     }
 
     pub fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -350,13 +338,14 @@ impl StudioLayer {
     fn thread_body(&self, thread: &Thread, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let engine = self.engine.clone();
         let board = engine.read(cx).board();
-        let now = self.now();
-        let words = words_of(board, thread.id).map(|message| SharedString::from(&message.text));
-        let said: Vec<(MessageFrom, SharedString)> = board
+        let now = self.chat.read(cx).now();
+        let words = words_of(board, thread.id)
+            .map(|message| person_block(SharedString::from(&message.text), &[], cx));
+        let said: Vec<Div> = board
             .messages
             .values()
             .filter(|message| message.thread == Some(thread.id))
-            .map(|message| (message.from, message.text.clone().into()))
+            .map(|message| message_block(message.from, message.text.clone().into(), &[], cx))
             .collect();
         let card = board
             .cards
@@ -380,7 +369,6 @@ impl StudioLayer {
                 )
             })
             .collect();
-        let reason = SharedString::from(&thread.route_reason);
 
         let card = card.map(|line| match &self.slots.card {
             Some(element) => element(line.card, &engine, window, cx),
@@ -422,19 +410,10 @@ impl StudioLayer {
             .w_full()
             .p(px(16.))
             .gap(px(16.))
-            .children(words.map(|words| person_block(words, &[], cx)))
-            .child(main_agent_block(reason, cx))
+            .children(words)
+            .child(main_agent_block((&thread.route_reason).into(), cx))
             .children(card)
-            .children(said.into_iter().map(|(from, text)| {
-                match from {
-                    MessageFrom::Person => person_block(text, &[], cx),
-                    MessageFrom::MainAgent => main_agent_block(text, cx),
-                    MessageFrom::Moon => div()
-                        .text_size(rems_from_px(13_f32))
-                        .text_color(colors.text_muted)
-                        .child(text),
-                }
-            }))
+            .children(said)
             .when(!sessions.is_empty(), |this| {
                 this.child(
                     v_flex()
@@ -471,7 +450,7 @@ impl StudioLayer {
             .cloned();
         let status = thread
             .as_ref()
-            .map(|thread| thread_status(engine.read(cx).board(), thread, self.now()));
+            .map(|thread| thread_status(engine.read(cx).board(), thread, self.chat.read(cx).now()));
         let title = match (&thread, target) {
             (_, PaneTarget::MainAgentSetup) => ui_text::text!("Main Agent setup"),
             (_, PaneTarget::File { file, .. }) => file.file_name().into(),
@@ -529,7 +508,13 @@ impl Render for StudioLayer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (needs_you, working) = self
             .project
-            .map(|project| groups(self.engine.read(cx).board(), project, self.now()))
+            .map(|project| {
+                groups(
+                    self.engine.read(cx).board(),
+                    project,
+                    self.chat.read(cx).now(),
+                )
+            })
             .unwrap_or_default();
         let this = cx.entity().downgrade();
         let sidebar = SidebarScene {
