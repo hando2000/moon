@@ -126,7 +126,7 @@ impl Focusable for StudioLayer {
 }
 
 impl StudioLayer {
-    /// `directory` is where drafts and pasted images are kept.
+    /// `directory` is where pasted images are kept.
     pub fn new(
         engine: Entity<StudioEngine>,
         directory: PathBuf,

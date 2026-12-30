@@ -3,18 +3,15 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
-use anyhow::{Context as _, Result};
 use editor::{Editor, EditorEvent, EditorMode, HighlightKey, actions::Paste};
 use gpui::{
     App, ClipboardEntry, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    Image, ImageFormat, IntoElement, Render, Subscription, Task, Window, img,
+    Image, ImageFormat, IntoElement, Render, Subscription, Window, img,
 };
 use language::Buffer;
 use multi_buffer::MultiBuffer;
-use serde::{Deserialize, Serialize};
 use studio_core::model::{ModelChoice, ProjectId, ThreadId};
 use ui::{ContextMenu, IconPosition, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*};
 use util::ResultExt as _;
@@ -22,7 +19,6 @@ use util::ResultExt as _;
 use crate::parts::{file_label, model_icon, model_label, sized_text};
 
 pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
-const SAVE_DELAY: Duration = Duration::from_millis(400);
 const MAX_LINES: usize = 10;
 
 /// Which field a draft belongs to: the chat of a project, or one of its threads.
@@ -32,49 +28,10 @@ pub struct DraftKey {
     pub thread: Option<ThreadId>,
 }
 
-impl DraftKey {
-    fn file(self, directory: &Path) -> PathBuf {
-        let thread = self.thread.map(|thread| format!("-{}", thread.0));
-        let thread = thread.unwrap_or_default();
-        directory.join(format!("drafts/{}{thread}.json", self.project.0))
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Draft {
-    pub text: String,
-    pub attachments: Vec<PathBuf>,
-}
-
-// Drafts are read and written where they are asked for: each is one small file, and a write that
-// ran later could bring back a message that was already sent.
-fn read_draft(file: &Path) -> Draft {
-    if !file.exists() {
-        return Draft::default();
-    }
-    std::fs::read(file)
-        .map_err(anyhow::Error::from)
-        .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
-        .context("a saved draft cannot be read")
-        .log_err()
-        .unwrap_or_default()
-}
-
-fn write_draft(file: &Path, draft: &Draft) -> Result<()> {
-    if *draft == Draft::default() {
-        return match std::fs::remove_file(file) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
-        };
-    }
-    if let Some(directory) = file.parent() {
-        std::fs::create_dir_all(directory)?;
-    }
-    let partial = file.with_extension("partial");
-    std::fs::write(&partial, serde_json::to_vec(draft)?)?;
-    std::fs::rename(&partial, file)?;
-    Ok(())
+#[derive(Default)]
+struct Draft {
+    text: String,
+    attachments: Vec<PathBuf>,
 }
 
 fn check_attachment(path: &Path) -> Result<PathBuf, SharedString> {
@@ -149,15 +106,11 @@ pub enum ComposerEvent {
 pub struct Composer {
     editor: Entity<Editor>,
     placeholder: SharedString,
-    /// Holds the drafts and the pasted images.
+    /// Holds the pasted images.
     directory: PathBuf,
     key: Option<DraftKey>,
-    /// The draft of this field as this window last read or wrote it.
-    saved: Draft,
-    /// The last draft this window itself wrote for each field.
-    written: BTreeMap<DraftKey, Draft>,
-    /// Waits for a pause in typing before the draft is written.
-    save: Option<Task<()>>,
+    /// What the fields that are not on screen hold in this window. It goes when the window does.
+    drafts: BTreeMap<DraftKey, Draft>,
     attachments: Vec<PathBuf>,
     error: Option<SharedString>,
     /// Attachments still being checked or written. Sending waits for them.
@@ -167,7 +120,6 @@ pub struct Composer {
     /// The list under the model's name.
     pub(crate) model_menu: PopoverMenuHandle<ContextMenu>,
     edited: Subscription,
-    _quit: Subscription,
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -186,26 +138,18 @@ impl Composer {
         cx: &mut Context<Self>,
     ) -> Self {
         let (editor, edited) = Self::new_editor("", &placeholder, window, cx);
-        let quit = cx.on_app_quit(|this, cx| {
-            this.save_draft(cx);
-            std::future::ready(())
-        });
-        cx.on_release(|this, cx| this.save_draft(cx)).detach();
         Self {
             editor,
             placeholder,
             directory,
             key: None,
-            saved: Draft::default(),
-            written: BTreeMap::new(),
-            save: None,
+            drafts: BTreeMap::new(),
             attachments: Vec::new(),
             error: None,
             staging: 0,
             models: Vec::new(),
             model_menu: PopoverMenuHandle::default(),
             edited,
-            _quit: quit,
         }
     }
 
@@ -229,9 +173,8 @@ impl Composer {
             editor.move_to_end(&Default::default(), window, cx);
             editor
         });
-        let edited = cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| {
+        let edited = cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| {
             if let EditorEvent::BufferEdited = event {
-                this.save_soon(cx);
                 cx.notify();
             }
         });
@@ -281,49 +224,25 @@ impl Composer {
         if self.key == key {
             return;
         }
-        self.save_draft(cx);
+        if let Some(key) = self.key {
+            let draft = Draft {
+                text: self.text(cx),
+                attachments: std::mem::take(&mut self.attachments),
+            };
+            self.drafts.insert(key, draft);
+        }
         self.key = key;
         let draft = key
-            .map(|key| read_draft(&key.file(&self.directory)))
+            .and_then(|key| self.drafts.remove(&key))
             .unwrap_or_default();
         let focused = self.editor.focus_handle(cx).is_focused(window);
         (self.editor, self.edited) = Self::new_editor(&draft.text, &self.placeholder, window, cx);
         if focused {
             window.focus(&self.editor.focus_handle(cx), cx);
         }
-        self.attachments = draft.attachments.clone();
-        self.saved = draft;
+        self.attachments = draft.attachments;
         self.error = None;
         cx.notify();
-    }
-
-    fn save_soon(&mut self, cx: &mut Context<Self>) {
-        self.save = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SAVE_DELAY).await;
-            this.update(cx, |this, cx| this.save_draft(cx)).log_err();
-        }));
-    }
-
-    fn save_draft(&mut self, cx: &mut App) {
-        let Some(key) = self.key else {
-            return;
-        };
-        let draft = Draft {
-            text: self.editor.read(cx).text(cx),
-            attachments: self.attachments.clone(),
-        };
-        let file = key.file(&self.directory);
-        // A window that only showed a draft must not write over what another one wrote since.
-        // But a send from another window takes the file away, and what was typed here and is
-        // still on screen has to go back.
-        let taken = !file.exists() && self.written.get(&key) == Some(&draft);
-        let changed = draft != self.saved || taken;
-        // Nor may sending here take away words of another window that this one never showed.
-        let theirs = draft == Draft::default() && read_draft(&file) != self.saved;
-        if changed && (theirs || write_draft(&file, &draft).log_err().is_some()) {
-            self.written.insert(key, draft.clone());
-            self.saved = draft;
-        }
     }
 
     fn is_composing(&self, cx: &App) -> bool {
@@ -349,7 +268,6 @@ impl Composer {
         self.error = None;
         self.editor
             .update(cx, |editor, cx| editor.clear(window, cx));
-        self.save_draft(cx);
         cx.emit(ComposerEvent::Send { text, attachments });
         cx.notify();
     }
@@ -377,17 +295,14 @@ impl Composer {
                             Err(sentence) => this.error = Some(sentence),
                         }
                     }
-                    this.save_draft(cx);
                 } else if let Some(key) = key {
                     // The person has moved on: the files go to the draft they were added to.
-                    let file = key.file(&this.directory);
-                    let mut draft = read_draft(&file);
+                    let draft = this.drafts.entry(key).or_default();
                     for path in results.into_iter().flatten() {
                         if !draft.attachments.contains(&path) {
                             draft.attachments.push(path);
                         }
                     }
-                    write_draft(&file, &draft).log_err();
                 }
                 cx.notify();
             })
@@ -410,7 +325,6 @@ impl Composer {
     pub fn remove_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.attachments.len() {
             self.attachments.remove(index);
-            self.save_draft(cx);
             cx.notify();
         }
     }
@@ -711,11 +625,11 @@ mod tests {
     }
 
     #[gpui::test]
-    fn fr_chat_01_ac4_drafts_stay_across_projects_and_restarts(cx: &mut TestAppContext) {
+    fn fr_chat_01_ac4_drafts_stay_across_projects(cx: &mut TestAppContext) {
         let directory = init("drafts", cx);
         let picture = directory.join("a.png");
         std::fs::write(&picture, [1]).expect("a picture");
-        let (composer, _, cx) = open(directory.clone(), cx);
+        let (composer, _, cx) = open(directory, cx);
         cx.simulate_input("half a thought");
         // The person moves on while the image is still being checked.
         composer.update(cx, |composer, cx| {
@@ -724,15 +638,13 @@ mod tests {
         set_key(&composer, Some(OTHER), cx);
         assert_eq!(text(&composer, cx), "");
         cx.simulate_input("another");
-        cx.executor().advance_clock(SAVE_DELAY * 2);
         cx.run_until_parked();
-
-        // What a new window, or Moon opened again, would read.
-        assert_eq!(read_draft(&KEY.file(&directory)).text, "half a thought");
-        assert_eq!(read_draft(&KEY.file(&directory)).attachments, [picture]);
-        assert_eq!(read_draft(&OTHER.file(&directory)).text, "another");
         set_key(&composer, Some(KEY), cx);
         assert_eq!(text(&composer, cx), "half a thought");
+        assert_eq!(files(&composer, cx), (vec![picture], None));
+        set_key(&composer, Some(OTHER), cx);
+        assert_eq!(text(&composer, cx), "another");
+        assert_eq!(files(&composer, cx), (Vec::new(), None));
     }
 
     #[gpui::test]
@@ -752,63 +664,42 @@ mod tests {
         assert_eq!(text(&composer, cx), "ready to go");
     }
 
-    /// Two windows of one project, A and B, share the draft on disk. In a row they take turns:
-    /// `=` types words over what is there, `~` types them and goes on before they are saved,
-    /// `!` sends, `-` looks at another project, `+` comes back, `x` closes, `Q` quits all of Moon.
+    /// Windows A and B show one project. In a row: `=` types over what is there, `!` sends,
+    /// `-` looks at another project, `+` comes back, and `?` is what the field then has to show,
+    /// nothing when no letter follows.
     #[gpui::test]
-    fn fr_chat_01_ac4_two_windows_of_one_project_keep_unsent_words(cx: &mut TestAppContext) {
+    fn fr_chat_01_ac4_two_windows_of_one_project_keep_their_own_words(cx: &mut TestAppContext) {
         let table = [
-            // A window that typed nothing writes nothing, whoever leaves first.
-            ("A=a B- B+ Bx Ax", "a"),
-            ("A=a Ax Bx", "a"),
-            ("A~a Bx Ax", "a"),
-            // Words still on a screen stay when the other window sends from the same field,
-            // even when they are the words that were sent.
-            ("A=a B=q B! A-", "a"),
-            ("A=a B- B+ B=q B! Ax", "a"),
-            ("A=a A- A+ B=q B! Ax", "a"),
-            ("A=a B- B+ B! Ax", "a"),
-            ("A=a B=b A! B-", "b"),
-            ("A=a B=b B- A! Ax", "b"),
-            ("A=a B- B+ A=c B! Bx", "c"),
-            // What was sent does not come back.
-            ("A=a B- B+ A! Bx Ax", ""),
-            ("A=a A- B- B+ B! A+ Ax", ""),
-            ("A=a A! B=b B! Ax Bx", ""),
-            ("A~a A! Ax Bx", ""),
-            // One draft for both: what is saved last wins, also over a window that has left.
-            ("A=a B=b Ax Bx", "b"),
-            ("A=a B=b Bx Ax", "b"),
-            ("A=a A- B=q B! A+", ""),
-            // Quitting saves as leaving does. Last, because it ends the app.
-            ("A=a B=q B! AQ", "a"),
+            "A=a B? B=b A- A+ A?a B- B+ B?b",
+            "A=a B=b B! A- A+ A?a",
+            "A=a A- B=b B! A+ A?a",
+            "A=a A! A- A+ A?",
         ];
-        for (number, (script, left)) in table.into_iter().enumerate() {
+        for (number, script) in table.into_iter().enumerate() {
             let directory = init(&format!("windows-{number}"), cx);
-            let (a, _, first) = open(directory.clone(), cx);
-            let mut first = first.clone();
-            let (b, _, second) = open(directory.clone(), &mut first);
-            let mut windows = [(b, second.clone()), (a, first)];
+            let mut windows = [None, None];
             for step in script.split(' ') {
-                let (name, step) = step.split_at(1);
-                let (composer, cx) = &mut windows[usize::from(name == "A")];
-                let (action, words) = step.split_at(1);
+                let (name, rest) = step.split_at(1);
+                // A window opens when the row first names it.
+                let (composer, cx) = windows[usize::from(name == "B")].get_or_insert_with(|| {
+                    let (composer, _, cx) = open(directory.clone(), cx);
+                    (composer, cx.clone())
+                });
+                let (action, words) = rest.split_at(1);
                 match action {
-                    "=" | "~" => composer.update_in(cx, |composer, window, cx| {
+                    "=" => composer.update_in(cx, |composer, window, cx| {
                         composer.set_text(words, window, cx)
                     }),
-                    "!" => composer.update_in(cx, |composer, window, cx| composer.send(window, cx)),
+                    "!" => {
+                        composer.update_in(cx, |composer, window, cx| composer.send(window, cx));
+                        assert_eq!(text(composer, cx), "", "{script}: {step}");
+                    }
                     "-" => set_key(composer, Some(OTHER), cx),
                     "+" => set_key(composer, Some(KEY), cx),
-                    "Q" => cx.quit(),
-                    _ => set_key(composer, None, cx),
-                }
-                if action == "=" {
-                    cx.executor().advance_clock(SAVE_DELAY);
+                    _ => assert_eq!(text(composer, cx), words, "{script}: {step}"),
                 }
                 cx.run_until_parked();
             }
-            assert_eq!(read_draft(&KEY.file(&directory)).text, left, "{script}");
         }
     }
 

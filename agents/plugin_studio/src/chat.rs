@@ -930,7 +930,7 @@ pub(crate) mod tests {
         slots: Slots,
         cx: &mut TestAppContext,
     ) -> (Entity<StudioLayer>, &mut VisualTestContext) {
-        // Every window gets its own drafts.
+        // Tests run side by side and `init` empties its directory, so every window gets one.
         static WINDOWS: AtomicUsize = AtomicUsize::new(0);
         let number = WINDOWS.fetch_add(1, Ordering::Relaxed);
         let directory = init(&format!("w{number}"), cx);
