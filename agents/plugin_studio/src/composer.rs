@@ -1,7 +1,6 @@
 //! The message field.
 
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -10,7 +9,7 @@ use anyhow::{Context as _, Result};
 use editor::{Editor, EditorEvent, HighlightKey, actions::Paste};
 use gpui::{
     App, ClipboardEntry, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    Global, Image, ImageFormat, IntoElement, Render, Subscription, Task, Window, img,
+    Image, ImageFormat, IntoElement, Render, Subscription, Task, Window, img,
 };
 use serde::{Deserialize, Serialize};
 use studio_core::model::{ModelChoice, ProjectId, ThreadId};
@@ -31,11 +30,12 @@ pub struct DraftKey {
 }
 
 impl DraftKey {
-    fn name(self) -> String {
-        match self.thread {
-            Some(thread) => format!("{}/{}", self.project.0, thread.0),
-            None => self.project.0.to_string(),
-        }
+    fn file(self, directory: &Path) -> PathBuf {
+        let name = match self.thread {
+            Some(thread) => format!("{}-{}.json", self.project.0, thread.0),
+            None => format!("{}.json", self.project.0),
+        };
+        directory.join("drafts").join(name)
     }
 }
 
@@ -52,105 +52,37 @@ impl Draft {
     }
 }
 
-/// What has been typed and not sent. One for the whole app, so that two windows cannot overwrite
-/// each other's file.
-pub struct DraftStore {
-    directory: PathBuf,
-    drafts: BTreeMap<String, Draft>,
-    save: Option<Task<()>>,
-    _quit: Subscription,
-}
-
-struct GlobalDrafts(Entity<DraftStore>);
-
-impl Global for GlobalDrafts {}
-
-fn drafts_file(directory: &Path) -> PathBuf {
-    directory.join("drafts.json")
-}
-
-fn write_drafts(directory: &Path, drafts: &BTreeMap<String, Draft>) -> Result<()> {
-    std::fs::create_dir_all(directory)?;
-    let file = drafts_file(directory);
-    let partial = file.with_extension("partial");
-    std::fs::write(&partial, serde_json::to_vec(drafts)?)?;
-    std::fs::rename(&partial, &file)?;
-    Ok(())
-}
-
-impl DraftStore {
-    fn new(directory: PathBuf, cx: &mut Context<Self>) -> Self {
-        // Read on the spot: it is one small file, and a draft that arrives later would have to
-        // be merged with what the person has typed by then.
-        let drafts = match std::fs::read(drafts_file(&directory)) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .context("the saved drafts cannot be read")
-                .log_err()
-                .unwrap_or_default(),
-            Err(error) => {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    log::error!("studio: cannot open the saved drafts: {error}");
-                }
-                BTreeMap::new()
+// Drafts are read and written where they are asked for: each is one small file, and a write that
+// ran later could bring back a message that was already sent.
+fn read_draft(file: &Path) -> Draft {
+    match std::fs::read(file) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .context("a saved draft cannot be read")
+            .log_err()
+            .unwrap_or_default(),
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::error!("studio: cannot open a saved draft: {error}");
             }
+            Draft::default()
+        }
+    }
+}
+
+fn write_draft(file: &Path, draft: &Draft) -> Result<()> {
+    if draft.is_empty() {
+        return match std::fs::remove_file(file) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
         };
-        let quit = cx.on_app_quit(|this, cx| {
-            let directory = this.directory.clone();
-            let drafts = this.drafts.clone();
-            cx.background_spawn(async move {
-                write_drafts(&directory, &drafts).log_err();
-            })
-        });
-        Self {
-            directory,
-            drafts,
-            save: None,
-            _quit: quit,
-        }
     }
-
-    /// Makes `directory` the place for drafts and pasted images.
-    pub fn open(directory: PathBuf, cx: &mut App) -> Entity<Self> {
-        let store = cx.new(|cx| Self::new(directory, cx));
-        cx.set_global(GlobalDrafts(store.clone()));
-        store
+    if let Some(directory) = file.parent() {
+        std::fs::create_dir_all(directory)?;
     }
-
-    pub fn global(cx: &mut App) -> Entity<Self> {
-        match cx.try_global::<GlobalDrafts>() {
-            Some(drafts) => drafts.0.clone(),
-            None => Self::open(paths::data_dir().join("studio"), cx),
-        }
-    }
-
-    pub fn get(&self, key: DraftKey) -> Draft {
-        self.drafts.get(&key.name()).cloned().unwrap_or_default()
-    }
-
-    pub fn set(&mut self, key: DraftKey, draft: Draft, cx: &mut Context<Self>) {
-        let name = key.name();
-        if self.drafts.get(&name).cloned().unwrap_or_default() == draft {
-            return;
-        }
-        if draft.is_empty() {
-            self.drafts.remove(&name);
-        } else {
-            self.drafts.insert(name, draft);
-        }
-        self.save = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SAVE_DELAY).await;
-            let Some((directory, drafts)) = this
-                .read_with(cx, |this, _| (this.directory.clone(), this.drafts.clone()))
-                .log_err()
-            else {
-                return;
-            };
-            cx.background_spawn(async move {
-                write_drafts(&directory, &drafts).log_err();
-            })
-            .await;
-        }));
-    }
+    let partial = file.with_extension("partial");
+    std::fs::write(&partial, serde_json::to_vec(draft)?)?;
+    std::fs::rename(&partial, file)?;
+    Ok(())
 }
 
 fn is_readable_image(path: &Path) -> bool {
@@ -231,15 +163,18 @@ pub enum ComposerEvent {
 
 pub struct Composer {
     editor: Entity<Editor>,
-    drafts: Entity<DraftStore>,
+    /// Holds the drafts and the pasted images.
+    directory: PathBuf,
     key: Option<DraftKey>,
+    /// Waits for a pause in typing before the draft is written.
+    save: Option<Task<()>>,
     attachments: Vec<PathBuf>,
     error: Option<SharedString>,
     /// Attachments still being checked or written. Sending waits for them.
     staging: usize,
     /// The first is in use. Empty hides the chooser.
     models: Vec<ModelChoice>,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -251,27 +186,38 @@ impl Focusable for Composer {
 }
 
 impl Composer {
-    pub fn new(placeholder: SharedString, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        placeholder: SharedString,
+        directory: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = Editor::auto_height(1, MAX_LINES, window, cx);
             editor.set_placeholder_text(&placeholder, window, cx);
             editor
         });
-        let subscription = cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| {
+        let edited = cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| {
             if let EditorEvent::BufferEdited = event {
-                this.save_draft(cx);
+                this.save_soon(cx);
                 cx.notify();
             }
         });
+        let quit = cx.on_app_quit(|this, cx| {
+            this.save_draft(cx);
+            std::future::ready(())
+        });
+        cx.on_release(|this, cx| this.save_draft(cx)).detach();
         Self {
             editor,
-            drafts: DraftStore::global(cx),
+            directory,
             key: None,
+            save: None,
             attachments: Vec::new(),
             error: None,
             staging: 0,
             models: Vec::new(),
-            _subscription: subscription,
+            _subscriptions: [edited, quit],
         }
     }
 
@@ -320,7 +266,7 @@ impl Composer {
         self.save_draft(cx);
         self.key = key;
         let draft = key
-            .map(|key| self.drafts.read(cx).get(key))
+            .map(|key| read_draft(&key.file(&self.directory)))
             .unwrap_or_default();
         self.attachments = draft.attachments;
         self.error = None;
@@ -328,16 +274,22 @@ impl Composer {
         cx.notify();
     }
 
-    fn save_draft(&mut self, cx: &mut Context<Self>) {
+    fn save_soon(&mut self, cx: &mut Context<Self>) {
+        self.save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            this.update(cx, |this, cx| this.save_draft(cx)).log_err();
+        }));
+    }
+
+    fn save_draft(&mut self, cx: &mut App) {
         let Some(key) = self.key else {
             return;
         };
         let draft = Draft {
-            text: self.text(cx),
+            text: self.editor.read(cx).text(cx),
             attachments: self.attachments.clone(),
         };
-        self.drafts
-            .update(cx, |drafts, cx| drafts.set(key, draft, cx));
+        write_draft(&key.file(&self.directory), &draft).log_err();
     }
 
     fn is_composing(&self, cx: &App) -> bool {
@@ -438,7 +390,7 @@ impl Composer {
         if images.is_empty() && files.is_empty() {
             return false;
         }
-        let directory = self.drafts.read(cx).directory.join("uploads");
+        let directory = self.directory.join("uploads");
         self.stage(
             move || {
                 images
@@ -639,9 +591,12 @@ mod tests {
 
     type Sent = Rc<RefCell<Vec<(String, usize)>>>;
 
-    fn open(cx: &mut TestAppContext) -> (Entity<Composer>, Sent, &mut VisualTestContext) {
+    fn open(
+        directory: PathBuf,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Composer>, Sent, &mut VisualTestContext) {
         let (composer, cx) =
-            cx.add_window_view(|window, cx| Composer::new("Write".into(), window, cx));
+            cx.add_window_view(|window, cx| Composer::new("Write".into(), directory, window, cx));
         let sent = Sent::default();
         cx.update(|window, cx| {
             window.activate_window();
@@ -663,8 +618,8 @@ mod tests {
 
     #[gpui::test]
     fn fr_chat_01_ac1_enter_sends_and_shift_enter_breaks_the_line(cx: &mut TestAppContext) {
-        init("enter", cx);
-        let (composer, sent, cx) = open(cx);
+        let directory = init("enter", cx);
+        let (composer, sent, cx) = open(directory, cx);
         cx.simulate_keystrokes("enter");
         assert!(sent.borrow().is_empty(), "nothing to send");
         cx.simulate_input("one");
@@ -677,8 +632,8 @@ mod tests {
 
     #[gpui::test]
     fn fr_chat_01_ac1_enter_while_composing_does_not_send(cx: &mut TestAppContext) {
-        init("composing", cx);
-        let (composer, sent, cx) = open(cx);
+        let directory = init("composing", cx);
+        let (composer, sent, cx) = open(directory, cx);
         let editor = composer.read_with(cx, |composer, _| composer.editor.clone());
         editor.update_in(cx, |editor, window, cx| {
             editor.replace_and_mark_text_in_range(None, "tie", None, window, cx);
@@ -698,7 +653,7 @@ mod tests {
     #[gpui::test]
     fn fr_chat_01_ac4_drafts_stay_across_projects_and_restarts(cx: &mut TestAppContext) {
         let directory = init("drafts", cx);
-        let (composer, _, cx) = open(cx);
+        let (composer, _, cx) = open(directory.clone(), cx);
         let other = DraftKey {
             project: ProjectId(2),
             thread: None,
@@ -712,11 +667,9 @@ mod tests {
         cx.executor().advance_clock(SAVE_DELAY * 2);
         cx.run_until_parked();
 
-        let reopened = cx.update(|_, cx| DraftStore::open(directory, cx));
-        reopened.read_with(cx, |drafts, _| {
-            assert_eq!(drafts.get(KEY).text, "half a thought");
-            assert_eq!(drafts.get(other).text, "another");
-        });
+        // What a new window, or Moon opened again, would read.
+        assert_eq!(read_draft(&KEY.file(&directory)).text, "half a thought");
+        assert_eq!(read_draft(&other.file(&directory)).text, "another");
         cx.update(|window, cx| {
             composer.update(cx, |composer, cx| composer.set_key(Some(KEY), window, cx))
         });
@@ -728,8 +681,8 @@ mod tests {
 
     #[gpui::test]
     fn fr_chat_05_ac1_a_pasted_image_is_a_chip_that_can_be_removed(cx: &mut TestAppContext) {
-        init("paste", cx);
-        let (composer, sent, cx) = open(cx);
+        let directory = init("paste", cx);
+        let (composer, sent, cx) = open(directory, cx);
         let image = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
         cx.write_to_clipboard(ClipboardItem::new_image(&image));
         cx.simulate_keystrokes("ctrl-v");
@@ -752,8 +705,8 @@ mod tests {
 
     #[gpui::test]
     fn fr_chat_05_text_is_pasted_as_before(cx: &mut TestAppContext) {
-        init("paste-text", cx);
-        let (composer, _, cx) = open(cx);
+        let directory = init("paste-text", cx);
+        let (composer, _, cx) = open(directory, cx);
         cx.write_to_clipboard(ClipboardItem::new_string("plain words".into()));
         cx.simulate_keystrokes("ctrl-v");
         assert_eq!(
@@ -771,7 +724,7 @@ mod tests {
             .expect("a large file");
         let small = directory.join("small.PNG");
         std::fs::write(&small, [0]).expect("a small file");
-        let (composer, _, cx) = open(cx);
+        let (composer, _, cx) = open(directory.clone(), cx);
         for (path, sentence) in [
             (large, "large.png is larger than 20 MB."),
             (

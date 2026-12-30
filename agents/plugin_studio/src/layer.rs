@@ -1,9 +1,9 @@
 //! The Studio layer below the title bar (ADR-35).
 
-use std::{collections::BTreeSet, rc::Rc, time::Duration};
+use std::{collections::BTreeSet, path::PathBuf, rc::Rc, time::Duration};
 
 use gpui::{
-    AnyElement, AnyView, App, Context, Entity, FocusHandle, Focusable, Global, IntoElement, Render,
+    AnyElement, AnyView, App, Context, Entity, FocusHandle, Focusable, IntoElement, Render,
     ScrollHandle, Subscription, Task, Window,
 };
 use moon_kernel::EffectScope;
@@ -73,14 +73,6 @@ pub struct Slots {
     pub pane: Option<PaneContent>,
 }
 
-impl Global for Slots {}
-
-impl Slots {
-    pub fn global(cx: &App) -> Self {
-        cx.try_global::<Self>().cloned().unwrap_or_default()
-    }
-}
-
 /// The message that started a thread: the person's own words, if Moon knows them.
 pub(crate) fn words_of(board: &Board, thread: ThreadId) -> Option<&Message> {
     let created = board
@@ -115,6 +107,7 @@ pub struct StudioLayer {
     engine: Entity<StudioEngine>,
     chat: Entity<ChatView>,
     thread_composer: Entity<Composer>,
+    slots: Slots,
     project: Option<ProjectId>,
     page: Page,
     pane: Option<PaneTarget>,
@@ -133,10 +126,27 @@ impl Focusable for StudioLayer {
 }
 
 impl StudioLayer {
-    pub fn new(engine: Entity<StudioEngine>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let chat = cx.new(|cx| ChatView::new(engine.clone(), window, cx));
-        let thread_composer =
-            cx.new(|cx| Composer::new(ui_text::text!("Write to this thread"), window, cx));
+    /// `directory` is where drafts and pasted images are kept.
+    pub fn new(
+        engine: Entity<StudioEngine>,
+        directory: PathBuf,
+        slots: Slots,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let chat = cx.new(|cx| {
+            ChatView::new(
+                engine.clone(),
+                directory.clone(),
+                slots.card.clone(),
+                window,
+                cx,
+            )
+        });
+        let thread_composer = cx.new(|cx| {
+            let placeholder = ui_text::text!("Write to this thread");
+            Composer::new(placeholder, directory, window, cx)
+        });
         let subscriptions = vec![
             cx.observe_in(&engine, window, |this, _, window, cx| {
                 this.update_thread_composer(window, cx);
@@ -187,6 +197,7 @@ impl StudioLayer {
             engine,
             chat,
             thread_composer,
+            slots,
             project: None,
             page: Page::Chat,
             pane: None,
@@ -371,7 +382,7 @@ impl StudioLayer {
             .collect();
         let reason = SharedString::from(&thread.route_reason);
 
-        let card = card.map(|line| match Slots::global(cx).card {
+        let card = card.map(|line| match &self.slots.card {
             Some(element) => element(line.card, &engine, window, cx),
             None => div()
                 .debug_selector(|| "studio-pane-card".into())
@@ -478,7 +489,7 @@ impl StudioLayer {
             }),
             cx,
         );
-        if let Some(build) = Slots::global(cx).pane
+        if let Some(build) = &self.slots.pane
             && self
                 .pane_view
                 .as_ref()

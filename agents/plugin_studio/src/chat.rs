@@ -14,7 +14,7 @@ use util::ResultExt as _;
 
 use crate::{
     composer::{Composer, ComposerEvent, DraftKey},
-    layer::Slots,
+    layer::CardContent,
     parts::{
         self, Status, file_label, main_agent_block, person_block, project_name, status_mark,
         thread_status,
@@ -638,6 +638,7 @@ pub enum ChatEvent {
 pub struct ChatView {
     engine: Entity<StudioEngine>,
     composer: Entity<Composer>,
+    card: Option<CardContent>,
     project: Option<ProjectId>,
     beside: Option<ThreadId>,
     rows: Rc<Vec<ChatRow>>,
@@ -658,8 +659,14 @@ impl Focusable for ChatView {
 }
 
 impl ChatView {
-    pub fn new(engine: Entity<StudioEngine>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let composer = cx.new(|cx| Composer::new(placeholder(), window, cx));
+    pub fn new(
+        engine: Entity<StudioEngine>,
+        directory: PathBuf,
+        card: Option<CardContent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let composer = cx.new(|cx| Composer::new(placeholder(), directory, window, cx));
         let list = ListState::new(0, ListAlignment::Top, px(400.));
         list.set_follow_mode(FollowMode::Tail);
         let this: WeakEntity<Self> = cx.entity().downgrade();
@@ -683,6 +690,7 @@ impl ChatView {
         Self {
             engine,
             composer,
+            card,
             project: None,
             beside: None,
             rows: Rc::default(),
@@ -880,7 +888,7 @@ impl Render for ChatView {
             .and_then(|project| project_card(board, project, &self.rows));
         let name = project.map(project_name).unwrap_or_default();
         let engine = self.engine.clone();
-        let card_element = Slots::global(cx).card.map(|card| -> CardElement {
+        let card_element = self.card.clone().map(|card| -> CardElement {
             Rc::new(move |id, window, cx| card(id, &engine, window, cx))
         });
         let this = cx.entity().downgrade();
@@ -905,7 +913,10 @@ impl Render for ChatView {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::cell::RefCell;
+    use std::{
+        cell::RefCell,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use gpui::{
         Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, point, size,
@@ -914,8 +925,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::{
-        composer::DraftStore,
-        layer::{PaneTarget, StudioLayer, words_of},
+        layer::{PaneTarget, Slots, StudioLayer, words_of},
         parts::{Mark, session_rows},
         sample,
         sidebar::groups,
@@ -938,7 +948,6 @@ pub(crate) mod tests {
                 KeymapFile::load_asset_allow_partial_failure("keymaps/default-linux.json", cx)
                     .expect("the default keymap loads");
             cx.bind_keys(bindings);
-            DraftStore::open(directory.clone(), cx);
         });
         directory
     }
@@ -947,8 +956,25 @@ pub(crate) mod tests {
         board: Board,
         cx: &mut TestAppContext,
     ) -> (Entity<StudioLayer>, &mut VisualTestContext) {
+        open_with(board, Slots::default(), cx)
+    }
+
+    fn open_with(
+        board: Board,
+        slots: Slots,
+        cx: &mut TestAppContext,
+    ) -> (Entity<StudioLayer>, &mut VisualTestContext) {
+        // Every window gets its own drafts.
+        static WINDOWS: AtomicUsize = AtomicUsize::new(0);
+        let number = WINDOWS.fetch_add(1, Ordering::Relaxed);
+        let directory =
+            std::env::temp_dir().join(format!("studio-test-{}-w{number}", std::process::id()));
+        if directory.exists() {
+            std::fs::remove_dir_all(&directory).expect("the old test directory goes");
+        }
         let engine = cx.update(|cx| StudioEngine::from_board(board, sample::setup(), cx));
-        let (layer, cx) = cx.add_window_view(|window, cx| StudioLayer::new(engine, window, cx));
+        let (layer, cx) =
+            cx.add_window_view(|window, cx| StudioLayer::new(engine, directory, slots, window, cx));
         cx.simulate_resize(size(px(1440.), px(900.)));
         cx.update(|window, cx| {
             window.activate_window();
@@ -1354,20 +1380,18 @@ pub(crate) mod tests {
     #[gpui::test]
     fn chat_card_of_the_thread_beside_is_one_line(cx: &mut TestAppContext) {
         init("card-beside", cx);
-        cx.update(|cx| {
-            cx.set_global(crate::layer::Slots {
-                card: Some(Rc::new(|_, _, _, _| {
-                    div()
-                        .debug_selector(|| "whole-card".into())
-                        .h(px(20.))
-                        .into_any_element()
-                })),
-                ..Default::default()
-            })
-        });
+        let slots = Slots {
+            card: Some(Rc::new(|_, _, _, _| {
+                div()
+                    .debug_selector(|| "whole-card".into())
+                    .h(px(20.))
+                    .into_any_element()
+            })),
+            pane: None,
+        };
         let mut board = sample::question();
         board.cards.remove(&sample::READY);
-        let (_, cx) = open(board, cx);
+        let (_, cx) = open_with(board, slots, cx);
         assert!(cx.debug_bounds("whole-card").is_some());
         click("studio-page-threads", cx);
         assert!(cx.debug_bounds("studio-message-1").is_none());
