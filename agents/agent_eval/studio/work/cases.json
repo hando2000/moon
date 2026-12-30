@@ -1,0 +1,32 @@
+[
+  {
+    "id": "html-stale-total",
+    "app": "html",
+    "bug": "02",
+    "words": "When I delete an entry the row goes away, but the total at the bottom still counts it. And after I delete the last one the page just looks broken, it doesn't say that nothing is logged."
+  },
+  {
+    "id": "react-finished-count",
+    "app": "react",
+    "bug": "02",
+    "words": "The line that says how many books I finished jumps around when I press Unread or Finished. It should always be about my whole list."
+  },
+  {
+    "id": "vue-untick",
+    "app": "vue",
+    "bug": "02",
+    "words": "I ticked a habit by accident and unticked it again, but it stays green and the streak doesn't go back down."
+  },
+  {
+    "id": "express-invisible-message",
+    "app": "express",
+    "bug": "03",
+    "words": "If I make a typo in an email address and press Save, nothing happens. No idea if it was saved or what I did wrong."
+  },
+  {
+    "id": "next-blank-start",
+    "app": "next",
+    "bug": "04",
+    "words": "When I open the page for the first time there is just a gap where the list should be. I thought it was still loading. It should tell me there is nothing there yet."
+  }
+]
