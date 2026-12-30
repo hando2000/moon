@@ -9,6 +9,7 @@ use agent_harness::{AgentProfileId, ExternalSession, Harness, Model, ReasoningLe
 use agent_spi::{
     ChatListPrefs, ChatOutcome, ChatSort, RunSettings, SavedMessage, SavedTranscript,
     SerializedEntry, SessionDelta, SessionFilter, SessionMetadata, SessionStorageBackend,
+    StudioRuns, places_for_orbit,
 };
 use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
@@ -232,6 +233,15 @@ fn session_holds_a_turn(session: &AgentSession) -> bool {
             ))
 }
 
+/// Counted like turns, so every admission check leaves Studio its places without knowing of it.
+/// Studio never holds the last one (`SBR-11`).
+fn places_held_by_studio(cx: &App) -> usize {
+    cx.try_global::<StudioRuns>().map_or(0, |runs| {
+        let limit = AgentChatSettings::get_global(cx).max_concurrent_sessions as usize;
+        limit - places_for_orbit(limit, runs.count())
+    })
+}
+
 impl AgentStore {
     pub(crate) fn try_global(cx: &App) -> Option<Entity<Self>> {
         cx.try_global::<GlobalAgentStore>()
@@ -300,14 +310,16 @@ impl AgentStore {
         activities
     }
 
+    /// Places of the limit in use: Orbit's active turns and the places Studio runs hold.
     pub(super) fn active_turn_count(&self, cx: &App) -> usize {
         self.live
             .values()
             .filter(|session| session_holds_a_turn(&session.read(cx)))
             .count()
+            + places_held_by_studio(cx)
     }
 
-    /// Active turns other than `except_id`. Callers inside that session's update must skip it:
+    /// [`Self::active_turn_count`] without `except_id`. Callers inside that session's update must skip it:
     /// reading the entity they already hold would panic.
     pub(crate) fn active_turn_count_except(&self, except_id: &str, cx: &App) -> usize {
         self.live
@@ -316,6 +328,7 @@ impl AgentStore {
                 id.as_str() != except_id && session_holds_a_turn(&session.read(cx))
             })
             .count()
+            + places_held_by_studio(cx)
     }
 
     pub(super) fn attach_directory(&mut self, directory: WeakEntity<agent_spi::SessionDirectory>) {
@@ -447,6 +460,8 @@ impl AgentStore {
         })
         .detach();
         cx.observe_self(|store, cx| store.update_idle_sleep_guard(cx))
+            .detach();
+        cx.observe_global::<StudioRuns>(|store, cx| store.start_next_waiting_session(cx))
             .detach();
         cx.on_app_quit(|store, cx| {
             for harness in store.harnesses.values() {
@@ -1271,5 +1286,44 @@ impl AgentStore {
     fn sort(&mut self) {
         self.sessions
             .sort_by_key(|metadata| std::cmp::Reverse(metadata.updated_at));
+    }
+}
+
+#[cfg(test)]
+mod studio_places_tests {
+    use super::*;
+    use crate::session::tests::{new_store, update_chat_settings};
+    use gpui::{TestAppContext, UpdateGlobal as _};
+
+    fn open(store: &Entity<AgentStore>, cx: &mut TestAppContext) -> Entity<AgentSession> {
+        store.update(cx, |store, cx| {
+            let profile = plugin_agent_claude::CLAUDE_CODE_PROFILE_ID;
+            store.create_session(profile, std::env::temp_dir(), cx)
+        })
+    }
+
+    #[gpui::test]
+    fn fr_ctrl_03_ac3_orbit_waits_for_studio_and_wakes_when_it_returns_a_place(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = new_store(directory.path(), cx);
+        update_chat_settings(cx, |settings| settings.max_concurrent_sessions = Some(2));
+        cx.update(|cx| cx.default_global::<StudioRuns>().set(5));
+
+        // Studio claims more than the limit, and Orbit still gets one place.
+        let first = open(&store, cx);
+        first.update(cx, |session, cx| session.send_message("first prompt", cx));
+        let second = open(&store, cx);
+        second.update(cx, |session, cx| session.send_message("second prompt", cx));
+        first.read_with(cx, |session, _| assert_eq!(session.runs_started, 1));
+        second.read_with(cx, |session, _| assert_eq!(session.runs_started, 0));
+
+        cx.update(|cx| StudioRuns::update_global(cx, |runs, _| runs.set(0)));
+        cx.run_until_parked();
+        second.read_with(cx, |session, _| {
+            assert_eq!(session.runs_started, 1);
+            assert!(session.queue().is_empty());
+        });
     }
 }
