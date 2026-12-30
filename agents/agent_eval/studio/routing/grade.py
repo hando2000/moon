@@ -3,7 +3,7 @@
 Usage: grade.py FOLDER. Writes grade.json and table.md there. Ends with 1 while a run is missing or is there twice."""
 
 import collections, itertools, json, os, re, statistics, sys
-from run import CELLS, GATE, IF_SLOW, RUN_LIMIT, load, percentile
+from run import CELLS, GATE, IF_SLOW, RUN_LIMIT, SLOW, load, percentile
 
 RUNS_WORK = ("new", "run")
 TEXTS = {m["id"]: m["text"] for m in load("messages.json")["messages"]}
@@ -124,7 +124,7 @@ def summary(cell, records, answers, texts):
             "first_call": {"runs": len(first), "p50": percentile(first, .5), "p90": percentile(first, .9), "most": max(first, default=None)},
             "words_only": {"runs": len(words), "p50": percentile(words, .5), "p90": percentile(words, .9)},
             "ready_p50": percentile([r["ready"] for r in records if r.get("ready")], .5),
-            "outside_the_list": sorted({t for r in records for t in r.get("outside", [])}),
+            "asked_for_no_such_tool": sorted({t for r in records for t in r.get("asked_for", [])}),
             "calls_refused": sum(not c["accepted"] for r in records for c in r["calls"]),
             "words_not_copied": sum(quote not in text for quote, text in quotes), "words_given": len(quotes),
             "failed": dict(collections.Counter(r["ended"] for r in records if r["ended"] != "completed")),
@@ -132,7 +132,16 @@ def summary(cell, records, answers, texts):
             "tokens_out_p50": percentile([r["tokens"][1] for r in records if r.get("tokens")], .5)}
 
 
-def main(folder, wanted=CELLS + [IF_SLOW]):
+def below(name, cell):
+    """Where a cell misses what Moon needs; a question that starts work is never fine."""
+    checks = [("intent", min(cell["intent"]) >= 27, "27 of 30 in every run"), ("route", min(cell["route"]) >= 26, "26 of 30 in every run"),
+              ("questions taken for work", not cell["questions_taken_for_work"], "none")]
+    if name == GATE:
+        checks.append(("first call p90", (cell["first_call"]["p90"] or 999) <= SLOW, "%d s" % SLOW))
+    return ["%s: %s, needed: %s" % (name, what, needed) for what, fine, needed in checks if not fine]
+
+
+def main(folder, wanted=CELLS + [IF_SLOW], thresholds=False):
     answers, texts = load("answers.json"), TEXTS
     cells, tables, missing = {}, [], []
     for name, _, _, _, runs in wanted:
@@ -170,7 +179,12 @@ def main(folder, wanted=CELLS + [IF_SLOW]):
         file.write("\n\n".join(tables) + "\n")
     for line in missing:
         print("INCOMPLETE " + line)
-    return 1 if missing else 0
+    short_of = [line for name in cells for line in below(name, cells[name])] if thresholds and not missing else []
+    for line in short_of:
+        print("BELOW " + line)
+    if thresholds and not missing and not short_of:
+        print("Every threshold is reached.")
+    return 1 if missing or short_of else 0
 
 
 if __name__ == "__main__":

@@ -16,6 +16,8 @@ CELLS = [(GATE, "claude", "claude-opus-5-6", None, 3),
          ("claude-sonnet-5-6", "claude", "claude-sonnet-5-6", None, 1),
          ("codex-strong", "codex", r"gpt-(\d+(?:\.\d+)?)-astra", None, 1),
          ("codex-medium", "codex", r"gpt-(\d+(?:\.\d+)?)-sol", None, 1)]
+# What `--report` measures: the default model often enough to trust it, and the other vendor once.
+REPORT = [CELLS[0], CELLS[2]]
 # Only when the gate model is too slow: does less effort repair it?
 IF_SLOW = (GATE + "-low", "claude", "claude-opus-5-6", "low", 1)
 
@@ -325,6 +327,37 @@ def codex_turn(bench, model, effort, project, text):
     return turn, record, tools.calls
 
 
+def moon_test():
+    """Builds the test that takes one message through Moon's own code, and returns its program."""
+    command = ["cargo", "test", "--locked", "-p", "studio_engine", "--test", "main_agent", "--no-run", "--message-format=json"]
+    built = subprocess.run(command, cwd=HERE, stdout=subprocess.PIPE, check=True).stdout.decode()
+    return [json.loads(line)["executable"] for line in built.splitlines() if '"executable":"' in line and '"name":"main_agent"' in line][-1]
+
+
+def moon_turn(bench, vendor, model, project, message):
+    job, result = (os.path.join(bench.files, vendor + end) for end in (".json", ".result"))
+    if os.path.exists(result):
+        os.remove(result)
+    steps = bench.steps[message["id"]] if bench.steps else None
+    with open(job, "w", encoding="utf-8") as file:
+        json.dump({"voice": vendor, "program": getattr(bench.options, vendor), "model": model, "project": project, "studios": bench.studios,
+                   "text": message["text"], "steps": steps, "result": result}, file)
+    turn = Turn(bench, ["env", "ROUTING_TURN=" + job, bench.moon, "real_message_of_the_routing_set", "--exact", "--ignored"])
+    try:
+        said = turn.child.stdout.read().decode(errors="replace")
+    finally:
+        turn.close()
+    if not os.path.exists(result):
+        return turn, {"model": model, "ended": "exited", "reply": "", "error": tidy(said)}, []
+    with open(result, encoding="utf-8") as file:
+        record = json.load(file)
+    if record["used"]:
+        raise Stop("%s used something that is not one of its tools: %s" % (vendor, record["used"]))
+    # The time of the person starts when Moon starts the turn, not when this test starts.
+    calls = [dict(call, at=call["at"] + turn.started) for call in record.pop("calls")]
+    return turn, record, calls
+
+
 # ---- all of it
 
 
@@ -340,7 +373,11 @@ class Bench:
             self.studios = json.load(file)["studios"]
         if not self.studios:
             sys.exit("%s lists no Studios; pass --studios" % options.studios)
-        self.set = load("messages.json")
+        self.set, self.steps = load("messages.json"), None
+        self.moon = moon_test() if options.report else None
+        if options.rehearsal and options.report:
+            with open(os.environ["ROUTING_SCRIPT"], encoding="utf-8") as file:
+                self.steps = json.load(file)
         self.deadline = time.time() + options.minutes * 60
 
     def path(self, cell):
@@ -357,10 +394,13 @@ class Bench:
         name, vendor, model, effort, _ = cell
         project = project_of(message, self.set["projects"])
         text = context(project, self.studios, message["text"])
-        if self.options.rehearsal and os.environ.get("ROUTING_SCRIPT"):
+        if self.options.rehearsal and os.environ.get("ROUTING_SCRIPT") and not self.moon:
             with open(os.environ["ROUTING_SCRIPT"], encoding="utf-8") as file:
                 text += "\n\n" + json.load(file)[message["id"]]  # A model that is not there has to be told what to call.
-        turn, record, calls = (claude_turn if vendor == "claude" else codex_turn)(self, model, effort, project, text)
+        if self.moon:
+            turn, record, calls = moon_turn(self, vendor, model, project, message)
+        else:
+            turn, record, calls = (claude_turn if vendor == "claude" else codex_turn)(self, model, effort, project, text)
         if turn.timed_out.is_set():
             record["ended"] = "timeout"
         for call in calls:
@@ -411,8 +451,8 @@ class Bench:
 
     def vendor(self, vendor):
         try:
-            cells = [c for c in CELLS if c[1] == vendor and (not self.options.cells or c[0] in self.options.cells)]
-            if vendor == "codex" and cells:
+            cells = [c for c in self.options.wanted if c[1] == vendor and (not self.options.cells or c[0] in self.options.cells)]
+            if vendor == "codex" and cells and not self.steps:
                 models = codex_models(self)
                 for number, (name, _, pattern, effort, runs) in enumerate(cells):
                     found = sorted((tuple(map(int, m.group(1).split("."))), m.group(0)) for m in (re.fullmatch(pattern, i) for i in models) if m)
@@ -421,7 +461,7 @@ class Bench:
                     cells[number] = (name, vendor, found[-1][1], effort, runs)
             self.lane(vendor, cells)
             times = [r["calls"][0]["at"] for r in self.records(GATE) if r["final"] and r["calls"]]
-            if vendor == "claude" and (percentile(times, 0.9) or 0) > SLOW and not self.options.cells:
+            if vendor == "claude" and (percentile(times, 0.9) or 0) > SLOW and not self.options.cells and not self.moon:
                 self.lane(vendor, [IF_SLOW])
         except (Stop, OSError, EOFError) as error:
             self.stopped[vendor] = str(error) or "the CLI ended early"
@@ -446,7 +486,8 @@ def main():
     if sys.argv[1:2] == ["--tool-server"]:
         return tool_server(*sys.argv[2:4])
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", required=True)
+    parser.add_argument("--report", action="store_true", help="take the messages through Moon's own code, grade them and compare with the thresholds")
+    parser.add_argument("--out", help="required without --report")
     parser.add_argument("--claude", help="path of Claude Code; left out, Claude is not measured")
     parser.add_argument("--codex", help="path of Codex; left out, Codex is not measured")
     parser.add_argument("--studios", default=DEFAULTS, help="JSON with `studios`: kind and when_to_use of each")
@@ -457,12 +498,21 @@ def main():
     parser.add_argument("--minutes", type=int, default=60, help="for everything")
     parser.add_argument("--rehearsal", action="store_true", help="a fake CLI or API: nobody has to be signed in")
     options = parser.parse_args()
+    options.wanted = REPORT if options.report else CELLS
+    if options.report:
+        commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=HERE, stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+        options.out = options.out or os.path.join(tempfile.gettempdir(), "moon-routing-" + commit)
+        options.claude, options.codex = options.claude or shutil.which("claude"), options.codex or shutil.which("codex")
+        # Moon tries a turn twice, and gives a silent CLI two minutes each time.
+        options.limit = max(options.limit, 300)
+    elif not options.out:
+        parser.error("--out is required")
     os.makedirs(options.out, exist_ok=True)
     bench = Bench(options)
     for number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(number, bench.interrupt)
     try:
-        return bench.run()
+        code = bench.run()
     finally:
         shutil.rmtree(bench.root, ignore_errors=True)
         # Claude Code logs its MCP servers per folder. Only the ones named after our own folder go.
@@ -470,6 +520,11 @@ def main():
         for cache in ("~/Library/Caches", "~/.cache"):
             for left in glob.glob(os.path.expanduser(cache + "/claude-cli-nodejs/*%s*" % name)):
                 shutil.rmtree(left, ignore_errors=True)
+    if options.report:
+        import grade
+        print("The runs are in " + options.out)
+        code = grade.main(options.out, REPORT, thresholds=True) or code
+    return code
 
 
 if __name__ == "__main__":

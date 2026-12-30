@@ -614,9 +614,10 @@ fn check_answer(
         .ok_or_else(|| format!("Card {number} is not open."))?;
     match &card.body {
         CardBody::Question { options, .. } => {
+            let said = answer.trim().to_lowercase();
             let is_option = matches!(card_answer(options, answer), CardAnswer::Option { .. });
             require(
-                is_option || (!answer.trim().is_empty() && is_quote(answer, message)),
+                is_option || (!said.is_empty() && message.text.to_lowercase().contains(&said)),
                 "Answer with the label of an option, or with words from the new message.",
             )
         }

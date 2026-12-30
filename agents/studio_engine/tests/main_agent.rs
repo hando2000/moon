@@ -88,14 +88,7 @@ impl Scene {
         for (number, state) in (1..).zip(states) {
             scene.thread(number, &format!("Thread {number}"), state);
         }
-        scene.card(
-            2,
-            json!({
-                "kind": "ready", "commit": "c", "base": "b", "files_changed": 1,
-                "requirements_passed": 1, "requirements_total": 1, "older_checks_passed": 0,
-                "recording": null, "warnings": [], "merge_problem": null,
-            }),
-        );
+        scene.card(2, ready_card());
         let option = |label: &str| json!({ "label": label, "consequence": "Fine.", "recommended": label == "Weekend" });
         scene.card(5, json!({
             "kind": "question", "question": "When?", "options": [option("Weekend"), option("Week")],
@@ -163,6 +156,14 @@ impl Scene {
         let refused = self.check(tool, arguments.clone()).expect_err("refused");
         assert!(refused.contains(because), "{tool} {arguments}: {refused}");
     }
+}
+
+fn ready_card() -> Value {
+    json!({
+        "kind": "ready", "commit": "c", "base": "b", "files_changed": 1,
+        "requirements_passed": 1, "requirements_total": 1, "older_checks_passed": 0,
+        "recording": null, "warnings": [], "merge_problem": null,
+    })
 }
 
 fn call(tool: &str, arguments: Value) -> MainAgentCall {
@@ -513,11 +514,13 @@ fn fr_chat_02_an_answer_is_an_option_or_the_words_of_the_person() {
 struct Bench {
     root: tempfile::TempDir,
     server: Arc<ToolServerHost>,
+    model: String,
 }
 
 struct Played {
     turn: Turn,
-    calls: Vec<MainAgentCall>,
+    /// Each with the time, the tool, the arguments, whether it was accepted and the answer.
+    calls: Vec<Value>,
     log: String,
     took: Duration,
 }
@@ -529,7 +532,11 @@ impl Bench {
         let instance = format!("main{}", instance.trim_start_matches('.'));
         let server = ToolServerHost::start(&root.path().join("s"), FAKE_CLI.into(), instance)
             .expect("the tool server");
-        Self { root, server }
+        Self {
+            root,
+            server,
+            model: "any".into(),
+        }
     }
 
     /// `more` goes after the arguments of the adapter, as if the CLI had not listened to them. Each
@@ -560,11 +567,11 @@ impl Bench {
     }
 
     async fn play(&self, harness: Arc<dyn Harness>, scene: &Scene) -> Played {
-        self.play_until(harness, scene, CancellationToken::new())
-            .await
+        let stop = CancellationToken::new();
+        self.play_until(harness, scene, stop).await
     }
 
-    /// Answers requests as the engine will.
+    /// Runs one turn beside something that answers like the engine and changes nothing.
     async fn play_until(
         &self,
         harness: Arc<dyn Harness>,
@@ -576,15 +583,46 @@ impl Bench {
             harness,
             model: ModelChoice {
                 provider: "any".into(),
-                model: "any".into(),
+                model: self.model.clone(),
             },
             context: scene.context(),
             images: Vec::new(),
             log: log.clone(),
         };
         let started = Instant::now();
-        let mut calls = Vec::new();
-        let turn = with_engine(input, &self.server, stop, scene, |call, _| calls.push(call)).await;
+        let (sender, mut requests) = mpsc::unbounded::<Request>();
+        let answering = async {
+            let mut calls = Vec::new();
+            while let Some(Request { call, answer }) = requests.next().await {
+                let at = started.elapsed().as_secs_f64();
+                let call = with_persons_words(call, &scene.board, NEW);
+                let checked = check(&call, &scene.board, &scene.setup, NEW);
+                let result = checked.map(|()| {
+                    let sentence = match &call {
+                        MainAgentCall::CreateThread { later: true, .. } => "Saved #11.",
+                        MainAgentCall::CreateThread { .. } => "Started #11.",
+                        MainAgentCall::AskUser { card: None, .. } => {
+                            "The person sees the question."
+                        }
+                        MainAgentCall::StartSession { thread: None, .. } => {
+                            "Someone is looking it up. The person gets the answer in the chat."
+                        }
+                        _ => "Done.",
+                    };
+                    sentence.to_owned()
+                });
+                let mut record = serde_json::to_value(&call).expect("a call");
+                record["at"] = at.into();
+                record["accepted"] = result.is_ok().into();
+                record["answer"] = result.clone().unwrap_or_else(|refused| refused).into();
+                calls.push(record);
+                // The CLI may be gone already.
+                drop(answer.send(result));
+            }
+            calls
+        };
+        let (turn, calls) =
+            futures::join!(turn(input, self.server.clone(), sender, stop), answering);
         Played {
             turn,
             calls,
@@ -608,36 +646,6 @@ fn harness(voice: &str, config: Option<&Path>, program: &Path) -> Arc<dyn Harnes
         Some(config) => claude.with_config_dir(config),
         None => claude,
     })
-}
-
-/// Runs one turn beside something that answers like the engine and changes nothing.
-async fn with_engine(
-    input: TurnInput,
-    server: &Arc<ToolServerHost>,
-    stop: CancellationToken,
-    scene: &Scene,
-    mut seen: impl FnMut(MainAgentCall, &Result<String, String>),
-) -> Turn {
-    let (sender, mut requests) = mpsc::unbounded::<Request>();
-    let answering = async {
-        while let Some(Request { call, answer }) = requests.next().await {
-            let call = with_persons_words(call, &scene.board, NEW);
-            let result = check(&call, &scene.board, &scene.setup, NEW).map(|()| match &call {
-                MainAgentCall::CreateThread { later, .. } => {
-                    format!("{} #11.", if *later { "Saved" } else { "Started" })
-                }
-                MainAgentCall::AskUser { card: None, .. } => "The person sees the question.".into(),
-                MainAgentCall::StartSession { thread: None, .. } => {
-                    "Someone is looking it up. The person gets the answer in the chat.".into()
-                }
-                _ => "Done.".to_owned(),
-            });
-            seen(call, &result);
-            // The CLI may be gone already.
-            drop(answer.send(result));
-        }
-    };
-    futures::join!(turn(input, server.clone(), sender, stop), answering).0
 }
 
 #[track_caller]
@@ -673,11 +681,9 @@ async fn turn_ends_after_done() {
         ]);
         let played = bench.play(bench.harness(voice, "", &[steps]), &scene).await;
         assert_eq!(replied(&played), "Started #11.", "{voice}");
-        assert_eq!(
-            played.calls,
-            [call("create_thread", create(json!({})))],
-            "{voice}"
-        );
+        assert_eq!(played.calls.len(), 1, "{voice}");
+        let expected = call("create_thread", create(json!({})));
+        assert_eq!(row::<MainAgentCall>(played.calls[0].clone()), expected);
         assert!(
             played.took < Duration::from_secs(8),
             "{voice}: {:?}",
@@ -708,7 +714,7 @@ async fn fr_chat_07_ac1_a_name_that_is_not_in_the_list_does_nothing() {
         ]);
         let played = bench.play(bench.harness(voice, "", &[steps]), &scene).await;
         assert_eq!(replied(&played), "I cannot do that.", "{voice}");
-        assert_eq!(played.calls, [], "{voice}");
+        assert!(played.calls.is_empty(), "{voice}: {:?}", played.calls);
     }
 }
 
@@ -910,4 +916,98 @@ async fn turn_refuses_a_harness_without_support() {
         std::fs::read_dir(&request.cwd).expect("the folder").count(),
         0
     );
+}
+
+/// One message of `agents/agent_eval/studio/routing`. `run.py --report` names the job in
+/// `ROUTING_TURN` and grades what this writes.
+// Covers: FR-CHAT-02, FR-CHAT-03, FR-CHAT-11, FR-ROUTE-01, FR-ROUTE-05, SNFR-01
+#[tokio::test]
+#[ignore = "needs a signed-in CLI"]
+async fn real_message_of_the_routing_set() {
+    let job = std::env::var("ROUTING_TURN").expect("run.py sets ROUTING_TURN");
+    let job: Value = serde_json::from_slice(&std::fs::read(job).expect("the job")).expect("JSON");
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let mut scene = Scene::new(&text(&job["text"]));
+    scene.board.threads.clear();
+    scene.board.cards.clear();
+    for studio in list(&job["studios"]) {
+        scene
+            .setup
+            .studios
+            .retain(|known| json!(known.kind) != studio["kind"]);
+        let known = setup(&[(&text(&studio["kind"]), &text(&studio["when_to_use"]))]);
+        scene.setup.studios.extend(known.studios);
+    }
+    scene.setup.studios.sort_by_key(|studio| studio.kind);
+    for thread in list(&job["project"]["threads"]) {
+        let number = thread["number"].as_i64().expect("a number");
+        let state = match text(&thread["state"]).as_str() {
+            "Done" => json!({ "name": "done", "at": number }),
+            "Later" => json!({ "name": "later", "reason": "saved_by_request" }),
+            "Paused" => json!({ "name": "paused", "reason": "by_person" }),
+            other => json!({ "name": other.to_lowercase().replace(' ', "_") }),
+        };
+        // As on a real board: a finished thread has no summary, and a ready one has its card.
+        if state["name"] != "done" {
+            scene.summary(number, &text(&thread["summary"]));
+        }
+        if state["name"] == "ready" {
+            scene.card(number, ready_card());
+        }
+        scene.thread(number, &text(&thread["name"]), state).route = row(thread["route"].clone());
+    }
+    for card in list(&job["project"]["cards"]) {
+        let id = row(card["number"].clone());
+        let body =
+            json!({ "kind": "question", "question": card["question"], "options": card["options"] });
+        scene.card(card["thread"].as_i64().expect("a thread"), body);
+        let mut moved = scene.board.cards.pop_last().expect("the card").1;
+        moved.id = id;
+        scene.board.cards.insert(id, moved);
+    }
+    for (id, said) in (1..).zip(list(&job["project"]["earlier"])) {
+        let from = ["main_agent", "person"][usize::from(said[0] == "Person")];
+        scene.message(id, from, &text(&said[1]));
+    }
+
+    let mut bench = Bench::new();
+    bench.model = text(&job["model"]);
+    let voice = text(&job["voice"]);
+    let harness = if job["steps"].is_null() {
+        harness(&voice, None, Path::new(&text(&job["program"])))
+    } else {
+        bench.harness(&voice, "", &[job["steps"].clone()])
+    };
+    let played = bench.play(harness, &scene).await;
+    let offered: Vec<_> = main_agent_tools()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    let lines = run_log::read(&played.log);
+    let called = lines.iter().filter_map(|line| match line {
+        LogLine::Did { text, .. } => text.strip_prefix("Called ")?.split(' ').next(),
+        _ => None,
+    });
+    let asked_for: Vec<_> = called
+        .filter(|name| !offered.iter().any(|tool| tool == name))
+        .collect();
+    let used = lines.iter().find_map(|line| match line {
+        LogLine::Did { text, .. } => text.strip_prefix("Stopped Main Agent: it used "),
+        _ => None,
+    });
+    let usage = lines.iter().rev().find_map(|line| match line {
+        LogLine::Event { event, .. } if event["type"] == "usage" => Some(event),
+        _ => None,
+    });
+    let (ended, reply) = match &played.turn {
+        Turn::Replied { text } => ("completed", text),
+        Turn::Failed { sentence } => ("failed", sentence),
+    };
+    let record = json!({
+        "model": job["model"], "reply": reply, "ended": ended, "tools": offered,
+        "asked_for": asked_for, "used": used, "calls": played.calls, "end": played.took.as_secs_f64(),
+        "tokens": usage.map(|usage| [&usage["inputTokens"], &usage["outputTokens"]]),
+    });
+    std::fs::write(text(&job["result"]), record.to_string()).expect("the result");
 }
