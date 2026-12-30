@@ -738,7 +738,10 @@ mod tests {
         let socket = std::net::UdpSocket::bind(("0.0.0.0", 0)).expect("socket");
         socket.connect(("192.0.2.1", 9)).expect("a network route");
         let address = socket.local_addr().expect("address").ip();
-        assert!(!address.is_loopback() && !address.is_unspecified(), "{address}");
+        assert!(
+            !address.is_loopback() && !address.is_unspecified(),
+            "{address}"
+        );
         address
     }
 
@@ -775,9 +778,14 @@ mod tests {
             let port = listener.local_addr().expect("address").port();
             let written = std::env::var("PORT_FILE").expect("a file for the port");
             std::fs::write(written, port.to_string()).expect("write the port");
+            // Nothing tells a listener that no one is coming, so it waits longer than the other
+            // side takes to try.
             let started = std::time::Instant::now();
             while started.elapsed() < Duration::from_secs(4) {
-                assert!(listener.accept().is_err(), "the network reached the command");
+                assert!(
+                    listener.accept().is_err(),
+                    "the network reached the command"
+                );
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
@@ -795,7 +803,8 @@ mod tests {
         let port_file = root.join("port");
         let address = network_address();
         let listener = std::net::TcpListener::bind(("0.0.0.0", 0)).expect("listen");
-        let outside = std::net::SocketAddr::new(address, listener.local_addr().expect("port").port());
+        let outside =
+            std::net::SocketAddr::new(address, listener.local_addr().expect("port").port());
         assert!(connects(outside), "the control could not reach {outside}");
 
         let program = std::env::current_exe().expect("the test program");
@@ -818,20 +827,18 @@ mod tests {
             ..SandboxPolicy::default()
         };
 
-        // Someone on the network tries to reach whatever the command listens on.
-        let intruder = std::thread::spawn({
-            let port_file = port_file.clone();
-            move || {
-                for _ in 0..500 {
-                    if let Some(port) = std::fs::read_to_string(&port_file)
-                        .ok()
-                        .and_then(|port| port.parse().ok())
-                    {
-                        connects(std::net::SocketAddr::new(address, port));
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
+        // Someone on the network tries to reach whatever the command listens on, once the
+        // command, which shares nothing else with this test, has written its port to a file.
+        let intruder = std::thread::spawn(move || {
+            for _ in 0..500 {
+                if let Some(port) = std::fs::read_to_string(&port_file)
+                    .ok()
+                    .and_then(|port| port.parse().ok())
+                {
+                    connects(std::net::SocketAddr::new(address, port));
+                    return;
                 }
+                std::thread::sleep(Duration::from_millis(20));
             }
         });
         let output = futures::executor::block_on(run(
@@ -859,14 +866,24 @@ mod tests {
         if std::env::var("MOON_SANDBOX_TESTS").is_ok_and(|value| value == "skip") {
             return;
         }
-        assert!(("github.com", 443).to_socket_addrs().is_ok(), "this test needs a network");
+        assert!(
+            ("github.com", 443).to_socket_addrs().is_ok(),
+            "this test needs a network"
+        );
         let resolves = |network| {
             let output = futures::executor::block_on(run(
                 SandboxCommand {
                     program: "/usr/bin/curl".into(),
-                    arguments: ["-sS", "-o", "/dev/null", "--max-time", "20", "https://github.com"]
-                        .map(String::from)
-                        .to_vec(),
+                    arguments: [
+                        "-sS",
+                        "-o",
+                        "/dev/null",
+                        "--max-time",
+                        "20",
+                        "https://github.com",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
                     working_directory: "/".into(),
                 },
                 &SandboxPolicy {

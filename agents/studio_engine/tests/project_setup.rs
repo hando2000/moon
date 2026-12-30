@@ -1,0 +1,768 @@
+#![cfg(unix)]
+#![allow(clippy::disallowed_methods, reason = "tests may block")]
+
+use std::{
+    os::unix::fs::{PermissionsExt as _, symlink},
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+use agent_spi::{CancellationToken, SandboxCapabilities};
+use futures::executor::block_on;
+use studio_core::model::{CommandResult, Project, ProjectCommand, ProjectId, ProjectSetup};
+use studio_engine::{
+    commands::{self, ConfinedCommand, Reach, Secrets},
+    project_setup::{Prepared, fingerprint, guess_commands, prepare},
+};
+
+/// Not in `/tmp`, which the Linux sandbox replaces.
+fn scratch() -> (tempfile::TempDir, PathBuf) {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("directory");
+    let root = directory.path().canonicalize().expect("root");
+    // Or the repository that holds the build directory would count as the project's.
+    std::fs::create_dir(root.join(".git")).expect("directory");
+    (directory, root)
+}
+
+fn write(root: &Path, files: &[(&str, &str)]) {
+    for (path, contents) in files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        std::fs::write(path, contents).expect("file");
+    }
+}
+
+fn read(path: PathBuf) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// Skipping has to be a choice, as for `agent_sandbox`'s own tests.
+fn sandbox_available() -> bool {
+    if std::env::var("MOON_SANDBOX_TESTS").is_ok_and(|value| value == "skip") {
+        return false;
+    }
+    assert_ne!(
+        agent_sandbox::capabilities(),
+        SandboxCapabilities::Unavailable
+    );
+    true
+}
+
+fn run(command: ConfinedCommand) -> CommandResult {
+    block_on(commands::run(
+        command,
+        "abc".to_owned(),
+        CancellationToken::new(),
+    ))
+    .expect("command")
+}
+
+fn guessed(files: &[(&str, &str)], app_dir: &str) -> [Option<String>; 3] {
+    let (_directory, root) = scratch();
+    write(&root, files);
+    let setup = block_on(guess_commands(&root, Path::new(app_dir))).expect("guess");
+    [setup.install, setup.test, setup.start].map(|command| command.map(|command| command.command))
+}
+
+fn package(scripts: &str) -> String {
+    format!(r#"{{"name": "app", "scripts": {{{scripts}}}}}"#)
+}
+
+#[test]
+fn fr_card_12_ac1_guesses_for_ten_public_repositories() {
+    let pnpm = "(pnpm install --frozen-lockfile || { pnpm install --no-frozen-lockfile && git checkout-index -f -- pnpm-lock.yaml; })";
+    let npm = "(npm ci || { npm install && git checkout-index -f -- package-lock.json; })";
+    let yarn = "(yarn install --frozen-lockfile || { yarn install && git checkout-index -f -- yarn.lock; })";
+    let bun = "git submodule update --init --recursive && (bun install --frozen-lockfile || { bun install && git checkout-index -f -- bun.lock; })";
+    let poetry = r#"poetry env use "$(uv python find 3.9 || (uv python install 3.9 && uv python find 3.9))" && poetry install --no-root"#;
+    let pip = "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt";
+
+    // Each tree is cut down to what the guess reads.
+    type Case<'a> = (&'a str, Vec<(&'a str, String)>, [Option<&'a str>; 3]);
+    let file = |name, contents: &str| (name, contents.to_owned());
+    let cases: Vec<Case> = vec![
+        (
+            "excalidraw/excalidraw",
+            vec![
+                file("pnpm-lock.yaml", ""),
+                (
+                    "package.json",
+                    package(
+                        r#""test": "pnpm test:app", "test:app": "vitest", "start": "pnpm --dir excalidraw-app start""#,
+                    ),
+                ),
+            ],
+            [Some(pnpm), Some("pnpm run test"), Some("pnpm run start")],
+        ),
+        (
+            "louislam/uptime-kuma",
+            vec![
+                file("package-lock.json", "{}"),
+                (
+                    "package.json",
+                    package(
+                        r#""dev": "concurrently -k -r \"wait-on tcp:3000 && node --run start-server-dev \" \"node --run start-frontend-dev\"", "test": "npm run test-backend", "test-backend": "node test/run.js""#,
+                    ),
+                ),
+            ],
+            [Some(npm), Some("npm run test"), Some("npm run dev")],
+        ),
+        (
+            "sveltejs/realworld",
+            vec![
+                file("pnpm-lock.yaml", ""),
+                (
+                    "package.json",
+                    package(r#""dev": "vite dev", "lint": "prettier --check .""#),
+                ),
+            ],
+            [Some(pnpm), None, Some("pnpm run dev --port {port}")],
+        ),
+        (
+            "satnaing/astro-paper",
+            vec![
+                file("pnpm-lock.yaml", ""),
+                (
+                    "package.json",
+                    package(
+                        r#""dev": "astro dev", "lint": "eslint .", "test": "npm run lint && astro check""#,
+                    ),
+                ),
+            ],
+            [Some(pnpm), None, Some("pnpm run dev")],
+        ),
+        (
+            "mdn/todo-react",
+            vec![
+                file("yarn.lock", ""),
+                (
+                    "package.json",
+                    package(
+                        r#""dev": "vite --port 3000 --open", "lint": "eslint . --max-warnings 0""#,
+                    ),
+                ),
+            ],
+            [Some(yarn), None, Some("yarn run dev")],
+        ),
+        (
+            "gothinkster/vue-realworld-example-app",
+            vec![
+                file(".gitmodules", ""),
+                file("bun.lock", ""),
+                (
+                    "package.json",
+                    package(r#""serve": "vite", "test": "playwright test""#),
+                ),
+            ],
+            [
+                Some(bun),
+                Some("bun run test"),
+                Some("bun run serve --port {port}"),
+            ],
+        ),
+        (
+            "nsidnev/fastapi-realworld-example-app",
+            vec![
+                file("poetry.lock", ""),
+                file(
+                    "pyproject.toml",
+                    "[tool.poetry]\nname = \"fastapi-realworld-example-app\"\n",
+                ),
+                file("Dockerfile", "FROM python:3.9.10-slim\n"),
+                file("app/main.py", "app = FastAPI()\n"),
+                file("requirements.txt", "fastapi\n"),
+            ],
+            [
+                Some(poetry),
+                Some("poetry run python -m pytest"),
+                Some("poetry run uvicorn app.main:app --port {port}"),
+            ],
+        ),
+        (
+            "miguelgrinberg/microblog",
+            vec![file("requirements.txt", "alembic==1.0\nflask==3.0\n")],
+            [Some(pip), None, Some(".venv/bin/flask run --port {port}")],
+        ),
+        (
+            "svenstaro/miniserve",
+            vec![file("Cargo.toml", "[package]\n")],
+            [
+                Some("cargo fetch"),
+                Some("cargo test --no-fail-fast"),
+                Some("cargo run"),
+            ],
+        ),
+        (
+            "gothinkster/golang-gin-realworld-example-app",
+            vec![
+                file("go.mod", "module app\n"),
+                file("hello.go", "package main\n"),
+            ],
+            [
+                Some("go mod download"),
+                Some("go test ./..."),
+                Some("go run ."),
+            ],
+        ),
+    ];
+    for (repository, files, expected) in cases {
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(name, text)| (*name, text.as_str()))
+            .collect();
+        let expected = expected.map(|command| command.map(str::to_owned));
+        assert_eq!(guessed(&files, ""), expected, "{repository}");
+    }
+}
+
+#[test]
+fn fr_card_12_ac1_a_line_stays_empty_without_a_real_command() {
+    let placeholder = package(r#""test": "echo \"Error: no test specified\" && exit 1""#);
+    assert_eq!(guessed(&[("package.json", &placeholder)], "")[1], None);
+    let lint =
+        package(r#""test": "run-s lint types", "lint": "biome check", "types": "tsc --noEmit""#);
+    assert_eq!(guessed(&[("package.json", &lint)], "")[1], None);
+    let both = package(r#""test": "eslint . && vitest run""#);
+    assert_eq!(
+        guessed(&[("package.json", &both)], "")[1].as_deref(),
+        Some("npm run test")
+    );
+    assert_eq!(
+        guessed(&[("Makefile", "check:\n\truff check .\n")], "")[1],
+        None
+    );
+    assert_eq!(guessed(&[("README.md", "")], ""), [None, None, None]);
+}
+
+#[test]
+fn fr_setup_02_ac4_a_folder_of_a_workspace_is_guessed_from_that_folder() {
+    let web = package(r#""dev": "next dev --hostname 127.0.0.1""#);
+    let [install, _, start] = guessed(
+        &[("pnpm-lock.yaml", ""), ("apps/web/package.json", &web)],
+        "apps/web",
+    );
+    assert!(
+        install
+            .expect("install")
+            .contains("git checkout-index -f -- ../../pnpm-lock.yaml")
+    );
+    assert_eq!(start.as_deref(), Some("pnpm run dev --port {port}"));
+}
+
+#[test]
+fn fr_perm_02_ac3_the_fingerprint_follows_every_script_a_command_leads_to() {
+    let (_directory, root) = scratch();
+    let manifest = package(
+        r#""a": "npm run b", "b": "sh scripts/build.sh", "postinstall": "node tools/after.js""#,
+    );
+    write(
+        &root,
+        &[
+            ("package.json", &manifest),
+            ("scripts/build.sh", "python3 generate.py\n"),
+            ("generate.py", "print(1)\n"),
+            ("tools/after.js", "1\n"),
+            ("package-lock.json", "{}"),
+        ],
+    );
+    let of = |command: &str| block_on(fingerprint(&root, command)).expect("fingerprint");
+    let run = of("npm run a");
+    let install = of("(npm ci || { npm install && git checkout-index -f -- package-lock.json; })");
+
+    // Neither a new library nor its lock file changes what a command runs.
+    write(&root, &[("package-lock.json", "{\"a\": 1}")]);
+    write(
+        &root,
+        &[(
+            "package.json",
+            &manifest.replace("\"name\"", "\"dependencies\": {\"x\": \"1\"}, \"name\""),
+        )],
+    );
+    assert_eq!(of("npm run a"), run);
+    assert_eq!(
+        of("(npm ci || { npm install && git checkout-index -f -- package-lock.json; })"),
+        install
+    );
+
+    write(&root, &[("generate.py", "print(2)\n")]);
+    assert_ne!(of("npm run a"), run);
+    assert_ne!(
+        of("cd scripts && sh build.sh"),
+        of("cd scripts && sh missing.sh")
+    );
+    write(&root, &[("tools/after.js", "2\n")]);
+    assert_ne!(
+        of("(npm ci || { npm install && git checkout-index -f -- package-lock.json; })"),
+        install
+    );
+
+    let before = of("npm run a");
+    write(
+        &root,
+        &[(
+            "package.json",
+            &manifest.replace("\"a\":", "\"prea\": \"true\", \"a\":"),
+        )],
+    );
+    assert_ne!(of("npm run a"), before);
+}
+
+#[test]
+fn sbr_23_secrets_and_key_shapes_are_masked() {
+    let (_directory, root) = scratch();
+    write(
+        &root,
+        &[
+            (
+                ".env",
+                "# a comment\nexport TOKEN=\"s3cr3t-value\"\nURL=https://example.com/hook # note\nKEY='first-line\nsecond-line'\nNODE_ENV=development\n",
+            ),
+            (
+                "config/credentials.json",
+                r#"{"client": {"secret": "from-json-file"}}"#,
+            ),
+            (".env.example", "TOKEN=placeholder-value\n"),
+        ],
+    );
+    // Put together here, so that no scanner takes the made-up token for a real one.
+    let token = format!("ghp_{}", "a1".repeat(18));
+    let text = Secrets::in_directory(&root).mask(&format!(
+        "s3cr3t-value https://example.com/hook second-line from-json-file placeholder-value \
+         development {token} postgres://me:hunter2@db/app"
+    ));
+    assert_eq!(
+        text,
+        "[secret] [secret] [secret] [secret] placeholder-value development [secret] postgres://me:[secret]@db/app"
+    );
+}
+
+#[test]
+fn fr_ses_05_ac3_the_result_keeps_the_last_200_lines_masked_with_ci_set() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    write(&root, &[(".env", "TOKEN=s3cr3t-value\n")]);
+    let result = run(ConfinedCommand::project(
+        "seq 1 300; cat .env >&2; echo \"CI=$CI\"; echo made > made; exit 3".to_owned(),
+        root.clone(),
+    ));
+    assert_eq!(result.exit_code, Some(3));
+    assert_eq!(result.commit, "abc");
+    let lines: Vec<&str> = result.output_tail.lines().collect();
+    assert_eq!(lines.len(), 200);
+    assert_eq!(lines.first(), Some(&"103"));
+    assert!(
+        result.output_tail.ends_with("300\nTOKEN=[secret]\nCI=1"),
+        "{}",
+        result.output_tail
+    );
+    assert_eq!(read(root.join("made")), "made\n");
+}
+
+#[test]
+fn fr_ses_05_ac2_running_out_of_time_is_not_a_failing_exit() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    let mut command = ConfinedCommand::project("echo started; sleep 60".to_owned(), root);
+    command.limit = Duration::from_secs(1);
+    let result = run(command);
+    assert_eq!(result.exit_code, None);
+    assert!(
+        result.output_tail.contains("started"),
+        "{}",
+        result.output_tail
+    );
+}
+
+#[test]
+fn pp_06_a_command_writes_only_where_it_was_told() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    write(
+        &root,
+        &[
+            ("project/file", ""),
+            ("outside/file", "original"),
+            ("extra/file", ""),
+        ],
+    );
+    let script = "echo x > ../outside/file; echo x > ../extra/file; \
+                  test -w \"$HOME\" && echo home-is-writable; \
+                  (touch \"${CARGO_HOME:-$HOME/.cargo}/bin/planted\") && echo cargo-bin-is-writable; true";
+    let mut command = ConfinedCommand::project(script.to_owned(), root.join("project"));
+    command.writable.push(root.join("extra"));
+    command.reach = Reach::LoopbackOnly;
+    let result = run(command);
+    assert_eq!(read(root.join("outside/file")), "original");
+    assert_eq!(read(root.join("extra/file")), "x\n");
+    assert!(
+        !result
+            .output_tail
+            .lines()
+            .any(|line| line.ends_with("-is-writable")),
+        "{}",
+        result.output_tail
+    );
+}
+
+fn helper(name: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().expect("the test program"));
+    command.args(["--exact", name, "--ignored", "--nocapture"]);
+    command
+}
+
+#[test]
+#[ignore = "a process that pp_06_a_command_inherits_nothing_from_moon starts"]
+fn helper_environment() {
+    let Ok(directory) = std::env::var("HELPER_DIRECTORY") else {
+        return;
+    };
+    let mut command = ConfinedCommand::project("env".to_owned(), directory.into());
+    command
+        .environment
+        .insert("PORT".to_owned(), "4000".to_owned());
+    println!("{}", run(command).output_tail);
+}
+
+#[test]
+fn pp_06_a_command_inherits_nothing_from_moon() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    let hidden = [
+        "NODE_USE_SYSTEM_CA",
+        "NODE_OPTIONS",
+        "SSL_CERT_FILE",
+        "ANTHROPIC_API_KEY",
+    ];
+    let mut command = helper("helper_environment");
+    command.env("HELPER_DIRECTORY", &root);
+    for name in hidden {
+        command.env(name, "from-moon");
+    }
+    let output = command.output().expect("helper");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("PORT=4000") && text.contains("CI=1"),
+        "{text}"
+    );
+    for name in hidden {
+        assert!(!text.contains(name), "{name} reached the command");
+    }
+}
+
+#[test]
+fn moon_reads_writes_and_copies_without_following_links() {
+    let (_directory, root) = scratch();
+    let (inside, outside, to) = (root.join("inside"), root.join("outside"), root.join("to"));
+    write(
+        &root,
+        &[
+            ("outside/secret", "secret"),
+            ("inside/dir/file", "data"),
+            ("to/keep", ""),
+        ],
+    );
+    symlink(outside.join("secret"), inside.join("link")).expect("link");
+    symlink(&outside, inside.join("linked")).expect("link");
+    std::fs::hard_link(outside.join("secret"), inside.join("hard")).expect("link");
+    for path in ["link", "linked/secret", "hard", "../outside/secret", "dir"] {
+        assert!(
+            commands::read_file(&inside, Path::new(path)).is_err(),
+            "{path}"
+        );
+        assert!(
+            commands::copy_file(&inside, &to, Path::new(path)).is_err(),
+            "{path}"
+        );
+    }
+    assert!(commands::write_file(&inside, Path::new("linked/new"), b"new").is_err());
+    assert!(!outside.join("new").exists());
+    // A link or a second name in the way is replaced, not written through.
+    for path in ["link", "hard"] {
+        commands::write_file(&inside, Path::new(path), b"new").expect("write");
+        assert_eq!(read(inside.join(path)), "new");
+        assert_eq!(read(outside.join("secret")), "secret");
+    }
+    std::fs::set_permissions(
+        inside.join("dir/file"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .expect("mode");
+    commands::copy_file(&inside, &to, Path::new("dir/file")).expect("copy");
+    assert_eq!(read(to.join("dir/file")), "data");
+    let mode = std::fs::metadata(to.join("dir/file"))
+        .expect("copy")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+fn git(directory: &Path, arguments: &[&str]) {
+    let status = Command::new("git")
+        .args([
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@b",
+            "-c",
+            "protocol.file.allow=always",
+        ])
+        .args([
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(arguments)
+        .current_dir(directory)
+        .status()
+        .expect("git");
+    assert!(status.success(), "git {arguments:?}");
+}
+
+/// A repository at `root/project` with a worktree at `root/worktree`, as a thread has.
+fn repository(root: &Path, files: &[(&str, &str)]) -> Project {
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).expect("directory");
+    write(&project, files);
+    git(&project, &["init", "--quiet"]);
+    git(&project, &["add", "-A"]);
+    git(
+        &project,
+        &["commit", "--quiet", "--allow-empty", "-m", "first"],
+    );
+    git(
+        &project,
+        &["worktree", "add", "--quiet", "../worktree", "-b", "thread"],
+    );
+    Project {
+        id: ProjectId(1),
+        root: project,
+        app_dir: PathBuf::new(),
+        next_thread_number: 1,
+        next_requirement_number: 1,
+        setup: ProjectSetup::default(),
+    }
+}
+
+fn install(project: &mut Project, command: &str) {
+    project.setup.approved_at = Some(Default::default());
+    project.setup.install = Some(ProjectCommand {
+        command: command.to_owned(),
+        fingerprint: String::new(),
+    });
+}
+
+#[test]
+fn fr_setup_03_ac2_prepare_copies_the_listed_files_and_installs() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    let mut project = repository(&root, &[(".gitignore", ".env*\n")]);
+    write(
+        &project.root,
+        &[(".env", "TOKEN=s3cr3t-value\n"), (".env.other", "")],
+    );
+    project.setup.copied_files = vec![".env".into()];
+    install(&mut project, "cat .env > installed");
+    let worktree = root.join("worktree");
+    let prepare_again =
+        |project: &Project| block_on(prepare(&worktree, project, CancellationToken::new()));
+
+    let prepared = prepare_again(&project).expect("prepare");
+    let Prepared::Ready(secrets) = prepared else {
+        panic!("{prepared:?}");
+    };
+    assert_eq!(secrets.mask("s3cr3t-value"), "[secret]");
+    assert_eq!(read(worktree.join("installed")), "TOKEN=s3cr3t-value\n");
+    assert!(!worktree.join(".env.other").exists());
+
+    // Covers: FR-SETUP-03.AC5
+    install(&mut project, "cat .env; false");
+    let prepared = prepare_again(&project).expect("prepare");
+    let Prepared::InstallFailed(result) = prepared else {
+        panic!("{prepared:?}");
+    };
+    assert_eq!(result.output_tail, "TOKEN=[secret]");
+    assert_eq!(result.command, "cat .env; false");
+    assert_eq!(result.commit.len(), 40);
+
+    project.setup.approved_at = None;
+    assert!(prepare_again(&project).is_err());
+}
+
+#[test]
+#[ignore = "a process that e_23_submodules_are_fetched_before_the_libraries starts"]
+fn helper_submodules() {
+    let Ok(root) = std::env::var("HELPER_DIRECTORY") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    write(&root, &[("library/code", "code")]);
+    git(&root.join("library"), &["init", "--quiet"]);
+    git(&root.join("library"), &["add", "-A"]);
+    git(
+        &root.join("library"),
+        &["commit", "--quiet", "-m", "library"],
+    );
+    let mut project = repository(&root, &[]);
+    git(
+        &project.root,
+        &["submodule", "--quiet", "add", "../library", "vendored"],
+    );
+    git(&project.root, &["commit", "--quiet", "-m", "submodule"]);
+    // As after a clone that never ran `git submodule init`.
+    git(
+        &project.root,
+        &["config", "--remove-section", "submodule.vendored"],
+    );
+    git(
+        &project.root,
+        &[
+            "config",
+            "remote.origin.url",
+            &project.root.to_string_lossy(),
+        ],
+    );
+    let worktree = root.join("worktree");
+    git(&worktree, &["reset", "--quiet", "--hard", "main"]);
+    // The install scripts that follow cannot reach the submodule's git directory.
+    install(
+        &mut project,
+        "git submodule update --init --recursive && cat vendored/code > installed && ! touch \"$(git -C vendored rev-parse --git-dir)/planted\"",
+    );
+    let prepared =
+        block_on(prepare(&worktree, &project, CancellationToken::new())).expect("prepare");
+    assert!(matches!(prepared, Prepared::Ready(_)), "{prepared:?}");
+    assert_eq!(read(worktree.join("installed")), "code");
+}
+
+#[test]
+fn e_23_submodules_are_fetched_before_the_libraries() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    // Git fetches from a local path only when the person's own settings say so.
+    write(
+        &root,
+        &[("home/.gitconfig", "[protocol \"file\"]\n\tallow = always\n")],
+    );
+    let output = helper("helper_submodules")
+        .env("HOME", root.join("home"))
+        .env("HELPER_DIRECTORY", &root)
+        .output()
+        .expect("helper");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+/// Settings that a network behind a proxy needs. Moon passes none of them on; only this test does,
+/// so that it can run on such a machine.
+const PROXY: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
+    "PIP_CERT",
+    "CARGO_HTTP_CAINFO",
+];
+
+#[test]
+#[ignore = "a process that an_install_with_an_empty_home_stays_inside_the_caches starts"]
+fn helper_installs() {
+    let Ok(root) = std::env::var("HELPER_DIRECTORY") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let manifest = r#"{"name": "app", "version": "1.0.0", "dependencies": {"is-number": "7.0.0"}}"#;
+    let cargo = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[workspace]\n[lib]\npath = \"lib.rs\"\n[dependencies]\nitoa = \"1\"\n";
+    let go = "module app\n\ngo 1.21\n\nrequire github.com/google/uuid v1.6.0\n";
+    let projects: [(&str, &str, &[(&str, &str)]); 8] = [
+        ("npm", "npm install", &[("package.json", manifest)]),
+        ("pnpm", "pnpm install", &[("package.json", manifest)]),
+        ("yarn", "yarn install", &[("package.json", manifest)]),
+        ("bun", "bun install", &[("package.json", manifest)]),
+        (
+            "cargo",
+            "cargo fetch",
+            &[("Cargo.toml", cargo), ("lib.rs", "")],
+        ),
+        (
+            "go",
+            "go mod download github.com/google/uuid",
+            &[("go.mod", go)],
+        ),
+        ("uv", "uv venv && uv pip install six", &[]),
+        (
+            "python3",
+            "python3 -m venv .venv && .venv/bin/pip install six",
+            &[],
+        ),
+    ];
+    let mut failed = Vec::new();
+    for (tool, script, files) in projects {
+        if which::which(tool).is_err() {
+            println!("{tool}: not installed");
+            continue;
+        }
+        let directory = root.join(tool);
+        std::fs::create_dir_all(&directory).expect("directory");
+        write(&directory, files);
+        let mut command = ConfinedCommand::project(script.to_owned(), directory);
+        command.environment.extend(
+            PROXY
+                .iter()
+                .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?))),
+        );
+        let result = run(command);
+        println!("{tool}: {:?}", result.exit_code);
+        if result.exit_code != Some(0) {
+            println!("{}", result.output_tail);
+            failed.push(tool);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Finds a cache that is missing from the list: an install cannot write anywhere else.
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "needs the registries; macOS CI runs it"
+)]
+fn an_install_with_an_empty_home_stays_inside_the_caches() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    let home = root.join("home");
+    std::fs::create_dir(&home).expect("home");
+    let mut command = helper("helper_installs");
+    command.env("HOME", &home).env("HELPER_DIRECTORY", &root);
+    if let Some(real_home) = std::env::var_os("HOME") {
+        let rustup = std::env::var_os("RUSTUP_HOME")
+            .unwrap_or_else(|| Path::new(&real_home).join(".rustup").into());
+        command.env("RUSTUP_HOME", rustup).env_remove("CARGO_HOME");
+    }
+    let output = command.output().expect("helper");
+    let text = String::from_utf8_lossy(&output.stdout);
+    println!("{text}");
+    for entry in std::fs::read_dir(&home).expect("home").flatten() {
+        println!("in the empty home: {:?}", entry.file_name());
+    }
+    assert!(output.status.success(), "{text}");
+}
