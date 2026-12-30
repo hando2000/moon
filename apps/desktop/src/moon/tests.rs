@@ -3480,6 +3480,13 @@ fn init_test_with_state(cx: &mut TestAppContext, mut app_state: Arc<AppState>) -
     cx.update(move |cx| {
         env_logger::builder().is_test(true).try_init().ok();
 
+        // The fallback database is shared by every test in the process, and its shared cache
+        // ignores `busy_timeout`, so concurrent tests fail with "database table is locked".
+        // The crash recovery tests set their own database first and must keep it.
+        if cx.try_global::<db::AppDatabase>().is_none() {
+            cx.set_global(db::AppDatabase::test_new());
+        }
+
         let state = Arc::get_mut(&mut app_state).unwrap();
         state.build_window_options = build_window_options;
         app_state.languages.add(markdown_lang());
