@@ -2,6 +2,14 @@
 -- Ids are allocated by Moon and never reused. *_json columns hold the serde form of the Rust type
 -- named in the comment.
 
+-- One row. The largest id ever given out, written in the transaction that uses it. max(id) would go
+-- back after the newest thread is deleted for good.
+CREATE TABLE highest_ids (
+    only INTEGER PRIMARY KEY CHECK (only = 1),
+    highest INTEGER NOT NULL
+) STRICT;
+INSERT INTO highest_ids (only, highest) VALUES (1, 0);
+
 CREATE TABLE projects (
     id INTEGER PRIMARY KEY,
     root TEXT NOT NULL,

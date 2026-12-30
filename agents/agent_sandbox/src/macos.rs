@@ -7,7 +7,7 @@ use std::{
 };
 
 use agent_spi::{SandboxCommand, SandboxOutput};
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
 use crate::{Rule, SandboxPolicy, Staging, seatbelt};
 
@@ -103,6 +103,18 @@ pub(crate) fn kill_descendants(staging: &Staging) {
         std::thread::sleep(Duration::from_millis(2));
     }
     log::error!("Some processes of a sandboxed command did not stop");
+}
+
+/// The processes whose sandbox denies reading `denied` and allows reading `allowed`.
+pub(crate) fn processes_in_marked_sandbox(
+    denied: &Path,
+    allowed: &Path,
+) -> Result<Vec<libc::pid_t>> {
+    let denied = CString::new(denied.as_os_str().as_bytes())?;
+    let allowed = CString::new(allowed.as_os_str().as_bytes())?;
+    let sandbox_check =
+        sandbox_check().context("This version of macOS cannot say what a process may read")?;
+    Ok(processes_in_sandbox(sandbox_check, &denied, &allowed))
 }
 
 fn processes_in_sandbox(
