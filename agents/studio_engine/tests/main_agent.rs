@@ -152,6 +152,11 @@ impl Scene {
     }
 
     #[track_caller]
+    fn accepts(&self, tool: &str, arguments: Value) {
+        assert_eq!(self.check(tool, arguments), Ok(()));
+    }
+
+    #[track_caller]
     fn refuses(&self, tool: &str, arguments: Value, because: &str) {
         let refused = self.check(tool, arguments.clone()).expect_err("refused");
         assert!(refused.contains(because), "{tool} {arguments}: {refused}");
@@ -286,13 +291,10 @@ fn fr_route_01_ac2_context_shows_the_studios_the_cards_and_the_threads() {
 #[test]
 fn fr_chat_02_every_intent_has_a_call_that_fits_the_state_of_the_thread() {
     let scene = Scene::new("Fix the total");
-    assert_eq!(scene.check("create_thread", create(json!({}))), Ok(()));
-    assert_eq!(
-        scene.check("create_thread", create(json!({ "later": true }))),
-        Ok(())
-    );
+    scene.accepts("create_thread", create(json!({})));
+    scene.accepts("create_thread", create(json!({ "later": true })));
     let question = json!({ "words": "Fix the total", "reason": "Look it up." });
-    assert_eq!(scene.check("start_session", question), Ok(()));
+    scene.accepts("start_session", question);
 
     let start = |thread: i64| {
         json!({ "thread": thread, "words": "Fix the total", "reason": "A change.",
@@ -314,7 +316,7 @@ fn fr_chat_02_every_intent_has_a_call_that_fits_the_state_of_the_thread() {
         fits("set_thread", &|thread| set(thread, "later")),
         [2, 3, 5, 6, 7]
     );
-    assert_eq!(scene.check("set_thread", json!({ "to": "pause" })), Ok(()));
+    scene.accepts("set_thread", json!({ "to": "pause" }));
 
     // The error says what to do instead.
     scene.refuses("start_session", start(3), "message_session");
@@ -323,7 +325,7 @@ fn fr_chat_02_every_intent_has_a_call_that_fits_the_state_of_the_thread() {
     // A saved thread keeps its route; a change needs one of its own.
     let mut saved = start(4);
     saved["route"] = json!([]);
-    assert_eq!(scene.check("start_session", saved.clone()), Ok(()));
+    scene.accepts("start_session", saved.clone());
     saved["thread"] = json!(2);
     scene.refuses("start_session", saved, "The route needs build");
 }
@@ -333,40 +335,27 @@ fn fr_chat_02_every_intent_has_a_call_that_fits_the_state_of_the_thread() {
 fn sbr_05_a_route_keeps_the_order_and_the_studios_there_are() {
     let mut scene = Scene::new("Fix the total");
     let route = |route: Value| create(json!({ "route": route }));
-    scene.refuses(
-        "create_thread",
-        route(json!(["test", "build", "release"])),
-        "in this order",
-    );
-    scene.refuses(
-        "create_thread",
-        route(json!(["build", "build", "test", "release"])),
-        "once",
-    );
-    scene.refuses("create_thread", route(json!([])), "needs build");
-    scene.refuses(
-        "create_thread",
-        route(json!(["build", "test"])),
-        "needs release",
-    );
-    // A Studio of a later release.
-    for later in ["plan", "research"] {
-        scene.refuses(
-            "create_thread",
-            route(json!([later, "build", "test", "release"])),
-            &format!("There is no Studio {later}. Use only these: build, test, release."),
-        );
+    // The last two are Studios of a later release.
+    for (given, because) in [
+        (json!(["test", "build", "release"]), "in this order"),
+        (json!(["build", "build", "test", "release"]), "once"),
+        (json!([]), "needs build"),
+        (json!(["build", "test"]), "needs release"),
+        (
+            json!(["plan", "build", "test", "release"]),
+            "no Studio plan. Use only these: build, test",
+        ),
+        (
+            json!(["research", "build", "test", "release"]),
+            "no Studio research.",
+        ),
+    ] {
+        scene.refuses("create_thread", route(given), because);
     }
-    scene.setup = setup(&[
-        ("research", ""),
-        ("plan", ""),
-        ("build", ""),
-        ("test", ""),
-        ("release", ""),
-    ]);
-    let full = json!(["research", "plan", "build", "test", "release"]);
-    assert_eq!(scene.check("create_thread", route(full.clone())), Ok(()));
-    let change = json!({ "thread": 2, "words": "Fix", "reason": "A change.", "route": full });
+    let all = ["research", "plan", "build", "test", "release"];
+    scene.setup = setup(&all.map(|kind| (kind, "")));
+    scene.accepts("create_thread", route(json!(all)));
+    let change = json!({ "thread": 2, "words": "Fix", "reason": "A change.", "route": all });
     scene.refuses("start_session", change, "does not need research");
 }
 
@@ -379,27 +368,23 @@ fn sbr_06_only_the_words_of_the_person_leave_test_out() {
             "left_out": [{ "studio": "test", "reason": reason }],
         }))
     };
-    let scene = Scene::new("Fix the total, skip the tests");
-    assert_eq!(
-        scene.check("create_thread", left_out("skip the tests")),
-        Ok(())
-    );
-    assert_eq!(
-        scene.check("create_thread", left_out("They said \"skip the tests\".")),
-        Ok(())
-    );
-    scene.refuses(
-        "create_thread",
-        left_out("It is a small change"),
-        "needs test",
-    );
-    // Their words, but about something else.
-    scene.refuses("create_thread", left_out("Fix the total"), "needs test");
-    let vietnamese = Scene::new("Fix the total, khỏi cần kiểm thử");
-    assert_eq!(
-        vietnamese.check("create_thread", left_out("khỏi cần kiểm thử")),
-        Ok(())
-    );
+    let scene = Scene::new("Fix the total, skip the tests, khỏi cần kiểm thử");
+    for said in [
+        "skip the tests",
+        "They said \"skip the tests\".",
+        "khỏi cần kiểm thử",
+    ] {
+        scene.accepts("create_thread", left_out(said));
+    }
+    // Not their words, and their words about something else.
+    for said in [
+        "No tests: it is a small change",
+        "Fix the total",
+        "",
+        "\"\"",
+    ] {
+        scene.refuses("create_thread", left_out(said), "needs test");
+    }
     let both = create(json!({ "left_out": [{ "studio": "test", "reason": "skip the tests" }] }));
     scene.refuses("create_thread", both, "in the route and in");
 }
@@ -414,15 +399,10 @@ fn sbr_20_a_thread_keeps_the_words_of_the_person() {
     let whole = create(json!({ "words": "Fix the total.\nAnd the tax." }));
     assert_eq!(repaired, call("create_thread", whole));
     let quoted = call("create_thread", create(json!({ "words": "And the tax." })));
-    assert_eq!(
-        with_persons_words(quoted.clone(), &scene.board, NEW),
-        quoted
-    );
-    scene.refuses(
-        "create_thread",
-        create(json!({ "name": "One two three four five six" })),
-        "five words",
-    );
+    let kept = with_persons_words(quoted.clone(), &scene.board, NEW);
+    assert_eq!(kept, quoted);
+    let long = create(json!({ "name": "One two three four five six" }));
+    scene.refuses("create_thread", long, "five words");
 }
 
 // Covers: SBR-02
@@ -430,28 +410,17 @@ fn sbr_20_a_thread_keeps_the_words_of_the_person() {
 fn sbr_02_a_message_that_says_merge_only_leads_to_the_card() {
     let scene = Scene::new("merge #2");
     for answer in ["merge", "merge #2", "Yes"] {
-        let arguments = json!({ "card": 2, "answer": answer });
-        scene.refuses(
-            "ask_user",
-            arguments,
-            "Only the person can merge, with the button on card 2",
-        );
+        let because = "Only the person can merge, with the button on card 2";
+        scene.refuses("ask_user", json!({ "card": 2, "answer": answer }), because);
     }
     let start = json!({ "thread": 2, "words": "merge #2", "reason": "Merge.", "route": [] });
     scene.refuses("start_session", start, "The route needs");
-    scene.refuses(
-        "message_session",
-        json!({ "thread": 2, "words": "merge #2" }),
-        "is finished",
-    );
-    let commands = ["later", "pause", "resume"].map(|to| {
-        serde_json::from_value::<MainAgentCall>(
-            json!({ "tool": "set_thread", "arguments": { "to": to } }),
-        )
-    });
-    assert!(commands.iter().all(Result::is_ok));
+    let note = json!({ "thread": 2, "words": "merge #2" });
+    scene.refuses("message_session", note, "is finished");
     let merge = json!({ "tool": "set_thread", "arguments": { "thread": 2, "to": "merge" } });
     assert!(serde_json::from_value::<MainAgentCall>(merge).is_err());
+    let tools = serde_json::to_string(&main_agent_tools()).expect("JSON");
+    assert!(!tools.to_lowercase().contains("merge"), "{tools}");
 }
 
 // Covers: SBR-04, FR-CHAT-02
@@ -468,27 +437,21 @@ fn sbr_04_only_a_new_message_of_the_person_starts_something() {
     scene.refuses("change_setup", setup, "There is no tool change_setup.");
 
     // A card takes an answer only while it is open, and only one the person gave.
-    let answer = |answer: &str| json!({ "card": 5, "answer": answer });
-    assert_eq!(scene.check("ask_user", answer("Weekend")), Ok(()));
-    assert_eq!(scene.check("ask_user", answer("Weekend, please")), Ok(()));
-    scene.refuses(
-        "ask_user",
-        answer("Whenever you like"),
-        "words from the new message",
-    );
-    scene.refuses(
-        "ask_user",
-        json!({ "card": 77, "answer": "Weekend" }),
-        "Card 77 is not open.",
-    );
-    scene.refuses("ask_user", json!({ "card": 5 }), "Give either");
-    assert_eq!(
-        scene.check("ask_user", json!({ "question": "Which card?" })),
-        Ok(())
-    );
-    scene.refuses("ask_user", json!({ "question": " " }), "empty");
-    scene.board.cards.get_mut(&CardId(5)).expect("card 5").state = row(json!("answered"));
-    scene.refuses("ask_user", answer("Weekend"), "Card 5 is not open.");
+    let answer = |card: i64, answer: &str| json!({ "card": card, "answer": answer });
+    scene.accepts("ask_user", answer(5, "Weekend"));
+    scene.accepts("ask_user", answer(5, "Weekend, please"));
+    scene.accepts("ask_user", json!({ "question": "Which card?" }));
+    for (arguments, because) in [
+        (answer(5, "Whenever you like"), "words from the new message"),
+        (answer(77, "Weekend"), "Card 77 is not open."),
+        (json!({ "card": 5 }), "Give either"),
+        (json!({ "question": " " }), "empty"),
+    ] {
+        scene.refuses("ask_user", arguments, because);
+    }
+    let card = scene.board.cards.get_mut(&CardId(5)).expect("card 5");
+    card.state = row(json!("answered"));
+    scene.refuses("ask_user", answer(5, "Weekend"), "Card 5 is not open.");
 }
 
 // Covers: FR-CHAT-02

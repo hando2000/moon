@@ -4,7 +4,6 @@
 //! `with_persons_words` and then `check` before it becomes an event.
 
 use std::{
-    collections::HashSet,
     io::Write as _,
     path::{Path, PathBuf},
     sync::{
@@ -17,8 +16,8 @@ use std::{
 use agent_harness::error_classify::{classify, output_tail};
 use agent_spi::{
     AgentEvent, AgentMode, BuiltInTools, CancellationToken, DoneStatus, Harness, HarnessError,
-    HarnessErrorKind, PermissionDecision, PermissionGate, PermissionMode, PermissionRequest,
-    RunControls, RunProfile, RunRequest, ToolCall, fixed_agent_mode,
+    HarnessErrorKind, PermissionMode, RunControls, RunProfile, RunRequest, ToolCall,
+    fixed_agent_mode,
 };
 use anyhow::{Context as _, Result};
 use futures::{
@@ -44,7 +43,7 @@ use studio_core::{
     },
 };
 use tokio::time::Instant;
-use util::redact::redact_secrets;
+use util::{ResultExt as _, redact::redact_secrets};
 
 use crate::{
     reaper::kill_marked,
@@ -72,29 +71,23 @@ const CLOSING: Duration = Duration::from_secs(10);
 /// The words of `E-06`. The reason follows.
 const COULD_NOT_READ: &str = "Main Agent could not read this.";
 
-/// In the order of a route: what the model writes, and the title it reads.
-const STUDIOS: [(StudioKind, &str, &str); 7] = [
-    (StudioKind::Research, "research", "Research"),
-    (StudioKind::Plan, "plan", "Plan"),
-    (
-        StudioKind::SolutionDesign,
-        "solution_design",
-        "Solution Design",
-    ),
-    (StudioKind::UiUxDesign, "ui_ux_design", "UI/UX Design"),
-    (StudioKind::Build, "build", "Build"),
-    (StudioKind::Test, "test", "Test"),
-    (StudioKind::Release, "release", "Release"),
-];
-
-fn studio_name(kind: StudioKind) -> &'static str {
-    STUDIOS[kind as usize].1
+/// What the model writes, and the title it reads.
+fn studio_names(kind: StudioKind) -> (&'static str, &'static str) {
+    match kind {
+        StudioKind::Research => ("research", "Research"),
+        StudioKind::Plan => ("plan", "Plan"),
+        StudioKind::SolutionDesign => ("solution_design", "Solution Design"),
+        StudioKind::UiUxDesign => ("ui_ux_design", "UI/UX Design"),
+        StudioKind::Build => ("build", "Build"),
+        StudioKind::Test => ("test", "Test"),
+        StudioKind::Release => ("release", "Release"),
+    }
 }
 
 fn names(kinds: impl IntoIterator<Item = StudioKind>) -> String {
     kinds
         .into_iter()
-        .map(studio_name)
+        .map(|kind| studio_names(kind).0)
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -256,9 +249,8 @@ pub fn context(board: &Board, setup: &Setup, project: ProjectId, message: Messag
     *room = room.saturating_sub(new_text.chars().count());
     let studios = setup.studios.iter().map(|studio| {
         let when = one_line(&studio.when_to_use, LONGEST_FIELD);
-        let title = STUDIOS[studio.kind as usize].2;
-        let line = format!("- {title} (`{}`): {when}", studio_name(studio.kind));
-        (studio.kind, line)
+        let (name, title) = studio_names(studio.kind);
+        (studio.kind, format!("- {title} (`{name}`): {when}"))
     });
     let studios = Section::fill(room, studios);
     let cards = board
@@ -414,7 +406,7 @@ fn check_route(route: &[StudioKind], setup: &Setup, without_test: bool) -> Resul
     let kinds: Vec<_> = setup.studios.iter().map(|studio| studio.kind).collect();
     let available = names(kinds.iter().copied());
     if let Some(unknown) = route.iter().find(|kind| !kinds.contains(kind)) {
-        let unknown = studio_name(*unknown);
+        let unknown = studio_names(*unknown).0;
         return Err(format!(
             "There is no Studio {unknown}. Use only these: {available}."
         ));
@@ -424,7 +416,7 @@ fn check_route(route: &[StudioKind], setup: &Setup, without_test: bool) -> Resul
         format!("List each Studio once, in this order: {available}."),
     )?;
     for kind in [StudioKind::Build, StudioKind::Release] {
-        let problem = format!("The route needs {}.", studio_name(kind));
+        let problem = format!("The route needs {}.", studio_names(kind).0);
         require(route.contains(&kind), problem)?;
     }
     require(
@@ -515,16 +507,15 @@ pub fn check(
                 .left_out
                 .iter()
                 .any(|left_out| left_out.studio == StudioKind::Test && left_out.by_person);
+            let is_saved = matches!(thread.state, ThreadState::Later { .. });
             match thread.state {
-                ThreadState::Later { .. } if route.is_empty() => {
-                    check_route(&thread.route, setup, without_test)
-                }
-                ThreadState::Later { .. } => check_route(route, setup, without_test),
-                ThreadState::Ready | ThreadState::Done { .. } => {
+                ThreadState::Later { .. } | ThreadState::Ready | ThreadState::Done { .. } => {
                     require(
-                        !route.contains(&StudioKind::Research),
+                        is_saved || !route.contains(&StudioKind::Research),
                         "A change to finished work does not need research.",
                     )?;
+                    let keeps_route = is_saved && route.is_empty();
+                    let route = if keeps_route { &thread.route } else { route };
                     check_route(route, setup, without_test)
                 }
                 ThreadState::Merging => Err(format!("#{number} is being merged.")),
@@ -691,19 +682,20 @@ impl Tools {
     }
 }
 
+fn tool_error(text: String) -> ToolAnswer {
+    ToolAnswer {
+        text,
+        is_error: true,
+    }
+}
+
 impl ToolHandler for Tools {
     fn tools(&self) -> Vec<ToolSpec> {
         self.offered.clone()
     }
 
     fn call(&self, name: String, arguments: Value) -> BoxFuture<'static, ToolAnswer> {
-        let refuse = |text: String| {
-            futures::future::ready(ToolAnswer {
-                text,
-                is_error: true,
-            })
-            .boxed()
-        };
+        let refuse = |text: String| futures::future::ready(tool_error(text)).boxed();
         self.log.did(&format!("Called {name} {arguments}"));
         let call = match self.read(&name, arguments) {
             Ok(call) => call,
@@ -728,35 +720,12 @@ impl ToolHandler for Tools {
                 },
                 Ok(Err(text)) => {
                     calls.lock().refused += 1;
-                    ToolAnswer {
-                        text,
-                        is_error: true,
-                    }
+                    tool_error(text)
                 }
-                Err(_) => ToolAnswer {
-                    text: "Moon could not do this.".into(),
-                    is_error: true,
-                },
+                Err(_) => tool_error("Moon could not do this.".into()),
             }
         }
         .boxed()
-    }
-}
-
-/// Main Agent has no tool that needs permission.
-struct DenyEverything;
-
-#[async_trait::async_trait]
-impl PermissionGate for DenyEverything {
-    async fn decide(
-        &self,
-        _request: PermissionRequest,
-        _mode: AgentMode,
-        _cancel: CancellationToken,
-    ) -> PermissionDecision {
-        PermissionDecision::Deny {
-            reason: Some("Main Agent works only through Moon's tools.".into()),
-        }
     }
 }
 
@@ -777,28 +746,21 @@ struct Log(Option<Mutex<std::fs::File>>);
 
 impl Log {
     fn open(path: &Path) -> Self {
-        let open = || -> std::io::Result<_> {
+        let open = || {
             if let Some(directory) = path.parent() {
                 std::fs::create_dir_all(directory)?;
             }
             std::fs::File::create(path)
         };
-        Self(match open() {
-            Ok(file) => Some(Mutex::new(file)),
-            Err(error) => {
-                log::warn!("Cannot write {}: {error}", path.display());
-                None
-            }
-        })
+        Self(open().log_err().map(Mutex::new))
     }
 
     fn write(&self, line: &LogLine) {
-        let Some(file) = &self.0 else { return };
-        let written = serde_json::to_string(line)
-            .map_err(std::io::Error::from)
-            .and_then(|line| writeln!(file.lock(), "{line}"));
-        if let Err(error) = written {
-            log::warn!("Cannot write the log of Main Agent: {error}");
+        if let Some(file) = &self.0 {
+            serde_json::to_string(line)
+                .map_err(std::io::Error::from)
+                .and_then(|line| writeln!(file.lock(), "{line}"))
+                .log_err();
         }
     }
 
@@ -824,10 +786,10 @@ struct Failure {
 }
 
 impl Failure {
-    fn last(reason: &str) -> Self {
+    fn new(reason: &str, try_again: bool) -> Self {
         Self {
             sentence: format!("{COULD_NOT_READ} {reason}"),
-            try_again: false,
+            try_again,
         }
     }
 }
@@ -902,7 +864,7 @@ async fn run_once(
     };
     let cannot_start = |error: anyhow::Error| {
         log::error!("Cannot prepare a turn of Main Agent: {error:#}");
-        Failure::last("Moon could not prepare the turn.")
+        Failure::new("Moon could not prepare the turn.", false)
     };
     let cwd = empty_directory(server).map_err(cannot_start)?;
     let registration = server
@@ -927,7 +889,7 @@ async fn run_once(
         .await
         .unwrap_or_default();
     if let Some(refusal) = support.refusal(&profile) {
-        return Err(Failure::last(refusal));
+        return Err(Failure::new(refusal, false));
     }
 
     let mut watch = Watch::default();
@@ -938,11 +900,9 @@ async fn run_once(
     drop(registration);
     if !clean {
         let instance = server.instance.clone();
-        match tokio::task::spawn_blocking(move || kill_marked(&instance, Some(run))).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => log::error!("Cannot stop Main Agent's processes: {error:#}"),
-            Err(error) => log::error!("Cannot stop Main Agent's processes: {error}"),
-        }
+        tokio::task::spawn_blocking(move || kill_marked(&instance, Some(run)).log_err())
+            .await
+            .log_err();
     }
 
     let started = {
@@ -952,57 +912,40 @@ async fn run_once(
     let failure = match watch.end {
         End::Outside(what) => {
             log.did(&format!("Stopped Main Agent: it used {what}"));
-            Failure::last(
-                "It reached for something that is not one of its tools, so Moon stopped it.",
-            )
+            let reason = "It used something that is not one of its tools, so Moon stopped it.";
+            return Err(Failure::new(reason, false));
         }
         End::Done(DoneStatus::Completed) => {
             let text = redact_secrets(watch.reply.trim());
             if !text.is_empty() || started {
                 return Ok(text);
             }
-            Failure {
-                sentence: format!("{COULD_NOT_READ} {agent} gave no answer."),
-                try_again: true,
-            }
+            Failure::new(&format!("{agent} gave no answer."), true)
         }
-        _ if stop.is_cancelled() => Failure::last("It was stopped."),
-        End::Silent => Failure {
-            sentence: format!("{COULD_NOT_READ} {agent} stopped answering."),
-            try_again: true,
-        },
+        _ if stop.is_cancelled() => Failure::new("It was stopped.", false),
+        End::Silent => Failure::new(&format!("{agent} stopped answering."), true),
         End::Done(_) | End::Closed => why(agent, &watch.errors),
     };
     if started {
-        return Err(Failure::last(
-            "It had already started something, so look at the threads before you try again.",
-        ));
+        let reason = "It had already started something: look at the threads before you try again.";
+        return Err(Failure::new(reason, false));
     }
     Err(failure)
 }
 
 /// The usage limit wins over whatever else the CLI reported about it.
 fn why(agent: &str, errors: &[HarnessError]) -> Failure {
-    let kinds: Vec<_> = errors
+    let worst = errors
         .iter()
         .map(|error| (classify(error), error))
-        .collect();
-    let limit = kinds
-        .iter()
-        .find(|(kind, _)| matches!(kind, HarnessErrorKind::RateLimited { until: Some(_) }))
-        .or_else(|| {
-            kinds
-                .iter()
-                .find(|(kind, _)| matches!(kind, HarnessErrorKind::RateLimited { .. }))
+        .min_by_key(|(kind, _)| match kind {
+            HarnessErrorKind::RateLimited { until: Some(_) } => 0,
+            HarnessErrorKind::RateLimited { until: None } => 1,
+            HarnessErrorKind::Other => 3,
+            _ => 2,
         });
-    let known = kinds
-        .iter()
-        .find(|(kind, _)| !matches!(kind, HarnessErrorKind::Other));
-    let Some((kind, error)) = limit.or(known).or(kinds.first()) else {
-        return Failure {
-            sentence: format!("{COULD_NOT_READ} {agent} stopped."),
-            try_again: true,
-        };
+    let Some((kind, error)) = worst else {
+        return Failure::new(&format!("{agent} stopped."), true);
     };
     let said = one_line(&output_tail(error).join(" "), 200);
     let (reason, try_again) = match kind {
@@ -1012,10 +955,7 @@ fn why(agent: &str, errors: &[HarnessError]) -> Failure {
         HarnessErrorKind::Offline => ("There is no connection.".into(), true),
         _ => (format!("{agent} stopped: {said}"), true),
     };
-    Failure {
-        sentence: format!("{COULD_NOT_READ} {reason}"),
-        try_again,
-    }
+    Failure::new(&reason, try_again)
 }
 
 #[derive(Default)]
@@ -1079,7 +1019,8 @@ impl Watch {
             interrupt: interrupt.clone(),
             permission: tokio::sync::watch::channel(PermissionMode::Ask).1,
             mode: fixed_agent_mode(AgentMode::Agent),
-            permission_gate: Some(Arc::new(DenyEverything)),
+            // No tool of Main Agent needs permission, and without a gate every request is denied.
+            permission_gate: None,
             session_id: format!("studio-main-agent-{}", -run.0).into(),
             // The folder is Moon's own and empty; no project is read.
             trusted: true,
@@ -1127,12 +1068,11 @@ impl Watch {
                     return false;
                 }
             };
-            match serde_json::to_value(&event) {
-                Ok(event) => log.write(&LogLine::Event {
+            if let Some(event) = serde_json::to_value(&event).log_err() {
+                log.write(&LogLine::Event {
                     at_ms: now(),
                     event: redacted(event),
-                }),
-                Err(error) => log::warn!("Cannot log an event of Main Agent: {error}"),
+                });
             }
             if !closing {
                 deadline = Instant::now() + SILENCE;
@@ -1151,13 +1091,9 @@ impl Watch {
     fn take(&mut self, event: AgentEvent) -> Option<String> {
         match event {
             AgentEvent::SessionStarted { tools, .. } => {
-                let offered = offered();
-                return tools.into_iter().find(|tool| {
-                    tool.strip_prefix("mcp__")
-                        .and_then(|tool| tool.strip_prefix(SERVER_NAME))
-                        .and_then(|tool| tool.strip_prefix("__"))
-                        .is_none_or(|tool| !offered.contains(tool))
-                });
+                let ours = offered().map(|tool| format!("mcp__{SERVER_NAME}__{tool}"));
+                let ours: Vec<_> = ours.collect();
+                return tools.into_iter().find(|tool| !ours.contains(tool));
             }
             AgentEvent::TextDelta { text } => self.message.push_str(&text),
             AgentEvent::AssistantMessageCompleted { .. } => self.finish_message(),
@@ -1165,7 +1101,7 @@ impl Watch {
                 let is_ours = matches!(
                     &call,
                     ToolCall::Mcp { server, tool, .. }
-                        if server == SERVER_NAME && offered().contains(tool.as_str())
+                        if server == SERVER_NAME && offered().any(|offered| offered == *tool)
                 );
                 if !is_ours {
                     self.outside.push((id, format!("{call:?}")));
@@ -1220,9 +1156,6 @@ impl Watch {
     }
 }
 
-fn offered() -> HashSet<String> {
-    main_agent_tools()
-        .into_iter()
-        .map(|tool| tool.name)
-        .collect()
+fn offered() -> impl Iterator<Item = String> {
+    main_agent_tools().into_iter().map(|tool| tool.name)
 }
