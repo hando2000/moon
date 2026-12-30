@@ -539,6 +539,16 @@ pub enum ReadyWarning {
         because: String,
     },
     RecordedBeforeUpdate,
+    /// QA saw something that the words of the requirement do not decide (ADR-32). Does not block
+    /// the merge.
+    QaUnsure {
+        /// `0` is the person's own words.
+        requirement: i64,
+        sentence: String,
+    },
+    /// Git has no name or email for the person, so the commits say "Moon". Does not block the
+    /// merge.
+    NoGitIdentity,
     SensitiveFiles {
         sentence: String,
         paths: Vec<PathBuf>,

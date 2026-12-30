@@ -198,6 +198,7 @@ pub fn finish_tool() -> ToolSpec {
         "result": { "type": "string", "enum": ["passed", "failed", "could_not_check"] },
         "sentence": { "type": "string" },
         "evidence": { "type": "array", "items": { "type": "string" } },
+        "unsure": { "type": "string", "description": "Only when the requirement passed, but with unusual input the app did something that its words neither allow nor forbid. One sentence: what you did, what the app did, which words do not decide it." },
     }), &["requirement", "result", "sentence"]) });
     let options = json!({ "type": "array", "items": object(json!({
         "label": { "type": "string" }, "consequence": { "type": "string" }, "recommended": { "type": "boolean" },
