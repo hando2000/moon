@@ -424,9 +424,14 @@ fn simple_commands(text: &str) -> Vec<Vec<String>> {
                     commands.push(Vec::new());
                 }
             }
-            (None, ';' | '&' | '|' | '(' | ')' | '\n') => {
+            (None, ';' | '&' | '|' | '\n') => {
                 end_word(&mut word, &mut commands);
                 commands.push(Vec::new());
+            }
+            // A command of their own, so that a `cd` can end where its subshell does.
+            (None, '(' | ')') => {
+                end_word(&mut word, &mut commands);
+                commands.extend([vec![character.to_string()], Vec::new()]);
             }
             (None, '<' | '>' | ' ' | '\t' | '\r') => end_word(&mut word, &mut commands),
             (None, _) => word.get_or_insert_default().push(character),
@@ -439,11 +444,11 @@ fn simple_commands(text: &str) -> Vec<Vec<String>> {
 
 /// Leaves out what only sets up the program that follows.
 fn program(words: &[String]) -> &[String] {
-    let skipped = words.iter().take_while(|word| {
+    let sets_up = |word: &str| {
         word.split_once('=').is_some_and(|(name, _)| {
             !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         }) || matches!(
-            word.as_str(),
+            word,
             "if" | "then"
                 | "else"
                 | "elif"
@@ -458,8 +463,23 @@ fn program(words: &[String]) -> &[String] {
                 | "command"
                 | "cross-env"
         )
-    });
-    words.get(skipped.count()..).unwrap_or_default()
+    };
+    let mut words = words;
+    while let Some((first, rest)) = words.split_first() {
+        if first == "timeout" {
+            // Its own flags and then how long, before the command.
+            let time = |c: char| c.is_ascii_digit() || c == '$';
+            let how_long = rest.iter().position(|word| word.starts_with(time));
+            words = how_long
+                .and_then(|index| rest.get(index + 1..))
+                .unwrap_or_default();
+        } else if sets_up(first) {
+            words = rest;
+        } else {
+            break;
+        }
+    }
+    words
 }
 
 /// Ordered so that the greatest one says what the whole script is.
@@ -510,7 +530,7 @@ fn kind_of(script: &str, scripts: &BTreeMap<String, String>, depth: usize) -> Ki
     let kinds = simple_commands(script).into_iter().map(|words| {
         let words: Vec<&str> = program(&words).iter().map(String::as_str).collect();
         match words.as_slice() {
-            [] | ["echo" | "exit" | "true" | ":" | "cd", ..] => Kind::Nothing,
+            [] | ["echo" | "exit" | "true" | ":" | "cd" | "(" | ")", ..] => Kind::Nothing,
             ["astro" | "svelte-kit", "sync", ..] => Kind::Nothing,
             ["astro", "check", ..]
             | ["biome", "lint" | "check" | "ci" | "format", ..]
@@ -555,7 +575,8 @@ fn make_recipe(makefile: &str, target: &str) -> String {
 
 /// The development servers that were started with `--port` and answered there.
 fn takes_port_flag(script: &str) -> bool {
-    let commands = simple_commands(script);
+    let mut commands = simple_commands(script);
+    commands.retain(|words| !matches!(words.first().map(String::as_str), Some("(" | ")")));
     let [words] = commands.as_slice() else {
         return false;
     };
@@ -577,10 +598,7 @@ pub async fn fingerprint(root: &Path, command: &str) -> Result<String> {
     let root = root
         .canonicalize()
         .with_context(|| format!("Cannot open {}", root.display()))?;
-    let repository = root
-        .ancestors()
-        .find(|directory| directory.join(".git").exists())
-        .unwrap_or(&root);
+    let repository = commands::repository_root(&root);
     let mut scripts = Scripts {
         repository: repository.to_path_buf(),
         found: BTreeMap::new(),
@@ -602,6 +620,15 @@ pub async fn fingerprint(root: &Path, command: &str) -> Result<String> {
         .collect())
 }
 
+/// Whether the scripts behind `command` are still the ones the person approved. `directory` is
+/// where it is about to run. `false` as well when the fingerprint cannot be worked out.
+pub async fn is_still_approved(directory: &Path, command: &ProjectCommand) -> bool {
+    fingerprint(directory, &command.command)
+        .await
+        .inspect_err(|error| log::warn!("Cannot check `{}`: {error:#}", command.command))
+        .is_ok_and(|now| now == command.fingerprint)
+}
+
 const LIFECYCLE: &[&str] = &[
     "preinstall",
     "install",
@@ -615,6 +642,17 @@ const INTERPRETERS: &[&str] = &[
     "deno", "bun", "tsx", "ts-node",
 ];
 const SCRIPT_EXTENSIONS: &[&str] = &["sh", "bash", "js", "mjs", "cjs", "ts", "mts", "py", "rb"];
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "source", "."];
+/// The ways a script names its own folder, and the top of its repository.
+static OWN_FOLDER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"\$\(\s*dirname\s+(--\s+)?"?\$\{?(0|BASH_SOURCE(\[0\])?)\}?"?\s*\)|\$\{(0|BASH_SOURCE(\[0\])?)%/\*\}"#,
+    )
+    .expect("a valid pattern")
+});
+static TOP_FOLDER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)").expect("a valid pattern")
+});
 const WORKSPACE_FLAGS: &[&str] = &[
     "-w",
     "-r",
@@ -643,7 +681,16 @@ impl Scripts {
             return;
         }
         let mut directory = directory.to_path_buf();
-        for words in simple_commands(text) {
+        // Where to go back to when a subshell closes.
+        let mut outer = Vec::new();
+        let top = self.repository.to_string_lossy().into_owned();
+        let text = TOP_FOLDER.replace_all(text, regex::NoExpand(&top));
+        for words in simple_commands(&text) {
+            match words.first().map(String::as_str) {
+                Some("(") => outer.push(directory.clone()),
+                Some(")") => directory = outer.pop().unwrap_or(directory),
+                _ => {}
+            }
             let words = program(&words);
             let Some((first, rest)) = words.split_first() else {
                 continue;
@@ -654,7 +701,7 @@ impl Scripts {
             }
             match first.as_str() {
                 "cd" => {
-                    if let Some(target) = rest.first() {
+                    if let Some(target) = rest.iter().find(|word| !word.starts_with('-')) {
                         directory = directory.join(target);
                     }
                     continue;
@@ -676,23 +723,14 @@ impl Scripts {
                         self.follow_script(name, &directory, everywhere, depth);
                     }
                 }
-                "make" | "just" => {
-                    let names: &[&str] = if first == "make" {
-                        &["GNUmakefile", "makefile", "Makefile"]
-                    } else {
-                        &["justfile", "Justfile"]
-                    };
-                    for name in names {
-                        if let Some(text) = self.add_file(&directory.join(name)) {
-                            let recipes: Vec<&str> = text
-                                .lines()
-                                .filter(|line| line.starts_with([' ', '\t']))
-                                .map(|line| line.trim_start_matches([' ', '\t', '@', '-']))
-                                .collect();
-                            self.follow(&recipes.join("\n"), &directory, depth + 1);
+                "concurrently" => {
+                    for (manager, name) in rest.iter().filter_map(|word| word.split_once(':')) {
+                        if matches!(manager, "npm" | "pnpm" | "yarn" | "bun") {
+                            self.follow_script(name, &directory, false, depth);
                         }
                     }
                 }
+                "make" | "just" => self.follow_recipes(first, rest, &directory, depth),
                 "cargo" => {
                     for file in self.files_named(&["build.rs", ".cargo/config.toml"]) {
                         self.add_file(&file);
@@ -709,6 +747,13 @@ impl Scripts {
                 }
                 _ => {}
             }
+            let python = first.ends_with("python") || first.ends_with("python3");
+            if python && let Some(module) = rest.iter().skip_while(|word| *word != "-m").nth(1) {
+                let module = directory.join(module.replace('.', "/"));
+                self.add_file(&module.with_extension("py"));
+                self.add_file(&module.join("__main__.py"));
+            }
+            let shell = SHELLS.contains(&first.as_str());
             let interpreted = INTERPRETERS.contains(&first.as_str());
             for (index, word) in words.iter().enumerate() {
                 let is_script = Path::new(word)
@@ -726,14 +771,87 @@ impl Scripts {
                 {
                     continue;
                 }
-                let path = directory.join(word);
-                if let Some(text) = self.add_file(&path)
-                    && (word.ends_with(".sh")
-                        || text.starts_with("#!/bin/sh")
-                        || text.starts_with("#!/usr/bin/env bash")
-                        || text.starts_with("#!/bin/bash"))
-                {
+                let mut path = directory.join(word);
+                // Node finds `scripts/run.js` when it is asked for `scripts/run`.
+                if first == "node" && !path.exists() {
+                    path = ["js", "mjs", "cjs"]
+                        .iter()
+                        .map(|extension| directory.join(format!("{word}.{extension}")))
+                        .find(|path| path.is_file())
+                        .unwrap_or(path);
+                }
+                let Some(text) = self.add_file(&path) else {
+                    continue;
+                };
+                let shebang = text.lines().next().filter(|line| line.starts_with("#!"));
+                // What a shell is given, or what starts itself without saying by what, is shell.
+                let is_shell = word.ends_with(".sh")
+                    || word.ends_with(".bash")
+                    || (shell && index > 0)
+                    || match shebang {
+                        Some(line) => line.split(['/', ' ']).any(|name| SHELLS.contains(&name)),
+                        None => index == 0 && !is_script,
+                    };
+                if is_shell {
+                    let folder = path.parent().unwrap_or(&directory).to_string_lossy();
+                    let text = OWN_FOLDER.replace_all(&text, regex::NoExpand(&folder));
                     self.follow(&text, &directory, depth + 1);
+                }
+            }
+        }
+    }
+
+    fn follow_recipes(&mut self, tool: &str, words: &[String], directory: &Path, depth: usize) {
+        let mut directory = directory.to_path_buf();
+        let mut file = None;
+        let mut words = words.iter();
+        while let Some(word) = words.next() {
+            match word.as_str() {
+                "-f" | "--file" | "--justfile" => file = words.next(),
+                flag => {
+                    let target = match flag {
+                        "-C" | "--directory" => words.next().map(String::as_str),
+                        _ => flag.strip_prefix("-C"),
+                    };
+                    directory = directory.join(target.unwrap_or_default());
+                }
+            }
+        }
+        let names = match file {
+            Some(file) => vec![file.as_str()],
+            None if tool == "make" => vec!["GNUmakefile", "makefile", "Makefile"],
+            None => vec!["justfile", "Justfile"],
+        };
+        for name in names {
+            if let Some(text) = self.add_file(&directory.join(name)) {
+                let recipes: Vec<&str> = text
+                    .lines()
+                    .filter(|line| line.starts_with([' ', '\t']))
+                    .map(|line| line.trim_start_matches([' ', '\t', '@', '-']))
+                    .collect();
+                self.follow(&recipes.join("\n"), &directory, depth + 1);
+            }
+        }
+    }
+
+    /// A package manager's own settings can name the program, the shell or the hooks it runs.
+    fn follow_settings(&mut self, manager: &str, directory: &Path) {
+        let names: &[&str] = match manager {
+            "npm" => &[".npmrc"],
+            "pnpm" => &[".npmrc", ".pnpmfile.cjs", "pnpm-workspace.yaml"],
+            "yarn" => &[".yarnrc.yml", ".yarnrc"],
+            _ => &["bunfig.toml", ".npmrc"],
+        };
+        let repository = self.repository.clone();
+        let inside = |folder: &&Path| folder.starts_with(&repository);
+        for folder in directory.ancestors().take_while(inside) {
+            for name in names {
+                let Some(text) = self.add_file(&folder.join(name)) else {
+                    continue;
+                };
+                let separators = |c: char| c.is_whitespace() || "=:\"'[]{},".contains(c);
+                for value in text.split(separators).filter(|value| !value.is_empty()) {
+                    self.add_file(&folder.join(value));
                 }
             }
         }
@@ -757,6 +875,7 @@ impl Scripts {
                 names.push(word.as_str());
             }
         }
+        self.follow_settings(manager, &directory);
         let first = names.first().copied();
         let installs = matches!(first, Some("ci" | "install" | "i" | "add"))
             || (first.is_none() && manager == "yarn");
@@ -795,7 +914,18 @@ impl Scripts {
         for package in packages {
             let scripts = package_scripts(&package);
             let folder = package.parent().unwrap_or(directory).to_path_buf();
-            for name in [format!("pre{name}"), name.to_owned(), format!("post{name}")] {
+            // `run-s test:*` and the like name several scripts at once.
+            let named = |script: &&String| match name.split_once('*') {
+                Some((start, end)) => {
+                    script.starts_with(start) && script.ends_with(end.trim_start_matches('*'))
+                }
+                None => *script == name,
+            };
+            let around = scripts
+                .keys()
+                .filter(named)
+                .flat_map(|name| [format!("pre{name}"), name.clone(), format!("post{name}")]);
+            for name in around {
                 if let Some(script) = scripts.get(&name) {
                     let key = format!("{}#{name}", self.relative(&package));
                     self.found.insert(key, script.clone().into_bytes());
@@ -866,12 +996,17 @@ pub enum Prepared {
     Ready(Secrets),
     /// The install command failed (`FR-SETUP-03.AC5`).
     InstallFailed(CommandResult),
+    /// A script behind the install command changed since it was approved. The libraries were not
+    /// installed.
+    InstallChanged,
 }
 
 /// Copies the listed ignored files into the worktree and installs the libraries.
 pub async fn prepare(
     worktree: &Path,
     project: &Project,
+    packages: &Path,
+    unreadable: &[PathBuf],
     stop: CancellationToken,
 ) -> Result<Prepared> {
     let setup = &project.setup;
@@ -888,8 +1023,16 @@ pub async fn prepare(
         "The install command has not been approved"
     );
     let directory = worktree.join(&project.app_dir);
-    let mut head = ConfinedCommand::project("git rev-parse HEAD".to_owned(), directory.clone());
-    head.reach = Reach::LoopbackOnly;
+    let confined = |line: &str, directory: &Path| {
+        let mut command = ConfinedCommand::project(
+            line.to_owned(),
+            directory.to_path_buf(),
+            packages.to_path_buf(),
+        );
+        command.unreadable = unreadable.to_vec();
+        command
+    };
+    let head = confined("git rev-parse HEAD", &directory);
     let head = commands::run(head, String::new(), stop.clone()).await?;
     ensure!(
         head.exit_code == Some(0),
@@ -901,33 +1044,45 @@ pub async fn prepare(
 
     // Submodules are fetched by a command of their own. It has to write into the repository's git
     // directory, which the libraries' own install scripts must not be able to do.
-    let mut steps = Vec::new();
+    let mut submodules = None;
     let mut rest = install.command.as_str();
     if let Some(after) = rest.strip_prefix(SUBMODULE_UPDATE)
         && (after.is_empty() || after.starts_with(" && "))
         && worktree.join(".gitmodules").exists()
     {
-        let mut command =
-            ConfinedCommand::project(SUBMODULE_UPDATE.to_owned(), worktree.to_path_buf());
+        let mut command = confined(SUBMODULE_UPDATE, worktree);
         let modules = submodules_directory(worktree, &project.root)?;
         command.writable.push(modules);
         command
             .environment
             .extend(submodule_settings(worktree, &project.root)?);
-        steps.push(command);
+        submodules = Some(command);
         rest = after.strip_prefix(" && ").unwrap_or_default();
     }
-    if !rest.is_empty() {
-        let mut command = ConfinedCommand::project(rest.to_owned(), directory);
-        command.writable.push(worktree.to_path_buf());
-        steps.push(command);
+    let step = async |mut command: ConfinedCommand| {
+        command.reach = Reach::Internet;
+        let mut result = commands::run(command, commit.clone(), stop.clone()).await?;
+        if result.exit_code == Some(0) {
+            return anyhow::Ok(None);
+        }
+        // The person approved, and can edit, the whole line.
+        result.command = install.command.clone();
+        result.output_tail = secrets.mask(&result.output_tail);
+        Ok(Some(result))
+    };
+    if let Some(command) = submodules
+        && let Some(result) = step(command).await?
+    {
+        return Ok(Prepared::InstallFailed(result));
     }
-    for step in steps {
-        let mut result = commands::run(step, commit.clone(), stop.clone()).await?;
-        if result.exit_code != Some(0) {
-            // The person approved, and can edit, the whole line.
-            result.command = install.command.clone();
-            result.output_tail = secrets.mask(&result.output_tail);
+    // Asked once the submodules are there, because their scripts count too.
+    if !is_still_approved(&directory, install).await {
+        return Ok(Prepared::InstallChanged);
+    }
+    if !rest.is_empty() {
+        let mut command = confined(rest, &directory);
+        command.writable.push(worktree.to_path_buf());
+        if let Some(result) = step(command).await? {
             return Ok(Prepared::InstallFailed(result));
         }
     }

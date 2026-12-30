@@ -21,7 +21,8 @@ const OUTPUT_LINES: usize = 200;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
     LoopbackOnly,
-    /// Only for a command the person approved.
+    /// Only for the install and after-merge commands that the person approved. Tests are written by
+    /// agents, so they get `LoopbackOnly`.
     Internet,
 }
 
@@ -30,10 +31,17 @@ pub struct ConfinedCommand {
     /// Run by `/bin/sh -c`.
     pub command: String,
     pub directory: PathBuf,
-    /// Besides `directory` and the package manager caches.
+    /// Besides `directory` and `packages`. The `.git` at the root of any of them stays read-only.
     pub writable: Vec<PathBuf>,
-    /// On top of the short list that `agent_sandbox` keeps from Moon's own environment. Nothing
-    /// else is inherited: no `NODE_*`, no `SSL_CERT_*`, no vendor keys.
+    /// Where this project's package managers keep what they download, instead of in the home
+    /// directory. Writable, and named to them by `package_environment`.
+    pub packages: PathBuf,
+    /// Besides `Surroundings::unreadable`: `secret_files_in` of every checkout Studio knows, except
+    /// the one the command runs in.
+    pub unreadable: Vec<PathBuf>,
+    /// On top of the short list that `agent_sandbox` keeps from Moon's own environment, and of
+    /// `package_environment`. Nothing else is inherited: no `NODE_*`, no `SSL_CERT_*`, no vendor
+    /// keys.
     pub environment: BTreeMap<String, String>,
     pub reach: Reach,
     pub limit: Duration,
@@ -41,17 +49,83 @@ pub struct ConfinedCommand {
 
 impl ConfinedCommand {
     /// The install, test or after-merge command that the person approved for a project. `CI=1`
-    /// stops test runners from waiting for changes.
-    pub fn project(command: String, directory: PathBuf) -> Self {
+    /// stops test runners from waiting for changes. A command that has to download sets `reach`.
+    pub fn project(command: String, directory: PathBuf, packages: PathBuf) -> Self {
         Self {
             command,
             directory,
             writable: Vec::new(),
+            packages,
+            unreadable: Vec::new(),
             environment: BTreeMap::from([("CI".to_owned(), "1".to_owned())]),
-            reach: Reach::Internet,
+            reach: Reach::LoopbackOnly,
             limit: PROJECT_COMMAND_LIMIT,
         }
     }
+}
+
+/// Where each package manager is told to keep its files, inside `packages`.
+const PACKAGE_FOLDERS: &[(&str, &str)] = &[
+    ("npm_config_cache", "npm"),
+    ("npm_config_devdir", "node-gyp"),
+    ("npm_config_store_dir", "pnpm/store"),
+    ("npm_config_cache_dir", "pnpm/cache"),
+    ("npm_config_state_dir", "pnpm/state"),
+    ("pnpm_config_store_dir", "pnpm/store"),
+    ("pnpm_config_cache_dir", "pnpm/cache"),
+    ("pnpm_config_state_dir", "pnpm/state"),
+    ("YARN_CACHE_FOLDER", "yarn/cache"),
+    ("YARN_GLOBAL_FOLDER", "yarn/global"),
+    ("COREPACK_HOME", "corepack"),
+    ("BUN_INSTALL_CACHE_DIR", "bun"),
+    ("CARGO_HOME", "cargo"),
+    ("GOPATH", "go"),
+    ("GOMODCACHE", "go/pkg/mod"),
+    ("GOCACHE", "go-build"),
+    ("PIP_CACHE_DIR", "pip"),
+    ("UV_CACHE_DIR", "uv/cache"),
+    ("UV_PYTHON_INSTALL_DIR", "uv/python"),
+    ("UV_TOOL_DIR", "uv/tools"),
+    ("POETRY_CACHE_DIR", "poetry/cache"),
+    ("POETRY_DATA_DIR", "poetry/data"),
+    ("CYPRESS_CACHE_FOLDER", "cypress"),
+    ("PUPPETEER_CACHE_DIR", "puppeteer"),
+];
+
+/// The variables that point each package manager at its own folder in `packages`. Absolute paths,
+/// so both systems get the same.
+pub fn package_environment(packages: &Path) -> BTreeMap<String, String> {
+    PACKAGE_FOLDERS
+        .iter()
+        .map(|(name, folder)| {
+            let folder = packages.join(folder).to_string_lossy().into_owned();
+            ((*name).to_owned(), folder)
+        })
+        .collect()
+}
+
+/// The `.env*` and key files of these checkouts, as absolute paths. Files that do not exist are
+/// left out, so ask again before every run.
+pub fn secret_files_in(checkouts: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for checkout in checkouts {
+        found.extend(
+            secret_files(checkout)
+                .iter()
+                .map(|file| checkout.join(file)),
+        );
+    }
+    // A link that leads nowhere has nothing to hide, and nothing can be mounted over it.
+    found.retain(|path| path.exists());
+    found
+}
+
+/// The nearest directory up from `directory` that holds a `.git`, or `directory` itself.
+pub(crate) fn repository_root(directory: &Path) -> &Path {
+    directory
+        .ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .unwrap_or(directory)
 }
 
 /// `commit` goes into the result, so a stale result can be told from a fresh one. The output is
@@ -65,12 +139,15 @@ pub async fn run(
     stop: CancellationToken,
 ) -> Result<CommandResult> {
     let policy = policy(&command)?;
-    let mut secrets = Secrets::in_directory(&command.directory);
-    for directory in &command.writable {
+    // The app may live in a folder of a repository whose secret files are at the top.
+    let mut secrets = Secrets::in_directory(repository_root(&command.directory));
+    for directory in command.writable.iter().chain([&command.directory]) {
         secrets.0.extend(Secrets::in_directory(directory).0);
     }
+    let mut environment = package_environment(&command.packages);
+    environment.extend(command.environment);
     let mut arguments = Vec::new();
-    for (name, value) in &command.environment {
+    for (name, value) in &environment {
         ensure!(
             !name.is_empty() && !name.contains('='),
             "{name:?} is not a name for a variable"
@@ -114,109 +191,52 @@ pub async fn run(
     })
 }
 
-/// Where package managers keep what they download, under the home directory.
-const CACHES: &[&str] = &[
-    ".cache",
-    ".local/share",
-    ".npm",
-    ".yarn",
-    ".bun",
-    ".cargo",
-    // Not all of `go`, where older layouts keep the person's own source.
-    "go/pkg",
-    ".config/go",
-];
-
-/// macOS has its own places. Not the whole of `Library/Caches`, where other apps keep theirs.
-const MAC_CACHES: &[&str] = &[
-    "Library/Caches/Yarn",
-    "Library/Caches/pnpm",
-    "Library/Caches/pip",
-    "Library/Caches/pypoetry",
-    "Library/Caches/go-build",
-    "Library/pnpm",
-    "Library/Application Support/pypoetry",
-];
-
-/// Directories inside the caches whose contents the person's computer runs on its own, which would
-/// let a confined command leave something behind to run unconfined.
-const STARTS_PROGRAMS: &[&str] = &[
-    ".bun/bin",
-    ".yarn/bin",
-    ".local/share/applications",
-    ".local/share/dbus-1",
-    ".local/share/systemd",
-];
-/// Files that do the same. Creating them empty would change what Cargo reads: it prefers `config`
-/// to `config.toml`.
-const STARTS_PROGRAMS_IN_CARGO_HOME: &[&str] = &["config.toml", "config", "env"];
-
 fn policy(command: &ConfinedCommand) -> Result<SandboxPolicy> {
     let surroundings = Surroundings::current()?;
     let home = surroundings
         .home
         .canonicalize()
         .context("Cannot open the home directory")?;
-    let directory = command
-        .directory
-        .canonicalize()
-        .with_context(|| format!("Cannot open {}", command.directory.display()))?;
-    let mut writable = vec![directory.clone()];
-    for path in &command.writable {
-        writable.push(
-            path.canonicalize()
-                .with_context(|| format!("Cannot open {}", path.display()))?,
+    std::fs::create_dir_all(&command.packages)
+        .with_context(|| format!("Cannot create {}", command.packages.display()))?;
+    let mut writable = Vec::new();
+    for path in [&command.directory, &command.packages]
+        .into_iter()
+        .chain(&command.writable)
+    {
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("Cannot open {}", path.display()))?;
+        ensure!(
+            !home.starts_with(&path),
+            "{} holds the home directory, which commands may not write to",
+            path.display()
         );
+        writable.push(path);
     }
+    let directory = writable.first().cloned().context("no directory")?;
 
-    let cargo_home = surroundings
-        .variables
-        .get(std::ffi::OsStr::new("CARGO_HOME"))
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| home.join(".cargo"));
-    let mut caches: Vec<PathBuf> = CACHES.iter().map(|path| home.join(path)).collect();
-    caches.push(cargo_home.clone());
-    if cfg!(target_os = "macos") {
-        caches.extend(MAC_CACHES.iter().map(|path| home.join(path)));
-    }
-    for cache in caches {
-        // The sandbox cannot create these, because what holds them is read-only there.
-        if let Err(error) = std::fs::create_dir_all(&cache) {
-            log::warn!("Cannot create {}: {error}", cache.display());
-            continue;
-        }
-        let cache = cache.canonicalize()?;
-        // A cache that links to the home directory or above it would open everything.
-        if !home.starts_with(&cache) {
-            writable.push(cache);
-        }
-    }
-
-    let directories = STARTS_PROGRAMS
-        .iter()
-        .map(|path| home.join(path))
-        .chain([cargo_home.join("bin")]);
     let mut read_only = Vec::new();
-    for directory in directories {
+    for root in &writable {
+        let git = root.join(".git");
+        // A link could be replaced by another one, even with what it leads to protected.
+        ensure!(
+            !git.is_symlink(),
+            "{} is a link, so Moon cannot protect it",
+            git.display()
+        );
         // Linux can only protect what exists.
-        match std::fs::create_dir_all(&directory) {
-            Ok(()) => read_only.push(directory),
-            Err(error) => log::warn!("Cannot create {}: {error}", directory.display()),
+        if cfg!(target_os = "macos") || git.exists() {
+            read_only.push(git);
         }
     }
-    read_only.extend(
-        STARTS_PROGRAMS_IN_CARGO_HOME
-            .iter()
-            .map(|name| cargo_home.join(name))
-            // Linux can only protect what exists.
-            .filter(|path| cfg!(target_os = "macos") || path.exists()),
-    );
 
+    let mut unreadable = surroundings.unreadable();
+    unreadable.extend(command.unreadable.iter().cloned());
     Ok(SandboxPolicy {
         writable,
         read_only_within_writable: read_only,
-        unreadable: surroundings.unreadable(),
+        unreadable,
         readable: vec![directory],
         cargo_target: None,
         network: match command.reach {

@@ -12,8 +12,8 @@ use agent_spi::{CancellationToken, SandboxCapabilities};
 use futures::executor::block_on;
 use studio_core::model::{CommandResult, Project, ProjectCommand, ProjectId, ProjectSetup};
 use studio_engine::{
-    commands::{self, ConfinedCommand, Reach, Secrets},
-    project_setup::{Prepared, fingerprint, guess_commands, prepare},
+    commands::{self, ConfinedCommand, Reach, Secrets, secret_files_in},
+    project_setup::{Prepared, fingerprint, guess_commands, is_still_approved, prepare},
 };
 
 /// Not in `/tmp`, which the Linux sandbox replaces.
@@ -49,13 +49,20 @@ fn sandbox_available() -> bool {
     true
 }
 
+/// A command whose package folder is inside the folder that it runs in.
+fn confined(script: &str, directory: impl Into<PathBuf>) -> ConfinedCommand {
+    let directory = directory.into();
+    let packages = directory.join("packages");
+    ConfinedCommand::project(script.to_owned(), directory, packages)
+}
+
+fn try_run(command: ConfinedCommand) -> anyhow::Result<CommandResult> {
+    let stop = CancellationToken::new();
+    block_on(commands::run(command, "abc".to_owned(), stop))
+}
+
 fn run(command: ConfinedCommand) -> CommandResult {
-    block_on(commands::run(
-        command,
-        "abc".to_owned(),
-        CancellationToken::new(),
-    ))
-    .expect("command")
+    try_run(command).expect("command")
 }
 
 fn guessed(files: &[(&str, &str)], app_dir: &str) -> [Option<String>; 3] {
@@ -344,9 +351,9 @@ fn fr_ses_05_ac3_the_result_keeps_the_last_200_lines_masked_with_ci_set() {
     }
     let (_directory, root) = scratch();
     write(&root, &[(".env", "TOKEN=s3cr3t-value\n")]);
-    let result = run(ConfinedCommand::project(
-        "seq 1 300; cat .env >&2; echo \"CI=$CI\"; echo made > made; exit 3".to_owned(),
-        root.clone(),
+    let result = run(confined(
+        "seq 1 300; cat .env >&2; echo \"CI=$CI\"; echo made > made; exit 3",
+        &root,
     ));
     assert_eq!(result.exit_code, Some(3));
     assert_eq!(result.commit, "abc");
@@ -367,7 +374,7 @@ fn fr_ses_05_ac2_running_out_of_time_is_not_a_failing_exit() {
         return;
     }
     let (_directory, root) = scratch();
-    let mut command = ConfinedCommand::project("echo started; sleep 60".to_owned(), root);
+    let mut command = confined("echo started; sleep 60", root);
     command.limit = Duration::from_secs(1);
     let result = run(command);
     assert_eq!(result.exit_code, None);
@@ -393,22 +400,15 @@ fn pp_06_a_command_writes_only_where_it_was_told() {
         ],
     );
     let script = "echo x > ../outside/file; echo x > ../extra/file; \
-                  (touch \"$HOME/moon-planted\") && echo home-is-writable && rm \"$HOME/moon-planted\"; \
-                  (touch \"${CARGO_HOME:-$HOME/.cargo}/bin/planted\") && echo cargo-bin-is-writable; true";
-    let mut command = ConfinedCommand::project(script.to_owned(), root.join("project"));
+                  mkdir -p \"$CARGO_HOME\" && echo x > \"$CARGO_HOME/kept\"; true";
+    let mut command = confined(script, root.join("project"));
     command.writable.push(root.join("extra"));
-    command.reach = Reach::LoopbackOnly;
+    assert_eq!(command.reach, Reach::LoopbackOnly);
     let result = run(command);
     assert_eq!(read(root.join("outside/file")), "original");
     assert_eq!(read(root.join("extra/file")), "x\n");
-    assert!(
-        !result
-            .output_tail
-            .lines()
-            .any(|line| line.ends_with("-is-writable")),
-        "{}",
-        result.output_tail
-    );
+    let kept = read(root.join("project/packages/cargo/kept"));
+    assert_eq!(kept, "x\n", "{result:?}");
 }
 
 fn helper(name: &str) -> Command {
@@ -418,12 +418,192 @@ fn helper(name: &str) -> Command {
 }
 
 #[test]
-#[ignore = "a process that pp_06_a_command_inherits_nothing_from_moon starts"]
-fn helper_environment() {
+fn pp_06_a_command_changes_nothing_under_the_home_directory() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    let kept = [
+        "home/.local/share/claude/versions/2.1.0",
+        "home/.cache/p10k-instant-prompt-me.zsh",
+        "home/.config/go/env",
+        "home/.local/share/pnpm/store/index",
+    ];
+    write(&root, &kept.map(|path| (path, "original")));
+    write(&root, &[("project/file", "")]);
+    let script = "for f in .local/share/claude/versions/2.1.0 .cache/p10k-instant-prompt-me.zsh \
+                  .config/go/env .local/share/pnpm/git .cargo/config.toml .zshrc Library/pnpm/git; \
+                  do mkdir -p \"$(dirname \"$HOME/$f\")\"; echo changed > \"$HOME/$f\"; done; true";
+    let output = helper("helper_script")
+        .env("HOME", root.join("home"))
+        .env("HELPER_DIRECTORY", root.join("project"))
+        .env("HELPER_SCRIPT", script)
+        .output()
+        .expect("helper");
+    assert!(output.status.success());
+    for path in kept {
+        assert_eq!(read(root.join(path)), "original", "{path}");
+    }
+    for path in [".local/share/pnpm/git", ".cargo", ".zshrc", "Library"] {
+        assert!(!root.join("home").join(path).exists(), "{path}");
+    }
+}
+
+#[test]
+fn pp_06_a_command_leaves_git_directories_as_they_were() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    repository(&root, &[]);
+    let project = root.join("project");
+    let worktree = root.join("worktree");
+    let config = read(project.join(".git/config"));
+    let link = read(worktree.join(".git"));
+    std::fs::create_dir(root.join("other")).expect("directory");
+
+    // The after-merge command runs in the person's checkout.
+    let script = "echo x > .git/hooks/pre-commit; git config core.fsmonitor ./x; mv .git moved; \
+                  echo x > made; true";
+    let result = run(confined(script, &project));
+    assert_eq!(read(project.join("made")), "x\n", "{}", result.output_tail);
+    run(confined("echo x > .git; rm -f .git; true", &worktree));
+    let script = "echo x > ../project/.git/hooks/post-commit; true";
+    let mut command = confined(script, root.join("other"));
+    command.writable.push(project.clone());
+    run(command);
+
+    assert_eq!(read(project.join(".git/config")), config);
+    assert_eq!(read(worktree.join(".git")), link);
+    assert!(!project.join(".git/hooks/pre-commit").exists());
+    assert!(!project.join(".git/hooks/post-commit").exists());
+
+    symlink(project.join(".git"), root.join("other/.git")).expect("link");
+    assert!(try_run(confined("true", root.join("other"))).is_err());
+}
+
+#[test]
+fn pp_06_the_secret_files_of_other_checkouts_cannot_be_read() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    write(
+        &root,
+        &[("other/.env", "TOKEN=other-value\n"), ("project/file", "")],
+    );
+    let hidden = secret_files_in(&[root.join("other"), root.join("missing")]);
+    assert_eq!(hidden, [root.join("other/.env")]);
+    let mut command = confined("tr a-z A-Z < ../other/.env; true", root.join("project"));
+    command.unreadable = hidden;
+    let result = run(command);
+    assert!(!result.output_tail.contains("OTHER-VALUE"), "{result:?}");
+}
+
+#[test]
+fn sbr_23_keys_at_the_top_are_masked_when_the_app_is_in_a_folder() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    write(
+        &root,
+        &[(".env", "TOKEN=s3cr3t-value\n"), ("apps/web/file", "")],
+    );
+    let result = run(confined("cat ../../.env", root.join("apps/web")));
+    assert_eq!(result.output_tail, "TOKEN=[secret]");
+}
+
+#[test]
+fn fr_perm_02_ac3_the_fingerprint_follows_scripts_however_they_are_reached() {
+    let t = r#""test":"true""#;
+    let reached: [(&str, &str, &str); 17] = [
+        ("", "node scripts/run", "scripts/run.js"),
+        (
+            "",
+            "(cd c && npm test) && (cd s && npm test)",
+            "s/package.json",
+        ),
+        (
+            r#""test":"sh root.sh""#,
+            "(cd c && npm test) && npm test",
+            "root.sh",
+        ),
+        (r#""test":"run-s t:*","t:a":"sh a.sh""#, "npm test", "a.sh"),
+        (
+            r#""test":"concurrently npm:u","u":"sh a.sh""#,
+            "npm test",
+            "a.sh",
+        ),
+        (r#""b":"sh a.sh""#, "timeout -s KILL 60 npm run b", "a.sh"),
+        ("", "make -C sub test", "sub/Makefile"),
+        ("", "python3 -m tools.check", "tools/check.py"),
+        ("", "sh scripts/ci.sh", "scripts/build.sh"),
+        ("", "sh scripts/up.sh", "a.sh"),
+        ("", "bash scripts/ci", "scripts/build.sh"),
+        ("", "./scripts/ci", "scripts/build.sh"),
+        (t, "yarn run test", ".yarn/y.cjs"),
+        (t, "npm test", ".npmrc"),
+        (t, "npm test", "shell.js"),
+        (t, "pnpm test", ".pnpmfile.cjs"),
+        (r#""a":"npm run b","b":"sh a.sh""#, "npm run a", "a.sh"),
+    ];
+    let fingerprints = |scripts: &str, command: &str, changed: &str| {
+        let (_directory, root) = scratch();
+        write(
+            &root,
+            &[
+                ("package.json", &package(scripts)),
+                ("c/package.json", &package(t)),
+                ("s/package.json", &package(t)),
+                ("scripts/ci.sh", "cd \"$(dirname \"$0\")\"\nsh build.sh\n"),
+                (
+                    "scripts/up.sh",
+                    "cd \"$(git rev-parse --show-toplevel)\" && sh a.sh\n",
+                ),
+                ("scripts/ci", "sh scripts/build.sh\n"),
+                ("scripts/build.sh", "true\n"),
+                ("scripts/run.js", "1\n"),
+                ("test/index.js", "1\n"),
+                ("a.sh", "true\n"),
+                ("root.sh", "true\n"),
+                ("shell.js", "1\n"),
+                ("sub/Makefile", "test:\n\ttrue\n"),
+                ("tools/check.py", "1\n"),
+                (".yarnrc.yml", "yarnPath: .yarn/y.cjs\n"),
+                (".yarn/y.cjs", "1\n"),
+                (".npmrc", "script-shell=./shell.js\n"),
+                (".pnpmfile.cjs", "1\n"),
+            ],
+        );
+        let before = block_on(fingerprint(&root, command)).expect("fingerprint");
+        let new = if changed.ends_with("package.json") {
+            package(r#""test":"echo changed""#)
+        } else {
+            "changed\n".to_owned()
+        };
+        write(&root, &[(changed, &new)]);
+        let after = block_on(fingerprint(&root, command)).expect("fingerprint");
+        (before, after)
+    };
+    for (scripts, command, changed) in reached {
+        let (before, after) = fingerprints(scripts, command, changed);
+        assert_ne!(before, after, "{command} -> {changed}");
+    }
+
+    // Agents may change tests, and a test that the runner finds by itself is not the command's.
+    let (before, after) = fingerprints(r#""test":"node test""#, "npm test", "test/index.js");
+    assert_eq!(before, after);
+}
+
+#[test]
+#[ignore = "a process that tests which change Moon's environment start"]
+fn helper_script() {
     let Ok(directory) = std::env::var("HELPER_DIRECTORY") else {
         return;
     };
-    let mut command = ConfinedCommand::project("env".to_owned(), directory.into());
+    let script = std::env::var("HELPER_SCRIPT").expect("script");
+    let mut command = confined(&script, directory);
     command
         .environment
         .insert("PORT".to_owned(), "4000".to_owned());
@@ -442,15 +622,18 @@ fn pp_06_a_command_inherits_nothing_from_moon() {
         "SSL_CERT_FILE",
         "ANTHROPIC_API_KEY",
     ];
-    let mut command = helper("helper_environment");
-    command.env("HELPER_DIRECTORY", &root);
+    let mut command = helper("helper_script");
+    command
+        .env("HELPER_DIRECTORY", &root)
+        .env("HELPER_SCRIPT", "env");
     for name in hidden {
         command.env(name, "from-moon");
     }
     let output = command.output().expect("helper");
     let text = String::from_utf8_lossy(&output.stdout);
+    let cargo_home = format!("CARGO_HOME={}", root.join("packages/cargo").display());
     assert!(
-        text.contains("PORT=4000") && text.contains("CI=1"),
+        text.contains("PORT=4000") && text.contains("CI=1") && text.contains(&cargo_home),
         "{text}"
     );
     for name in hidden {
@@ -553,12 +736,19 @@ fn repository(root: &Path, files: &[(&str, &str)]) -> Project {
     }
 }
 
+/// Approves `command` as the install command, as it is in the person's checkout.
 fn install(project: &mut Project, command: &str) {
     project.setup.approved_at = Some(Default::default());
     project.setup.install = Some(ProjectCommand {
         command: command.to_owned(),
-        fingerprint: String::new(),
+        fingerprint: block_on(fingerprint(&project.root, command)).expect("fingerprint"),
     });
+}
+
+fn prepared(worktree: &Path, project: &Project) -> anyhow::Result<Prepared> {
+    let packages = worktree.with_file_name("packages");
+    let stop = CancellationToken::new();
+    block_on(prepare(worktree, project, &packages, &[], stop))
 }
 
 #[test]
@@ -567,37 +757,49 @@ fn fr_setup_03_ac2_prepare_copies_the_listed_files_and_installs() {
         return;
     }
     let (_directory, root) = scratch();
-    let mut project = repository(&root, &[(".gitignore", ".env*\n")]);
+    let mut project = repository(&root, &[(".gitignore", ".env*\n"), ("setup.sh", "true\n")]);
     write(
         &project.root,
         &[(".env", "TOKEN=s3cr3t-value\n"), (".env.other", "")],
     );
     project.setup.copied_files = vec![".env".into()];
-    install(&mut project, "cat .env > installed");
+    install(
+        &mut project,
+        "cat .env > installed; echo \"offline=$CARGO_NET_OFFLINE\" > network",
+    );
     let worktree = root.join("worktree");
-    let prepare_again =
-        |project: &Project| block_on(prepare(&worktree, project, CancellationToken::new()));
 
-    let prepared = prepare_again(&project).expect("prepare");
-    let Prepared::Ready(secrets) = prepared else {
-        panic!("{prepared:?}");
+    let result = prepared(&worktree, &project).expect("prepare");
+    let Prepared::Ready(secrets) = result else {
+        panic!("{result:?}");
     };
+    assert_eq!(read(worktree.join("network")), "offline=\n");
     assert_eq!(secrets.mask("s3cr3t-value"), "[secret]");
     assert_eq!(read(worktree.join("installed")), "TOKEN=s3cr3t-value\n");
     assert!(!worktree.join(".env.other").exists());
 
     // Covers: FR-SETUP-03.AC5
     install(&mut project, "cat .env; false");
-    let prepared = prepare_again(&project).expect("prepare");
-    let Prepared::InstallFailed(result) = prepared else {
-        panic!("{prepared:?}");
+    let result = prepared(&worktree, &project).expect("prepare");
+    let Prepared::InstallFailed(result) = result else {
+        panic!("{result:?}");
     };
     assert_eq!(result.output_tail, "TOKEN=[secret]");
     assert_eq!(result.command, "cat .env; false");
     assert_eq!(result.commit.len(), 40);
 
+    // Covers: FR-PERM-02.AC3
+    install(&mut project, "sh setup.sh && echo ran > ran");
+    let approved = project.setup.install.clone().expect("install");
+    assert!(block_on(is_still_approved(&worktree, &approved)));
+    write(&worktree, &[("setup.sh", "false\n")]);
+    assert!(!block_on(is_still_approved(&worktree, &approved)));
+    let result = prepared(&worktree, &project).expect("prepare");
+    assert!(matches!(result, Prepared::InstallChanged), "{result:?}");
+    assert!(!worktree.join("ran").exists());
+
     project.setup.approved_at = None;
-    assert!(prepare_again(&project).is_err());
+    assert!(prepared(&worktree, &project).is_err());
 }
 
 #[test]
@@ -640,9 +842,8 @@ fn helper_submodules() {
         &mut project,
         "git submodule update --init --recursive && cat vendored/code > installed && ! touch \"$(git -C vendored rev-parse --git-dir)/planted\"",
     );
-    let prepared =
-        block_on(prepare(&worktree, &project, CancellationToken::new())).expect("prepare");
-    assert!(matches!(prepared, Prepared::Ready(_)), "{prepared:?}");
+    let result = prepared(&worktree, &project).expect("prepare");
+    assert!(matches!(result, Prepared::Ready(_)), "{result:?}");
     assert_eq!(read(worktree.join("installed")), "code");
 }
 
@@ -722,7 +923,9 @@ fn helper_installs() {
         let directory = root.join(tool);
         std::fs::create_dir_all(&directory).expect("directory");
         write(&directory, files);
-        let mut command = ConfinedCommand::project(script.to_owned(), directory);
+        let mut command =
+            ConfinedCommand::project(script.to_owned(), directory, root.join("packages"));
+        command.reach = Reach::Internet;
         command.environment.extend(
             PROXY
                 .iter()
@@ -760,12 +963,16 @@ fn an_install_with_an_empty_home_stays_inside_the_caches() {
     }
     let output = command.output().expect("helper");
     let text = String::from_utf8_lossy(&output.stdout);
-    let mut report = text.to_string();
-    for entry in std::fs::read_dir(&home).expect("home").flatten() {
-        report.push_str(&format!("in the empty home: {:?}\n", entry.file_name()));
-    }
+    // Directories do not count: the sandbox's own probe, which runs as Moon, makes the cache one.
+    let found = Command::new("find")
+        .arg(&home)
+        .args(["!", "-type", "d"])
+        .output()
+        .expect("find");
+    let left = String::from_utf8_lossy(&found.stdout);
+    let report = format!("{text}left in the empty home: {left:?}\n");
     // libtest hides what a passing test prints, and a tool that is not installed
     // is skipped, so the log would not say what this test has covered.
     std::io::Write::write_all(&mut std::io::stderr(), report.as_bytes()).expect("stderr");
-    assert!(output.status.success(), "{text}");
+    assert!(output.status.success() && left.is_empty(), "{report}");
 }

@@ -801,26 +801,23 @@ mod tests {
             assert!(connects(own.parse().expect("an address")), "{own}");
         }
 
-        // Linux has a network of its own to listen in. macOS has the computer's, and one computer
-        // cannot show what another one can reach.
-        #[cfg(target_os = "linux")]
-        {
-            let listener = std::net::TcpListener::bind(("0.0.0.0", 0)).expect("listen");
-            listener.set_nonblocking(true).expect("nonblocking");
-            let port = listener.local_addr().expect("address").port();
-            let written = std::env::var("PORT_FILE").expect("a file for the port");
-            std::fs::write(written, port.to_string()).expect("write the port");
-            // Nothing tells a listener that no one is coming, so it waits longer than the other
-            // side takes to try.
-            let started = std::time::Instant::now();
-            while started.elapsed() < Duration::from_secs(4) {
-                assert!(
-                    listener.accept().is_err(),
-                    "the network reached the command"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
+        // Linux has a network of its own to listen in, so nobody outside reaches it. macOS has the
+        // computer's, where the computer has to reach it, as the person does to see the app. One
+        // computer cannot show what another one can reach.
+        let listener = std::net::TcpListener::bind(("0.0.0.0", 0)).expect("listen");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("address").port();
+        let written = std::env::var("PORT_FILE").expect("a file for the port");
+        std::fs::write(written, port.to_string()).expect("write the port");
+        // Nothing tells a listener that no one is coming, so it waits longer than the other side
+        // takes to try.
+        let started = std::time::Instant::now();
+        let mut visited = false;
+        while !visited && started.elapsed() < Duration::from_secs(4) {
+            visited = listener.accept().is_ok();
+            std::thread::sleep(Duration::from_millis(20));
         }
+        assert_eq!(visited, cfg!(target_os = "macos"), "visit");
         println!("loopback only");
     }
 
@@ -869,15 +866,21 @@ mod tests {
             ..SandboxPolicy::default()
         };
 
-        // Someone on the network tries to reach what the command listens on, once the command,
-        // which shares nothing else with this test, has written its port to a file.
-        let intruder = std::thread::spawn(move || {
+        // Once the command has written its port to a file, someone tries to reach it: on Linux
+        // from the network, on macOS from this computer.
+        let local = std::net::Ipv4Addr::LOCALHOST.into();
+        let visitor = if cfg!(target_os = "macos") {
+            local
+        } else {
+            address
+        };
+        let visit = std::thread::spawn(move || {
             for _ in 0..500 {
                 if let Some(port) = std::fs::read_to_string(&port_file)
                     .ok()
                     .and_then(|port| port.parse().ok())
                 {
-                    connects(std::net::SocketAddr::new(address, port));
+                    connects(std::net::SocketAddr::new(visitor, port));
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -890,7 +893,7 @@ mod tests {
             SandboxLimits::default(),
         ))
         .expect("command");
-        intruder.join().expect("intruder");
+        visit.join().expect("visit");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.exit_code == Some(0) && stdout.contains("loopback only"),
