@@ -80,6 +80,14 @@ pub(crate) struct Args {
     #[arg(hide = true)]
     pub(crate) askpass: Option<String>,
 
+    /// Relays between a CLI on stdio and Moon Studio's tools on a socket.
+    #[arg(long, hide = true, value_name = "SOCKET")]
+    pub(crate) studio_tools: Option<std::path::PathBuf>,
+
+    /// Waits for stdin to close, then ends the processes of this Moon Studio instance.
+    #[arg(long, hide = true, value_name = "INSTANCE")]
+    pub(crate) studio_reaper: Option<String>,
+
     #[arg(long, hide = true)]
     pub(crate) dump_all_actions: bool,
 

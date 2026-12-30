@@ -330,6 +330,14 @@ fn probe() -> SandboxCapabilities {
     SandboxCapabilities::Unavailable
 }
 
+/// The processes that run under a Seatbelt profile which denies reading `denied` and allows
+/// reading `allowed`. Both files must exist. A process cannot leave its sandbox, so this finds it
+/// after it has lost its parent, group and environment.
+#[cfg(target_os = "macos")]
+pub fn processes_in_sandbox(denied: &Path, allowed: &Path) -> Result<Vec<libc::pid_t>> {
+    platform::processes_in_marked_sandbox(denied, allowed)
+}
+
 /// Other programs can remove a socket between Moon listing it and the sandbox hiding it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const START_ATTEMPTS: usize = 5;
