@@ -656,11 +656,9 @@ pub(super) fn handle_control_request(
                 | agent_harness::PermissionDecision::AllowAlways(_) => {
                     allow_response(req.request.input)
                 }
-                agent_harness::PermissionDecision::Deny { reason } => deny_response(
-                    reason
-                        .as_deref()
-                        .unwrap_or("The user declined this action."),
-                ),
+                agent_harness::PermissionDecision::Deny { reason } => {
+                    deny_response(reason.as_deref().unwrap_or("The user declined this action."))
+                }
                 agent_harness::PermissionDecision::Cancelled => {
                     if cancel.is_cancelled() {
                         return;
