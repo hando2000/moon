@@ -760,9 +760,12 @@ fn an_install_with_an_empty_home_stays_inside_the_caches() {
     }
     let output = command.output().expect("helper");
     let text = String::from_utf8_lossy(&output.stdout);
-    println!("{text}");
+    let mut report = text.to_string();
     for entry in std::fs::read_dir(&home).expect("home").flatten() {
-        println!("in the empty home: {:?}", entry.file_name());
+        report.push_str(&format!("in the empty home: {:?}\n", entry.file_name()));
     }
+    // libtest hides what a passing test prints, and a tool that is not installed
+    // is skipped, so the log would not say what this test has covered.
+    std::io::Write::write_all(&mut std::io::stderr(), report.as_bytes()).expect("stderr");
     assert!(output.status.success(), "{text}");
 }
