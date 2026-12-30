@@ -1,7 +1,5 @@
 //! The working copy that one event is worked out on.
 
-use std::collections::BTreeMap;
-
 use super::{Effect, Ignored, Limits, NewIds, Transition};
 use crate::board::{Board, Change};
 use crate::config::{MoonTask, StepAction, StepSetup};
@@ -32,6 +30,14 @@ macro_rules! rows {
         pub fn $name_mut(&mut self, id: $id) -> Result<&mut $row, Ignored> {
             self.board.$table.get_mut(&id).ok_or(GONE)
         }
+    )*};
+}
+
+macro_rules! changed {
+    ($before:ident, $after:ident, $changes:ident, $($table:ident: $change:ident),*) => {$(
+        let rows = $after.$table.into_iter();
+        let rows = rows.filter(|(id, row)| $before.$table.get(id) != Some(row));
+        $changes.extend(rows.map(|(_, row)| Change::$change(row)));
     )*};
 }
 
@@ -72,45 +78,11 @@ impl<'a> Draft<'a> {
         // Parents come before children, and an old card is closed before a new one opens: the
         // database checks both within the transaction.
         let mut changes = Vec::new();
-        changed(
-            &before.projects,
-            after.projects,
-            Change::Project,
-            &mut changes,
-        );
-        changed(&before.threads, after.threads, Change::Thread, &mut changes);
-        changed(
-            &before.messages,
-            after.messages,
-            Change::Message,
-            &mut changes,
-        );
+        changed!(before, after, changes, projects: Project, threads: Thread, messages: Message);
         changes.extend(self.other_changes);
-        changed(
-            &before.sessions,
-            after.sessions,
-            Change::Session,
-            &mut changes,
-        );
-        changed(
-            &before.step_runs,
-            after.step_runs,
-            Change::StepRun,
-            &mut changes,
-        );
-        changed(
-            &before.agent_runs,
-            after.agent_runs,
-            Change::AgentRun,
-            &mut changes,
-        );
-        changed(&before.cards, after.cards, Change::Card, &mut changes);
-        changed(
-            &before.requirements,
-            after.requirements,
-            Change::Requirement,
-            &mut changes,
-        );
+        changed!(before, after, changes, sessions: Session, step_runs: StepRun);
+        changed!(before, after, changes, agent_runs: AgentRun, cards: Card);
+        changed!(before, after, changes, requirements: Requirement);
         changes.extend(removed);
         Transition {
             changes,
@@ -264,18 +236,4 @@ impl<'a> Draft<'a> {
         );
         id
     }
-}
-
-fn changed<K: Ord, V: PartialEq>(
-    before: &BTreeMap<K, V>,
-    after: BTreeMap<K, V>,
-    change: fn(V) -> Change,
-    changes: &mut Vec<Change>,
-) {
-    changes.extend(
-        after
-            .into_iter()
-            .filter(|(id, row)| before.get(id) != Some(row))
-            .map(|(_, row)| change(row)),
-    );
 }
