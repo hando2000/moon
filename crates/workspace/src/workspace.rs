@@ -5289,6 +5289,7 @@ impl Workspace {
         let panes = self.center.panes();
         if let Some(pane) = panes.get(action.0).map(|p| (*p).clone()) {
             window.focus(&pane.focus_handle(cx), cx);
+            self.leave_center_layer(window, cx);
         } else {
             self.split_and_clone(self.active_pane.clone(), SplitDirection::Right, window, cx)
                 .detach();
@@ -5346,34 +5347,37 @@ impl Workspace {
         )
     }
 
-    pub fn activate_next_pane(&mut self, window: &mut Window, cx: &mut App) {
+    pub fn activate_next_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panes = self.center.panes();
         if let Some(ix) = panes.iter().position(|pane| **pane == self.active_pane) {
             let next_ix = (ix + 1) % panes.len();
             let next_pane = panes[next_ix].clone();
             window.focus(&next_pane.focus_handle(cx), cx);
+            self.leave_center_layer(window, cx);
         }
     }
 
-    pub fn activate_previous_pane(&mut self, window: &mut Window, cx: &mut App) {
+    pub fn activate_previous_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panes = self.center.panes();
         if let Some(ix) = panes.iter().position(|pane| **pane == self.active_pane) {
             let prev_ix = cmp::min(ix.wrapping_sub(1), panes.len() - 1);
             let prev_pane = panes[prev_ix].clone();
             window.focus(&prev_pane.focus_handle(cx), cx);
+            self.leave_center_layer(window, cx);
         }
     }
 
-    pub fn activate_last_pane(&mut self, window: &mut Window, cx: &mut App) {
+    pub fn activate_last_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let last_pane = self.center.last_pane();
         window.focus(&last_pane.focus_handle(cx), cx);
+        self.leave_center_layer(window, cx);
     }
 
     pub fn activate_pane_in_direction(
         &mut self,
         direction: SplitDirection,
         window: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) {
         use ActivateInDirectionTarget as Target;
         enum Origin {
@@ -5457,6 +5461,9 @@ impl Workspace {
             _ => None,
         };
 
+        if target.is_some() {
+            self.leave_center_layer(window, cx);
+        }
         match target {
             Some(ActivateInDirectionTarget::Pane(pane)) => {
                 let pane = pane.read(cx);
@@ -7373,6 +7380,7 @@ impl Workspace {
             )
             .on_action(cx.listener(|workspace, _: &FocusCenterPane, window, cx| {
                 workspace.focus_center_pane(window, cx);
+                workspace.leave_center_layer(window, cx);
             }))
             .on_action(cx.listener(Workspace::clear_bookmarks))
             .on_action(cx.listener(Workspace::cancel))
@@ -7537,7 +7545,10 @@ impl Workspace {
         }
 
         if let Some(maximized) = self.maximized_pane.take() {
-            if maximized.upgrade().as_ref() == Some(&self.active_pane) {
+            // Under a center layer it is not on screen, so this shows it rather than restore it.
+            if maximized.upgrade().as_ref() == Some(&self.active_pane)
+                && self.shown_center_layer().is_none()
+            {
                 cx.notify();
                 return;
             }
@@ -7545,6 +7556,7 @@ impl Workspace {
 
         self.maximized_pane = Some(self.active_pane.downgrade());
         window.focus(&self.active_pane.focus_handle(cx), cx);
+        self.leave_center_layer(window, cx);
         cx.notify();
     }
 
