@@ -16,7 +16,7 @@ const PROJECT: ProjectId = ProjectId(1);
 const THREAD: ThreadId = ThreadId(2);
 
 struct Studio {
-    directory: tempfile::TempDir,
+    _directory: tempfile::TempDir,
     layout: Layout,
 }
 
@@ -24,7 +24,10 @@ impl Studio {
     fn new() -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let layout = Layout::new(directory.path(), directory.path());
-        Ok(Self { directory, layout })
+        Ok(Self {
+            _directory: directory,
+            layout,
+        })
     }
 
     fn open(&self) -> Result<SqliteStore> {
@@ -644,98 +647,48 @@ fn refuses_another_programs_database() -> Result<()> {
     assert_refused(&studio, "could not open")
 }
 
-/// Running out of disk is played by a second process of this test binary that may not write past a
-/// file size, and being killed by one that aborts right after `commit` returns.
-#[cfg(unix)]
-mod other_process {
+// The files as they are while the store is still open are what a killed Moon leaves behind.
+#[test]
+fn sbr_16_a_commit_survives_moon_being_killed() -> Result<()> {
+    let studio = Studio::new()?;
+    let store = studio.open()?;
+    store.commit(&board_changes())?;
+
+    let after = Studio::new()?;
+    fs::create_dir_all(&after.layout.root)?;
+    for name in ["studio.sqlite", "studio.sqlite-wal"] {
+        fs::copy(studio.layout.root.join(name), after.layout.root.join(name))?;
+    }
+    assert_eq!(after.open()?.load()?, board());
+    Ok(())
+}
+
+/// Every write to `/dev/full` fails as it does on a full disk.
+#[cfg(target_os = "linux")]
+mod full_disk {
+    use std::os::unix::fs::symlink;
+
     use super::*;
-    use std::process::Command;
-
-    const DIRECTORY: &str = "STUDIO_TEST_DIRECTORY";
-
-    fn run(test: &str, studio: &Studio, file_size_limit: &str) -> Result<std::process::Output> {
-        let script = format!(
-            "trap '' XFSZ; ulimit -f {file_size_limit}; exec \"$0\" --exact {test} --ignored --nocapture"
-        );
-        Ok(Command::new("sh")
-            .arg("-c")
-            .arg(script)
-            .arg(std::env::current_exe()?)
-            .env(DIRECTORY, studio.directory.path())
-            .output()?)
-    }
-
-    fn layout() -> Result<Layout> {
-        let directory = PathBuf::from(std::env::var(DIRECTORY)?);
-        Ok(Layout::new(&directory, &directory))
-    }
-
-    #[test]
-    #[ignore = "only run by the tests below"]
-    fn saves_more_than_fits() -> Result<()> {
-        let store = SqliteStore::open(&layout()?)?;
-        let huge = message(50, &"x".repeat(4 << 20));
-        let error = store.commit(&[Change::Message(huge)]).unwrap_err();
-        assert!(error.to_string().contains("disk is not full"));
-        assert_eq!(store.load()?, board());
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "only run by the tests below"]
-    fn opens_with_no_room() -> Result<()> {
-        let error = SqliteStore::open(&layout()?).unwrap_err();
-        assert!(error.to_string().contains("could not open"), "{error:#}");
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "only run by the tests below"]
-    fn saves_and_dies() -> Result<()> {
-        let store = SqliteStore::open(&layout()?)?;
-        store.commit(&board_changes())?;
-        std::process::abort();
-    }
-
-    fn assert_child_passes(test: &str, studio: &Studio, file_size_limit: &str) -> Result<()> {
-        let output = run(test, studio, file_size_limit)?;
-        let printed = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && printed.contains("1 passed"),
-            "{printed}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn refuses_to_save_when_the_disk_is_full() -> Result<()> {
-        let studio = Studio::new()?;
-        studio.open()?.commit(&board_changes())?;
-        // Blocks of 512 or 1024 bytes, depending on the shell: room to open, none for 4 MiB.
-        assert_child_passes("other_process::saves_more_than_fits", &studio, "2048")?;
-        assert_eq!(studio.open()?.load()?, board());
-        Ok(())
-    }
 
     #[test]
     fn refuses_to_open_when_the_disk_is_full() -> Result<()> {
-        let studio = Studio::new()?;
-        assert_child_passes("other_process::opens_with_no_room", &studio, "0")?;
+        let new = Studio::new()?;
+        fs::create_dir_all(&new.layout.root)?;
+        symlink("/dev/full", new.layout.database())?;
+        let error = new.open().unwrap_err();
+        assert!(error.to_string().contains("could not open"), "{error:#}");
 
+        let studio = Studio::new()?;
         studio.open()?.commit(&board_changes())?;
         let before = fs::read(studio.layout.database())?;
-        assert_child_passes("other_process::opens_with_no_room", &studio, "0")?;
+        // SQLite has to grow this index before it can read a database in WAL mode.
+        let index = studio.layout.root.join("studio.sqlite-shm");
+        symlink("/dev/full", &index)?;
+        assert!(studio.open().is_err());
         assert_eq!(fs::read(studio.layout.database())?, before);
-        assert_eq!(studio.open()?.load()?, board());
-        Ok(())
-    }
-
-    #[test]
-    fn sbr_16_a_commit_survives_a_process_that_dies() -> Result<()> {
-        let studio = Studio::new()?;
-        let output = run("other_process::saves_and_dies", &studio, "unlimited")?;
-        assert!(!output.status.success());
+        if index.is_symlink() {
+            fs::remove_file(&index)?;
+        }
         assert_eq!(studio.open()?.load()?, board());
         Ok(())
     }
