@@ -1,6 +1,7 @@
 //! The message field.
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -18,14 +19,14 @@ use studio_core::model::{ModelChoice, ProjectId, ThreadId};
 use ui::{ContextMenu, IconPosition, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*};
 use util::ResultExt as _;
 
-use crate::parts::{file_label, model_icon, model_label};
+use crate::parts::{file_label, model_icon, model_label, sized_text};
 
 pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 const MAX_LINES: usize = 10;
 
 /// Which field a draft belongs to: the chat of a project, or one of its threads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DraftKey {
     pub project: ProjectId,
     pub thread: Option<ThreadId>,
@@ -153,6 +154,8 @@ pub struct Composer {
     key: Option<DraftKey>,
     /// The draft of this field as this window last read or wrote it.
     saved: Draft,
+    /// The last draft this window itself wrote for each field.
+    written: BTreeMap<DraftKey, Draft>,
     /// Waits for a pause in typing before the draft is written.
     save: Option<Task<()>>,
     attachments: Vec<PathBuf>,
@@ -194,6 +197,7 @@ impl Composer {
             directory,
             key: None,
             saved: Draft::default(),
+            written: BTreeMap::new(),
             save: None,
             attachments: Vec::new(),
             error: None,
@@ -308,12 +312,16 @@ impl Composer {
             text: self.editor.read(cx).text(cx),
             attachments: self.attachments.clone(),
         };
+        let file = key.file(&self.directory);
         // A window that only showed a draft must not write over what another one wrote since.
-        if draft != self.saved
-            && write_draft(&key.file(&self.directory), &draft)
-                .log_err()
-                .is_some()
-        {
+        // But a send from another window takes the file away, and what was typed here and is
+        // still on screen has to go back.
+        let taken = !file.exists() && self.written.get(&key) == Some(&draft);
+        let changed = draft != self.saved || taken;
+        // Nor may sending here take away words of another window that this one never showed.
+        let theirs = draft == Draft::default() && read_draft(&file) != self.saved;
+        if changed && (theirs || write_draft(&file, &draft).log_err().is_some()) {
+            self.written.insert(key, draft.clone());
             self.saved = draft;
         }
     }
@@ -579,11 +587,8 @@ impl Render for Composer {
             .child(div().px(px(2.)).child(self.editor.clone()))
             .when_some(self.error.clone(), |this, error| {
                 this.child(
-                    div()
-                        .debug_selector(|| "studio-attachment-error".into())
-                        .text_size(rems_from_px(12_f32))
-                        .text_color(cx.theme().status().error)
-                        .child(error),
+                    sized_text(12., cx.theme().status().error, error)
+                        .debug_selector(|| "studio-attachment-error".into()),
                 )
             })
             .child(
@@ -747,17 +752,64 @@ mod tests {
         assert_eq!(text(&composer, cx), "ready to go");
     }
 
+    /// Two windows of one project, A and B, share the draft on disk. In a row they take turns:
+    /// `=` types words over what is there, `~` types them and goes on before they are saved,
+    /// `!` sends, `-` looks at another project, `+` comes back, `x` closes, `Q` quits all of Moon.
     #[gpui::test]
-    fn fr_chat_01_ac4_a_window_that_typed_nothing_keeps_the_draft(cx: &mut TestAppContext) {
-        let directory = init("windows", cx);
-        let (idle, _, first) = open(directory.clone(), cx);
-        let mut first = first.clone();
-        let (written, _, second) = open(directory.clone(), &mut first);
-        second.simulate_input("a long thought");
-        // Closing a window saves its draft the way a change of project does.
-        set_key(&written, None, second);
-        set_key(&idle, None, &mut first);
-        assert_eq!(read_draft(&KEY.file(&directory)).text, "a long thought");
+    fn fr_chat_01_ac4_two_windows_of_one_project_keep_unsent_words(cx: &mut TestAppContext) {
+        let table = [
+            // A window that typed nothing writes nothing, whoever leaves first.
+            ("A=a B- B+ Bx Ax", "a"),
+            ("A=a Ax Bx", "a"),
+            ("A~a Bx Ax", "a"),
+            // Words still on a screen stay when the other window sends from the same field,
+            // even when they are the words that were sent.
+            ("A=a B=q B! A-", "a"),
+            ("A=a B- B+ B=q B! Ax", "a"),
+            ("A=a A- A+ B=q B! Ax", "a"),
+            ("A=a B- B+ B! Ax", "a"),
+            ("A=a B=b A! B-", "b"),
+            ("A=a B=b B- A! Ax", "b"),
+            ("A=a B- B+ A=c B! Bx", "c"),
+            // What was sent does not come back.
+            ("A=a B- B+ A! Bx Ax", ""),
+            ("A=a A- B- B+ B! A+ Ax", ""),
+            ("A=a A! B=b B! Ax Bx", ""),
+            ("A~a A! Ax Bx", ""),
+            // One draft for both: what is saved last wins, also over a window that has left.
+            ("A=a B=b Ax Bx", "b"),
+            ("A=a B=b Bx Ax", "b"),
+            ("A=a A- B=q B! A+", ""),
+            // Quitting saves as leaving does. Last, because it ends the app.
+            ("A=a B=q B! AQ", "a"),
+        ];
+        for (number, (script, left)) in table.into_iter().enumerate() {
+            let directory = init(&format!("windows-{number}"), cx);
+            let (a, _, first) = open(directory.clone(), cx);
+            let mut first = first.clone();
+            let (b, _, second) = open(directory.clone(), &mut first);
+            let mut windows = [(b, second.clone()), (a, first)];
+            for step in script.split(' ') {
+                let (name, step) = step.split_at(1);
+                let (composer, cx) = &mut windows[usize::from(name == "A")];
+                let (action, words) = step.split_at(1);
+                match action {
+                    "=" | "~" => composer.update_in(cx, |composer, window, cx| {
+                        composer.set_text(words, window, cx)
+                    }),
+                    "!" => composer.update_in(cx, |composer, window, cx| composer.send(window, cx)),
+                    "-" => set_key(composer, Some(OTHER), cx),
+                    "+" => set_key(composer, Some(KEY), cx),
+                    "Q" => cx.quit(),
+                    _ => set_key(composer, None, cx),
+                }
+                if action == "=" {
+                    cx.executor().advance_clock(SAVE_DELAY);
+                }
+                cx.run_until_parked();
+            }
+            assert_eq!(read_draft(&KEY.file(&directory)).text, left, "{script}");
+        }
     }
 
     #[gpui::test]

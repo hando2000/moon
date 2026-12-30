@@ -8,7 +8,7 @@ use ui::prelude::*;
 
 use crate::{
     layer::Page,
-    parts::{Status, section_label, status_color, status_mark, thread_status},
+    parts::{Status, section_label, sized_text, status_color, status_mark, thread_status},
 };
 
 pub const SIDEBAR_WIDTH: f32 = 240.;
@@ -108,6 +108,11 @@ fn page_row(page: Page, scene: &SidebarScene, cx: &App) -> AnyElement {
         ),
     };
     let selected = scene.page == page;
+    let color = if selected {
+        colors.text
+    } else {
+        colors.text_muted
+    };
     let on_action = scene.on_action.clone();
     h_flex()
         .id(selector)
@@ -121,21 +126,12 @@ fn page_row(page: Page, scene: &SidebarScene, cx: &App) -> AnyElement {
         .cursor_pointer()
         .when(selected, |this| this.bg(colors.element_selected))
         .hover(|style| style.bg(cx.theme().colors().element_hover))
-        .child(Icon::new(icon).size(IconSize::Small).color(if selected {
-            Color::Default
-        } else {
-            Color::Muted
-        }))
         .child(
-            div()
-                .text_size(rems_from_px(13_f32))
-                .text_color(if selected {
-                    colors.text
-                } else {
-                    colors.text_muted
-                })
-                .child(name),
+            Icon::new(icon)
+                .size(IconSize::Small)
+                .color(Color::Custom(color)),
         )
+        .child(sized_text(13., color, name))
         .on_click(move |_, window, cx| on_action(&SidebarAction::ShowPage(page), window, cx))
         .into_any_element()
 }
@@ -162,12 +158,11 @@ fn group(
                     .px(px(8.))
                     .justify_between()
                     .child(section_label(label, cx))
-                    .child(
-                        div()
-                            .text_size(rems_from_px(11_f32))
-                            .text_color(colors.text_placeholder)
-                            .child(threads.len().to_string()),
-                    ),
+                    .child(sized_text(
+                        11.,
+                        colors.text_placeholder,
+                        threads.len().to_string(),
+                    )),
             )
             .children(threads.iter().map(|row| {
                 let id = row.thread.0 as usize;
@@ -196,19 +191,17 @@ fn group(
                         v_flex()
                             .min_w_0()
                             .child(
-                                div()
+                                sized_text(13., colors.text, row.name.clone())
                                     .truncate()
-                                    .text_size(rems_from_px(13_f32))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors.text)
-                                    .child(row.name.clone()),
+                                    .font_weight(FontWeight::MEDIUM),
                             )
                             .child(
-                                div()
-                                    .truncate()
-                                    .text_size(rems_from_px(12_f32))
-                                    .text_color(status_color(&row.status, cx))
-                                    .child(row.status.label.clone()),
+                                sized_text(
+                                    12.,
+                                    status_color(row.status.mark, cx),
+                                    row.status.label.clone(),
+                                )
+                                .truncate(),
                             ),
                     )
                     .on_click(move |_, window, cx| {

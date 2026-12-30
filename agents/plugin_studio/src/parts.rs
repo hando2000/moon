@@ -226,8 +226,8 @@ pub fn status_mark(id: impl Into<ElementId>, mark: Mark, cx: &App) -> AnyElement
         .into_any_element()
 }
 
-pub fn status_color(status: &Status, cx: &App) -> Hsla {
-    if status.mark == Mark::NeedsYou {
+pub fn status_color(mark: Mark, cx: &App) -> Hsla {
+    if mark == Mark::NeedsYou {
         cx.theme().moon().accent_agent_text
     } else {
         cx.theme().colors().text_muted
@@ -240,13 +240,20 @@ pub fn status_chip(id: impl Into<ElementId>, status: &Status, cx: &App) -> AnyEl
         .gap(px(6.))
         .items_center()
         .child(status_mark(id, status.mark, cx))
-        .child(
-            div()
-                .text_size(rems_from_px(12_f32))
-                .text_color(status_color(status, cx))
-                .child(status.label.clone()),
-        )
+        .child(sized_text(
+            12.,
+            status_color(status.mark, cx),
+            status.label.clone(),
+        ))
         .into_any_element()
+}
+
+/// A run of text in one of the screens' sizes and colors.
+pub(crate) fn sized_text(size: f32, color: Hsla, text: impl IntoElement) -> Div {
+    div()
+        .text_size(rems_from_px(size))
+        .text_color(color)
+        .child(text)
 }
 
 /// The capitals above a group, such as "SESSIONS".
@@ -268,12 +275,7 @@ pub fn person_block(text: SharedString, attachments: &[SharedString], cx: &App) 
         .border_l_2()
         .border_color(cx.theme().moon().accent_human)
         .child(section_label(ui_text::text!("You"), cx))
-        .child(
-            div()
-                .text_size(rems_from_px(14_f32))
-                .text_color(colors.text)
-                .child(text),
-        )
+        .child(sized_text(14., colors.text, text))
         .when(!attachments.is_empty(), |this| {
             this.child(
                 h_flex()
@@ -313,12 +315,7 @@ pub fn main_agent_block(text: SharedString, cx: &App) -> Div {
                 .child(section_label(ui_text::text!("Main Agent"), cx).text_color(color)),
         )
         .when(!text.is_empty(), |this| {
-            this.child(
-                div()
-                    .text_size(rems_from_px(14_f32))
-                    .text_color(cx.theme().colors().text)
-                    .child(text),
-            )
+            this.child(sized_text(14., cx.theme().colors().text, text))
         })
 }
 
@@ -438,29 +435,21 @@ pub fn pane_header(
             this.child(status_mark("studio-pane-mark", status.mark, cx))
         })
         .child(
-            div()
+            sized_text(13., colors.text, title)
                 .min_w_0()
                 .truncate()
-                .text_size(rems_from_px(13_f32))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.text)
-                .child(title),
+                .font_weight(FontWeight::MEDIUM),
         )
-        .when_some(number, |this, number| {
-            this.child(
-                div()
-                    .text_size(rems_from_px(12_f32))
-                    .text_color(colors.text_placeholder)
-                    .child(format!("#{number}")),
-            )
-        })
+        .children(
+            number.map(|number| sized_text(12., colors.text_placeholder, format!("#{number}"))),
+        )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .text_size(rems_from_px(12_f32))
                 .when_some(status, |this, status| {
-                    this.text_color(status_color(status, cx))
+                    this.text_color(status_color(status.mark, cx))
                         .child(status.label.clone())
                 }),
         )
@@ -640,21 +629,19 @@ pub fn session_row(row: &SessionRow, open: bool, handler: &SessionHandler, cx: &
         .items_center()
         .child(status_mark(("studio-session-mark", index), row.mark, cx))
         .child(
-            div()
+            sized_text(13., colors.text, studio_name(row.studio))
                 .flex_none()
-                .text_size(rems_from_px(13_f32))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.text)
-                .child(studio_name(row.studio)),
+                .font_weight(FontWeight::MEDIUM),
         )
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(rems_from_px(12_f32))
-                .text_color(colors.text_placeholder)
-                .children(row.summary.clone()),
+            sized_text(
+                12.,
+                colors.text_placeholder,
+                row.summary.clone().unwrap_or_default(),
+            )
+            .flex_1()
+            .min_w_0()
+            .truncate(),
         )
         .when_some(row.file.clone(), |this, file| {
             this.child(
@@ -663,17 +650,7 @@ pub fn session_row(row: &SessionRow, open: bool, handler: &SessionHandler, cx: &
                     .on_click(on(SessionAction::OpenFile)),
             )
         })
-        .child(
-            div()
-                .flex_none()
-                .text_size(rems_from_px(12_f32))
-                .text_color(if row.mark == Mark::NeedsYou {
-                    cx.theme().moon().accent_agent_text
-                } else {
-                    colors.text_muted
-                })
-                .child(row.trailing.clone()),
-        )
+        .child(sized_text(12., status_color(row.mark, cx), row.trailing.clone()).flex_none())
         .when(row.detail.is_some(), |this| {
             this.cursor_pointer().on_click(on(SessionAction::Toggle))
         });
@@ -694,11 +671,8 @@ pub fn session_row(row: &SessionRow, open: bool, handler: &SessionHandler, cx: &
                             .justify_between()
                             .gap(px(8.))
                             .child(
-                                div()
-                                    .min_w_0()
-                                    .text_size(rems_from_px(12_f32))
-                                    .text_color(colors.text_placeholder)
-                                    .child(detail.reads.clone()),
+                                sized_text(12., colors.text_placeholder, detail.reads.clone())
+                                    .min_w_0(),
                             )
                             .child(
                                 Button::new(

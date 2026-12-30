@@ -15,7 +15,10 @@ use util::ResultExt as _;
 use crate::{
     composer::{Composer, ComposerEvent, DraftKey},
     layer::CardContent,
-    parts::{self, Status, file_label, message_block, project_name, status_mark, thread_status},
+    parts::{
+        self, Status, file_label, message_block, project_name, sized_text, status_mark,
+        thread_status,
+    },
 };
 
 const COLUMN_WIDTH: f32 = 720.;
@@ -230,6 +233,11 @@ pub struct ChatScene {
 fn card_line_element(line: &CardLine, handler: &ChatHandler, cx: &App) -> AnyElement {
     let colors = cx.theme().colors();
     let moon = cx.theme().moon();
+    let (mark, background) = if line.open {
+        (parts::Mark::NeedsYou, moon.accent_agent_subtle)
+    } else {
+        (parts::Mark::Done, colors.panel_background)
+    };
     h_flex()
         .id(("studio-card-line", line.card.0 as usize))
         .debug_selector(|| "studio-card-line".into())
@@ -239,19 +247,11 @@ fn card_line_element(line: &CardLine, handler: &ChatHandler, cx: &App) -> AnyEle
         .gap(px(8.))
         .items_center()
         .rounded(px(8.))
-        .bg(if line.open {
-            moon.accent_agent_subtle
-        } else {
-            colors.panel_background
-        })
+        .bg(background)
         .text_size(rems_from_px(13_f32))
         .child(status_mark(
             ("studio-card-mark", line.card.0 as usize),
-            if line.open {
-                parts::Mark::NeedsYou
-            } else {
-                parts::Mark::Done
-            },
+            mark,
             cx,
         ))
         .child(
@@ -272,11 +272,8 @@ fn card_line_element(line: &CardLine, handler: &ChatHandler, cx: &App) -> AnyEle
             this.cursor_pointer()
                 .when(line.open, |this| {
                     this.child(
-                        div()
-                            .flex_none()
-                            .text_size(rems_from_px(12_f32))
-                            .text_color(colors.text_muted)
-                            .child(ui_text::text!("Open beside")),
+                        sized_text(12., colors.text_muted, ui_text::text!("Open beside"))
+                            .flex_none(),
                     )
                 })
                 .on_click(emit(handler, ChatAction::OpenThread(thread)))
@@ -321,30 +318,25 @@ fn thread_rows(row: &ChatRow, handler: &ChatHandler, cx: &App) -> Option<AnyElem
                                 cx,
                             ))
                             .child(
-                                div()
+                                sized_text(13., colors.text, thread.name.clone())
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .text_size(rems_from_px(13_f32))
-                                    .text_color(colors.text)
-                                    .child(thread.name.clone()),
+                                    .truncate(),
                             )
                             .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(rems_from_px(12_f32))
-                                    .text_color(parts::status_color(&thread.status, cx))
-                                    .child(thread.status.label.clone()),
+                                sized_text(
+                                    12.,
+                                    parts::status_color(thread.status.mark, cx),
+                                    thread.status.label.clone(),
+                                )
+                                .flex_none(),
                             ),
                     )
                     .when(thread.show_reason, |this| {
                         this.child(
-                            div()
+                            sized_text(12., colors.text_muted, thread.reason.clone())
                                 .debug_selector(|| "studio-route-reason".into())
-                                .pl(px(20.))
-                                .text_size(rems_from_px(12_f32))
-                                .text_color(colors.text_muted)
-                                .child(thread.reason.clone()),
+                                .pl(px(20.)),
                         )
                     })
             }))
@@ -396,12 +388,11 @@ fn row_element(
                             .debug_selector(|| "studio-failed".into())
                             .gap(px(8.))
                             .items_center()
-                            .child(
-                                div()
-                                    .text_size(rems_from_px(12_f32))
-                                    .text_color(cx.theme().status().error)
-                                    .child(ui_text::text!("Main Agent could not read this.")),
-                            )
+                            .child(sized_text(
+                                12.,
+                                cx.theme().status().error,
+                                ui_text::text!("Main Agent could not read this."),
+                            ))
                             .child(
                                 Button::new(
                                     ("studio-try-again", message),
@@ -440,13 +431,7 @@ fn not_ready_block(not_ready: &NotReady, cx: &App) -> AnyElement {
         .border_1()
         .border_color(colors.border)
         .bg(colors.panel_background)
-        .child(
-            div()
-                .min_w_0()
-                .text_size(rems_from_px(13_f32))
-                .text_color(colors.text)
-                .child(not_ready.sentence.clone()),
-        )
+        .child(sized_text(13., colors.text, not_ready.sentence.clone()).min_w_0())
         .child(
             Button::new("studio-not-ready-button", not_ready.button.clone())
                 .style(ButtonStyle::Filled)

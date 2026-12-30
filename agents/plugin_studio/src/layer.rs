@@ -17,7 +17,8 @@ use crate::{
     composer::{Composer, ComposerEvent, DraftKey},
     parts::{
         SessionAction, SessionHandler, main_agent_block, message_block, pane_header, person_block,
-        section_label, session_row, session_rows, studio_file, studio_name, thread_status,
+        section_label, session_row, session_rows, sized_text, studio_file, studio_name,
+        thread_status,
     },
     sidebar::{SIDEBAR_WIDTH, SidebarAction, SidebarScene, groups, render_sidebar},
 };
@@ -427,12 +428,11 @@ impl StudioLayer {
                                 .bg(colors.panel_background)
                                 .children(sessions),
                         )
-                        .children(skipped.into_iter().map(|line| {
-                            div()
-                                .text_size(rems_from_px(12_f32))
-                                .text_color(colors.text_placeholder)
-                                .child(line)
-                        })),
+                        .children(
+                            skipped
+                                .into_iter()
+                                .map(|line| sized_text(12., colors.text_placeholder, line)),
+                        ),
                 )
             })
     }
@@ -536,11 +536,7 @@ impl Render for StudioLayer {
         let width = window.viewport_size().width;
         let narrow = width < px(NARROW_WINDOW);
         let room = (width - px(SIDEBAR_WIDTH)).max(px(0.));
-        let pane_width = if narrow {
-            room.min(px(PANE_WIDTH))
-        } else {
-            (room / 2.).min(px(PANE_WIDTH))
-        };
+        let pane_width = if narrow { room } else { room / 2. }.min(px(PANE_WIDTH));
         let pane = self.pane.map(|target| self.render_pane(target, window, cx));
         // The other pages are not built yet.
         let page = (self.page == Page::Chat).then(|| self.chat.clone());
