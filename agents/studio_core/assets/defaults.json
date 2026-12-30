@@ -1,10 +1,432 @@
 {
-  "studios": [],
-  "agents": [],
+  "studios": [
+    {
+      "kind": "research",
+      "purpose": "Finds out if an idea is worth building",
+      "when_to_use": "The idea is rough, or you ask if something is worth doing.",
+      "rules": [
+        "Keep it under one page",
+        "Name every source"
+      ],
+      "steps": [
+        {
+          "name": "Compare what exists",
+          "action": {
+            "kind": "agents",
+            "agent": "Researcher",
+            "copies": 2,
+            "instruction": "Look for apps that already do this. Say what they get wrong.",
+            "does": "review_only"
+          }
+        },
+        {
+          "name": "Write the findings",
+          "action": {
+            "kind": "agents",
+            "agent": "Product Manager",
+            "copies": 1,
+            "instruction": "Say if it is worth building, what to do differently and how big it is.",
+            "does": "write_document"
+          }
+        }
+      ],
+      "when_finished": "ask_if_built"
+    },
+    {
+      "kind": "plan",
+      "purpose": "Decides what gets built and how to check it",
+      "when_to_use": "Something new gets built, or something behaves differently.",
+      "rules": [
+        "One sentence per requirement, each with a check"
+      ],
+      "steps": [
+        {
+          "name": "Write requirements",
+          "action": {
+            "kind": "agents",
+            "agent": "Product Manager",
+            "copies": 1,
+            "instruction": "Use the words of the request. Do not add features. Say what is left out.",
+            "does": "write_document"
+          }
+        },
+        {
+          "name": "Check requirements",
+          "action": {
+            "kind": "agents",
+            "agent": "Reviewer",
+            "copies": 1,
+            "instruction": "Read them like the person who has to build this. Stop at anything that can be read in two ways.",
+            "does": "review_only"
+          },
+          "check": {
+            "sends_back_to": {
+              "kind": "step",
+              "name": "Write requirements"
+            },
+            "at_most": 2
+          }
+        }
+      ],
+      "when_finished": "go_on"
+    },
+    {
+      "kind": "solution_design",
+      "purpose": "Decides how it is built: data, parts and risks",
+      "when_to_use": "It needs new data, a new library or service, or the parts of the app have to talk to each other in a new way.",
+      "rules": [
+        "The simplest approach that meets PRD.md",
+        "Give a reason for every new library"
+      ],
+      "steps": [
+        {
+          "name": "Choose the approach",
+          "action": {
+            "kind": "agents",
+            "agent": "Architect",
+            "copies": 1,
+            "instruction": "Read the code first. Write down the data, the parts, each decision and its reason.",
+            "does": "write_document"
+          }
+        },
+        {
+          "name": "Check the approach",
+          "action": {
+            "kind": "agents",
+            "agent": "Reviewer",
+            "copies": 1,
+            "instruction": "Look for a requirement it cannot meet, and for anything larger than it has to be.",
+            "does": "review_only"
+          },
+          "check": {
+            "sends_back_to": {
+              "kind": "step",
+              "name": "Choose the approach"
+            },
+            "at_most": 2
+          }
+        }
+      ],
+      "when_finished": "go_on"
+    },
+    {
+      "kind": "ui_ux_design",
+      "purpose": "Draws every screen the feature needs",
+      "when_to_use": "A screen is new or changes.",
+      "rules": [
+        "One main button per screen",
+        "Every screen has an empty and an error state"
+      ],
+      "steps": [
+        {
+          "name": "Draw the screens",
+          "action": {
+            "kind": "agents",
+            "agent": "Designer",
+            "copies": 1,
+            "instruction": "Start from what the user does most often.",
+            "does": "write_document"
+          }
+        },
+        {
+          "name": "Check the screens",
+          "action": {
+            "kind": "agents",
+            "agent": "Reviewer",
+            "copies": 1,
+            "instruction": "Compare every screen with PRD.md.",
+            "does": "review_only"
+          },
+          "check": {
+            "sends_back_to": {
+              "kind": "step",
+              "name": "Draw the screens"
+            },
+            "at_most": 2
+          }
+        }
+      ],
+      "when_finished": "go_on"
+    },
+    {
+      "kind": "build",
+      "purpose": "Writes the code on a branch of its own",
+      "when_to_use": "Code has to change.",
+      "rules": [
+        "Work on a branch of its own",
+        "Do not disable tests"
+      ],
+      "steps": [
+        {
+          "name": "Split into tasks",
+          "action": {
+            "kind": "agents",
+            "agent": "Architect",
+            "copies": 1,
+            "instruction": "Split the work so that tasks do not touch the same files.",
+            "does": "split_tasks"
+          }
+        },
+        {
+          "name": "Write the code",
+          "action": {
+            "kind": "agents",
+            "agent": "Developer",
+            "copies": 1,
+            "instruction": "One task per agent. Write the test first.",
+            "does": "write_code"
+          }
+        },
+        {
+          "name": "Review the code",
+          "action": {
+            "kind": "agents",
+            "agent": "Reviewer",
+            "copies": 1,
+            "instruction": "Look for mistakes, missing tests and code that is not needed.",
+            "does": "review_only"
+          },
+          "check": {
+            "sends_back_to": {
+              "kind": "step",
+              "name": "Write the code"
+            },
+            "at_most": 2
+          }
+        }
+      ],
+      "when_finished": "go_on"
+    },
+    {
+      "kind": "test",
+      "purpose": "Uses the app like a person",
+      "when_to_use": "Code has changed.",
+      "rules": [
+        "Do not change code",
+        "Give evidence for every result"
+      ],
+      "steps": [
+        {
+          "name": "Run all tests",
+          "action": {
+            "kind": "moon",
+            "task": "run_tests",
+            "agent": "QA",
+            "instruction": "Stop if one fails and say which."
+          },
+          "run_project_tests": true
+        },
+        {
+          "name": "Check every requirement",
+          "action": {
+            "kind": "agents",
+            "agent": "QA",
+            "copies": 1,
+            "instruction": "Use the app like a person. Also check the features that were finished before.",
+            "does": "use_app"
+          },
+          "check": {
+            "sends_back_to": {
+              "kind": "studio_before"
+            },
+            "at_most": 2
+          }
+        }
+      ],
+      "when_finished": "go_on"
+    },
+    {
+      "kind": "release",
+      "purpose": "Records it for you and gets it ready to merge",
+      "when_to_use": "Code has changed and passed the tests.",
+      "rules": [
+        "Stop when another thread changed the same lines"
+      ],
+      "steps": [
+        {
+          "name": "Update from main",
+          "action": {
+            "kind": "moon",
+            "task": "update_from_base",
+            "agent": "Release Manager",
+            "instruction": "Get the newest main into the branch, then run all tests again."
+          },
+          "run_project_tests": true
+        },
+        {
+          "name": "Record the feature",
+          "action": {
+            "kind": "agents",
+            "agent": "QA",
+            "copies": 1,
+            "instruction": "Do every requirement once in the app and record it. One part per requirement, on sample data.",
+            "does": "record_app"
+          }
+        },
+        {
+          "name": "Write the release note",
+          "action": {
+            "kind": "agents",
+            "agent": "Release Manager",
+            "copies": 1,
+            "instruction": "One sentence per change, in the words of the user. Say how to undo it.",
+            "does": "write_document"
+          }
+        }
+      ],
+      "when_finished": "person_merges"
+    }
+  ],
+  "agents": [
+    {
+      "name": "Researcher",
+      "tier": "medium",
+      "models": [
+        {
+          "provider": "antigravity",
+          "model": "gemini-neon"
+        }
+      ],
+      "role": "Finds what already exists and what people miss in it. Name every source.",
+      "rules": [
+        "At most 5 products",
+        "No guesses about prices"
+      ],
+      "skills": []
+    },
+    {
+      "name": "Product Manager",
+      "tier": "strong",
+      "models": [
+        {
+          "provider": "claude-code",
+          "model": "claude-opus-5-6"
+        }
+      ],
+      "role": "Turns a request into findings and testable requirements. Ask when the answer would change what gets built. Otherwise pick the simplest option and write it down.",
+      "rules": [
+        "Ask at most 3 questions",
+        "One sentence per requirement, each with a check"
+      ],
+      "skills": []
+    },
+    {
+      "name": "Designer",
+      "tier": "medium",
+      "models": [
+        {
+          "provider": "antigravity",
+          "model": "gemini-neon"
+        }
+      ],
+      "role": "Describes each screen and all its states, in words and layout notes. Start from what the user does most often.",
+      "rules": [
+        "No screens outside PRD.md",
+        "Every screen has an empty and an error state"
+      ],
+      "skills": []
+    },
+    {
+      "name": "Reviewer",
+      "tier": "strong",
+      "models": [
+        {
+          "provider": "codex",
+          "model": "gpt-6.3-astra"
+        }
+      ],
+      "role": "Looks for what is wrong, missing or unclear in other agents' work. Pass it only when nothing important is missing.",
+      "rules": [
+        "Do not rewrite the work",
+        "Say where each problem is"
+      ],
+      "skills": []
+    },
+    {
+      "name": "Architect",
+      "tier": "strong",
+      "models": [
+        {
+          "provider": "claude-code",
+          "model": "claude-opus-5-6"
+        }
+      ],
+      "role": "Chooses the simplest approach that meets PRD.md, then splits it into tasks. Write down why you chose it.",
+      "rules": [
+        "Give a reason for every new library"
+      ],
+      "skills": [
+        "split-tasks"
+      ]
+    },
+    {
+      "name": "Developer",
+      "tier": "medium",
+      "models": [
+        {
+          "provider": "codex",
+          "model": "gpt-6.2-sol"
+        }
+      ],
+      "role": "Does one task from the list, then stops. The task is done when its test passes.",
+      "rules": [
+        "Write the test first",
+        "Do not disable tests"
+      ],
+      "skills": [
+        "tdd"
+      ]
+    },
+    {
+      "name": "QA",
+      "tier": "medium",
+      "models": [
+        {
+          "provider": "claude-code",
+          "model": "claude-sonnet-5-6"
+        }
+      ],
+      "role": "Uses the app like a real person and compares it with PRD.md. When everything passes, record it for me.",
+      "rules": [
+        "Do not change code",
+        "Give evidence for every result"
+      ],
+      "skills": [
+        "run-app",
+        "record-app"
+      ]
+    },
+    {
+      "name": "Release Manager",
+      "tier": "light",
+      "models": [
+        {
+          "provider": "claude-code",
+          "model": "claude-haiku-5-5"
+        }
+      ],
+      "role": "Brings the branch up to date and describes what changed. Stop when another thread changed the same lines.",
+      "rules": [
+        "Do not merge",
+        "Do not change code"
+      ],
+      "skills": [
+        "release-note"
+      ]
+    }
+  ],
   "main_agent": {
-    "models": [],
-    "threads_at_once": 1,
-    "switch_model_at_limit": false,
-    "project_rules": []
+    "models": [
+      {
+        "provider": "claude-code",
+        "model": "claude-opus-5-6"
+      }
+    ],
+    "threads_at_once": 3,
+    "switch_model_at_limit": true,
+    "project_rules": [
+      "Use the words of my message in every document",
+      "Work in small steps that can be merged"
+    ]
   }
 }

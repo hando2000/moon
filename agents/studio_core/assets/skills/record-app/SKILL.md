@@ -2,7 +2,7 @@
 name: record-app
 description: Record the app, one part per requirement
 ---
-Make a short film of the finished work. The person watches it instead of opening the app, so it shows each thing once, slowly enough to follow.
+Only for the task of recording. Make a short film of the finished work. The person watches it instead of opening the app, so it shows each thing once, slowly enough to follow.
 
 The script has the form that the skill run-app describes, with the same forbidden words. Call `run_in_app` with `record: true`. If you find a script that already checked this work, start from it, but keep only what is worth watching.
 
