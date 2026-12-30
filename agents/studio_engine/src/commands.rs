@@ -275,6 +275,8 @@ fn policy(command: &ConfinedCommand) -> Result<(SandboxPolicy, Vec<PathBuf>)> {
     if installs {
         writable.push(packages);
     } else {
+        // Also when they lie inside a folder that the command writes to.
+        read_only.push(packages.clone());
         readable.push(packages);
         if let Some(caches) = &command.caches {
             std::fs::create_dir_all(caches)

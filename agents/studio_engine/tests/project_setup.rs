@@ -407,8 +407,8 @@ fn pp_06_a_command_writes_only_where_it_was_told() {
     let result = run(command);
     assert_eq!(read(root.join("outside/file")), "original");
     assert_eq!(read(root.join("extra/file")), "x\n");
-    let kept = read(root.join("project/packages/cargo/kept"));
-    assert_eq!(kept, "x\n", "{result:?}");
+    // The packages stay read-only inside a folder that the command writes to.
+    assert!(!root.join("project/packages/cargo").exists(), "{result:?}");
 }
 
 fn helper(name: &str) -> Command {
@@ -511,7 +511,8 @@ fn pp_06_a_command_leaves_the_git_files_of_submodules_and_folders() {
     assert_eq!(links(), before);
     // A folder that was opened has no `.git` of its own, and a command does not give it one.
     let folder = project.join("apps/web");
-    run(confined("git init --quiet . && echo x > made", &folder));
+    // macOS refuses the `git init`, and Linux removes what it made.
+    run(confined("git init --quiet .; echo x > made", &folder));
     assert_eq!(read(folder.join("made")), "x\n");
     assert!(!folder.join(".git").exists());
 }
