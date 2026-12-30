@@ -13,6 +13,8 @@ use anyhow::{Context as _, Result, bail, ensure};
 use regex::Regex;
 use studio_core::model::CommandResult;
 
+use crate::project_setup::git_settings;
+
 /// How long a project's install or test command may run (`FR-SES-05.AC2`).
 pub const PROJECT_COMMAND_LIMIT: Duration = Duration::from_secs(20 * 60);
 const OUTPUT_BYTES: usize = 1024 * 1024;
@@ -31,11 +33,16 @@ pub struct ConfinedCommand {
     /// Run by `/bin/sh -c`.
     pub command: String,
     pub directory: PathBuf,
-    /// Besides `directory` and `packages`. The `.git` at the root of any of them stays read-only.
+    /// Besides `directory`. The `.git` at the root of any of them stays read-only, and so do those of
+    /// the submodules.
     pub writable: Vec<PathBuf>,
     /// Where this project's package managers keep what they download, instead of in the home
-    /// directory. Writable, and named to them by `package_environment`.
+    /// directory. Writable only with `Reach::Internet`: what a test could change here, a command
+    /// with more rights would run. The after-merge command has a folder of its own.
     pub packages: PathBuf,
+    /// What Go and uv have to write while a test or the app runs. Belongs to one thread. Without it
+    /// both are pointed at `packages`.
+    pub caches: Option<PathBuf>,
     /// Besides `Surroundings::unreadable`: `secret_files_in` of every checkout Studio knows, except
     /// the one the command runs in.
     pub unreadable: Vec<PathBuf>,
@@ -56,6 +63,7 @@ impl ConfinedCommand {
             directory,
             writable: Vec::new(),
             packages,
+            caches: None,
             unreadable: Vec::new(),
             environment: BTreeMap::from([("CI".to_owned(), "1".to_owned())]),
             reach: Reach::LoopbackOnly,
@@ -81,9 +89,7 @@ const PACKAGE_FOLDERS: &[(&str, &str)] = &[
     ("CARGO_HOME", "cargo"),
     ("GOPATH", "go"),
     ("GOMODCACHE", "go/pkg/mod"),
-    ("GOCACHE", "go-build"),
     ("PIP_CACHE_DIR", "pip"),
-    ("UV_CACHE_DIR", "uv/cache"),
     ("UV_PYTHON_INSTALL_DIR", "uv/python"),
     ("UV_TOOL_DIR", "uv/tools"),
     ("POETRY_CACHE_DIR", "poetry/cache"),
@@ -91,17 +97,29 @@ const PACKAGE_FOLDERS: &[(&str, &str)] = &[
     ("CYPRESS_CACHE_FOLDER", "cypress"),
     ("PUPPETEER_CACHE_DIR", "puppeteer"),
 ];
+/// The two that Go and uv insist on writing to, also when they only use what is there.
+const WRITTEN_FOLDERS: &[(&str, &str)] = &[("GOCACHE", "go-build"), ("UV_CACHE_DIR", "uv/cache")];
+/// Copies instead of hard links, so that a file in a worktree is never the file in `packages`.
+const COPY_FROM_PACKAGES: &[(&str, &str)] = &[
+    ("npm_config_package_import_method", "clone-or-copy"),
+    ("pnpm_config_package_import_method", "clone-or-copy"),
+    ("UV_LINK_MODE", "clone"),
+];
 
 /// The variables that point each package manager at its own folder in `packages`. Absolute paths,
-/// so both systems get the same.
-pub fn package_environment(packages: &Path) -> BTreeMap<String, String> {
-    PACKAGE_FOLDERS
+/// so both systems get the same. `writes` holds the two caches that have to be writable:
+/// `packages` itself for an install, `caches` for a test, the scratch folder for an agent.
+pub fn package_environment(packages: &Path, writes: &Path) -> BTreeMap<String, String> {
+    let read = PACKAGE_FOLDERS.iter().map(|folder| (packages, folder));
+    let written = WRITTEN_FOLDERS.iter().map(|folder| (writes, folder));
+    let folders = read.chain(written).map(|(base, (name, folder))| {
+        let folder = base.join(folder).to_string_lossy().into_owned();
+        ((*name).to_owned(), folder)
+    });
+    let settings = COPY_FROM_PACKAGES
         .iter()
-        .map(|(name, folder)| {
-            let folder = packages.join(folder).to_string_lossy().into_owned();
-            ((*name).to_owned(), folder)
-        })
-        .collect()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
+    folders.chain(settings).collect()
 }
 
 /// The `.env*` and key files of these checkouts, as absolute paths. Files that do not exist are
@@ -138,13 +156,17 @@ pub async fn run(
     commit: String,
     stop: CancellationToken,
 ) -> Result<CommandResult> {
-    let policy = policy(&command)?;
+    let (policy, absent) = policy(&command)?;
     // The app may live in a folder of a repository whose secret files are at the top.
     let mut secrets = Secrets::in_directory(repository_root(&command.directory));
     for directory in command.writable.iter().chain([&command.directory]) {
         secrets.0.extend(Secrets::in_directory(directory).0);
     }
-    let mut environment = package_environment(&command.packages);
+    let writes = match (command.reach, &command.caches) {
+        (Reach::LoopbackOnly, Some(caches)) => caches,
+        _ => &command.packages,
+    };
+    let mut environment = package_environment(&command.packages, writes);
     environment.extend(command.environment);
     let mut arguments = Vec::new();
     for (name, value) in &environment {
@@ -172,7 +194,12 @@ pub async fn run(
             output_bytes: OUTPUT_BYTES,
         },
     )
-    .await?;
+    .await;
+    // However the command ended. Only a `.git` that was already there could be protected from it.
+    for git in &absent {
+        remove(git)?;
+    }
+    let output = output?;
     let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -191,19 +218,14 @@ pub async fn run(
     })
 }
 
-fn policy(command: &ConfinedCommand) -> Result<SandboxPolicy> {
+/// The rules for a command, and the places where it must not leave a `.git` behind.
+fn policy(command: &ConfinedCommand) -> Result<(SandboxPolicy, Vec<PathBuf>)> {
     let surroundings = Surroundings::current()?;
     let home = surroundings
         .home
         .canonicalize()
         .context("Cannot open the home directory")?;
-    std::fs::create_dir_all(&command.packages)
-        .with_context(|| format!("Cannot create {}", command.packages.display()))?;
-    let mut writable = Vec::new();
-    for path in [&command.directory, &command.packages]
-        .into_iter()
-        .chain(&command.writable)
-    {
+    let open = |path: &Path| {
         let path = path
             .canonicalize()
             .with_context(|| format!("Cannot open {}", path.display()))?;
@@ -212,12 +234,22 @@ fn policy(command: &ConfinedCommand) -> Result<SandboxPolicy> {
             "{} holds the home directory, which commands may not write to",
             path.display()
         );
-        writable.push(path);
+        anyhow::Ok(path)
+    };
+    let directory = open(&command.directory)?;
+    let mut writable = vec![directory.clone()];
+    for path in &command.writable {
+        writable.push(open(path)?);
     }
-    let directory = writable.first().cloned().context("no directory")?;
 
+    let mut roots = writable.clone();
+    for checkout in writable.iter().map(PathBuf::as_path) {
+        submodules(checkout, 0, &mut roots);
+    }
+    submodules(repository_root(&directory), 0, &mut roots);
     let mut read_only = Vec::new();
-    for root in &writable {
+    let mut absent = Vec::new();
+    for root in &roots {
         let git = root.join(".git");
         // A link could be replaced by another one, even with what it leads to protected.
         ensure!(
@@ -225,25 +257,79 @@ fn policy(command: &ConfinedCommand) -> Result<SandboxPolicy> {
             "{} is a link, so Moon cannot protect it",
             git.display()
         );
+        let there = git.exists();
+        if !there && writable.iter().any(|path| git.starts_with(path)) {
+            absent.push(git.clone());
+        }
         // Linux can only protect what exists.
-        if cfg!(target_os = "macos") || git.exists() {
+        if there || cfg!(target_os = "macos") {
             read_only.push(git);
+        }
+    }
+
+    let installs = command.reach == Reach::Internet;
+    std::fs::create_dir_all(&command.packages)
+        .with_context(|| format!("Cannot create {}", command.packages.display()))?;
+    let packages = open(&command.packages)?;
+    let mut readable = vec![directory];
+    if installs {
+        writable.push(packages);
+    } else {
+        readable.push(packages);
+        if let Some(caches) = &command.caches {
+            std::fs::create_dir_all(caches)
+                .with_context(|| format!("Cannot create {}", caches.display()))?;
+            writable.push(open(caches)?);
         }
     }
 
     let mut unreadable = surroundings.unreadable();
     unreadable.extend(command.unreadable.iter().cloned());
-    Ok(SandboxPolicy {
+    let policy = SandboxPolicy {
         writable,
         read_only_within_writable: read_only,
         unreadable,
-        readable: vec![directory],
+        readable,
         cargo_target: None,
         network: match command.reach {
             Reach::LoopbackOnly => Network::Loopback,
             Reach::Internet => Network::Internet,
         },
-    })
+    };
+    Ok((policy, absent))
+}
+
+/// The folders that `.gitmodules` names in this checkout, and in those, and so on.
+fn submodules(checkout: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+    if depth > 8 || !checkout.join(".gitmodules").is_file() {
+        return;
+    }
+    let contents = match read_file(checkout, Path::new(".gitmodules")) {
+        Ok(contents) => String::from_utf8_lossy(&contents).into_owned(),
+        Err(error) => return log::warn!("Cannot read .gitmodules: {error:#}"),
+    };
+    for (_, key, value) in git_settings(&contents, "submodule") {
+        let path = Path::new(&value);
+        // A path that leaves the checkout names nothing of it.
+        let inside = path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+        if key.eq_ignore_ascii_case("path") && inside {
+            let submodule = checkout.join(path);
+            submodules(&submodule, depth + 1, found);
+            found.push(submodule);
+        }
+    }
+}
+
+fn remove(made: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(made) {
+        Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(made),
+        Ok(_) => std::fs::remove_file(made),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => Err(error),
+    }
+    .with_context(|| format!("Cannot remove {}, which the command made", made.display()))
 }
 
 /// Replaces the values of copied secret files and common key shapes with `[secret]`.

@@ -1067,7 +1067,7 @@ pub async fn prepare(
 }
 
 /// Each `[section "name"] key = value` of a git configuration file.
-fn git_settings(text: &str, section: &str) -> Vec<(String, String, String)> {
+pub(crate) fn git_settings(text: &str, section: &str) -> Vec<(String, String, String)> {
     let mut name = None;
     let mut settings = Vec::new();
     for line in text.lines().map(str::trim) {

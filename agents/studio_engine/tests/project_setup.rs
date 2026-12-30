@@ -12,7 +12,7 @@ use agent_spi::{CancellationToken, SandboxCapabilities};
 use futures::executor::block_on;
 use studio_core::model::{CommandResult, Project, ProjectCommand, ProjectId, ProjectSetup};
 use studio_engine::{
-    commands::{self, ConfinedCommand, Reach, Secrets, secret_files_in},
+    commands::{self, ConfinedCommand, Reach, Secrets, package_environment, secret_files_in},
     project_setup::{Prepared, fingerprint, guess_commands, is_still_approved, prepare},
 };
 
@@ -483,6 +483,80 @@ fn pp_06_a_command_leaves_git_directories_as_they_were() {
 }
 
 #[test]
+fn pp_06_a_command_leaves_the_git_files_of_submodules_and_folders() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    for name in ["inner", "library"] {
+        write(&root.join(name), &[("code", "")]);
+        git(&root.join(name), &["init", "--quiet"]);
+        git(&root.join(name), &["add", "-A"]);
+        git(&root.join(name), &["commit", "--quiet", "-m", "first"]);
+    }
+    let add = ["submodule", "--quiet", "add"];
+    git(&root.join("library"), &[&add[..], &["../inner"]].concat());
+    git(&root.join("library"), &["commit", "--quiet", "-m", "inner"]);
+    let project = repository(&root, &[("apps/web/file", "")]).root;
+    git(&project, &[&add[..], &["../library", "vendored"]].concat());
+    git(
+        &project,
+        &["submodule", "--quiet", "update", "--init", "--recursive"],
+    );
+    let links = || ["vendored/.git", "vendored/inner/.git"].map(|file| read(project.join(file)));
+    let before = links();
+
+    let script = "for f in vendored/.git vendored/inner/.git; do echo 'gitdir: x' > $f; done; true";
+    run(confined(script, &project));
+    assert_eq!(links(), before);
+    // A folder that was opened has no `.git` of its own, and a command does not give it one.
+    let folder = project.join("apps/web");
+    run(confined("git init --quiet . && echo x > made", &folder));
+    assert_eq!(read(folder.join("made")), "x\n");
+    assert!(!folder.join(".git").exists());
+}
+
+#[test]
+fn pp_06_a_test_reads_the_packages_and_cannot_change_them() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    write(
+        &root,
+        &[("worktree/file", ""), ("packages/kept", "original")],
+    );
+    let packaged = |script: &str| {
+        let (directory, packages) = (root.join("worktree"), root.join("packages"));
+        let mut command = ConfinedCommand::project(script.to_owned(), directory, packages);
+        command.caches = Some(root.join("caches"));
+        command
+    };
+    let script = "cat ../packages/kept; mkdir \"$CARGO_HOME\"; echo x > ../packages/kept; \
+                  ln -s /nowhere ../packages/.git; mkdir -p \"$UV_CACHE_DIR\"; echo x > \"$UV_CACHE_DIR/made\"";
+    let result = run(packaged(script));
+    assert!(result.output_tail.starts_with("original"), "{result:?}");
+    assert_eq!(read(root.join("packages/kept")), "original");
+    assert!(!root.join("packages/cargo").exists() && !root.join("packages/.git").is_symlink());
+    assert_eq!(read(root.join("caches/uv/cache/made")), "x\n");
+
+    // A link that an install left in the packages does not stop the commands that follow.
+    symlink("/nowhere", root.join("packages/.git")).expect("link");
+    let mut install = packaged("echo x > ../packages/kept");
+    install.reach = Reach::Internet;
+    run(install);
+    assert_eq!(read(root.join("packages/kept")), "x\n");
+
+    let variables = package_environment(Path::new("/p"), Path::new("/w"));
+    assert_eq!(variables["GOCACHE"], "/w/go-build");
+    assert_eq!(variables["UV_LINK_MODE"], "clone");
+    assert_eq!(
+        variables["pnpm_config_package_import_method"],
+        "clone-or-copy"
+    );
+}
+
+#[test]
 fn pp_06_the_secret_files_of_other_checkouts_cannot_be_read() {
     if !sandbox_available() {
         return;
@@ -824,6 +898,7 @@ fn helper_installs() {
     let manifest = r#"{"name": "app", "version": "1.0.0", "dependencies": {"is-number": "7.0.0"}}"#;
     let cargo = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[workspace]\n[lib]\npath = \"lib.rs\"\n[dependencies]\nitoa = \"1\"\n";
     let go = "module app\n\ngo 1.21\n\nrequire github.com/google/uuid v1.6.0\n";
+    let main = "package main\n\nimport _ \"github.com/google/uuid\"\n\nfunc main() {}\n";
     let projects: [(&str, &str, &[(&str, &str)]); 8] = [
         ("npm", "npm install", &[("package.json", manifest)]),
         ("pnpm", "pnpm install", &[("package.json", manifest)]),
@@ -837,7 +912,7 @@ fn helper_installs() {
         (
             "go",
             "go mod download github.com/google/uuid",
-            &[("go.mod", go)],
+            &[("go.mod", go), ("main.go", main)],
         ),
         ("uv", "uv venv && uv pip install six", &[]),
         (
@@ -846,8 +921,20 @@ fn helper_installs() {
             &[],
         ),
     ];
+    // What a test does with each: use the library, with the packages read-only and no Internet.
+    let required = "node -e \"require('is-number')\"";
+    let tests = [
+        required,
+        required,
+        required,
+        "bun -e \"require('is-number')\"",
+        "cargo build",
+        "go build ./...",
+        "uv run --no-project python -c \"import six\"",
+        ".venv/bin/python -c \"import six\"",
+    ];
     let mut failed = Vec::new();
-    for (tool, script, files) in projects {
+    for ((tool, script, files), test) in projects.into_iter().zip(tests) {
         if which::which(tool).is_err() {
             println!("{tool}: not installed");
             continue;
@@ -855,19 +942,25 @@ fn helper_installs() {
         let directory = root.join(tool);
         std::fs::create_dir_all(&directory).expect("directory");
         write(&directory, files);
-        let mut command =
-            ConfinedCommand::project(script.to_owned(), directory, root.join("packages"));
+        let packages = root.join("packages");
+        let mut test =
+            ConfinedCommand::project(test.to_owned(), directory.clone(), packages.clone());
+        test.caches = Some(root.join("caches"));
+        let mut command = ConfinedCommand::project(script.to_owned(), directory, packages);
         command.reach = Reach::Internet;
         command.environment.extend(
             PROXY
                 .iter()
                 .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?))),
         );
-        let result = run(command);
-        println!("{tool}: {:?}", result.exit_code);
-        if result.exit_code != Some(0) {
-            println!("{}", result.output_tail);
-            failed.push(tool);
+        for (step, command) in [("install", command), ("test", test)] {
+            let result = run(command);
+            println!("{tool} {step}: {:?}", result.exit_code);
+            if result.exit_code != Some(0) {
+                println!("{}", result.output_tail);
+                failed.push((tool, step));
+                break;
+            }
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
