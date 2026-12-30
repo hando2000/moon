@@ -139,7 +139,7 @@ fn route_position(thread: &Thread, studio: StudioKind) -> (usize, usize) {
     (step, thread.route.len().max(step))
 }
 
-fn card_label(body: &CardBody) -> SharedString {
+pub(crate) fn card_label(body: &CardBody) -> SharedString {
     match body {
         CardBody::Question { .. } => ui_text::text!("Has a question"),
         CardBody::Build { .. } => ui_text::text!("Build it?"),

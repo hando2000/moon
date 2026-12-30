@@ -98,12 +98,11 @@ pub fn card_line(board: &Board, card: &Card) -> CardLine {
         ),
         (CardState::Answered, _) => answered_text(card),
         (CardState::Open, CardBody::Question { question, .. }) => question.clone().into(),
-        (CardState::Open, CardBody::Ready(_)) => ui_text::text!("Ready to merge"),
         (CardState::Open, CardBody::Project { .. }) => ui_text::text!(
             "Check these once for {project}",
             project = title.to_string()
         ),
-        (CardState::Open, _) => ui_text::text!("Needs you"),
+        (CardState::Open, body) => parts::card_label(body),
     };
     CardLine {
         card: card.id,
@@ -762,22 +761,33 @@ impl ChatView {
 
     fn set_rows(&mut self, rows: Vec<ChatRow>, cx: &mut Context<Self>) {
         if *self.rows != rows {
-            let kept = self
-                .rows
+            // The board keeps only the latest messages, so a new one can push the oldest out.
+            // Removing those on their own keeps the person's place.
+            let dropped = rows
+                .first()
+                .and_then(|first| {
+                    self.rows
+                        .iter()
+                        .position(|old| old.message == first.message)
+                })
+                .unwrap_or(0);
+            self.list.splice(0..dropped, 0);
+            let before = &self.rows[dropped..];
+            let kept = before
                 .iter()
                 .zip(&rows)
                 .take_while(|(old, new)| old.message == new.message)
                 .count();
-            for (index, (old, new)) in self.rows.iter().zip(&rows).take(kept).enumerate() {
+            for (index, (old, new)) in before.iter().zip(&rows).take(kept).enumerate() {
                 if old != new {
                     self.list.remeasure_items(index..index + 1);
                 }
             }
-            if kept < self.rows.len() || kept < rows.len() {
-                if rows.len() > kept && !self.rows.is_empty() && !self.list.is_following_tail() {
+            if kept < before.len() || kept < rows.len() {
+                if rows.len() > kept && !before.is_empty() && !self.list.is_following_tail() {
                     self.unseen = true;
                 }
-                self.list.splice(kept..self.rows.len(), rows.len() - kept);
+                self.list.splice(kept..before.len(), rows.len() - kept);
             }
             self.rows = Rc::new(rows);
         }
@@ -1240,6 +1250,8 @@ pub(crate) mod tests {
         assert!(cx.debug_bounds("studio-jump").is_none());
 
         sample::message(&mut board, MessageFrom::MainAgent, "Done.");
+        // As the engine does once a project has many messages: the oldest one leaves.
+        board.messages.remove(&MessageId(1));
         cx.update(|_, cx| {
             chat.update(cx, |chat, cx| {
                 chat.set_rows(chat_rows(&board, sample::PROJECT, sample::NOW), cx)
@@ -1248,7 +1260,8 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_eq!(
             chat.read_with(cx, |chat, _| chat.list.logical_scroll_top().item_ix),
-            top
+            top - 1,
+            "the same message stays at the top"
         );
         click("studio-jump", cx);
         assert!(cx.debug_bounds("studio-message-61").is_some());
