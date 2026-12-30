@@ -663,9 +663,10 @@ fn sbr_16_a_commit_survives_moon_being_killed() -> Result<()> {
     Ok(())
 }
 
-/// Every write to `/dev/full` fails as it does on a full disk.
+/// Every write to `/dev/full` fails as it does on a full disk. Saving to a full disk is tested next
+/// to the store, which can cap the size of its own database.
 #[cfg(target_os = "linux")]
-mod full_disk {
+mod no_room {
     use std::os::unix::fs::symlink;
 
     use super::*;
@@ -677,18 +678,21 @@ mod full_disk {
         symlink("/dev/full", new.layout.database())?;
         let error = new.open().unwrap_err();
         assert!(error.to_string().contains("could not open"), "{error:#}");
+        assert!(format!("{error:#}").contains("disk is full"), "{error:#}");
+        Ok(())
+    }
 
+    #[test]
+    fn refuses_to_open_when_sqlite_cannot_make_its_index() -> Result<()> {
         let studio = Studio::new()?;
         studio.open()?.commit(&board_changes())?;
         let before = fs::read(studio.layout.database())?;
-        // SQLite has to grow this index before it can read a database in WAL mode.
+        // SQLite needs this file to read a database in WAL mode, and does not follow a link there.
         let index = studio.layout.root.join("studio.sqlite-shm");
         symlink("/dev/full", &index)?;
         assert!(studio.open().is_err());
         assert_eq!(fs::read(studio.layout.database())?, before);
-        if index.is_symlink() {
-            fs::remove_file(&index)?;
-        }
+        fs::remove_file(&index)?;
         assert_eq!(studio.open()?.load()?, board());
         Ok(())
     }

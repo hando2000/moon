@@ -801,18 +801,21 @@ mod tests {
     fn refuses_to_save_past_the_last_page() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = SqliteStore::open(&Layout::new(directory.path(), directory.path()))?;
+        let save = |field: &str, length: usize| {
+            store.commit(&[Change::Override {
+                field: field.into(),
+                value: Some("x".repeat(length).into()),
+            }])
+        };
+        save("/kept", 1)?;
         // SQLite raises this to the size the file has now.
         execute(&*store.connection()?, "PRAGMA max_page_count = 1")?;
-        let huge = Change::Override {
-            field: "/main_agent".into(),
-            value: Some("x".repeat(1 << 20).into()),
-        };
 
-        let error = store.commit(&[huge]).unwrap_err();
+        let error = save("/lost", 1 << 20).unwrap_err();
 
         assert!(format!("{error:#}").contains("disk is full"), "{error:#}");
         let kept = "SELECT count(*) FROM overrides";
-        assert_eq!(select_number(&*store.connection()?, kept, ())?, 0);
+        assert_eq!(select_number(&*store.connection()?, kept, ())?, 1);
         Ok(())
     }
 
