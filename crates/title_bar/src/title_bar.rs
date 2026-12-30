@@ -918,7 +918,7 @@ impl TitleBar {
                     text,
                     needs_person,
                     on_click,
-                } = spec.status.as_ref()?(cx)?;
+                } = spec.status.as_ref()?(&self.workspace, cx)?;
                 let workspace = self.workspace.clone();
                 let layer = spec.id.clone();
                 let tooltip = ui_text::text!("Open {layer}", layer = spec.label);
@@ -1700,15 +1700,14 @@ mod tests {
             order: 0,
             build: Rc::new(|_, _, cx| cx.new(|_| TestMoonBarTrigger).into()),
             status: status.map(|(text, needs_person)| {
-                let status: Rc<dyn Fn(&App) -> Option<LayerStatus>> = Rc::new(move |_| {
+                Rc::new(move |_: &WeakEntity<Workspace>, _: &App| {
                     let clicks = clicks.clone();
                     Some(LayerStatus {
                         text: text.into(),
                         needs_person,
                         on_click: Rc::new(move |_, _| clicks.set(clicks.get() + 1)),
                     })
-                });
-                status
+                }) as _
             }),
         }
     }
@@ -1821,5 +1820,40 @@ mod tests {
             )
         });
         assert!(cx.debug_bounds("title-bar-layer-status-0").is_some());
+    }
+
+    #[gpui::test]
+    async fn fr_bar_02_layer_status_is_asked_for_the_title_bars_own_workspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (first, cx) = window_with_title_bar("/project", cx).await;
+        let project = first.read_with(cx, |workspace, _| workspace.project().clone());
+        let (second, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let asked = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut spec = studio_layer(None, Rc::default());
+        spec.status = Some(Rc::new({
+            let asked = asked.clone();
+            move |workspace: &WeakEntity<Workspace>, _: &App| {
+                asked.borrow_mut().push(workspace.entity_id());
+                None
+            }
+        }));
+        let _registration =
+            cx.update(|_, cx| workspace::center_layer::register_center_layer(cx, spec));
+        cx.run_until_parked();
+
+        for workspace in [first, second] {
+            let title_bar = workspace
+                .read_with(cx, |workspace, _| workspace.titlebar_item())
+                .and_then(|item| item.downcast::<TitleBar>().ok())
+                .expect("title bar");
+            title_bar.update(cx, |title_bar, cx| {
+                let layers = workspace::center_layer::center_layers(cx);
+                asked.borrow_mut().clear();
+                title_bar.render_layer_statuses(&layers, cx);
+                assert_eq!(*asked.borrow(), [workspace.entity_id()]);
+            });
+        }
     }
 }

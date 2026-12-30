@@ -3,9 +3,9 @@
 
 use collections::{BTreeMap, HashMap};
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle, Global,
-    InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString, Styled as _,
-    Subscription, WeakEntity, WeakFocusHandle, Window, WindowId, div,
+    AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
+    Global, InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString,
+    Styled as _, Subscription, WeakEntity, WeakFocusHandle, Window, WindowId, div,
 };
 use std::{cell::RefCell, rc::Rc};
 use util::ResultExt as _;
@@ -20,7 +20,8 @@ pub struct CenterLayerSpec {
     /// Built once per workspace, the first time it is shown there, and kept.
     pub build: Rc<dyn Fn(WeakEntity<Workspace>, &mut Window, &mut App) -> AnyView>,
     /// Text and click of the title bar status while this layer is registered.
-    pub status: Option<Rc<dyn Fn(&App) -> Option<LayerStatus>>>,
+    /// It is given the workspace of the title bar that asks.
+    pub status: Option<Rc<dyn Fn(&WeakEntity<Workspace>, &App) -> Option<LayerStatus>>>,
 }
 
 pub struct LayerStatus {
@@ -178,11 +179,20 @@ impl Workspace {
         self.center_layer.shown.as_ref()
     }
 
-    /// Shows Code for something that has just taken the focus there, such as a file opened from
-    /// the Moon Bar while a layer was up.
-    pub(crate) fn leave_center_layer(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.center_layer.shown.take().is_some() {
-            set_window_layer(None, window, cx);
+    /// The one rule for going back to Code: the person has asked to see or use something in the
+    /// docks or panes of the project on screen, by opening an item with focus, focusing a panel
+    /// or opening a dock. So nothing asked of a covered dock closes it. Restoring saved tabs, and
+    /// anything in a project that is off screen, asks for nothing.
+    pub(crate) fn leave_center_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restoring_workspace || !self.owns_window_chrome() {
+            return;
+        }
+        // Even when this workspace has not caught up with what its window shows.
+        set_window_layer(None, window, cx);
+        if self.center_layer.focus_handle.contains_focused(window, cx) {
+            // Nothing in Code has taken the focus, so give it back where it was.
+            self.apply_center_layer(None, window, cx);
+        } else if self.center_layer.shown.take().is_some() {
             cx.notify();
         }
     }
@@ -313,16 +323,26 @@ impl Workspace {
             .layers
             .get(&registration_id)
             .and_then(|layer| layer.view.clone());
+        // The status bar stays in view, and its panel buttons focus a dock before they dispatch,
+        // which reaches the workspace only if the dock's focus handle is somewhere in the window.
+        let covered_docks = self
+            .all_docks()
+            .map(|dock| div().track_focus(&dock.focus_handle(cx)));
         Some(
             div()
-                .id("center-layer")
-                .debug_selector(|| "center-layer".into())
-                .track_focus(&self.center_layer.focus_handle)
                 .flex_1()
                 .w_full()
                 .min_h_0()
                 .overflow_hidden()
-                .children(view)
+                .child(
+                    div()
+                        .id("center-layer")
+                        .debug_selector(|| "center-layer".into())
+                        .track_focus(&self.center_layer.focus_handle)
+                        .size_full()
+                        .children(view),
+                )
+                .children(covered_docks)
                 .into_any_element(),
         )
     }
@@ -332,13 +352,23 @@ impl Workspace {
 mod tests {
     use super::*;
     use crate::{
-        dock::{DockPosition, test::TestPanel},
+        AppState, OpenMode, OpenOptions, ToggleAllDocks,
+        dock::{DockPosition, activate_panel_button, test::TestPanel, test::ToggleTestPanel},
         item::test::TestItem,
+        persistence::{
+            WorkspaceDb,
+            model::{
+                SerializedItem, SerializedPane, SerializedPaneGroup, SerializedWorkspace,
+                SerializedWorkspaceLocation,
+            },
+        },
+        register_serializable_item,
         tests::init_test,
     };
-    use gpui::{Focusable as _, Render, TestAppContext, VisualTestContext};
+    use gpui::{Render, TestAppContext, VisualTestContext};
     use project::{FakeFs, Project};
     use std::cell::Cell;
+    use util::path_list::PathList;
 
     struct LayerView {
         input: FocusHandle,
@@ -384,8 +414,12 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
-            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        // A window as the app makes them, which is what carries the workspace's actions.
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            crate::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         let item = workspace.update_in(cx, |workspace, window, cx| {
             let item = cx.new(TestItem::new);
             workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
@@ -408,6 +442,12 @@ mod tests {
 
     fn is_focused(focus: &FocusHandle, cx: &mut VisualTestContext) -> bool {
         cx.update(|window, _| focus.is_focused(window))
+    }
+
+    fn register_studio(cx: &mut VisualTestContext) -> (Built, Subscription) {
+        let built = Built::default();
+        let registration = cx.update(|_, cx| register_center_layer(cx, spec("studio", 0, &built)));
+        (built, registration)
     }
 
     #[gpui::test]
@@ -475,8 +515,10 @@ mod tests {
     async fn center_layer_leaves_when_unregistered(cx: &mut TestAppContext) {
         let (workspace, item, cx) = workspace_with_item(cx).await;
         let editor = item.read_with(cx, |item, cx| item.focus_handle(cx));
-        let built = Built::default();
-        let registration = cx.update(|_, cx| register_center_layer(cx, spec("studio", 0, &built)));
+        let (built, registration) = register_studio(cx);
+        show(&workspace, Some("missing"), cx);
+        assert_eq!(shown(&workspace, cx), None, "an unknown id is ignored");
+        assert!(is_focused(&editor, cx));
         show(&workspace, Some("studio"), cx);
 
         drop(registration);
@@ -491,47 +533,119 @@ mod tests {
         assert_eq!(shown(&workspace, cx), None, "registering again shows Code");
     }
 
-    #[gpui::test]
-    async fn center_layer_ignores_an_unknown_id(cx: &mut TestAppContext) {
-        let (workspace, item, cx) = workspace_with_item(cx).await;
-        let editor = item.read_with(cx, |item, cx| item.focus_handle(cx));
-        show(&workspace, Some("missing"), cx);
-        assert_eq!(shown(&workspace, cx), None);
-        assert!(is_focused(&editor, cx));
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ask {
+        OpenItem,
+        OpenItemWithoutFocus,
+        FocusPanel,
+        ToggleDock,
+        RevealPanel,
+        PanelButton,
+        ToggleAllDocks,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum FocusAfter {
+        /// The layer stays.
+        Layer,
+        Item,
+        Panel,
+        /// Where it was in Code.
+        Editor,
+    }
+
+    fn ask(
+        workspace: &mut Workspace,
+        asked: Ask,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Option<FocusHandle> {
+        match asked {
+            Ask::OpenItem | Ask::OpenItemWithoutFocus => {
+                let focus = asked == Ask::OpenItem;
+                let item = cx.new(TestItem::new);
+                let pane = workspace.active_pane().clone();
+                workspace.add_item(pane, Box::new(item.clone()), None, focus, focus, window, cx);
+                return Some(item.focus_handle(cx));
+            }
+            Ask::FocusPanel => {
+                workspace.toggle_panel_focus::<TestPanel>(window, cx);
+            }
+            Ask::ToggleDock => workspace.toggle_dock(DockPosition::Left, window, cx),
+            Ask::RevealPanel => workspace.reveal_panel::<TestPanel>(window, cx),
+            Ask::PanelButton => {
+                let dock = workspace.left_dock().clone();
+                let (action, _, _) = dock.read(cx).panel_button_action(0, "Test", window, cx);
+                activate_panel_button(&dock.focus_handle(cx), &*action, window, cx);
+            }
+            Ask::ToggleAllDocks => workspace.toggle_all_docks(&ToggleAllDocks, window, cx),
+        }
+        None
     }
 
     #[gpui::test]
-    async fn center_layer_gives_way_to_an_opened_item(cx: &mut TestAppContext) {
+    async fn center_layer_gives_way_only_when_code_is_asked_for(cx: &mut TestAppContext) {
         let (workspace, _, cx) = workspace_with_item(cx).await;
-        let built = Built::default();
-        let _registration = cx.update(|_, cx| register_center_layer(cx, spec("studio", 0, &built)));
-        show(&workspace, Some("studio"), cx);
-
-        let opened = workspace.update_in(cx, |workspace, window, cx| {
-            let item = cx.new(TestItem::new);
-            workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
-            item
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.register_action(|workspace, _: &ToggleTestPanel, window, cx| {
+                workspace.toggle_panel_focus::<TestPanel>(window, cx);
+            });
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel.focus_handle(cx)
         });
-        cx.run_until_parked();
-        assert_eq!(shown(&workspace, cx), None);
-        let focus = opened.read_with(cx, |item, cx| item.focus_handle(cx));
-        assert!(is_focused(&focus, cx));
-    }
+        let _registration = register_studio(cx);
 
-    #[gpui::test]
-    async fn center_layer_stays_for_an_item_opened_without_focus(cx: &mut TestAppContext) {
-        let (workspace, _, cx) = workspace_with_item(cx).await;
-        let built = Built::default();
-        let _registration = cx.update(|_, cx| register_center_layer(cx, spec("studio", 0, &built)));
-        show(&workspace, Some("studio"), cx);
+        // What is asked, whether the dock is open beforehand, and where the focus ends up.
+        for (asked, open, expected) in [
+            (Ask::OpenItem, false, FocusAfter::Item),
+            (Ask::OpenItemWithoutFocus, false, FocusAfter::Layer),
+            (Ask::FocusPanel, false, FocusAfter::Panel),
+            (Ask::ToggleDock, false, FocusAfter::Panel),
+            (Ask::ToggleDock, true, FocusAfter::Panel),
+            (Ask::RevealPanel, false, FocusAfter::Editor),
+            (Ask::RevealPanel, true, FocusAfter::Editor),
+            (Ask::PanelButton, false, FocusAfter::Panel),
+            (Ask::PanelButton, true, FocusAfter::Panel),
+            (Ask::ToggleAllDocks, false, FocusAfter::Editor),
+            (Ask::ToggleAllDocks, true, FocusAfter::Editor),
+        ] {
+            let case = format!("{asked:?}, dock open: {open}");
+            show(&workspace, None, cx);
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_panel::<TestPanel>(window, cx);
+                if !open {
+                    workspace.toggle_all_docks(&ToggleAllDocks, window, cx);
+                }
+                workspace.focus_center_pane(window, cx);
+            });
+            cx.run_until_parked();
+            let editor = cx
+                .update(|window, cx| window.focused(cx))
+                .expect("an editor");
+            show(&workspace, Some("studio"), cx);
 
-        workspace.update_in(cx, |workspace, window, cx| {
-            let item = cx.new(TestItem::new);
-            let pane = workspace.active_pane().clone();
-            workspace.add_item(pane, Box::new(item), None, false, false, window, cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(shown(&workspace, cx).as_deref(), Some("studio"));
+            let opened = workspace.update_in(cx, |workspace, window, cx| {
+                ask(workspace, asked, window, cx)
+            });
+            cx.run_until_parked();
+
+            let stays = expected == FocusAfter::Layer;
+            assert_eq!(shown(&workspace, cx).is_some(), stays, "{case}");
+            let dock_is_open =
+                workspace.read_with(cx, |workspace, cx| workspace.left_dock().read(cx).is_open());
+            let asks_for_the_dock = !matches!(asked, Ask::OpenItem | Ask::OpenItemWithoutFocus);
+            assert_eq!(dock_is_open, open || asks_for_the_dock, "{case}");
+            let focus = match expected {
+                FocusAfter::Layer => {
+                    workspace.read_with(cx, |workspace, cx| workspace.focus_handle(cx))
+                }
+                FocusAfter::Item => opened.expect("an item was opened"),
+                FocusAfter::Panel => panel.clone(),
+                FocusAfter::Editor => editor,
+            };
+            assert!(is_focused(&focus, cx), "{case}");
+        }
     }
 
     #[gpui::test]
@@ -547,61 +661,112 @@ mod tests {
         multi_workspace.update(cx, |multi_workspace, cx| {
             multi_workspace.retain_active_workspace(cx)
         });
-        let built = Built::default();
-        let _registration = cx.update(|_, cx| register_center_layer(cx, spec("studio", 0, &built)));
+        let (built, _registration) = register_studio(cx);
         show(&first, Some("studio"), cx);
+        let activate = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+                multi_workspace.activate(workspace.clone(), None, window, cx)
+            });
+            cx.run_until_parked();
+        };
+        let open_item = |workspace: &mut Workspace, window: &mut Window, cx: &mut Context<_>| {
+            ask(workspace, Ask::OpenItem, window, cx);
+        };
 
+        // Added behind the first one, so it has yet to catch up with what the window shows.
         let second = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
-            multi_workspace.test_add_workspace(project.clone(), window, cx)
-        });
-        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
-            multi_workspace.activate(second.clone(), None, window, cx)
+            let second = multi_workspace.test_add_workspace(project.clone(), window, cx);
+            multi_workspace.activate(first.clone(), None, window, cx);
+            second
         });
         cx.run_until_parked();
-        assert_eq!(shown(&second, cx).as_deref(), Some("studio"));
+        second.update_in(cx, open_item);
+        cx.run_until_parked();
+        assert_eq!(shown(&first, cx).as_deref(), Some("studio"), "off screen");
+
+        // Opening something in another project from the layer, such as a chat.
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.activate(second.clone(), None, window, cx);
+            second.update(cx, |second, cx| open_item(second, window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(&second, cx), None);
+        assert!(cx.debug_bounds("center-layer").is_none());
+
+        show(&second, Some("studio"), cx);
+        activate(&first, cx);
+        assert_eq!(shown(&first, cx).as_deref(), Some("studio"));
         assert_eq!(built.count.get(), 2, "each workspace has its own view");
-        let wrapper = second.read_with(cx, |workspace, cx| workspace.focus_handle(cx));
+        let wrapper = first.read_with(cx, |workspace, cx| workspace.focus_handle(cx));
         assert!(is_focused(&wrapper, cx));
 
-        show(&second, None, cx);
-        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
-            multi_workspace.activate(first.clone(), None, window, cx)
-        });
-        cx.run_until_parked();
-        assert_eq!(shown(&first, cx), None);
+        show(&first, None, cx);
+        activate(&second, cx);
+        assert_eq!(shown(&second, cx), None);
         assert!(cx.debug_bounds("center-layer").is_none());
-        let pane = first.read_with(cx, |workspace, cx| workspace.focus_handle(cx));
-        assert!(is_focused(&pane, cx));
+        let pane = second.read_with(cx, |workspace, cx| workspace.focus_handle(cx));
+        assert!(cx.update(|window, cx| pane.contains_focused(window, cx)));
     }
 
     #[gpui::test]
-    async fn center_layer_gives_way_to_a_focused_panel(cx: &mut TestAppContext) {
-        let (workspace, _, cx) = workspace_with_item(cx).await;
-        workspace.update_in(cx, |workspace, window, cx| {
-            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
-            workspace.add_panel(panel, window, cx);
-        });
-        let built = Built::default();
-        let _registration = cx.update(|_, cx| register_center_layer(cx, spec("studio", 0, &built)));
-
-        for toggle_dock in [false, true] {
-            show(&workspace, Some("studio"), cx);
-            workspace.update_in(cx, |workspace, window, cx| {
-                if toggle_dock {
-                    workspace.close_panel::<TestPanel>(window, cx);
-                    workspace.toggle_dock(DockPosition::Left, window, cx);
-                } else {
-                    workspace.toggle_panel_focus::<TestPanel>(window, cx);
-                }
-            });
-            cx.run_until_parked();
-            assert_eq!(shown(&workspace, cx), None, "toggle_dock: {toggle_dock}");
-            let panel_is_focused = workspace.update_in(cx, |workspace, window, cx| {
-                workspace
-                    .panel::<TestPanel>(cx)
-                    .is_some_and(|panel| panel.focus_handle(cx).contains_focused(window, cx))
-            });
-            assert!(panel_is_focused, "toggle_dock: {toggle_dock}");
+    async fn center_layer_stays_when_a_project_restores_its_tabs(cx: &mut TestAppContext) {
+        init_test(cx);
+        let app_state = cx.update(AppState::test);
+        cx.update(register_serializable_item::<TestItem>);
+        for directory in ["/a", "/b"] {
+            app_state
+                .fs
+                .as_fake()
+                .insert_tree(directory, serde_json::json!({}))
+                .await;
         }
+        let database = cx.update(|cx| WorkspaceDb::global(cx));
+        let tab = SerializedItem::new("TestItem", 1, true, false);
+        database
+            .save_workspace(SerializedWorkspace {
+                id: database.next_id().await.expect("workspace id"),
+                paths: PathList::new(&["/b"]),
+                identity_paths: None,
+                location: SerializedWorkspaceLocation::Local,
+                center_group: SerializedPaneGroup::Pane(SerializedPane::new(vec![tab], true, 0)),
+                window_bounds: Default::default(),
+                display: Default::default(),
+                docks: Default::default(),
+                centered_layout: false,
+                bookmarks: Default::default(),
+                breakpoints: Default::default(),
+                session_id: None,
+                window_id: None,
+                user_toolchains: Default::default(),
+                recent_navigation_history: Default::default(),
+            })
+            .await;
+        let open = |directory: &str, options: OpenOptions, cx: &mut App| {
+            crate::open_paths(&[directory.into()], app_state.clone(), options, cx)
+        };
+
+        let first = cx
+            .update(|cx| open("/a", OpenOptions::default(), cx))
+            .await
+            .expect("open /a");
+        let cx = &mut VisualTestContext::from_window(first.window.into(), cx);
+        let _registration = register_studio(cx);
+        show(&first.workspace, Some("studio"), cx);
+
+        let options = OpenOptions {
+            requesting_window: Some(first.window),
+            open_mode: OpenMode::Activate,
+            ..Default::default()
+        };
+        let second = cx
+            .update(|_, cx| open("/b", options, cx))
+            .await
+            .expect("open /b");
+        cx.run_until_parked();
+        let tabs = second
+            .workspace
+            .read_with(cx, |workspace, cx| workspace.items(cx).count());
+        assert_eq!(tabs, 1, "restored tabs");
+        assert_eq!(shown(&second.workspace, cx).as_deref(), Some("studio"));
     }
 }

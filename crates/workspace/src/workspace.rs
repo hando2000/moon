@@ -4346,7 +4346,9 @@ impl Workspace {
         let mut reveal_dock = false;
 
         let other_is_zoomed = self.zoomed.is_some() && self.zoomed_position != Some(dock_side);
-        let was_visible = self.is_dock_at_position_open(dock_side, cx)
+        // A dock under a center layer is not visible, so toggling it shows it.
+        let was_visible = self.shown_center_layer().is_none()
+            && self.is_dock_at_position_open(dock_side, cx)
             && !other_is_zoomed
             && !self.is_dock_collapsed(dock_side, window, cx);
 
@@ -4466,10 +4468,13 @@ impl Workspace {
         let open_dock_positions = self.get_open_dock_positions(cx);
 
         if !open_dock_positions.is_empty() {
-            self.close_all_docks(window, cx);
+            if self.shown_center_layer().is_none() {
+                self.close_all_docks(window, cx);
+            }
         } else if !self.last_open_dock_positions.is_empty() {
             self.restore_last_open_docks(window, cx);
         }
+        self.leave_center_layer(window, cx);
     }
 
     /// Reopens docks from the most recently remembered configuration.
@@ -4602,6 +4607,7 @@ impl Workspace {
         });
         self.dismiss_zoomed_items_to_reveal(dock_position, window, cx);
         self.open_panel::<T>(window, cx);
+        self.leave_center_layer(window, cx);
     }
 
     pub fn close_panel<T: Panel>(&self, window: &mut Window, cx: &mut Context<Self>) {
