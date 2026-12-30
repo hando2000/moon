@@ -7,7 +7,7 @@ use gpui::{
     Global, InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString,
     Styled as _, Subscription, WeakEntity, WeakFocusHandle, Window, WindowId, div,
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::hash_map::Entry, rc::Rc};
 use util::ResultExt as _;
 
 use crate::Workspace;
@@ -389,10 +389,8 @@ impl Workspace {
 
         let (registration_id, spec) = self.shown_registration(cx)?;
         // Registered again while it was up, as a reloaded plugin does.
-        if !self.center_layer.layers.contains_key(&registration_id) {
-            self.center_layer
-                .layers
-                .insert(registration_id, BuiltLayer::default());
+        if let Entry::Vacant(entry) = self.center_layer.layers.entry(registration_id) {
+            entry.insert(BuiltLayer::default());
             self.build_center_layer(registration_id, spec, window, cx);
         }
         let view = self
