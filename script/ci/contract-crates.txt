@@ -4,3 +4,6 @@ workspace_spi
 moon_kernel
 moon_credentials
 agent_harness
+studio_core
+studio_engine
+plugin_studio

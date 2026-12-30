@@ -15,6 +15,7 @@ doctest = false
 [dependencies]
 agent_chat_settings_content.workspace = true
 agent_harness.workspace = true
+agent_spi.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 futures.workspace = true
