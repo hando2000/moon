@@ -1017,13 +1017,13 @@ impl Draft<'_> {
             return Err(Ignored("this agent run has no work to commit"));
         }
         let step_run = row.step_run;
-        // A hook that refused the work of another agent already closed this one.
-        let waited = row.ended_at.replace(now).is_none();
+        // Already set when a hook refused the work of another agent just before.
+        row.ended_at = Some(now);
         if commit.is_some() {
             self.step_run_mut(step_run)?.commit_after = commit;
         }
         // The work of a step that was sent back meanwhile is kept, but nobody waits for it.
-        if waited && self.running_step(step_run).is_ok() {
+        if self.running_step(step_run).is_ok() {
             self.advance(step_run, false)
         } else {
             Ok(())

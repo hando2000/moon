@@ -1393,6 +1393,7 @@ fn t_th_13_a_change_builds_and_tests_again() {
     moon.ok(change(&[Research, Build, Test, Release]));
     let row = &moon.board.threads[&thread];
     assert_eq!((row.version, row.route.as_slice()), (2, &SHORT[..]));
+    assert_eq!(row.branch, None, "the merge took it away");
     let kept = [
         (1, RequirementResult::Passed),
         (2, RequirementResult::NotRun),
@@ -2884,6 +2885,10 @@ fn fr_ses_02_a_hook_that_refuses_one_task_waits_for_the_others() {
         moon.pending.retain(|effect| *effect != commit);
         moon.write(vec![("commit", Exit(code))]);
         moon.end(commit).unwrap();
+        // A commit that Moon had already begun still counts.
+        let (run, commit) = (first_task(&moon), Some("late".into()));
+        moon.ok(Event::WorkCommitted { run, commit });
+        assert!(moon.effects.is_empty());
         assert_eq!(moon.state(thread), &Th::Working);
         moon.played();
         if code.is_none() {
