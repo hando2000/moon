@@ -791,7 +791,6 @@ impl TitleBar {
         Some(
             agent_status_pill(&status, orbit_shortcut, None, cx)
                 .id("title-bar-agent-status")
-                .debug_selector(|| "title-bar-agent-status".into())
                 .role(Role::Button)
                 .aria_label(aria_label)
                 .tab_index(0isize)

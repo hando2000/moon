@@ -336,9 +336,7 @@ mod tests {
         item::test::TestItem,
         tests::init_test,
     };
-    use gpui::{
-        Focusable as _, Render, StatefulInteractiveElement as _, TestAppContext, VisualTestContext,
-    };
+    use gpui::{Focusable as _, Render, TestAppContext, VisualTestContext};
     use project::{FakeFs, Project};
     use std::cell::Cell;
 
@@ -348,11 +346,7 @@ mod tests {
 
     impl Render for LayerView {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
-            div()
-                .id("layer-view")
-                .size_full()
-                .child(div().id("layer-input").track_focus(&self.input))
-                .on_click(|_, _, _| {})
+            div().size_full().child(div().track_focus(&self.input))
         }
     }
 
