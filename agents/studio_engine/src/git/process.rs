@@ -1,0 +1,437 @@
+//! How a git command is started, and which folder it works on.
+
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    process::Output,
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use futures::AsyncWriteExt as _;
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use util::{
+    command::{Command, Stdio, new_command},
+    paths::PathExt as _,
+};
+
+use super::{Git, SAFE_CONFIG};
+
+/// Keeps a command to itself: nothing goes on in the background after it returns, nothing asks the
+/// person for a passphrase, and what it wrote survives a power cut.
+const QUIET_CONFIG: [&str; 7] = [
+    "gc.auto=0",
+    "maintenance.auto=false",
+    "rerere.enabled=false",
+    "commit.gpgSign=false",
+    "core.quotePath=false",
+    "core.fsync=committed",
+    "core.fsyncMethod=batch",
+];
+
+/// `git rev-parse --local-env-vars`, and the variables that name a program to run. Moon may have
+/// been started from a hook or from a terminal inside another repository.
+const DROPPED_ENVIRONMENT: [&str; 20] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_ATTR_SOURCE",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_GRAFT_FILE",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
+const LOCK_LIMIT: Duration = Duration::from_secs(10);
+/// Longer than another program can need between creating a lock and showing up as a process.
+const LOCK_AGE: Duration = Duration::from_secs(1);
+
+/// A folder with checked-out files. `git_dir` never comes from the `.git` file inside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Place {
+    pub git_dir: PathBuf,
+    pub work_tree: PathBuf,
+}
+
+pub(super) struct Invocation {
+    command: Command,
+    description: String,
+    input: Vec<u8>,
+}
+
+pub(super) struct Answer {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+    description: String,
+}
+
+impl Git {
+    /// Git in the person's repository, away from any checked-out files.
+    pub(super) fn command(&self) -> Result<Invocation> {
+        let mut invocation = self.bare_command(&self.repository);
+        invocation.command.arg("--git-dir").arg(self.common_dir()?);
+        Ok(invocation)
+    }
+
+    pub(super) fn command_in(&self, place: &Place) -> Invocation {
+        let mut invocation = self.bare_command(&place.work_tree);
+        invocation.command.arg("--git-dir").arg(&place.git_dir);
+        invocation.command.arg("--work-tree").arg(&place.work_tree);
+        invocation
+    }
+
+    /// Lets git find the repository by itself. Only for a folder of the person's.
+    pub(super) fn bare_command(&self, directory: &Path) -> Invocation {
+        let mut command = new_command(&self.binary);
+        command
+            .current_dir(directory)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_EDITOR", ":")
+            .env("GIT_LITERAL_PATHSPECS", "1");
+        for name in DROPPED_ENVIRONMENT {
+            command.env_remove(name);
+        }
+        // Some answers are read from git's messages. Filters still need the person's character set.
+        if let Some(locale) = std::env::var_os("LC_ALL") {
+            command.env_remove("LC_ALL").env("LANG", locale);
+        }
+        command.env("LC_MESSAGES", "C");
+        for setting in SAFE_CONFIG.iter().chain(&QUIET_CONFIG) {
+            command.args(["-c", setting]);
+        }
+        Invocation {
+            command,
+            description: "git".into(),
+            input: Vec::new(),
+        }
+    }
+
+    /// The `.git` directory that every worktree of the repository shares.
+    pub(super) fn common_dir(&self) -> Result<PathBuf> {
+        let git_dir = self.own_git_dir()?;
+        match std::fs::read_to_string(git_dir.join("commondir")) {
+            Ok(common) => Ok(git_dir.join(common.trim_end()).canonicalize()?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(git_dir),
+            Err(error) => Err(error).context("Cannot read the repository's commondir file"),
+        }
+    }
+
+    /// Reads the person's own `.git`, which agents cannot write (`RunProfile`).
+    fn own_git_dir(&self) -> Result<PathBuf> {
+        let link = self.repository.join(".git");
+        let context = || format!("Cannot open the git repository {}", link.display());
+        if link.is_dir() {
+            return link.canonicalize().with_context(context);
+        }
+        let text = std::fs::read_to_string(&link).with_context(context)?;
+        let target = text.strip_prefix("gitdir: ").with_context(context)?;
+        self.repository
+            .join(target.trim_end())
+            .canonicalize()
+            .with_context(context)
+    }
+
+    /// The registration of a linked worktree, whether or not its folder is still there.
+    pub(super) fn registration(&self, path: &Path) -> Result<Option<PathBuf>> {
+        let path = real_path(path);
+        let entries = match std::fs::read_dir(self.common_dir()?.join("worktrees")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let git_dir = entry?.path();
+            let Ok(link) = std::fs::read(git_dir.join("gitdir")) else {
+                continue;
+            };
+            let link = git_dir.join(PathBuf::try_from_bytes(link.trim_ascii_end())?);
+            if link
+                .parent()
+                .is_some_and(|folder| real_path(folder) == path)
+            {
+                return Ok(Some(git_dir));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn place(&self, work_tree: &Path) -> Result<Place> {
+        let work_tree = work_tree
+            .canonicalize()
+            .with_context(|| format!("Cannot open {}", work_tree.display()))?;
+        let git_dir = if let Some(git_dir) = self.registration(&work_tree)? {
+            git_dir
+        } else if work_tree == real_path(&self.repository) {
+            self.own_git_dir()?
+        } else {
+            let link = work_tree.join(".git");
+            ensure!(
+                std::fs::symlink_metadata(&link).is_ok_and(|metadata| metadata.is_dir())
+                    && link.canonicalize()? == self.common_dir()?,
+                "{} is not a worktree of {}",
+                work_tree.display(),
+                self.repository.display()
+            );
+            self.common_dir()?
+        };
+        Ok(Place { git_dir, work_tree })
+    }
+
+    pub(super) fn lock_of(&self, branch: &str) -> Result<PathBuf> {
+        Ok(self.common_dir()?.join(format!("refs/heads/{branch}.lock")))
+    }
+
+    /// Waits for other git commands in this folder and removes the lock files that a killed one
+    /// left behind. `commit` names a command of ours that may have outlived Moon.
+    pub(super) async fn settle(
+        &self,
+        place: &Place,
+        branch: Option<&str>,
+        commit: Option<&str>,
+    ) -> Result<()> {
+        let mut locks: Vec<PathBuf> = ["index.lock", "HEAD.lock", "ORIG_HEAD.lock"]
+            .map(|name| place.git_dir.join(name))
+            .into();
+        if let Some(branch) = branch {
+            locks.push(self.lock_of(branch)?);
+        }
+        let folders = [
+            place.work_tree.clone(),
+            place.git_dir.clone(),
+            self.common_dir()?,
+        ];
+        settle_locks(&locks, &folders, commit).await
+    }
+
+    /// The same for a branch that no folder has open.
+    pub(super) async fn settle_branch(&self, branch: &str) -> Result<()> {
+        let folders = [real_path(&self.repository), self.common_dir()?];
+        settle_locks(&[self.lock_of(branch)?], &folders, None).await
+    }
+}
+
+async fn settle_locks(locks: &[PathBuf], folders: &[PathBuf], commit: Option<&str>) -> Result<()> {
+    let mut waited = Duration::ZERO;
+    loop {
+        let held: Vec<_> = locks.iter().filter(|lock| lock.exists()).collect();
+        if held.is_empty() && commit.is_none() {
+            return Ok(());
+        }
+        let busy = tokio::task::spawn_blocking({
+            let folders = folders.to_vec();
+            let commit = commit.map(str::to_string);
+            let locked = !held.is_empty();
+            move || git_is_running(&folders, commit.as_deref(), locked)
+        })
+        .await?;
+        if !busy && held.iter().all(|lock| is_old(lock)) {
+            for lock in held {
+                log::info!("Removing {}, left by an interrupted git", lock.display());
+                match std::fs::remove_file(lock) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(error.into());
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
+        if waited >= LOCK_LIMIT {
+            bail!(
+                "Another git command is still running in {}",
+                folders
+                    .first()
+                    .map(|folder| folder.display().to_string())
+                    .unwrap_or_default()
+            );
+        }
+        let pause = Duration::from_millis(100);
+        tokio::time::sleep(pause).await;
+        waited += pause;
+    }
+}
+
+fn is_old(lock: &Path) -> bool {
+    std::fs::metadata(lock)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        // A clock that was set back must not keep a dead lock alive for ever.
+        .and_then(|modified| modified.elapsed().ok())
+        .is_none_or(|age| age >= LOCK_AGE)
+}
+
+fn git_is_running(folders: &[PathBuf], commit: Option<&str>, locked: bool) -> bool {
+    /// A pager can keep these open for days, and they never take a lock.
+    const READERS: [&str; 7] = [
+        "log",
+        "show",
+        "diff",
+        "blame",
+        "grep",
+        "difftool",
+        "fsmonitor--daemon",
+    ];
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_cmd(UpdateKind::Always)
+            .with_cwd(UpdateKind::Always),
+    );
+    system.processes().values().any(|process| {
+        if process.name() != "git" {
+            return false;
+        }
+        let mentions = |word: &str| process.cmd().iter().any(|argument| argument == word);
+        let is_ours = commit.is_some_and(mentions);
+        let holds_lock = locked
+            && !READERS.iter().any(|reader| mentions(reader))
+            && process
+                .cwd()
+                .is_some_and(|cwd| folders.iter().any(|folder| cwd.starts_with(folder)));
+        is_ours || holds_lock
+    })
+}
+
+/// Also for a path whose last components are gone, as `git worktree` compares them.
+pub(super) fn real_path(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|ancestor| {
+            let real = ancestor.canonicalize().ok()?;
+            let rest = path.strip_prefix(ancestor).ok()?;
+            Some(if rest.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(rest)
+            })
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+impl Invocation {
+    pub fn args<S: AsRef<OsStr>>(mut self, arguments: impl IntoIterator<Item = S>) -> Self {
+        for argument in arguments {
+            let argument = argument.as_ref();
+            self.description.push(' ');
+            self.description.push_str(&argument.to_string_lossy());
+            self.command.arg(argument);
+        }
+        self
+    }
+
+    pub fn env(mut self, name: &str, value: impl AsRef<OsStr>) -> Self {
+        self.command.env(name, value);
+        self
+    }
+
+    pub fn input(mut self, input: impl Into<Vec<u8>>) -> Self {
+        self.input = input.into();
+        self.command.stdin(Stdio::piped());
+        self
+    }
+
+    /// Whatever the exit code is. Dropping the future does not stop git: half a command is worse
+    /// than one nobody waits for.
+    pub async fn answer(mut self) -> Result<Answer> {
+        let context = || format!("Cannot run {}", self.description);
+        let mut child = self.command.spawn().with_context(context)?;
+        let stdin = child.stdin.take();
+        let write = async {
+            if let Some(mut stdin) = stdin {
+                // Git may answer without reading everything; its exit code says whether that is bad.
+                match stdin.write_all(&self.input).await {
+                    Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+                        return Err(error);
+                    }
+                    _ => {}
+                }
+                stdin.close().await?;
+            }
+            Ok(())
+        };
+        let (written, output) = futures::join!(write, child.output());
+        let Output {
+            status,
+            stdout,
+            stderr,
+        } = output.with_context(context)?;
+        written.with_context(context)?;
+        Ok(Answer {
+            code: status.code(),
+            stdout,
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            description: self.description,
+        })
+    }
+
+    pub async fn run(self) -> Result<Vec<u8>> {
+        let answer = self.answer().await?;
+        if answer.code == Some(0) {
+            Ok(answer.stdout)
+        } else {
+            Err(answer.error())
+        }
+    }
+
+    pub async fn text(self) -> Result<String> {
+        let output = String::from_utf8(self.run().await?)?;
+        Ok(output.trim_end_matches('\n').to_string())
+    }
+
+    /// For commands that answer no with exit code 1.
+    pub async fn check(self) -> Result<bool> {
+        let answer = self.answer().await?;
+        match answer.code {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(answer.error()),
+        }
+    }
+}
+
+impl Answer {
+    pub fn error(&self) -> anyhow::Error {
+        let code = self
+            .code
+            .map_or("was killed".to_string(), |code| format!("failed ({code})"));
+        anyhow!("{} {code}: {}", self.description, self.stderr.trim())
+    }
+}
+
+/// The items of a `-z` list.
+pub(super) fn items(output: &[u8]) -> impl Iterator<Item = &[u8]> {
+    output
+        .split(|byte| *byte == 0)
+        .filter(|item| !item.is_empty())
+}
+
+pub(super) fn paths(output: &[u8]) -> Result<Vec<PathBuf>> {
+    items(output).map(PathBuf::try_from_bytes).collect()
+}
+
+pub(super) fn path_list<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Vec<u8> {
+    let mut list = Vec::new();
+    for path in paths {
+        list.extend_from_slice(path.as_os_str().as_encoded_bytes());
+        list.push(0);
+    }
+    list
+}
