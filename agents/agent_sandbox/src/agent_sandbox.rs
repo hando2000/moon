@@ -47,7 +47,19 @@ pub struct SandboxPolicy {
     pub readable: Vec<PathBuf>,
     /// Where Cargo puts its output, whatever its configuration says.
     pub cargo_target: Option<PathBuf>,
-    pub network: bool,
+    pub network: Network,
+}
+
+/// Where a confined command's connections can go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Network {
+    #[default]
+    Off,
+    /// This computer's loopback only. Linux gives each command a loopback of its own, which is
+    /// also there when the network is off. macOS shares the computer's, so a command can reach
+    /// other services that listen on it.
+    Loopback,
+    Internet,
 }
 
 /// What a policy takes from the computer rather than from the project.
@@ -255,7 +267,7 @@ impl SandboxPolicy {
                 surroundings.directory("RUSTUP_HOME", ".rustup"),
             ],
             cargo_target: Some(target),
-            network: false,
+            network: Network::Off,
         })
     }
 }
@@ -581,7 +593,7 @@ fn environment(policy: &SandboxPolicy, temporary: &Path) -> Vec<(OsString, OsStr
     // `git status` otherwise tries to rewrite the index.
     environment.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
     environment.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
-    if !policy.network {
+    if policy.network != Network::Internet {
         environment.push(("CARGO_NET_OFFLINE".into(), "true".into()));
     }
     // Configuration or a nested workspace could otherwise put them somewhere read-only.
@@ -595,13 +607,13 @@ fn environment(policy: &SandboxPolicy, temporary: &Path) -> Vec<(OsString, OsStr
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn probe() -> SandboxCapabilities {
     for (network, capabilities) in [
-        (false, SandboxCapabilities::FilesystemAndNetwork),
-        (true, SandboxCapabilities::Filesystem),
+        (Network::Off, SandboxCapabilities::FilesystemAndNetwork),
+        (Network::Internet, SandboxCapabilities::Filesystem),
     ] {
         match probe_confinement(network) {
             Ok(()) => return capabilities,
             Err(error) => {
-                log::warn!("Sandbox check failed (network allowed: {network}): {error:#}")
+                log::warn!("Sandbox check failed (network: {network:?}): {error:#}")
             }
         }
     }
@@ -611,7 +623,7 @@ fn probe() -> SandboxCapabilities {
 /// Exit codes tell the log which part failed: 3 read a hidden file, 4 wrote outside, 5 could not
 /// write its temporary directory, 6 reached the network.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn probe_confinement(network: bool) -> Result<()> {
+fn probe_confinement(network: Network) -> Result<()> {
     // Not in the system's temporary directory: Linux replaces that whole directory, which would
     // hide a failure to enforce the rules themselves.
     let base = dirs::cache_dir().context("No cache directory")?;
@@ -638,7 +650,7 @@ fn probe_confinement(network: bool) -> Result<()> {
             "probe".into(),
             directory.path().to_string_lossy().into_owned(),
             listener.local_addr()?.port().to_string(),
-            network.to_string(),
+            (network == Network::Internet).to_string(),
         ],
         working_directory: directory.path().to_path_buf(),
     };
@@ -695,7 +707,7 @@ mod tests {
         assert!(target.starts_with(cache.path().canonicalize().expect("cache")));
         assert_eq!(policy.cargo_target.as_ref(), Some(target));
         assert!(!root.join("target").exists());
-        assert!(!policy.network);
+        assert_eq!(policy.network, Network::Off);
         for path in [".git", ".cargo", ".moon", "build.rs", "Cargo.toml"] {
             let path = root.join(path);
             assert!(policy.read_only_within_writable.contains(&path), "{path:?}");
@@ -717,5 +729,157 @@ mod tests {
         for path in ["/dev/null", "relative"] {
             assert!(!policy.unreadable.contains(&path.into()), "{path}");
         }
+    }
+
+    /// An address of this computer that is not loopback. Connecting a UDP socket only picks the
+    /// route, so nothing is sent.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn network_address() -> std::net::IpAddr {
+        let socket = std::net::UdpSocket::bind(("0.0.0.0", 0)).expect("socket");
+        socket.connect(("192.0.2.1", 9)).expect("a network route");
+        let address = socket.local_addr().expect("address").ip();
+        assert!(!address.is_loopback() && !address.is_unspecified(), "{address}");
+        address
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn connects(address: std::net::SocketAddr) -> bool {
+        std::net::TcpStream::connect_timeout(&address, Duration::from_secs(3)).is_ok()
+    }
+
+    /// Runs inside the sandbox: a server and a client on loopback, then a client of `OUTSIDE` and
+    /// a server that waits for someone to reach it from the network.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[ignore = "a process that loopback_is_open_and_the_network_is_closed starts"]
+    fn loopback_helper() {
+        use std::io::{Read as _, Write as _};
+
+        let Ok(outside) = std::env::var("OUTSIDE") else {
+            return;
+        };
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("listen on loopback");
+        let mut client =
+            std::net::TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+        let (mut server, _) = listener.accept().expect("accept");
+        client.write_all(b"ping").expect("write");
+        let mut received = [0; 4];
+        server.read_exact(&mut received).expect("read");
+        assert_eq!(&received, b"ping");
+
+        let outside: std::net::SocketAddr = outside.parse().expect("an address");
+        assert!(!connects(outside), "reached {outside}");
+
+        if let Ok(listener) = std::net::TcpListener::bind(("0.0.0.0", 0)) {
+            listener.set_nonblocking(true).expect("nonblocking");
+            let port = listener.local_addr().expect("address").port();
+            let written = std::env::var("PORT_FILE").expect("a file for the port");
+            std::fs::write(written, port.to_string()).expect("write the port");
+            let started = std::time::Instant::now();
+            while started.elapsed() < Duration::from_secs(4) {
+                assert!(listener.accept().is_err(), "the network reached the command");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        println!("loopback only");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn loopback_is_open_and_the_network_is_closed() {
+        if std::env::var("MOON_SANDBOX_TESTS").is_ok_and(|value| value == "skip") {
+            return;
+        }
+        let directory = tempfile::tempdir().expect("directory");
+        let root = directory.path().canonicalize().expect("root");
+        let port_file = root.join("port");
+        let address = network_address();
+        let listener = std::net::TcpListener::bind(("0.0.0.0", 0)).expect("listen");
+        let outside = std::net::SocketAddr::new(address, listener.local_addr().expect("port").port());
+        assert!(connects(outside), "the control could not reach {outside}");
+
+        let program = std::env::current_exe().expect("the test program");
+        let command = SandboxCommand {
+            program: "env".into(),
+            arguments: vec![
+                format!("OUTSIDE={outside}"),
+                format!("PORT_FILE={}", port_file.display()),
+                program.to_string_lossy().into_owned(),
+                "--exact".into(),
+                "tests::loopback_helper".into(),
+                "--ignored".into(),
+                "--nocapture".into(),
+            ],
+            working_directory: root.clone(),
+        };
+        let policy = SandboxPolicy {
+            writable: vec![root],
+            network: Network::Loopback,
+            ..SandboxPolicy::default()
+        };
+
+        // Someone on the network tries to reach whatever the command listens on.
+        let intruder = std::thread::spawn({
+            let port_file = port_file.clone();
+            move || {
+                for _ in 0..500 {
+                    if let Some(port) = std::fs::read_to_string(&port_file)
+                        .ok()
+                        .and_then(|port| port.parse().ok())
+                    {
+                        connects(std::net::SocketAddr::new(address, port));
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+        let output = futures::executor::block_on(run(
+            command,
+            &policy,
+            &CancellationToken::new(),
+            SandboxLimits::default(),
+        ))
+        .expect("command");
+        intruder.join().expect("intruder");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.exit_code == Some(0) && stdout.contains("loopback only"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Without the resolver's socket every install would fail to find its registry.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn loopback_and_internet_differ_in_resolving_names() {
+        use std::net::ToSocketAddrs as _;
+
+        if std::env::var("MOON_SANDBOX_TESTS").is_ok_and(|value| value == "skip") {
+            return;
+        }
+        assert!(("github.com", 443).to_socket_addrs().is_ok(), "this test needs a network");
+        let resolves = |network| {
+            let output = futures::executor::block_on(run(
+                SandboxCommand {
+                    program: "/usr/bin/curl".into(),
+                    arguments: ["-sS", "-o", "/dev/null", "--max-time", "20", "https://github.com"]
+                        .map(String::from)
+                        .to_vec(),
+                    working_directory: "/".into(),
+                },
+                &SandboxPolicy {
+                    network,
+                    ..SandboxPolicy::default()
+                },
+                &CancellationToken::new(),
+                SandboxLimits::default(),
+            ))
+            .expect("command");
+            output.exit_code == Some(0)
+        };
+        assert!(!resolves(Network::Loopback));
+        assert!(resolves(Network::Internet));
     }
 }

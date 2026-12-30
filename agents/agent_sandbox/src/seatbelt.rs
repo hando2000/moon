@@ -1,6 +1,6 @@
 use std::{ffi::OsString, path::Path};
 
-use crate::{Access, Rule};
+use crate::{Access, Network, Rule};
 
 /// Starts from `(deny default)` because Seatbelt cannot hide the rest of the machine the way a
 /// namespace does. Allowing Mach lookups in general would let a command ask launchd to start a
@@ -42,16 +42,39 @@ const BASE: &str = r#"(version 1)
   (subpath "/dev/fd"))
 "#;
 
-/// Leaves out `com.apple.SecurityServer`, which also unlocks the keychain.
-const NETWORK: &str = r#"(allow network-outbound)
-(allow network-inbound)
-(allow network-bind)
-(allow system-socket)
+/// `localhost` is the loopback addresses, and also a socket bound to every address.
+const LOOPBACK: &str = r#"(allow system-socket)
+(allow network-bind (local ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
+"#;
+
+/// Leaves out `com.apple.SecurityServer`, which also unlocks the keychain, and every Unix socket
+/// but the name resolver's: the SSH agent and Docker listen on such sockets.
+const INTERNET: &str = r#"(allow system-socket)
+(allow network-bind (local ip "*:*"))
+(allow network-inbound (local ip "*:*"))
+(allow network-outbound
+  (remote ip "*:*")
+  (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
 (allow mach-lookup
   (global-name "com.apple.SystemConfiguration.DNSConfiguration")
   (global-name "com.apple.SystemConfiguration.configd")
   (global-name "com.apple.trustd.agent"))
 "#;
+
+/// Development servers and test runners watch files through this service.
+const WATCH_FILES: &str = r#"(allow mach-lookup (global-name "com.apple.FSEvents"))
+"#;
+
+/// Programs that run as several processes talk through sockets in their own directories.
+fn sockets_in(path: &str) -> String {
+    format!(
+        "(allow network-bind (local unix-socket (subpath {path})))\n\
+         (allow network-inbound (local unix-socket (subpath {path})))\n\
+         (allow network-outbound (remote unix-socket (subpath {path})))\n"
+    )
+}
 
 /// Hard links are allowed only from and to writable places. Otherwise a command could link a source
 /// file into a writable directory and write to it there.
@@ -71,11 +94,13 @@ pub(crate) fn arguments(
     rules: &[Rule],
     temporary: &Path,
     denied_marker: &Path,
-    network: bool,
+    network: Network,
 ) -> Vec<OsString> {
     let mut profile = BASE.to_string();
-    if network {
-        profile.push_str(NETWORK);
+    match network {
+        Network::Off => {}
+        Network::Loopback => profile.extend([LOOPBACK, WATCH_FILES]),
+        Network::Internet => profile.extend([INTERNET, WATCH_FILES]),
     }
     let mut parameters: Vec<OsString> = Vec::new();
     let mut parameter = |path: &Path| {
@@ -91,7 +116,8 @@ pub(crate) fn arguments(
             Access::Read => format!(
                 "(allow file-read* (subpath {path}))\n(deny file-write* (subpath {path}))\n"
             ),
-            Access::Write => writable(&path),
+            Access::Write if network == Network::Off => writable(&path),
+            Access::Write => writable(&path) + &sockets_in(&path),
             Access::ReadOnly => format!("(deny file-write* file-link (subpath {path}))\n"),
             Access::Hidden => {
                 format!("(deny file-read* file-write* file-link (subpath {path}))\n")
@@ -100,6 +126,9 @@ pub(crate) fn arguments(
     }
     let temporary = parameter(temporary);
     profile.push_str(&writable(&temporary));
+    if network != Network::Off {
+        profile.push_str(&sockets_in(&temporary));
+    }
     let denied_marker = parameter(denied_marker);
     profile.push_str(&format!("(deny file-read* (subpath {denied_marker}))\n"));
 
@@ -126,7 +155,7 @@ mod tests {
             &[rule(hostile, Access::Write)],
             Path::new("/private/tmp/staging"),
             Path::new("/private/denied"),
-            false,
+            Network::Off,
         );
         let profile = arguments
             .get(1)
@@ -146,7 +175,12 @@ mod tests {
             rule("/project", Access::Read),
         ];
         crate::sort_rules(&mut rules);
-        let arguments = arguments(&rules, Path::new("/tmp"), Path::new("/denied"), false);
+        let arguments = arguments(
+            &rules,
+            Path::new("/tmp"),
+            Path::new("/denied"),
+            Network::Off,
+        );
         let profile = arguments
             .get(1)
             .and_then(|profile| profile.to_str())
@@ -161,5 +195,32 @@ mod tests {
         assert!(profile.contains(
             "(deny file-write-create file-write-unlink file-write-mode file-write-owner file-link (literal (param \"PATH_1\")))"
         ));
+    }
+
+    #[test]
+    fn loopback_profile_names_no_host_but_localhost() {
+        let profile = |network| {
+            arguments(
+                &[rule("/project", Access::Write)],
+                Path::new("/tmp"),
+                Path::new("/denied"),
+                network,
+            )
+            .get(1)
+            .and_then(|profile| profile.to_str())
+            .expect("profile")
+            .to_owned()
+        };
+        let loopback = profile(Network::Loopback);
+        assert!(loopback.contains("com.apple.FSEvents"));
+        assert!(!loopback.contains("*:*"), "{loopback}");
+        assert!(!loopback.contains("mDNSResponder"), "{loopback}");
+        for line in loopback.lines().filter(|line| line.contains(" ip ")) {
+            assert!(line.contains("\"localhost:*\""), "{line}");
+        }
+        let internet = profile(Network::Internet);
+        assert!(internet.contains("(remote ip \"*:*\")"));
+        // A bare `network-outbound` would also reach every Unix socket on the computer.
+        assert!(!internet.contains("(allow network-outbound)"));
     }
 }
