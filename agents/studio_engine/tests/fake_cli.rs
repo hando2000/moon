@@ -465,6 +465,50 @@ fn a_folder_of_scripts_is_read_by_agent_name_and_run() {
     assert_eq!(said(&codex), ["MainAgent-1"]);
 }
 
+#[tokio::test]
+async fn each_message_is_completed() {
+    for index in 0..2 {
+        let sandbox = Sandbox::new(json!([
+            { "say": "one" },
+            { "write": { "path": "a.txt", "text": "a" } },
+            { "say": "two" },
+            { "exit": 0 },
+        ]));
+        let [first, second] = sandbox.harnesses();
+        let (name, harness) = if index == 0 { first } else { second };
+        let run = play(&sandbox, harness.as_ref()).await;
+        let mut order: Vec<&str> = run
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::TextDelta { text } => Some(text.trim()).filter(|text| !text.is_empty()),
+                AgentEvent::AssistantMessageCompleted { .. } => Some("completed"),
+                _ => None,
+            })
+            .collect();
+        // Claude Code also completes a message that only holds a tool call.
+        order.dedup();
+        assert_eq!(order, ["one", "completed", "two", "completed"], "{name}");
+    }
+}
+
+#[test]
+fn a_run_reports_only_the_tools_it_was_left_with() {
+    let sandbox = Sandbox::new(json!([{ "exit": 0 }]));
+    let user = json!({ "type": "user", "message": { "content": "go" } });
+    let frames = talk(&sandbox, &["--tools", ""], &[user]);
+    assert_eq!(frames[0]["tools"], json!([]), "{frames:?}");
+
+    let start = |isolated: Value| {
+        let sandbox = Sandbox::new(json!([]));
+        let params = json!({ "dynamicTools": [], "isolatedDynamicTools": isolated });
+        let start = json!({ "id": 1, "method": "thread/start", "params": params });
+        talk(&sandbox, &["app-server"], &[start])[0]["result"].clone()
+    };
+    assert_eq!(start(true.into())["isolatedDynamicTools"], true);
+    assert_eq!(start(Value::Null).get("isolatedDynamicTools"), None);
+}
+
 /// Answers `initialize`, takes the notification, and answers one call.
 const TOOL_SERVER: &str = r#"read -r line
 echo '{"jsonrpc":"2.0","id":1,"result":{}}'
