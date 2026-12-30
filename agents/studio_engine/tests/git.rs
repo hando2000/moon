@@ -199,9 +199,15 @@ fn write(path: &Path, contents: &str) {
     fs::write(path, contents).expect("write");
 }
 
+/// Another program copies it into place. A process that a second test starts in the meantime would
+/// otherwise inherit the open file, and Linux refuses to run a file that is open for writing.
 fn executable(path: &Path, contents: &str) {
-    write(path, contents);
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("permissions");
+    let text = path.with_extension("text");
+    write(&text, contents);
+    let mut install = Command::new("install");
+    let status = install.args(["-m", "755"]).args([&text, path]).status();
+    assert!(status.expect("install").success());
+    fs::remove_file(text).expect("remove");
 }
 
 fn is_commit(committed: &Committed) -> bool {
@@ -945,6 +951,7 @@ async fn interrupted_merge_is_put_back() {
     for name in names.iter().chain(&["folder"]) {
         fixture.write(name, &format!("old {name}\n"));
     }
+    fixture.write("other.sh", "exit\n");
     fixture.save("More files");
     let worktree = fixture.thread().await;
     for name in names {
@@ -953,6 +960,11 @@ async fn interrupted_merge_is_put_back() {
     fs::remove_file(worktree.join("folder")).expect("remove");
     write(&worktree.join("folder/inside"), "a file became a folder\n");
     write(&worktree.join("made/new"), "new\n");
+    let run = |root: &Path| {
+        let program = root.join("other.sh");
+        fs::set_permissions(program, fs::Permissions::from_mode(0o755)).expect("permissions");
+    };
+    run(&worktree);
     symlink("other.txt", worktree.join("link")).expect("link");
     fixture.commit(&worktree).await;
     let journal = fixture.journal().await;
@@ -968,6 +980,7 @@ async fn interrupted_merge_is_put_back() {
         fs::remove_file(fixture.repo().join("folder")).expect("remove");
         fixture.write("folder/inside", "a file bec");
         fixture.write("made/new", "new\n");
+        run(fixture.repo());
         symlink("other.txt", fixture.repo().join("link")).expect("link");
         fixture.write(".git/index.lock", "half an index");
     };

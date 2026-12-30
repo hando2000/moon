@@ -123,8 +123,8 @@ impl Git {
             }
         }
         let references = self
-            .command()?
-            .args(["for-each-ref", "--format=%(objectname) %(refname)"])
+            .command("for-each-ref")?
+            .args(["--format=%(objectname) %(refname)"])
             .run()
             .await?;
         std::fs::write(scratch.join("packed-refs"), references)?;
@@ -164,9 +164,10 @@ impl Git {
     /// `--show-scope` and the command line is left out.
     async fn hooks_folder(&self, place: &Place) -> Result<PathBuf> {
         let settings = self
-            .command_in(place)
-            .args(["config", "--show-scope", "--type=path", "-z"])
-            .args(["--get-all", "core.hooksPath"])
+            .command_in(
+                place,
+                "config --show-scope --type=path -z --get-all core.hooksPath",
+            )
             .run()
             .await?;
         let entries: Vec<_> = items(&settings).collect();
@@ -182,7 +183,7 @@ impl Git {
     }
 }
 
-fn is_executable(hook: &Path) -> bool {
+pub(super) fn is_executable(hook: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(hook) else {
         return false;
     };

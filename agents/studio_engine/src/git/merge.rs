@@ -4,7 +4,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs::Metadata,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -18,6 +17,7 @@ use util::paths::PathExt as _;
 
 use super::{
     Concluded, Git,
+    hooks::is_executable,
     nested::read_small,
     process::{Answer, Place, items, path_list, paths, real_path},
 };
@@ -56,12 +56,6 @@ struct Change {
 struct Version {
     mode: String,
     object: String,
-}
-
-impl Version {
-    fn is_file(&self) -> bool {
-        self.mode.starts_with("100")
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,11 +109,7 @@ fn unsaved_work(files: &[PathBuf]) -> String {
 impl Git {
     /// Every folder where the repository is checked out and that is still there.
     pub(super) async fn checkouts(&self) -> Result<Vec<Checkout>> {
-        let output = self
-            .command()?
-            .args(["worktree", "list", "--porcelain", "-z"])
-            .run()
-            .await?;
+        let output = self.run("worktree list --porcelain -z").await?;
         let mut checkouts: Vec<Checkout> = Vec::new();
         for field in output.split(|byte| *byte == 0) {
             if let Some(path) = field.strip_prefix(b"worktree ") {
@@ -223,8 +213,7 @@ impl Git {
             let (tree, _) = self.preview(&place, &theirs).await?;
             self.start_move(&place, &tree)?;
             let answer = self
-                .command_in(&place)
-                .args(["merge", "--no-commit", "--no-ff", "--no-squash", "--quiet"])
+                .command_in(&place, "merge --no-commit --no-ff --no-squash --quiet")
                 .args(["--no-autostash", "--no-verify-signatures", "--no-verify"])
                 .args([&theirs])
                 .answer()
@@ -241,9 +230,7 @@ impl Git {
 
     async fn unmerged(&self, place: &Place) -> Result<Vec<PathBuf>> {
         let output = self
-            .command_in(place)
-            .args(["diff", "--name-only", "--diff-filter=U", "-z"])
-            .run()
+            .run_in(place, "diff --name-only --diff-filter=U -z")
             .await?;
         paths(&output)
     }
@@ -255,9 +242,9 @@ impl Git {
         }
         let mut files = self.unmerged(place).await?;
         files.retain(|path| {
-            let (_, OnDiskEntry::File) = look(&place.work_tree, path) else {
+            if look(&place.work_tree, path) != Entry::File {
                 return false;
-            };
+            }
             std::fs::read(place.work_tree.join(path)).is_ok_and(|contents| {
                 let has = |marker: &[u8]| {
                     contents
@@ -273,9 +260,8 @@ impl Git {
     /// The tree that merging `theirs` into the worktree gives, and the files in conflict.
     async fn preview(&self, place: &Place, theirs: &str) -> Result<(String, Vec<PathBuf>)> {
         let answer = self
-            .command_in(place)
             // With `HEAD` the conflict markers are the ones that `git merge` writes.
-            .args(["merge-tree", "--write-tree", "--name-only", "-z"])
+            .command_in(place, "merge-tree --write-tree --name-only -z")
             .args(["--no-messages", "HEAD", theirs])
             .answer()
             .await?;
@@ -308,8 +294,7 @@ impl Git {
         second: &str,
         message: &str,
     ) -> Result<String> {
-        self.command()?
-            .args(self.missing_identity().await?)
+        self.command(self.missing_identity().await?)?
             .args(["commit-tree", tree, "-p", first, "-p", second, "-F", "-"])
             .input(message)
             .text()
@@ -408,9 +393,8 @@ impl Git {
         let Some(checkout) = checkout else {
             self.settle_branch(base_branch).await?;
             let answer = self
-                .command()?
-                .args(["update-ref", "-m", "moon: merge", &reference])
-                .args([merge_commit, old_base])
+                .command("update-ref -m")?
+                .args(["moon: merge", &reference, merge_commit, old_base])
                 .answer()
                 .await?;
             return match self.tip(&reference).await? {
@@ -461,9 +445,7 @@ impl Git {
         unsaved: &[PathBuf],
     ) -> Result<Vec<PathBuf>> {
         let deleted = self
-            .command_in(place)
-            .args(["diff-files", "--name-only", "--diff-filter=D", "-z"])
-            .run()
+            .run_in(place, "diff-files --name-only --diff-filter=D -z")
             .await?;
         let deleted: HashSet<_> = paths(&deleted)?.into_iter().collect();
         let unsaved: HashSet<_> = unsaved
@@ -503,8 +485,7 @@ impl Git {
             "--no-overwrite-ignore"
         };
         let answer = self
-            .command_in(place)
-            .args(["merge", "--ff-only", "--quiet", "--no-squash", "--commit"])
+            .command_in(place, "merge --ff-only --quiet --no-squash --commit")
             .args(["--no-autostash", "--no-verify-signatures", ignored])
             .args([commit])
             .answer()
@@ -532,10 +513,10 @@ impl Git {
         let commit = &journal.merge_commit;
         let reference = format!("refs/heads/{branch}");
         // The folder may have been removed or moved since, and then there is nothing to repair.
-        let place = journal
-            .checkout
-            .as_ref()
-            .and_then(|checkout| self.place(checkout).ok());
+        let place = match &journal.checkout {
+            Some(checkout) if checkout.exists() => Some(self.place(checkout)?),
+            _ => None,
+        };
         match &place {
             Some(place) => self.settle(place, Some(branch), Some(commit)).await?,
             None => self.settle_branch(branch).await?,
@@ -568,7 +549,7 @@ impl Git {
     }
 
     /// The journal of a thread's own worktree. The person's checkout has `MergeJournal`.
-    async fn finish_interrupted_move(&self, place: &Place) -> Result<()> {
+    pub(super) async fn finish_interrupted_move(&self, place: &Place) -> Result<()> {
         let branch = self.open_branch(place).await?;
         let target = match std::fs::read_to_string(place.git_dir.join(MOVING_TO)) {
             Ok(target) => target,
@@ -593,9 +574,8 @@ impl Git {
 
     async fn changes(&self, place: &Place, from: &str, to: &str) -> Result<Vec<Change>> {
         let output = self
-            .command_in(place)
-            .args(["diff-tree", "-r", "-z", "--raw", "--no-abbrev"])
-            .args(["--no-renames", from, to])
+            .command_in(place, "diff-tree -r -z --raw --no-abbrev --no-renames")
+            .args([from, to])
             .run()
             .await?;
         parse_changes(&output)
@@ -611,8 +591,7 @@ impl Git {
         let on_disk = self.classify(place, &changes, was_putting_back).await?;
 
         let staged = self
-            .command_in(place)
-            .args(["diff-index", "--cached", "--raw", "-z", "--no-abbrev"])
+            .command_in(place, "diff-index --cached --raw -z --no-abbrev")
             .args(["--no-renames", "HEAD", "--"])
             .run()
             .await?;
@@ -640,10 +619,6 @@ impl Git {
 
         std::fs::write(&marker, target).context("Cannot note that files are being put back")?;
         let mut index = Vec::new();
-        let mut unseen = HashSet::new();
-        if on_disk.contains(&Some(OnDisk::Missing)) {
-            unseen = self.left_out_of_checkout(place).await?;
-        }
         let mut restored = Vec::new();
         let is_old = |change: &Change| change.old.mode != ABSENT;
         // Removals first: an old file may stand where git made a folder.
@@ -661,52 +636,25 @@ impl Git {
                 if !wanted && change.new.mode != SUBMODULE && *on_disk != Some(OnDisk::Missing) {
                     remove_file(&place.work_tree, &change.path)?;
                 }
-                if wanted
-                    && *on_disk != Some(OnDisk::Old)
-                    && change.old.mode != SUBMODULE
-                    && !unseen.contains(&change.path)
-                {
+                if wanted && *on_disk != Some(OnDisk::Old) && change.old.mode != SUBMODULE {
                     restored.push(change.path.clone());
                 }
             }
         }
-        self.command_in(place)
-            .args(["update-index", "--replace", "-z", "--index-info"])
-            .input(index)
-            .run()
+        self.feed_in(place, "update-index --replace -z --index-info", index)
             .await?;
-        self.command_in(place)
-            .args(["checkout-index", "--force", "--index", "--quiet"])
-            .args(["-z", "--stdin"])
+        self.command_in(place, "checkout-index --force --index --quiet -z --stdin")
+            .args(["--ignore-skip-worktree-bits"])
             .input(path_list(&restored))
             .run()
             .await?;
-        if !unseen.is_empty() {
-            let unseen = changes
-                .iter()
-                .map(|change| &change.path)
-                .filter(|path| unseen.contains(*path));
-            self.command_in(place)
-                .args(["update-index", "--skip-worktree", "-z", "--stdin"])
-                .input(path_list(unseen))
-                .run()
-                .await?;
+        let sparse = "config --type=bool --get core.sparseCheckout";
+        if self.command_in(place, sparse).answer().await?.stdout == b"true\n" {
+            // Checking out also wrote the files that this checkout leaves out.
+            self.run_in(place, "sparse-checkout reapply").await?;
         }
         std::fs::remove_file(&marker)?;
         Ok(Vec::new())
-    }
-
-    /// Files that a sparse checkout does not write.
-    async fn left_out_of_checkout(&self, place: &Place) -> Result<HashSet<PathBuf>> {
-        let list = self
-            .command_in(place)
-            .args(["ls-files", "-t", "-z"])
-            .run()
-            .await?;
-        items(&list)
-            .filter_map(|entry| entry.strip_prefix(b"S "))
-            .map(PathBuf::try_from_bytes)
-            .collect()
     }
 
     /// What the disk holds for each change. `None` is something that git did not write.
@@ -716,134 +664,120 @@ impl Git {
         changes: &[Change],
         old_may_be_cut_short: bool,
     ) -> Result<Vec<Option<OnDisk>>> {
-        let mut found = Vec::new();
-        let mut hashed = Vec::new();
-        for change in changes {
-            let (path, entry) = look(&place.work_tree, &change.path);
-            found.push(match entry {
-                OnDiskEntry::Missing => Some(OnDisk::Missing),
-                OnDiskEntry::Folder if change.old.mode == SUBMODULE => Some(OnDisk::Old),
-                // The files inside are changes of their own, unless the person added one.
-                OnDiskEntry::Folder => {
-                    holds_only(&place.work_tree, &change.path, changes)?.then_some(OnDisk::Missing)
-                }
-                OnDiskEntry::Link => {
-                    let target = std::fs::read_link(&path)?;
-                    let target = target.as_os_str().as_encoded_bytes();
-                    let mut answer = None;
-                    for (version, kind) in [(&change.new, OnDisk::New), (&change.old, OnDisk::Old)]
-                    {
-                        if version.mode == LINK
-                            && self.contents(place, version, None).await? == target
-                        {
-                            answer = Some(kind);
-                        }
-                    }
-                    answer
-                }
-                OnDiskEntry::File => {
-                    hashed.push(found.len());
-                    None
-                }
-                OnDiskEntry::Other => None,
-            });
-        }
-
         let mut names = Vec::new();
-        for index in &hashed {
-            if let Some(change) = changes.get(*index) {
+        let entries: Vec<_> = changes
+            .iter()
+            .map(|change| look(&place.work_tree, &change.path))
+            .collect();
+        for (change, entry) in changes.iter().zip(&entries) {
+            if *entry == Entry::File {
                 names.extend_from_slice(&quoted(&change.path));
             }
         }
-        let hashes = self
-            .command_in(place)
-            .args(["hash-object", "--stdin-paths"])
-            .input(names)
-            .text()
-            .await?;
-        ensure!(
-            hashes.lines().count() == hashed.len(),
-            "git hash-object did not answer for every file"
-        );
-        for (index, hash) in hashed.into_iter().zip(hashes.lines()) {
-            let (Some(change), Some(slot)) = (changes.get(index), found.get_mut(index)) else {
-                continue;
+        let hash = "hash-object --stdin-paths";
+        let hashes = String::from_utf8(self.feed_in(place, hash, names).await?)?;
+        let mut hashes = hashes.lines();
+
+        let mut found = Vec::new();
+        for (change, entry) in changes.iter().zip(entries) {
+            let path = place.work_tree.join(&change.path);
+            let hash = match entry {
+                Entry::Missing => {
+                    found.push(Some(OnDisk::Missing));
+                    continue;
+                }
+                Entry::Folder if change.old.mode == SUBMODULE => {
+                    found.push(Some(OnDisk::Old));
+                    continue;
+                }
+                // The files inside are changes of their own, unless the person added one.
+                Entry::Folder => {
+                    let is_gits = holds_only(&place.work_tree, &change.path, changes)?;
+                    found.push(is_gits.then_some(OnDisk::Missing));
+                    continue;
+                }
+                Entry::Other => {
+                    found.push(None);
+                    continue;
+                }
+                Entry::Link => {
+                    let target = std::fs::read_link(&path)?.into_os_string();
+                    let target = target.into_encoded_bytes();
+                    let hash = self.feed_in(place, "hash-object --stdin", target).await?;
+                    String::from_utf8(hash)?
+                }
+                Entry::File => hashes
+                    .next()
+                    .context("git hash-object did not answer for every file")?
+                    .to_string(),
             };
-            *slot = if change.old.is_file() && change.old.object == hash {
-                Some(OnDisk::Old)
-            } else if change.new.is_file() && change.new.object == hash {
-                Some(OnDisk::New)
-            } else {
-                let written = std::fs::read(place.work_tree.join(&change.path))?;
-                let mut cut_short = false;
+            // A merge may change nothing but the permission to run a file.
+            let same_mode = change.old.mode == change.new.mode;
+            let runs = is_executable(&path);
+            let is = |version: &Version| {
+                version.object == hash.trim_end()
+                    && (version.mode == LINK) == (entry == Entry::Link)
+                    && (same_mode || entry == Entry::Link || (version.mode == "100755") == runs)
+            };
+            let mut answer = None;
+            if is(&change.old) {
+                answer = Some(OnDisk::Old);
+            } else if is(&change.new) {
+                answer = Some(OnDisk::New);
+            } else if entry == Entry::File {
+                let written = std::fs::read(&path)?;
                 for (version, possible) in
                     [(&change.new, true), (&change.old, old_may_be_cut_short)]
                 {
-                    cut_short |= possible
-                        && version.is_file()
-                        && self
-                            .contents(place, version, Some(&change.path))
-                            .await?
-                            .starts_with(&written);
+                    if possible && version.mode.starts_with("100") {
+                        let mut option = std::ffi::OsString::from("--path=");
+                        option.push(&change.path);
+                        // As git writes the file to disk, which filters may change.
+                        let whole = self
+                            .command_in(place, "cat-file --filters")
+                            .args([option.as_os_str(), version.object.as_ref()])
+                            .run()
+                            .await?;
+                        if whole.starts_with(&written) {
+                            answer = Some(OnDisk::CutShort);
+                        }
+                    }
                 }
-                cut_short.then_some(OnDisk::CutShort)
-            };
+            }
+            found.push(answer);
         }
         Ok(found)
     }
-
-    /// With a path, as git writes the file to disk there.
-    async fn contents(
-        &self,
-        place: &Place,
-        version: &Version,
-        path: Option<&Path>,
-    ) -> Result<Vec<u8>> {
-        let command = self.command_in(place).args(["cat-file"]);
-        match path {
-            Some(path) => {
-                let mut option = std::ffi::OsString::from("--path=");
-                option.push(path);
-                command.args(["--filters".as_ref(), option.as_os_str()])
-            }
-            None => command.args(["blob"]),
-        }
-        .args([&version.object])
-        .run()
-        .await
-    }
 }
 
-enum OnDiskEntry {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
     Missing,
     File,
     Link,
     Folder,
+    /// A pipe or a socket.
     Other,
 }
 
 /// Looks at `path` without following a link on the way: behind one is a different file.
-fn look(root: &Path, path: &Path) -> (PathBuf, OnDiskEntry) {
+fn look(root: &Path, path: &Path) -> Entry {
     let mut current = root.to_path_buf();
-    let mut entry: Option<Metadata> = None;
+    let mut entry = Entry::Folder;
     for component in path.components() {
-        if entry.is_some_and(|metadata| !metadata.is_dir()) {
-            return (root.join(path), OnDiskEntry::Missing);
+        if entry != Entry::Folder {
+            return Entry::Missing;
         }
         current.push(component);
-        entry = std::fs::symlink_metadata(&current).ok();
-        if entry.is_none() {
-            return (root.join(path), OnDiskEntry::Missing);
-        }
+        entry = match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.is_file() => Entry::File,
+            Ok(metadata) if metadata.is_symlink() => Entry::Link,
+            Ok(metadata) if metadata.is_dir() => Entry::Folder,
+            Ok(_) => Entry::Other,
+            Err(_) => Entry::Missing,
+        };
     }
-    let kind = match entry {
-        None => OnDiskEntry::Missing,
-        Some(metadata) if metadata.is_file() => OnDiskEntry::File,
-        Some(metadata) if metadata.is_symlink() => OnDiskEntry::Link,
-        Some(metadata) if metadata.is_dir() => OnDiskEntry::Folder,
-        Some(_) => OnDiskEntry::Other,
-    };
-    (current, kind)
+    entry
 }
 
 fn holds_only(root: &Path, folder: &Path, changes: &[Change]) -> Result<bool> {

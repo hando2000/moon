@@ -87,13 +87,15 @@ pub enum Concluded {
 /// Git writes this into the lock of a worktree that it has not finished creating.
 const HALF_MADE: &str = "initializing";
 
+const UPDATE_SUBMODULE: &str = "submodule --quiet update --init --checkout --";
+
 const PUT_ASIDE: &str = "refs/moon-studio/deleted/";
 
 impl Git {
     pub async fn branch_exists(&self, branch: &str) -> Result<bool> {
         let reference = format!("refs/heads/{branch}");
-        self.command()?
-            .args(["show-ref", "--verify", "--quiet", &reference])
+        self.command("show-ref --verify --quiet")?
+            .args([&reference])
             .check()
             .await
     }
@@ -189,16 +191,15 @@ impl Git {
             .with_context(|| format!("{base} has no commit to start from"))?;
         self.forget_worktree(path)?;
         let created = self
-            .command()?
-            .args(["worktree", "add", "--quiet", "--no-track", "-b", branch])
-            .args([path.as_os_str(), commit.as_ref()])
+            .command("worktree add --quiet --no-track -b")?
+            .args([branch.as_ref(), path.as_os_str(), commit.as_ref()])
             .run()
             .await;
         if let Err(error) = created {
             self.remove_worktree(path).await.log_err();
             let reference = format!("refs/heads/{branch}");
-            self.command()?
-                .args(["update-ref", "-d", &reference, &commit])
+            self.command("update-ref -d")?
+                .args([&reference, &commit])
                 .run()
                 .await
                 .log_err();
@@ -228,8 +229,7 @@ impl Git {
             self.remove_worktree(path).await?;
         }
         self.forget_worktree(path)?;
-        self.command()?
-            .args(["worktree", "add", "--quiet"])
+        self.command("worktree add --quiet")?
             .args([path.as_os_str(), branch.as_ref()])
             .run()
             .await?;
@@ -279,8 +279,7 @@ impl Git {
                 continue;
             }
             let answer = self
-                .command_in(&place)
-                .args(["config", "--blob=HEAD:.gitmodules", "-z", "--get-regexp"])
+                .command_in(&place, "config --blob=HEAD:.gitmodules -z --get-regexp")
                 .args([r"^submodule\..*\.path$"])
                 .answer()
                 .await?;
@@ -299,10 +298,10 @@ impl Git {
                 }
                 let url = format!("submodule.{name}.url={}", source.display());
                 let filled = self
-                    .command_in(&place)
-                    .args(["-c", &url, "-c", "protocol.file.allow=always"])
-                    .args(["submodule", "--quiet", "update", "--init", "--checkout"])
-                    .args(["--", path])
+                    .command_in(&place, "-c protocol.file.allow=always -c")
+                    .args([&url])
+                    .args(UPDATE_SUBMODULE.split(' '))
+                    .args([path])
                     .run()
                     .await;
                 match filled {
@@ -322,11 +321,7 @@ impl Git {
     }
 
     async fn record_submodules(&self, place: &Place) -> Result<()> {
-        let list = self
-            .command_in(place)
-            .args(["ls-files", "--stage", "-z"])
-            .run()
-            .await?;
+        let list = self.run_in(place, "ls-files --stage -z").await?;
         let mut record = Vec::new();
         for entry in items(&list).filter(|entry| entry.starts_with(b"160000 ")) {
             let tab = entry.iter().position(|byte| *byte == b'\t');
@@ -360,15 +355,13 @@ impl Git {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
             _ => {}
         }
-        self.command_in(&place)
+        self.command_in(&place, "add --all")
             .env("GIT_INDEX_FILE", &index)
-            .args(["add", "--all"])
             .run()
             .await?;
         let output = self
-            .command_in(&place)
+            .command_in(&place, "diff --cached --raw --numstat -z")
             .env("GIT_INDEX_FILE", &index)
-            .args(["diff", "--cached", "--raw", "--numstat", "-z"])
             .args(["--no-renames", "--no-ext-diff", "--no-textconv"])
             .args([since, "--"])
             .run()
@@ -407,17 +400,15 @@ impl Git {
             return Ok(());
         }
         let place = self.place(worktree)?;
-        self.settle(&place, None, None).await?;
+        self.finish_interrupted_move(&place).await?;
         // Git refuses a path that it does not find anywhere, and a second run finds nothing left.
         let known = self
-            .command_in(&place)
-            .args(["ls-files", "--cached", "--others", "-z", "--"])
+            .command_in(&place, "ls-files --cached --others -z --")
             .args(wanted)
             .run()
             .await?;
         let committed = self
-            .command_in(&place)
-            .args(["ls-tree", "-r", "-z", "--name-only", "HEAD", "--"])
+            .command_in(&place, "ls-tree -r -z --name-only HEAD --")
             .args(wanted)
             .run()
             .await?;
@@ -428,8 +419,7 @@ impl Git {
         if !new.is_empty() {
             // Once git knows a new file, restoring it from `HEAD` deletes it without following
             // links.
-            self.command_in(&place)
-                .args(["add", "--all", "--force"])
+            self.command_in(&place, "add --all --force")
                 .args(from_input)
                 .input(path_list(&new))
                 .run()
@@ -439,8 +429,7 @@ impl Git {
         if found.is_empty() {
             return Ok(());
         }
-        self.command_in(&place)
-            .args(["restore", "--source=HEAD", "--staged", "--worktree"])
+        self.command_in(&place, "restore --source=HEAD --staged --worktree")
             .args(from_input)
             .input(found)
             .run()
@@ -459,8 +448,7 @@ impl Git {
         hooks: CommitHooks,
     ) -> Result<Committed> {
         let place = self.place(worktree)?;
-        let branch = self.open_branch(&place).await?;
-        self.settle(&place, branch.as_deref(), None).await?;
+        self.finish_interrupted_move(&place).await?;
         hooks::repair_link(&place)?;
         let unsolved = self.files_with_conflict_markers(&place).await?;
         if !unsolved.is_empty() {
@@ -501,8 +489,7 @@ impl Git {
                 }
             }
         }
-        self.command_in(&place)
-            .args(self.missing_identity().await?)
+        self.command_in(&place, self.missing_identity().await?)
             .args(["commit", "--quiet", "--no-verify", "--cleanup=whitespace"])
             .args(["--file=-"])
             .input(message)
@@ -514,30 +501,26 @@ impl Git {
     }
 
     async fn stage_everything(&self, place: &Place) -> Result<()> {
-        self.command_in(place).args(["add", "--all"]).run().await?;
+        self.run_in(place, "add --all").await?;
         Ok(())
     }
 
     async fn nothing_is_staged(&self, place: &Place) -> Result<bool> {
-        self.command_in(place)
-            .args(["diff", "--cached", "--quiet", "--no-ext-diff", "HEAD"])
+        self.command_in(place, "diff --cached --quiet --no-ext-diff HEAD")
             .check()
             .await
     }
 
     /// Settings for a person who never told git their name. Theirs win.
-    async fn missing_identity(&self) -> Result<Vec<&'static str>> {
-        let mut arguments = Vec::new();
-        for (key, setting) in [
-            ("user.name", "user.name=Moon"),
-            ("user.email", "user.email=moon@localhost"),
-        ] {
-            let command = self.command()?.args(["config", "--get", key]);
-            if !command.check().await? {
-                arguments.extend(["-c", setting]);
-            }
-        }
-        Ok(arguments)
+    async fn missing_identity(&self) -> Result<&'static str> {
+        let has_name = self.command("config --get user.name")?.check().await?;
+        let has_email = self.command("config --get user.email")?.check().await?;
+        Ok(match (has_name, has_email) {
+            (true, true) => "",
+            (true, false) => "-c user.email=moon@localhost",
+            (false, true) => "-c user.name=Moon",
+            (false, false) => "-c user.name=Moon -c user.email=moon@localhost",
+        })
     }
 
     /// The commit of a branch, or of anything else that git can name. A branch comes first, because
@@ -545,8 +528,7 @@ impl Git {
     pub async fn tip(&self, reference: &str) -> Result<Option<String>> {
         for name in [format!("refs/heads/{reference}"), reference.to_string()] {
             let answer = self
-                .command()?
-                .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+                .command("rev-parse --verify --quiet --end-of-options")?
                 .args([format!("{name}^{{commit}}")])
                 .answer()
                 .await?;
@@ -564,8 +546,7 @@ impl Git {
     }
 
     async fn head(&self, place: &Place) -> Result<String> {
-        self.command_in(place)
-            .args(["rev-parse", "--verify", "HEAD^{commit}"])
+        self.command_in(place, "rev-parse --verify HEAD^{commit}")
             .text()
             .await
     }
@@ -573,8 +554,7 @@ impl Git {
     /// The branch a folder is on, without `refs/heads/`. `None` for a detached `HEAD`.
     async fn open_branch(&self, place: &Place) -> Result<Option<String>> {
         let answer = self
-            .command_in(place)
-            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .command_in(place, "symbolic-ref --quiet HEAD")
             .answer()
             .await?;
         Ok(String::from_utf8(answer.stdout)?
@@ -584,8 +564,8 @@ impl Git {
     }
 
     pub async fn contains(&self, commit: &str, ancestor: &str) -> Result<bool> {
-        self.command()?
-            .args(["merge-base", "--is-ancestor", ancestor, commit])
+        self.command("merge-base --is-ancestor")?
+            .args([ancestor, commit])
             .check()
             .await
     }
@@ -610,8 +590,7 @@ impl Git {
         if !is_open {
             orders.push_str(&format!("delete {reference} {tip}\n"));
         }
-        self.command()?
-            .args(["update-ref", "--stdin"])
+        self.command("update-ref --stdin")?
             .input(orders)
             .run()
             .await?;
@@ -620,12 +599,8 @@ impl Git {
 
     pub async fn drop_branches_put_aside_before(&self, at: Millis) -> Result<()> {
         let list = self
-            .command()?
-            .args([
-                "for-each-ref",
-                "--format=%(refname) %(objectname)",
-                PUT_ASIDE,
-            ])
+            .command("for-each-ref")?
+            .args(["--format=%(refname) %(objectname)", PUT_ASIDE])
             .text()
             .await?;
         let mut orders = String::new();
@@ -641,8 +616,7 @@ impl Git {
         if orders.is_empty() {
             return Ok(());
         }
-        self.command()?
-            .args(["update-ref", "--stdin"])
+        self.command("update-ref --stdin")?
             .input(orders)
             .run()
             .await?;

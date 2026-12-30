@@ -29,29 +29,18 @@ const QUIET_CONFIG: [&str; 7] = [
     "core.fsyncMethod=batch",
 ];
 
-/// `git rev-parse --local-env-vars`, and the variables that name a program to run. Moon may have
-/// been started from a hook or from a terminal inside another repository.
-const DROPPED_ENVIRONMENT: [&str; 20] = [
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_ATTR_SOURCE",
-    "GIT_COMMON_DIR",
-    "GIT_CONFIG",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_DIR",
-    "GIT_EXTERNAL_DIFF",
-    "GIT_GLOB_PATHSPECS",
-    "GIT_GRAFT_FILE",
-    "GIT_ICASE_PATHSPECS",
-    "GIT_IMPLICIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_NOGLOB_PATHSPECS",
-    "GIT_NO_REPLACE_OBJECTS",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_PREFIX",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_SHALLOW_FILE",
-    "GIT_WORK_TREE",
+/// Moon may have been started from a hook or from a terminal inside another repository, so nothing
+/// else that begins with `GIT_` gets through.
+const KEPT_ENVIRONMENT: [&str; 9] = [
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
 ];
 
 const LOCK_LIMIT: Duration = Duration::from_secs(10);
@@ -79,23 +68,47 @@ pub(super) struct Answer {
 }
 
 impl Git {
-    /// Git in the person's repository, away from any checked-out files.
-    pub(super) fn command(&self) -> Result<Invocation> {
+    /// Git in the person's repository, away from any checked-out files. `words` holds what never
+    /// contains a space; `Invocation::args` takes the rest.
+    pub(super) fn command(&self, words: &str) -> Result<Invocation> {
         let mut invocation = self.bare_command(&self.repository);
         invocation.command.arg("--git-dir").arg(self.common_dir()?);
-        Ok(invocation)
+        Ok(invocation.args(words.split_whitespace()))
     }
 
-    pub(super) fn command_in(&self, place: &Place) -> Invocation {
+    pub(super) fn command_in(&self, place: &Place, words: &str) -> Invocation {
         let mut invocation = self.bare_command(&place.work_tree);
         invocation.command.arg("--git-dir").arg(&place.git_dir);
         invocation.command.arg("--work-tree").arg(&place.work_tree);
-        invocation
+        invocation.args(words.split_whitespace())
+    }
+
+    pub(super) async fn run(&self, words: &str) -> Result<Vec<u8>> {
+        self.command(words)?.run().await
+    }
+
+    pub(super) async fn run_in(&self, place: &Place, words: &str) -> Result<Vec<u8>> {
+        self.command_in(place, words).run().await
+    }
+
+    pub(super) async fn feed_in(
+        &self,
+        place: &Place,
+        words: &str,
+        input: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        self.command_in(place, words).input(input).run().await
     }
 
     /// Lets git find the repository by itself. Only for a folder of the person's.
     pub(super) fn bare_command(&self, directory: &Path) -> Invocation {
         let mut command = new_command(&self.binary);
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy();
+            if name.starts_with("GIT_") && !KEPT_ENVIRONMENT.contains(&name.as_ref()) {
+                command.env_remove(name.as_ref());
+            }
+        }
         command
             .current_dir(directory)
             .stdin(Stdio::null())
@@ -105,9 +118,6 @@ impl Git {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_EDITOR", ":")
             .env("GIT_LITERAL_PATHSPECS", "1");
-        for name in DROPPED_ENVIRONMENT {
-            command.env_remove(name);
-        }
         // Some answers are read from git's messages. Filters still need the person's character set.
         if let Some(locale) = std::env::var_os("LC_ALL") {
             command.env_remove("LC_ALL").env("LANG", locale);
@@ -279,15 +289,7 @@ fn is_old(lock: &Path) -> bool {
 
 fn git_is_running(folders: &[PathBuf], commit: Option<&str>, locked: bool) -> bool {
     /// A pager can keep these open for days, and they never take a lock.
-    const READERS: [&str; 7] = [
-        "log",
-        "show",
-        "diff",
-        "blame",
-        "grep",
-        "difftool",
-        "fsmonitor--daemon",
-    ];
+    const READERS: [&str; 5] = ["log", "show", "diff", "blame", "fsmonitor--daemon"];
     let mut system = System::new();
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
