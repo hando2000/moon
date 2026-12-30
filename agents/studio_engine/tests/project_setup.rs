@@ -532,6 +532,8 @@ fn pp_06_a_project_in_a_folder_cannot_be_made_a_repository_of_its_own() {
     write(&root, &[("app/apps/web/file", "")]);
     git(&root.join("app"), &["init", "--quiet"]);
     let (folder, marker) = (root.join("app/apps/web"), root.join("marker"));
+    // `.GIT` and `head` are only worth trying on a volume that ignores case, as macOS has.
+    assert_eq!(root.join("APP").exists(), cfg!(target_os = "macos"));
     let script = format!(
         "git init --quiet .; mkdir .GIT; echo x > head; echo 'ref: refs/heads/main' > HEAD; \
          mkdir objects refs; echo . > commondir; \
