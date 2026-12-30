@@ -246,7 +246,7 @@ fn chrome_is_connected_only_when_asked() {
     let harness = ClaudeHarness::new();
     let args = |request: &RunRequest| -> Vec<String> {
         harness
-            .build_command(&PathBuf::from("claude"), request, None)
+            .build_command(&PathBuf::from("claude"), request, None, None)
             .as_std()
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -259,6 +259,77 @@ fn chrome_is_connected_only_when_asked() {
     let without_chrome = args(&request);
     assert!(without_chrome.contains(&"--no-chrome".to_string()));
     assert!(!without_chrome.contains(&"--chrome".to_string()));
+}
+
+#[test]
+fn profile_free_runs_keep_their_command_line() {
+    let request = RunRequest {
+        prompt: "hi".into(),
+        model: None,
+        reasoning: None,
+        model_options: serde_json::Map::new(),
+        cwd: String::new(),
+        permission: PermissionMode::Ask,
+        resume: None,
+        fork: None,
+        attachments: Vec::new(),
+        skills: Vec::new(),
+        auto_compact_tokens: None,
+        agent_options: Default::default(),
+        drop_prompt: None,
+        ephemeral: false,
+        profile: None,
+    };
+    let command =
+        ClaudeHarness::new().build_command(&PathBuf::from("claude"), &request, None, None);
+    let arguments: Vec<_> = command.as_std().get_args().collect();
+    assert_eq!(
+        arguments,
+        [
+            "--print",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--replay-user-messages",
+            "--thinking-display",
+            "summarized",
+            "--permission-prompt-tool",
+            "stdio",
+            "--permission-mode",
+            "default",
+            "--no-chrome",
+        ]
+    );
+    // The only changes to the environment are the ones made before profiles existed.
+    let changed: Vec<_> = command
+        .as_std()
+        .get_envs()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .filter(|name| name != "PATH")
+        .collect();
+    assert_eq!(changed, ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]);
+}
+
+#[test]
+fn profile_runs_drop_another_sessions_variables() {
+    for name in [
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_USE_BEDROCK",
+    ] {
+        assert!(belongs_to_another_session(name), "{name}");
+    }
+    for name in [
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "PATH",
+        "ANTHROPIC_BASE_URL",
+    ] {
+        assert!(!belongs_to_another_session(name), "{name}");
+    }
 }
 
 #[test]
@@ -283,7 +354,7 @@ fn ephemeral_runs_keep_no_saved_session() {
     let harness = ClaudeHarness::new();
     let persists = |request: &RunRequest| {
         !harness
-            .build_command(&PathBuf::from("claude"), request, None)
+            .build_command(&PathBuf::from("claude"), request, None, None)
             .as_std()
             .get_args()
             .any(|arg| arg == "--no-session-persistence")
