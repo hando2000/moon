@@ -59,3 +59,57 @@ pub struct RunProfileSupport {
     pub removes_built_in_tools: bool,
     pub accepts_tool_server: bool,
 }
+
+impl RunProfileSupport {
+    /// Why a run with `profile` must not start, or `None` when it may. Callers ask this before
+    /// `Harness::run`, because an adapter that knows nothing about profiles would ignore one.
+    pub fn refusal(&self, profile: &RunProfile) -> Option<&'static str> {
+        if profile.built_in_tools == BuiltInTools::None {
+            if !self.removes_built_in_tools {
+                return Some("This agent cannot run without its built-in tools.");
+            }
+        } else if !self.confines_commands {
+            return Some("This agent cannot confine its commands.");
+        }
+        if profile.tool_server.is_some() && !self.accepts_tool_server {
+            return Some("This agent does not accept Moon's tools.");
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_support_refuses_every_profile() {
+        let server = ToolServer {
+            name: "moon".into(),
+            command: "moon".into(),
+            arguments: Vec::new(),
+            environment: BTreeMap::new(),
+        };
+        for built_in_tools in [
+            BuiltInTools::None,
+            BuiltInTools::Read,
+            BuiltInTools::ReadAndWeb,
+            BuiltInTools::Code,
+        ] {
+            for tool_server in [None, Some(server.clone())] {
+                let profile = RunProfile {
+                    built_in_tools,
+                    tool_server,
+                    ..RunProfile::default()
+                };
+                assert!(RunProfileSupport::default().refusal(&profile).is_some());
+                let everything = RunProfileSupport {
+                    confines_commands: true,
+                    removes_built_in_tools: true,
+                    accepts_tool_server: true,
+                };
+                assert_eq!(everything.refusal(&profile), None);
+            }
+        }
+    }
+}

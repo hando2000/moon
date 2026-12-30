@@ -191,6 +191,10 @@ pub(super) async fn reply_to(
 }
 
 pub(super) fn turn_request(client: &RpcClient, params: Value) -> Result<Reply, HarnessError> {
+    // Only a run with a profile sends a turn without an approval policy.
+    if params.get("approvalPolicy").is_none() {
+        return Ok(client.request_now("turn/start", params));
+    }
     let text = params
         .pointer("/input/0/text")
         .and_then(Value::as_str)
@@ -280,6 +284,8 @@ pub(super) struct TurnParams {
     pub(super) model: Option<String>,
     pub(super) effort: Option<&'static str>,
     pub(super) service_tier: Option<String>,
+    /// The run has a profile: its limits come from the thread, and a turn must not replace them.
+    pub(super) limited: bool,
 }
 
 impl TurnParams {
@@ -299,6 +305,18 @@ impl TurnParams {
         let mut p = serde_json::Map::new();
         p.insert("threadId".into(), Value::String(self.thread_id.clone()));
         p.insert("input".into(), prompt_input(text, attachments, skills));
+        if let Some(model) = &self.model {
+            p.insert("model".into(), Value::String(model.clone()));
+        }
+        if let Some(effort) = self.effort {
+            p.insert("effort".into(), effort.into());
+        }
+        if let Some(tier) = &self.service_tier {
+            p.insert(SERVICE_TIER_OPTION.into(), Value::String(tier.clone()));
+        }
+        if self.limited {
+            return Value::Object(p);
+        }
         p.insert("approvalPolicy".into(), approval_policy(permission).into());
         p.insert(
             "sandboxPolicy".into(),
@@ -315,15 +333,6 @@ impl TurnParams {
         }
         // Without this Codex streams no reasoning summaries and looks idle for minutes.
         p.insert("summary".into(), "auto".into());
-        if let Some(model) = &self.model {
-            p.insert("model".into(), Value::String(model.clone()));
-        }
-        if let Some(effort) = self.effort {
-            p.insert("effort".into(), effort.into());
-        }
-        if let Some(tier) = &self.service_tier {
-            p.insert(SERVICE_TIER_OPTION.into(), Value::String(tier.clone()));
-        }
         Value::Object(p)
     }
 }
@@ -368,8 +377,13 @@ pub(super) async fn run_session(session: Session) {
     let session_cwd = PathBuf::from(&request.cwd);
     let mut turn_cancel = CancellationToken::new();
 
-    let mut permission = request.permission.for_choices(PERMISSION_CHOICES);
-    let mut permission_open = true;
+    let limits = request.profile.clone();
+    // With a profile, `permission` is ignored and every question goes to the gate.
+    let mut permission = match limits {
+        Some(_) => PermissionMode::Ask,
+        None => request.permission.for_choices(PERMISSION_CHOICES),
+    };
+    let mut permission_open = limits.is_none();
     let approvals_reviewer = (permission == PermissionMode::ApproveForMe).then_some("auto_review");
     let started_with_reviewer = approvals_reviewer.is_some();
     let service_tier = service_tier_choice(&request.model_options);
@@ -394,10 +408,17 @@ pub(super) async fn run_session(session: Session) {
         if request.ephemeral {
             p.insert("ephemeral".into(), Value::Bool(true));
         }
+        if limits.is_some() {
+            p.remove("cwd");
+            p.remove("approvalPolicy");
+            p.remove("sandbox");
+            p.insert("ephemeral".into(), Value::Bool(request.ephemeral));
+        }
         p
     };
 
     let setup = async {
+        let mut start_params = start_params;
         client
             .request(
                 "initialize",
@@ -413,10 +434,36 @@ pub(super) async fn run_session(session: Session) {
             .await?;
         client.notify("initialized", None);
 
+        let mut tool_client = None;
+        if let Some(profile) = &limits {
+            let mut own_servers = Vec::new();
+            if profile.built_in_tools != BuiltInTools::None {
+                let answer = client
+                    .request("config/read", json!({ "includeLayers": false }))
+                    .await?;
+                own_servers = run_profile::own_mcp_servers(&answer)?;
+            } else if let Some(server) = &profile.tool_server {
+                tool_client = Some(run_profile::ToolClient::start(profile, server).await?);
+            }
+            let tools = tool_client
+                .as_ref()
+                .map(|tools| tools.tools.as_slice())
+                .unwrap_or_default();
+            start_params.extend(run_profile::thread_params(
+                profile,
+                &request.cwd,
+                &own_servers,
+                tools,
+            )?);
+        }
+
         let mut drop_problem = None;
         let thread = if let Some(resume) = &request.resume {
             let mut p = start_params.clone();
             p.insert("threadId".into(), Value::String(resume.clone()));
+            if limits.is_some() {
+                p.remove("ephemeral");
+            }
             match client.request("thread/resume", Value::Object(p)).await {
                 Ok(thread) => {
                     if let Some(prompt) = &request.drop_prompt
@@ -438,7 +485,8 @@ pub(super) async fn run_session(session: Session) {
                     thread
                 }
                 Err(e) => {
-                    if command_request(&request.prompt, resume)?.is_some() {
+                    // A new conversation would lose what the caller believes the agent knows.
+                    if limits.is_some() || command_request(&request.prompt, resume)?.is_some() {
                         return Err(e);
                     }
                     tracing::debug!(
@@ -459,14 +507,17 @@ pub(super) async fn run_session(session: Session) {
                 .request("thread/start", Value::Object(start_params.clone()))
                 .await?
         };
+        if let Some(profile) = &limits {
+            run_profile::check_opened(profile, &request.cwd, &thread)?;
+        }
         let thread_id = thread["thread"]["id"].as_str().unwrap_or("").to_owned();
         let mut children = subagents::Subagents::new(thread_id.clone());
         children.restore(&thread["thread"]);
         // Codex can only forget turns of threads that keep paginated history.
         let revertable = thread["thread"]["historyMode"].as_str() == Some("paginated");
-        Ok::<_, HarnessError>((thread_id, children, drop_problem, revertable))
+        Ok::<_, HarnessError>((thread_id, children, drop_problem, revertable, tool_client))
     };
-    let (thread_id, mut children, drop_problem, revertable) = tokio::select! {
+    let (thread_id, mut children, drop_problem, revertable, tool_client) = tokio::select! {
         res = setup => match res {
             Ok(thread_id) => thread_id,
             Err(e) => {
@@ -506,6 +557,7 @@ pub(super) async fn run_session(session: Session) {
         model: request.model.clone(),
         effort: to_effort(request.reasoning),
         service_tier,
+        limited: limits.is_some(),
     };
 
     let mut assistant_message_id = new_message_id();
@@ -570,7 +622,9 @@ pub(super) async fn run_session(session: Session) {
     let mut interrupted = false;
     let mut interrupt_sent = false;
     let mut done_current = false;
-    let mut current_native = is_native_command(&request.prompt, &thread_id);
+    let mut current_native = limits.is_none() && is_native_command(&request.prompt, &thread_id);
+    // Approval requests for file changes name no file; the item announced before them does.
+    let mut announced_changes: HashMap<String, Value> = HashMap::new();
     let mut done_after_interrupt = false;
     let mut escalation: Option<tokio::task::JoinHandle<()>> = None;
     let mut turn_settled = false;
@@ -774,6 +828,14 @@ pub(super) async fn run_session(session: Session) {
 
             inc = incoming.recv() => match inc {
                 Some(Incoming::Notification { method, params }) => {
+                if limits.is_some()
+                    && method == "item/started"
+                    && let Some(item) = params.get("item")
+                    && item_type(item) == "fileChange"
+                {
+                    let item_id = item["id"].as_str().unwrap_or_default().to_owned();
+                    announced_changes.insert(item_id, run_profile::changed_files(item, &session_cwd));
+                }
                 // Must run first: a child's turn/completed would otherwise settle the parent turn.
                 if let Some(nthread) = notification_thread_id(&method, &params)
                     && !nthread.is_empty()
@@ -1057,7 +1119,43 @@ pub(super) async fn run_session(session: Session) {
                 }
                 }
 
-                Some(Incoming::Request { id, method, params }) => {
+                Some(Incoming::Request { id, method, mut params }) => {
+                    if limits.is_some() {
+                        match method.as_str() {
+                            "item/tool/call" => {
+                                if let Some(tools) = &tool_client {
+                                    let answer = tools.call(&params);
+                                    let client = client.clone();
+                                    let task = tokio::spawn(async move {
+                                        client.respond(&id, answer.await);
+                                    });
+                                    request_tasks.push(task.abort_handle());
+                                } else {
+                                    let failure = run_profile::tool_failure("this run has no such tool");
+                                    client.respond(&id, failure);
+                                }
+                                continue;
+                            }
+                            "item/fileChange/requestApproval" => {
+                                let changes = params["itemId"]
+                                    .as_str()
+                                    .and_then(|item| announced_changes.get(item))
+                                    .cloned()
+                                    .unwrap_or_else(|| json!([]));
+                                if let Some(params) = params.as_object_mut() {
+                                    params.insert("changes".into(), changes);
+                                }
+                            }
+                            "mcpServer/elicitation/request" => {
+                                let Some(question) = run_profile::tool_question(&params) else {
+                                    client.respond(&id, json!({ "action": "decline" }));
+                                    continue;
+                                };
+                                params = question;
+                            }
+                            _ => {}
+                        }
+                    }
                     request_tasks.retain(|task| !task.is_finished());
                     let gate_session_id = if !control_session_id.is_empty() {
                         control_session_id.as_ref()
