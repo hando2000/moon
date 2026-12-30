@@ -7624,6 +7624,7 @@ dependencies = [
  "smol",
  "snippet_provider",
  "snippets_ui",
+ "studio_engine",
  "svg_preview",
  "sys-locale",
  "sysinfo",

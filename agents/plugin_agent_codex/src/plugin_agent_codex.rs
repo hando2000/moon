@@ -3,6 +3,7 @@ pub mod catalog;
 mod normalize;
 mod probe;
 mod profile;
+mod run_profile;
 mod session;
 mod subagents;
 
@@ -35,6 +36,7 @@ use agent_harness::jsonrpc::{Incoming, RpcClient};
 use agent_harness::process::{Child, Stdio};
 use agent_harness::shutdown_child;
 use agent_harness::{Harness, HarnessError, RunControls, Steer, SteerMessage, TurnSettings};
+use agent_spi::{BuiltInTools, RunProfile};
 use catalog::{REASONING_LEVELS, sandbox_mode, sandbox_policy_value, static_models, to_effort};
 use normalize::{
     ChildRoute, Phase, ReasoningStream, delta_text, item_id, item_type, notification_thread_id,
@@ -80,6 +82,7 @@ pub struct CodexHarness {
     executable: Option<PathBuf>,
     interrupt_grace: Duration,
     kill_grace: Duration,
+    measuring: bool,
 }
 
 const MAX_LISTED_THREADS: usize = 500;
@@ -92,6 +95,7 @@ impl Default for CodexHarness {
             executable: None,
             interrupt_grace: Duration::from_secs(2),
             kill_grace: Duration::from_secs(3),
+            measuring: false,
         }
     }
 }
@@ -120,6 +124,13 @@ impl CodexHarness {
     pub fn with_graces(mut self, interrupt_grace: Duration, kill_grace: Duration) -> Self {
         self.interrupt_grace = interrupt_grace;
         self.kill_grace = kill_grace;
+        self
+    }
+
+    /// Lets the measurement runs on a real CLI try built-in tools that are not measured yet.
+    #[doc(hidden)]
+    pub fn measuring(mut self) -> Self {
+        self.measuring = true;
         self
     }
 
@@ -592,6 +603,11 @@ impl Harness for CodexHarness {
             )
             .await
     }
+    fn run_profile_support(&self) -> agent_spi::RunProfileSupport {
+        self.resolve_executable()
+            .map(|executable| run_profile::support(&executable))
+            .unwrap_or_default()
+    }
     async fn commands(&self, _cwd: &std::path::Path) -> Result<Vec<SlashCommand>, HarnessError> {
         Ok(vec![
             SlashCommand {
@@ -673,7 +689,11 @@ impl CodexHarness {
         request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        let native = command_request(&request.prompt, "")?;
+        // A run with a profile has nobody typing, so its prompt is never a command.
+        let native = match request.profile {
+            Some(_) => None,
+            None => command_request(&request.prompt, "")?,
+        };
         if native
             .as_ref()
             .is_some_and(|(method, _)| *method == "thread/compact/start")
@@ -688,6 +708,9 @@ impl CodexHarness {
             return Err(command_with_extras_error());
         }
         let exe = self.resolve_executable()?;
+        if let Some(profile) = &request.profile {
+            self.check_profile(&exe, profile, &request, &controls)?;
+        }
         let mut cmd = agent_harness::process::command(&exe);
         cmd.arg("app-server");
         if let Some(tokens) = request.auto_compact_tokens {
@@ -695,7 +718,19 @@ impl CodexHarness {
             cmd.arg(format!("model_auto_compact_token_limit={tokens}"));
         }
         agent_harness::compose_child_path(&mut cmd, &exe);
-        if request.cwd.is_empty() {
+        let isolated = request
+            .profile
+            .as_ref()
+            .is_some_and(|profile| profile.built_in_tools == BuiltInTools::None);
+        if let Some(profile) = &request.profile {
+            for (name, _) in std::env::vars_os() {
+                if name.to_str().is_some_and(run_profile::is_removed_variable) {
+                    cmd.env_remove(name);
+                }
+            }
+            cmd.envs(&profile.environment);
+        }
+        if request.cwd.is_empty() || isolated {
             cmd.current_dir(agent_harness::executable::scratch_dir());
         } else {
             cmd.current_dir(&request.cwd);
@@ -750,6 +785,34 @@ impl CodexHarness {
             rx.recv().await.map(|ev| (ev, rx))
         })
         .boxed())
+    }
+
+    /// Everything that can be refused before Codex is started.
+    fn check_profile(
+        &self,
+        executable: &std::path::Path,
+        profile: &RunProfile,
+        request: &RunRequest,
+        controls: &RunControls,
+    ) -> Result<(), HarnessError> {
+        if !controls.trusted {
+            return Err(run_profile::refused("the project is not trusted"));
+        }
+        if request.fork.is_some() && request.resume.is_none() {
+            return Err(run_profile::refused(
+                "a copied conversation keeps its own limits",
+            ));
+        }
+        if request.resume.is_some() && profile.built_in_tools == BuiltInTools::None {
+            return Err(run_profile::refused(
+                "a run without built-in tools can't be resumed",
+            ));
+        }
+        if !self.measuring {
+            run_profile::require_measured(executable, profile.built_in_tools)?;
+        }
+        run_profile::thread_params(profile, &request.cwd, &[], &[])?;
+        Ok(())
     }
 }
 

@@ -293,6 +293,22 @@ fn main() {
         return;
     }
 
+    // Both modes are processes that Moon starts for itself, so they must do nothing else first.
+    if let Some(socket) = &args.studio_tools {
+        if let Err(error) = studio_engine::tool_server::relay_main(socket) {
+            eprintln!("{error:#}");
+            process::exit(1);
+        }
+        return;
+    }
+    if let Some(instance) = &args.studio_reaper {
+        if let Err(error) = studio_engine::reaper::reaper_main(instance) {
+            eprintln!("{error:#}");
+            process::exit(1);
+        }
+        return;
+    }
+
     #[cfg(all(not(debug_assertions), target_os = "windows"))]
     unsafe {
         use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
