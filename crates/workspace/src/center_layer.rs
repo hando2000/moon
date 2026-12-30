@@ -1,0 +1,613 @@
+//! Layers that a plugin draws in place of the docks and panes, between the title bar and the
+//! status bar.
+
+use collections::{BTreeMap, HashMap};
+use gpui::{
+    AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle, Global,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString, Styled as _,
+    Subscription, WeakEntity, WeakFocusHandle, Window, WindowId, div,
+};
+use std::{cell::RefCell, rc::Rc};
+use util::ResultExt as _;
+
+use crate::Workspace;
+
+pub struct CenterLayerSpec {
+    pub id: SharedString,
+    /// Label in the title bar switch, next to "Code".
+    pub label: SharedString,
+    pub order: i32,
+    /// Built once per workspace, the first time it is shown there, and kept.
+    pub build: Rc<dyn Fn(WeakEntity<Workspace>, &mut Window, &mut App) -> AnyView>,
+    /// Text and click of the title bar status while this layer is registered.
+    pub status: Option<Rc<dyn Fn(&App) -> Option<LayerStatus>>>,
+}
+
+pub struct LayerStatus {
+    pub text: SharedString,
+    pub needs_person: bool,
+    /// Runs after the title bar has shown the layer.
+    pub on_click: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+pub struct CenterLayerChanges;
+
+#[derive(Default)]
+struct CenterLayerEntries {
+    next_id: usize,
+    layers: BTreeMap<usize, Rc<CenterLayerSpec>>,
+    /// Kept per window, so that every workspace in a window shows the same thing.
+    shown: HashMap<WindowId, SharedString>,
+}
+
+struct CenterLayerRegistry {
+    changes: Entity<CenterLayerChanges>,
+    entries: Rc<RefCell<CenterLayerEntries>>,
+}
+
+impl Global for CenterLayerRegistry {}
+
+pub fn ensure_center_layer_changes(cx: &mut App) -> Entity<CenterLayerChanges> {
+    if let Some(registry) = cx.try_global::<CenterLayerRegistry>() {
+        return registry.changes.clone();
+    }
+    let changes = cx.new(|_| CenterLayerChanges);
+    cx.set_global(CenterLayerRegistry {
+        changes: changes.clone(),
+        entries: Rc::default(),
+    });
+    changes
+}
+
+/// Redraws whatever shows layers. Call it when a layer's status changes.
+pub fn notify_center_layers_changed(cx: &mut App) {
+    if let Some(registry) = cx.try_global::<CenterLayerRegistry>() {
+        registry.changes.clone().update(cx, |_, cx| cx.notify());
+    }
+}
+
+pub fn register_center_layer(cx: &mut App, spec: CenterLayerSpec) -> Subscription {
+    ensure_center_layer_changes(cx);
+    let entries = cx.global::<CenterLayerRegistry>().entries.clone();
+    let registration_id = {
+        let mut guard = entries.borrow_mut();
+        let id = guard.next_id;
+        guard.next_id += 1;
+        guard.layers.insert(id, Rc::new(spec));
+        id
+    };
+    notify_center_layers_changed(cx);
+    Subscription::new(move || {
+        entries.borrow_mut().layers.remove(&registration_id);
+    })
+}
+
+/// The registered layers in the order the title bar lists them.
+pub fn center_layers(cx: &App) -> Vec<(usize, Rc<CenterLayerSpec>)> {
+    let Some(registry) = cx.try_global::<CenterLayerRegistry>() else {
+        return Vec::new();
+    };
+    let mut layers: Vec<_> = registry
+        .entries
+        .borrow()
+        .layers
+        .iter()
+        .map(|(&id, spec)| (id, spec.clone()))
+        .collect();
+    layers.sort_by_key(|(id, spec)| (spec.order, *id));
+    layers
+}
+
+fn registered_layer(id: &SharedString, cx: &App) -> Option<(usize, Rc<CenterLayerSpec>)> {
+    center_layers(cx)
+        .into_iter()
+        .find(|(_, spec)| spec.id == *id)
+}
+
+fn window_layer(window: &Window, cx: &App) -> Option<SharedString> {
+    cx.try_global::<CenterLayerRegistry>()?
+        .entries
+        .borrow()
+        .shown
+        .get(&window.window_handle().window_id())
+        .cloned()
+}
+
+fn set_window_layer(id: Option<SharedString>, window: &Window, cx: &App) {
+    let Some(registry) = cx.try_global::<CenterLayerRegistry>() else {
+        return;
+    };
+    let window_id = window.window_handle().window_id();
+    let shown = &mut registry.entries.borrow_mut().shown;
+    match id {
+        Some(id) => shown.insert(window_id, id),
+        None => shown.remove(&window_id),
+    };
+}
+
+#[derive(Default)]
+struct BuiltLayer {
+    view: Option<AnyView>,
+    focus: Option<WeakFocusHandle>,
+}
+
+pub(crate) struct CenterLayerHost {
+    shown: Option<SharedString>,
+    focus_handle: FocusHandle,
+    /// Keyed by registration, so a layer registered again is built again.
+    layers: HashMap<usize, BuiltLayer>,
+    code_focus: Option<WeakFocusHandle>,
+}
+
+impl CenterLayerHost {
+    pub(crate) fn new(cx: &mut App) -> Self {
+        Self {
+            shown: None,
+            focus_handle: cx.focus_handle(),
+            layers: HashMap::default(),
+            code_focus: None,
+        }
+    }
+
+    /// Where the workspace's focus belongs while a layer covers the panes.
+    pub(crate) fn covering_focus_handle(&self) -> Option<FocusHandle> {
+        self.shown.as_ref().map(|_| self.focus_handle.clone())
+    }
+}
+
+impl Workspace {
+    /// Shows the registered layer `id` in place of the docks and panes, or Code for `None`.
+    /// The docks and panes stay alive while a layer covers them.
+    pub fn show_center_layer(
+        &mut self,
+        id: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = &id
+            && registered_layer(id, cx).is_none()
+        {
+            log::error!("no center layer is registered as {id}");
+            return;
+        }
+        set_window_layer(id.clone(), window, cx);
+        self.apply_center_layer(id, window, cx);
+    }
+
+    pub fn shown_center_layer(&self) -> Option<&SharedString> {
+        self.center_layer.shown.as_ref()
+    }
+
+    /// Shows Code for something that has just taken the focus there, such as a file opened from
+    /// the Moon Bar while a layer was up.
+    pub(crate) fn leave_center_layer(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.center_layer.shown.take().is_some() {
+            set_window_layer(None, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn apply_center_layer(
+        &mut self,
+        id: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.center_layer.shown == id {
+            return;
+        }
+        self.remember_focus(window, cx);
+        self.center_layer.shown = id;
+
+        let shown = self.shown_registration(cx);
+        if let Some((registration_id, spec)) = shown {
+            let layer = self.center_layer.layers.entry(registration_id).or_default();
+            let focus = layer
+                .focus
+                .as_ref()
+                .and_then(WeakFocusHandle::upgrade)
+                .unwrap_or_else(|| self.center_layer.focus_handle.clone());
+            let unbuilt = layer.view.is_none();
+            window.focus(&focus, cx);
+            if unbuilt {
+                self.build_center_layer(registration_id, spec, window, cx);
+            }
+        } else {
+            let focus = self
+                .center_layer
+                .code_focus
+                .as_ref()
+                .and_then(WeakFocusHandle::upgrade)
+                .unwrap_or_else(|| self.fallback_focus_handle(window, cx));
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn shown_registration(&self, cx: &App) -> Option<(usize, Rc<CenterLayerSpec>)> {
+        registered_layer(self.center_layer.shown.as_ref()?, cx)
+    }
+
+    fn remember_focus(&mut self, window: &Window, cx: &App) {
+        let Some(focused) = window.focused(cx) else {
+            return;
+        };
+        // The switch in the title bar is not a place to come back to.
+        if self.titlebar_focus_handle.contains(&focused, window) {
+            return;
+        }
+        if self.center_layer.shown.is_none() {
+            self.center_layer.code_focus = Some(focused.downgrade());
+        } else if self.center_layer.focus_handle.contains(&focused, window)
+            && let Some((registration_id, _)) = self.shown_registration(cx)
+        {
+            self.center_layer
+                .layers
+                .entry(registration_id)
+                .or_default()
+                .focus = Some(focused.downgrade());
+        }
+    }
+
+    fn build_center_layer(
+        &self,
+        registration_id: usize,
+        spec: Rc<CenterLayerSpec>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.weak_self.clone();
+        // Deferred past this update, so that `build` may read the workspace.
+        window.defer(cx, move |window, cx| {
+            let wanted = workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .center_layer
+                    .layers
+                    .get(&registration_id)
+                    .is_some_and(|layer| layer.view.is_none())
+            });
+            if !matches!(wanted, Ok(true)) {
+                return;
+            }
+            let view = (spec.build)(workspace.clone(), window, cx);
+            workspace
+                .update(cx, |workspace, cx| {
+                    let layer = workspace
+                        .center_layer
+                        .layers
+                        .entry(registration_id)
+                        .or_default();
+                    layer.view = Some(view);
+                    cx.notify();
+                })
+                .log_err();
+        });
+    }
+
+    /// The element that covers the docks and panes, or `None` to draw them.
+    pub(crate) fn render_center_layer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        // Another workspace of this window may have switched, or the shown layer may be gone.
+        let wanted = window_layer(window, cx).filter(|id| registered_layer(id, cx).is_some());
+        if wanted != self.center_layer.shown {
+            cx.defer_in(window, |this, window, cx| {
+                let wanted =
+                    window_layer(window, cx).filter(|id| registered_layer(id, cx).is_some());
+                set_window_layer(wanted.clone(), window, cx);
+                this.apply_center_layer(wanted, window, cx);
+            });
+        }
+        if !self.center_layer.layers.is_empty() {
+            let registered: Vec<usize> = center_layers(cx).into_iter().map(|(id, _)| id).collect();
+            self.center_layer
+                .layers
+                .retain(|id, _| registered.contains(id));
+        }
+
+        let (registration_id, _) = self.shown_registration(cx)?;
+        let view = self
+            .center_layer
+            .layers
+            .get(&registration_id)
+            .and_then(|layer| layer.view.clone());
+        Some(
+            div()
+                .id("center-layer")
+                .debug_selector(|| "center-layer".into())
+                .track_focus(&self.center_layer.focus_handle)
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .overflow_hidden()
+                .children(view)
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        dock::{DockPosition, test::TestPanel},
+        item::test::TestItem,
+        tests::init_test,
+    };
+    use gpui::{
+        Focusable as _, Render, StatefulInteractiveElement as _, TestAppContext, VisualTestContext,
+    };
+    use project::{FakeFs, Project};
+    use std::cell::Cell;
+
+    struct LayerView {
+        input: FocusHandle,
+    }
+
+    impl Render for LayerView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+            div()
+                .id("layer-view")
+                .size_full()
+                .child(div().id("layer-input").track_focus(&self.input))
+                .on_click(|_, _, _| {})
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Built {
+        count: Rc<Cell<usize>>,
+        view: Rc<RefCell<Option<Entity<LayerView>>>>,
+    }
+
+    fn spec(id: &'static str, order: i32, built: &Built) -> CenterLayerSpec {
+        let built = built.clone();
+        CenterLayerSpec {
+            id: id.into(),
+            label: id.into(),
+            order,
+            build: Rc::new(move |workspace, _, cx| {
+                // Reading the workspace here must not panic.
+                if let Some(workspace) = workspace.upgrade() {
+                    workspace.read(cx).project();
+                }
+                built.count.set(built.count.get() + 1);
+                let view = cx.new(|cx| LayerView {
+                    input: cx.focus_handle(),
+                });
+                *built.view.borrow_mut() = Some(view.clone());
+                view.into()
+            }),
+            status: None,
+        }
+    }
+
+    async fn workspace_with_item(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, Entity<TestItem>, &mut VisualTestContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let item = workspace.update_in(cx, |workspace, window, cx| {
+            let item = cx.new(TestItem::new);
+            workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+            item
+        });
+        cx.run_until_parked();
+        (workspace, item, cx)
+    }
+
+    fn show(workspace: &Entity<Workspace>, id: Option<&'static str>, cx: &mut VisualTestContext) {
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.show_center_layer(id.map(SharedString::from), window, cx)
+        });
+        cx.run_until_parked();
+    }
+
+    fn shown(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<SharedString> {
+        workspace.read_with(cx, |workspace, _| workspace.shown_center_layer().cloned())
+    }
+
+    fn is_focused(focus: &FocusHandle, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, _| focus.is_focused(window))
+    }
+
+    #[gpui::test]
+    fn center_layer_registry_orders_and_unregisters(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            assert!(center_layers(cx).is_empty());
+            let built = Built::default();
+            let second = register_center_layer(cx, spec("second", 10, &built));
+            let first = register_center_layer(cx, spec("first", 5, &built));
+            let ids: Vec<_> = center_layers(cx)
+                .into_iter()
+                .map(|(_, spec)| spec.id.clone())
+                .collect();
+            assert_eq!(ids, ["first", "second"]);
+            drop(first);
+            assert_eq!(center_layers(cx).len(), 1);
+            drop(second);
+            assert!(center_layers(cx).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn fr_bar_01_ac1_center_layer_switching_keeps_both_sides(cx: &mut TestAppContext) {
+        let (workspace, item, cx) = workspace_with_item(cx).await;
+        let editor = item.read_with(cx, |item, cx| item.focus_handle(cx));
+        assert!(is_focused(&editor, cx));
+
+        let built = Built::default();
+        let _registration = cx.update(|_, cx| register_center_layer(cx, spec("studio", 0, &built)));
+        cx.run_until_parked();
+        assert_eq!(built.count.get(), 0, "registering must not build the view");
+        assert!(cx.debug_bounds("center-layer").is_none());
+
+        show(&workspace, Some("studio"), cx);
+        assert_eq!(shown(&workspace, cx).as_deref(), Some("studio"));
+        assert_eq!(built.count.get(), 1);
+        assert!(cx.debug_bounds("center-layer").is_some());
+        let wrapper = workspace.read_with(cx, |workspace, cx| workspace.focus_handle(cx));
+        assert!(is_focused(&wrapper, cx));
+
+        let input = built
+            .view
+            .borrow()
+            .as_ref()
+            .map(|view| view.read_with(cx, |view, _| view.input.clone()))
+            .expect("the layer was built");
+        cx.update(|window, cx| window.focus(&input, cx));
+        cx.run_until_parked();
+
+        show(&workspace, None, cx);
+        assert_eq!(shown(&workspace, cx), None);
+        assert!(cx.debug_bounds("center-layer").is_none());
+        assert!(is_focused(&editor, cx));
+        workspace.read_with(cx, |workspace, cx| {
+            let active_item = workspace.active_item(cx).map(|item| item.item_id());
+            assert_eq!(active_item, Some(item.entity_id()));
+        });
+
+        show(&workspace, Some("studio"), cx);
+        assert_eq!(built.count.get(), 1, "the view is kept");
+        assert!(is_focused(&input, cx));
+    }
+
+    #[gpui::test]
+    async fn center_layer_leaves_when_unregistered(cx: &mut TestAppContext) {
+        let (workspace, item, cx) = workspace_with_item(cx).await;
+        let editor = item.read_with(cx, |item, cx| item.focus_handle(cx));
+        let built = Built::default();
+        let registration = cx.update(|_, cx| register_center_layer(cx, spec("studio", 0, &built)));
+        show(&workspace, Some("studio"), cx);
+
+        drop(registration);
+        cx.update(|_, cx| notify_center_layers_changed(cx));
+        cx.run_until_parked();
+        assert_eq!(shown(&workspace, cx), None);
+        assert!(cx.debug_bounds("center-layer").is_none());
+        assert!(is_focused(&editor, cx));
+
+        let _registration = cx.update(|_, cx| register_center_layer(cx, spec("studio", 0, &built)));
+        cx.run_until_parked();
+        assert_eq!(shown(&workspace, cx), None, "registering again shows Code");
+    }
+
+    #[gpui::test]
+    async fn center_layer_ignores_an_unknown_id(cx: &mut TestAppContext) {
+        let (workspace, item, cx) = workspace_with_item(cx).await;
+        let editor = item.read_with(cx, |item, cx| item.focus_handle(cx));
+        show(&workspace, Some("missing"), cx);
+        assert_eq!(shown(&workspace, cx), None);
+        assert!(is_focused(&editor, cx));
+    }
+
+    #[gpui::test]
+    async fn center_layer_gives_way_to_an_opened_item(cx: &mut TestAppContext) {
+        let (workspace, _, cx) = workspace_with_item(cx).await;
+        let built = Built::default();
+        let _registration = cx.update(|_, cx| register_center_layer(cx, spec("studio", 0, &built)));
+        show(&workspace, Some("studio"), cx);
+
+        let opened = workspace.update_in(cx, |workspace, window, cx| {
+            let item = cx.new(TestItem::new);
+            workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+            item
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(&workspace, cx), None);
+        let focus = opened.read_with(cx, |item, cx| item.focus_handle(cx));
+        assert!(is_focused(&focus, cx));
+    }
+
+    #[gpui::test]
+    async fn center_layer_stays_for_an_item_opened_without_focus(cx: &mut TestAppContext) {
+        let (workspace, _, cx) = workspace_with_item(cx).await;
+        let built = Built::default();
+        let _registration = cx.update(|_, cx| register_center_layer(cx, spec("studio", 0, &built)));
+        show(&workspace, Some("studio"), cx);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let item = cx.new(TestItem::new);
+            let pane = workspace.active_pane().clone();
+            workspace.add_item(pane, Box::new(item), None, false, false, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(&workspace, cx).as_deref(), Some("studio"));
+    }
+
+    #[gpui::test]
+    async fn center_layer_is_shared_by_the_workspaces_of_a_window(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            crate::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let first =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.retain_active_workspace(cx)
+        });
+        let built = Built::default();
+        let _registration = cx.update(|_, cx| register_center_layer(cx, spec("studio", 0, &built)));
+        show(&first, Some("studio"), cx);
+
+        let second = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.test_add_workspace(project.clone(), window, cx)
+        });
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.activate(second.clone(), None, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(&second, cx).as_deref(), Some("studio"));
+        assert_eq!(built.count.get(), 2, "each workspace has its own view");
+        let wrapper = second.read_with(cx, |workspace, cx| workspace.focus_handle(cx));
+        assert!(is_focused(&wrapper, cx));
+
+        show(&second, None, cx);
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.activate(first.clone(), None, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(&first, cx), None);
+        assert!(cx.debug_bounds("center-layer").is_none());
+        let pane = first.read_with(cx, |workspace, cx| workspace.focus_handle(cx));
+        assert!(is_focused(&pane, cx));
+    }
+
+    #[gpui::test]
+    async fn center_layer_gives_way_to_a_focused_panel(cx: &mut TestAppContext) {
+        let (workspace, _, cx) = workspace_with_item(cx).await;
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel, window, cx);
+        });
+        let built = Built::default();
+        let _registration = cx.update(|_, cx| register_center_layer(cx, spec("studio", 0, &built)));
+
+        for toggle_dock in [false, true] {
+            show(&workspace, Some("studio"), cx);
+            workspace.update_in(cx, |workspace, window, cx| {
+                if toggle_dock {
+                    workspace.close_panel::<TestPanel>(window, cx);
+                    workspace.toggle_dock(DockPosition::Left, window, cx);
+                } else {
+                    workspace.toggle_panel_focus::<TestPanel>(window, cx);
+                }
+            });
+            cx.run_until_parked();
+            assert_eq!(shown(&workspace, cx), None, "toggle_dock: {toggle_dock}");
+            let panel_is_focused = workspace.update_in(cx, |workspace, window, cx| {
+                workspace
+                    .panel::<TestPanel>(cx)
+                    .is_some_and(|panel| panel.focus_handle(cx).contains_focused(window, cx))
+            });
+            assert!(panel_is_focused, "toggle_dock: {toggle_dock}");
+        }
+    }
+}

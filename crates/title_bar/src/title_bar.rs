@@ -6,6 +6,7 @@ pub mod title_controls;
 mod update_version;
 
 use crate::application_menu::{ApplicationMenu, show_menus};
+use agent_spi::SessionTarget;
 use arrayvec::ArrayVec;
 use git_ui_core::worktree_picker::WorktreePicker;
 pub use platform_title_bar::{
@@ -32,11 +33,12 @@ use project::{
 use remote::RemoteConnectionOptions;
 use settings::Settings as _;
 
-use std::path::Path;
+use std::{path::Path, rc::Rc};
 use theme::ActiveTheme;
 use title_bar_scene::{
     AgentStatus, agent_status_aria_label, agent_status_from_sessions, agent_status_pill,
-    branch_label, moon_bar_trigger, no_project_label,
+    branch_label, layer_status_pill, layer_switch, layer_switch_segment, leading_session,
+    moon_bar_trigger, no_project_label,
 };
 use title_bar_settings::TitleBarSettings;
 use title_controls::ProjectButton;
@@ -49,6 +51,7 @@ use util::ResultExt;
 use workspace::{
     AccessibleMode, AgentActivity, MultiWorkspace, ProjectGroupKey, ToggleWorktreeSecurity,
     Workspace,
+    center_layer::{CenterLayerSpec, LayerStatus, center_layers},
 };
 
 use moon_actions::OpenRemote;
@@ -164,6 +167,12 @@ pub fn init(cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// For controls that switch layers: a click would otherwise take the focus before the workspace
+/// could remember where it was.
+fn keep_focus(_: &gpui::MouseDownEvent, window: &mut Window, _: &mut App) {
+    window.prevent_default();
 }
 
 fn project_group_name(key: &ProjectGroupKey) -> String {
@@ -412,6 +421,9 @@ impl Render for TitleBar {
             }
         }
 
+        let center_layers = center_layers(cx);
+        let layer_switch = self.render_layer_switch(&center_layers, cx);
+
         children.push(
             h_flex()
                 .flex_1()
@@ -425,6 +437,10 @@ impl Render for TitleBar {
                         .h_full()
                         .items_center()
                         .gap_0p5()
+                        // Lets the project and branch give way to the switch.
+                        .when(layer_switch.is_some(), |this| {
+                            this.min_w_0().overflow_x_hidden()
+                        })
                         .child(div().mr_2().flex_none().child(ui::MoonMark::small()))
                         .map(|title_bar| {
                             let mut render_project_items = title_bar_settings.show_branch_name
@@ -468,6 +484,7 @@ impl Render for TitleBar {
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                 )
+                .children(layer_switch)
                 .into_any_element(),
         );
 
@@ -490,7 +507,8 @@ impl Render for TitleBar {
                     .into_any_element(),
             );
         }
-        let agent_status = self.render_agent_status(cx);
+        let layer_statuses = self.render_layer_statuses(&center_layers, cx);
+        let agent_status = self.render_agent_status(!layer_statuses.is_empty(), cx);
 
         let banner = title_bar_settings
             .show_onboarding_banner
@@ -512,6 +530,7 @@ impl Render for TitleBar {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .when_some(banner, |this, banner| this.child(banner))
                         .child(self.update_version.clone())
+                        .children(layer_statuses)
                         .children(agent_status),
                 )
                 .into_any_element(),
@@ -625,6 +644,8 @@ impl TitleBar {
         if let Some(changes) = workspace::agent_activity_changes(cx) {
             subscriptions.push(cx.observe(&changes, |_, _, cx| cx.notify()));
         }
+        let center_layer_changes = workspace::center_layer::ensure_center_layer_changes(cx);
+        subscriptions.push(cx.observe(&center_layer_changes, |_, _, cx| cx.notify()));
         let moon_bar_changes = workspace::moon_frame::ensure_moon_bar_trigger_changes(cx);
         subscriptions.push(cx.observe(&moon_bar_changes, |this, _, cx| {
             this.moon_bar_trigger_view = None;
@@ -755,19 +776,31 @@ impl TitleBar {
         agent_status_from_sessions(&sessions, |id| registry.display_name(id), idle_provider)
     }
 
-    fn render_agent_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_agent_status(
+        &self,
+        has_layer_status: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let status = self.agent_status(cx)?;
+        // A layer's status takes the slot, so Orbit shows only when it has something to say.
+        if has_layer_status && matches!(status, AgentStatus::Idle { .. }) {
+            return None;
+        }
         let orbit_shortcut = cfg!(target_os = "macos").then(|| SharedString::new_static("⌥⌘0"));
         let aria_label = agent_status_aria_label(&status);
         Some(
             agent_status_pill(&status, orbit_shortcut, None, cx)
                 .id("title-bar-agent-status")
+                .debug_selector(|| "title-bar-agent-status".into())
                 .role(Role::Button)
                 .aria_label(aria_label)
                 .tab_index(0isize)
                 .cursor_pointer()
                 .tooltip(Tooltip::text(ui_text::text!("Open Orbit")))
                 .on_click(cx.listener(|this, _, window, cx| {
+                    if this.leave_layer_for_session(window, cx) {
+                        return;
+                    }
                     let action = moon_actions::agent::ToggleOrbit;
                     if let Some(workspace) = this.workspace.upgrade() {
                         workspace
@@ -780,6 +813,141 @@ impl TitleBar {
                 }))
                 .into_any_element(),
         )
+    }
+
+    /// Orbit is out of sight under a layer, where toggling it could close it unseen. So a click
+    /// then shows Code, with Orbit on the session the pill was about. Returns whether a layer
+    /// was up.
+    fn leave_layer_for_session(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(workspace) = self
+            .workspace
+            .upgrade()
+            .filter(|workspace| workspace.read(cx).shown_center_layer().is_some())
+        else {
+            return false;
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_center_layer(None, window, cx)
+        });
+        if let Some(directory) = agent_spi::session_directory(cx) {
+            let directory = directory.read(cx).0.clone();
+            if let Some(session) = leading_session(&directory.sessions(cx)) {
+                directory.focus(SessionTarget::Session(session.handle.clone()), window, cx);
+            }
+        }
+        true
+    }
+
+    fn render_layer_switch(
+        &self,
+        layers: &[(usize, Rc<CenterLayerSpec>)],
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if layers.is_empty() {
+            return None;
+        }
+        let shown = self
+            .workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).shown_center_layer().cloned());
+        let code =
+            self.render_layer_switch_segment(0, ui_text::text!("Code"), None, shown.is_none(), cx);
+        let segments: Vec<_> = layers
+            .iter()
+            .enumerate()
+            .map(|(index, (_, spec))| {
+                self.render_layer_switch_segment(
+                    index + 1,
+                    spec.label.clone(),
+                    Some(spec.id.clone()),
+                    shown.as_ref() == Some(&spec.id),
+                    cx,
+                )
+            })
+            .collect();
+        Some(
+            div()
+                .flex_none()
+                .ml_2()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(layer_switch(cx).child(code).children(segments))
+                .into_any_element(),
+        )
+    }
+
+    fn render_layer_switch_segment(
+        &self,
+        index: usize,
+        label: SharedString,
+        layer: Option<SharedString>,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let workspace = self.workspace.clone();
+        let hover = cx.theme().colors().ghost_element_hover;
+        let selector = format!("title-bar-layer-{index}");
+        layer_switch_segment(label.clone(), selected, cx)
+            .id(("title-bar-layer", index))
+            .debug_selector(move || selector)
+            .role(Role::Button)
+            .aria_label(label)
+            .aria_selected(selected)
+            .tab_index(0isize)
+            .cursor_pointer()
+            .when(!selected, |this| this.hover(move |style| style.bg(hover)))
+            .on_mouse_down(MouseButton::Left, keep_focus)
+            .on_click(move |_, window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.show_center_layer(layer.clone(), window, cx)
+                    })
+                    .log_err();
+            })
+            .into_any_element()
+    }
+
+    fn render_layer_statuses(
+        &self,
+        layers: &[(usize, Rc<CenterLayerSpec>)],
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        layers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, spec))| {
+                let LayerStatus {
+                    text,
+                    needs_person,
+                    on_click,
+                } = spec.status.as_ref()?(cx)?;
+                let workspace = self.workspace.clone();
+                let layer = spec.id.clone();
+                let tooltip = ui_text::text!("Open {layer}", layer = spec.label);
+                let aria_label =
+                    ui_text::text!("{status}. Open {layer}", status = text, layer = spec.label);
+                let selector = format!("title-bar-layer-status-{index}");
+                Some(
+                    layer_status_pill(text, needs_person, cx)
+                        .id(("title-bar-layer-status", index))
+                        .debug_selector(move || selector)
+                        .role(Role::Button)
+                        .aria_label(aria_label)
+                        .tab_index(0isize)
+                        .cursor_pointer()
+                        .tooltip(Tooltip::text(tooltip))
+                        .on_mouse_down(MouseButton::Left, keep_focus)
+                        .on_click(move |_, window, cx| {
+                            workspace
+                                .update(cx, |workspace, cx| {
+                                    workspace.show_center_layer(Some(layer.clone()), window, cx)
+                                })
+                                .log_err();
+                            on_click(window, cx);
+                        })
+                        .into_any_element(),
+                )
+            })
+            .collect()
     }
 
     fn worktree_count(&self, cx: &App) -> usize {
@@ -1484,5 +1652,155 @@ mod tests {
             let _ = title_bar.render_moon_bar_trigger(px(520.0), window, cx);
             assert!(title_bar.moon_bar_trigger_view.is_none());
         });
+    }
+
+    struct TestMoonBarTrigger;
+    impl Render for TestMoonBarTrigger {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().debug_selector(|| "test-moon-bar".into())
+        }
+    }
+
+    async fn window_with_title_bar(
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<Workspace>, &mut gpui::VisualTestContext) {
+        use project::{FakeFs, Fs as _};
+
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            init(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.create_dir(Path::new("/project"))
+            .await
+            .expect("create the project directory");
+        fs.insert_file("/project/file", Vec::new()).await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        cx.update(|_, cx| {
+            workspace::moon_frame::register_moon_bar_trigger(cx, |_, cx| {
+                cx.new(|_| TestMoonBarTrigger).into()
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+        (workspace, cx)
+    }
+
+    fn studio_layer(
+        status: Option<(&'static str, bool)>,
+        clicks: Rc<std::cell::Cell<usize>>,
+    ) -> CenterLayerSpec {
+        CenterLayerSpec {
+            id: "studio".into(),
+            label: "Studio".into(),
+            order: 0,
+            build: Rc::new(|_, _, cx| cx.new(|_| TestMoonBarTrigger).into()),
+            status: status.map(|(text, needs_person)| {
+                let status: Rc<dyn Fn(&App) -> Option<LayerStatus>> = Rc::new(move |_| {
+                    let clicks = clicks.clone();
+                    Some(LayerStatus {
+                        text: text.into(),
+                        needs_person,
+                        on_click: Rc::new(move |_, _| clicks.set(clicks.get() + 1)),
+                    })
+                });
+                status
+            }),
+        }
+    }
+
+    fn click(selector: &'static str, cx: &mut gpui::VisualTestContext) {
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn fr_bar_01_title_bar_is_unchanged_without_a_center_layer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, cx) = window_with_title_bar(cx).await;
+        let moon_bar = cx.debug_bounds("test-moon-bar").expect("moon bar trigger");
+        assert!(cx.debug_bounds("title-bar-layer-0").is_none());
+        assert!(cx.debug_bounds("title-bar-layer-status-0").is_none());
+
+        let registration = cx.update(|_, cx| {
+            workspace::center_layer::register_center_layer(cx, studio_layer(None, Rc::default()))
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("title-bar-layer-0").is_some());
+        assert!(cx.debug_bounds("title-bar-layer-1").is_some());
+        assert!(cx.debug_bounds("title-bar-layer-status-0").is_none());
+        assert_eq!(cx.debug_bounds("test-moon-bar"), Some(moon_bar));
+
+        drop(registration);
+        cx.update(|_, cx| workspace::center_layer::notify_center_layers_changed(cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("title-bar-layer-0").is_none());
+        assert_eq!(cx.debug_bounds("test-moon-bar"), Some(moon_bar));
+    }
+
+    #[gpui::test]
+    async fn fr_bar_01_ac1_title_bar_switch_keeps_the_focus(cx: &mut gpui::TestAppContext) {
+        use workspace::dock::{DockPosition, test::TestPanel};
+
+        let (workspace, cx) = window_with_title_bar(cx).await;
+        // A panel, not the editor: nothing but the remembered focus leads back to it.
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_panel_focus::<TestPanel>(window, cx);
+            panel
+        });
+        let _registration = cx.update(|_, cx| {
+            workspace::center_layer::register_center_layer(cx, studio_layer(None, Rc::default()))
+        });
+        cx.run_until_parked();
+        let panel_focus = panel.read_with(cx, |panel, cx| panel.focus_handle(cx));
+        assert!(cx.update(|window, _| panel_focus.is_focused(window)));
+
+        click("title-bar-layer-1", cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.shown_center_layer().map(|id| id.as_ref()),
+                Some("studio")
+            )
+        });
+
+        click("title-bar-layer-0", cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.shown_center_layer(), None)
+        });
+        assert!(cx.update(|window, _| panel_focus.is_focused(window)));
+    }
+
+    #[gpui::test]
+    async fn fr_bar_02_ac3_layer_status_shows_in_code_and_opens_the_layer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = window_with_title_bar(cx).await;
+        let clicks = Rc::new(std::cell::Cell::new(0));
+        let _registration = cx.update(|_, cx| {
+            workspace::center_layer::register_center_layer(
+                cx,
+                studio_layer(Some(("1 needs you", true)), clicks.clone()),
+            )
+        });
+        cx.run_until_parked();
+
+        click("title-bar-layer-status-0", cx);
+        assert_eq!(clicks.get(), 1);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.shown_center_layer().map(|id| id.as_ref()),
+                Some("studio")
+            )
+        });
+        assert!(cx.debug_bounds("title-bar-layer-status-0").is_some());
     }
 }
