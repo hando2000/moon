@@ -132,6 +132,12 @@ pub struct CommandPattern {
 ///   approved P5 edit pauses every rule of the project, also in later turns, other sessions and
 ///   after a restart, each until the person approves a command that rule covers.
 /// - P6: with no gate, adapters deny `Exec`, `Edit`, `Network` and `Mcp` instead of allowing.
+///
+/// A run of Moon Studio brings its own gate in `RunControls::permission_gate`. It keeps P1, P2 and
+/// P6. Inside the thread's worktree, ADR-24 takes the place of three of them: P3, because git has
+/// the original of every file; P5, because Moon looks at the whole diff and asks before it commits;
+/// and P7, because the sandbox of the CLI confines the commands. No other gate is affected. What a
+/// Studio agent may never do, such as publish, is denied without a question.
 #[async_trait]
 pub trait PermissionGate: Send + Sync + 'static {
     async fn decide(
