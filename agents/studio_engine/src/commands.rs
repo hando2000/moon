@@ -304,11 +304,10 @@ fn lock(path: &Path, writable: &[PathBuf]) -> Result<(PathBuf, Vec<PathBuf>)> {
         .with_context(|| format!("The command does not write to where {} is", path.display()))?;
     let relative = path.strip_prefix(folder)?;
     let real = root.join(relative);
-    let around = real.parent().context("A path has a folder around it")?;
-    // A link anywhere on the way, or a `..`, makes the real path another one.
+    // A link among the folders is refused by the sandbox, which is given each of them as writable.
     ensure!(
-        !real.is_symlink() && around.canonicalize().is_ok_and(|other| other == around),
-        "{} is or goes through a link, so Moon cannot protect it",
+        !real.is_symlink(),
+        "{} is a link, so Moon cannot protect it",
         real.display()
     );
     let folders = relative.ancestors().skip(1);
