@@ -484,9 +484,9 @@ async fn profile_environment_reaches_the_cli_without_shell_keys() {
 }
 
 /// The test above sees nothing to drop unless Moon itself was started with these variables.
-#[test]
-fn profile_environment_is_clean_when_moon_runs_inside_another_session() {
-    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+#[tokio::test]
+async fn profile_environment_is_clean_when_moon_runs_inside_another_session() {
+    let output = agent_harness::process::command(std::env::current_exe().expect("test binary"))
         .args([
             "--exact",
             "profile_environment_reaches_the_cli_without_shell_keys",
@@ -496,6 +496,7 @@ fn profile_environment_is_clean_when_moon_runs_inside_another_session() {
         .env("ANTHROPIC_API_KEY", "forgotten")
         .env("ANTHROPIC_AUTH_TOKEN", "forgotten")
         .output()
+        .await
         .expect("test binary starts");
     let printed = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{printed}");
