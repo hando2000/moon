@@ -1,5 +1,6 @@
 pub mod active_file_name;
 pub mod activity_bar;
+pub mod center_layer;
 pub mod dialog;
 pub mod dock;
 pub mod edge_rail;
@@ -1484,6 +1485,7 @@ pub struct Workspace {
     status_bar: Entity<StatusBar>,
     activity_bar: Entity<ActivityBar>,
     edge_rail_host: edge_rail::EdgeRailHost,
+    center_layer: center_layer::CenterLayerHost,
     toast_overlay_host: moon_frame::ToastOverlayHost,
     notification_center: Option<Entity<toast_stack::NotificationCenter>>,
     _notification_center_subscription: Option<Subscription>,
@@ -1724,6 +1726,9 @@ impl Workspace {
         }
 
         cx.on_focus_lost(window, |this, window, cx| {
+            if this.recover_covered_focus(window, cx) {
+                return;
+            }
             let focus_handle = window
                 .focus_lost_restore_target(cx)
                 .unwrap_or_else(|| this.fallback_focus_handle(window, cx));
@@ -1828,11 +1833,13 @@ impl Workspace {
         });
 
         let edge_rail_changes = edge_rail::ensure_edge_rail_changes(cx);
+        let center_layer_changes = center_layer::ensure_center_layer_changes(cx);
         let toast_anchor_changes = moon_frame::ensure_toast_anchor_changes(cx);
         let toast_overlay_changes = moon_frame::ensure_toast_overlay_changes(cx);
 
         let subscriptions = vec![
             cx.observe(&edge_rail_changes, |_, _, cx| cx.notify()),
+            cx.observe(&center_layer_changes, |_, _, cx| cx.notify()),
             cx.observe(&toast_anchor_changes, |_, _, cx| cx.notify()),
             cx.observe(&toast_overlay_changes, |_, _, cx| cx.notify()),
             cx.observe_window_activation(window, Self::on_window_activation_changed),
@@ -1930,6 +1937,7 @@ impl Workspace {
             status_bar,
             activity_bar,
             edge_rail_host: edge_rail::EdgeRailHost::default(),
+            center_layer: center_layer::CenterLayerHost::new(cx),
             toast_overlay_host: moon_frame::ToastOverlayHost::default(),
             notification_center: None,
             _notification_center_subscription: None,
@@ -4341,7 +4349,9 @@ impl Workspace {
         let mut reveal_dock = false;
 
         let other_is_zoomed = self.zoomed.is_some() && self.zoomed_position != Some(dock_side);
-        let was_visible = self.is_dock_at_position_open(dock_side, cx)
+        // A dock under a center layer is not visible, so toggling it shows it.
+        let was_visible = self.shown_center_layer().is_none()
+            && self.is_dock_at_position_open(dock_side, cx)
             && !other_is_zoomed
             && !self.is_dock_collapsed(dock_side, window, cx);
 
@@ -4380,6 +4390,7 @@ impl Workspace {
         });
 
         if reveal_dock {
+            self.leave_center_layer(window, cx);
             self.dismiss_zoomed_items_to_reveal(Some(dock_side), window, cx);
         }
 
@@ -4460,10 +4471,13 @@ impl Workspace {
         let open_dock_positions = self.get_open_dock_positions(cx);
 
         if !open_dock_positions.is_empty() {
-            self.close_all_docks(window, cx);
+            if self.shown_center_layer().is_none() {
+                self.close_all_docks(window, cx);
+            }
         } else if !self.last_open_dock_positions.is_empty() {
             self.restore_last_open_docks(window, cx);
         }
+        self.leave_center_layer(window, cx);
     }
 
     /// Reopens docks from the most recently remembered configuration.
@@ -4532,6 +4546,7 @@ impl Workspace {
     ) -> Option<Arc<dyn PanelHandle>> {
         let mut result_panel = None;
         let mut serialize = false;
+        let mut focused_panel = false;
         for dock in self.all_docks() {
             if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
                 let mut focus_center = false;
@@ -4543,6 +4558,7 @@ impl Workspace {
                         if should_focus(&**panel, window, cx) {
                             dock.set_open_sliding(true, window, cx);
                             panel.activation_focus_handle(cx).focus(window, cx);
+                            focused_panel = true;
                         } else {
                             focus_center = true;
                         }
@@ -4559,6 +4575,10 @@ impl Workspace {
                 serialize = true;
                 break;
             }
+        }
+
+        if focused_panel {
+            self.leave_center_layer(window, cx);
         }
 
         if serialize {
@@ -4590,6 +4610,7 @@ impl Workspace {
         });
         self.dismiss_zoomed_items_to_reveal(dock_position, window, cx);
         self.open_panel::<T>(window, cx);
+        self.leave_center_layer(window, cx);
     }
 
     pub fn close_panel<T: Panel>(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4612,6 +4633,9 @@ impl Workspace {
     // Otherwise, focusing the center pane triggers dismiss_zoomed_items_to_reveal
     // which closes the zoomed dock.
     pub fn fallback_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
+        if let Some(focus_handle) = self.layer_focus_handle(cx) {
+            return focus_handle;
+        }
         self.all_docks()
             .into_iter()
             .find_map(|dock| {
@@ -5265,6 +5289,7 @@ impl Workspace {
         let panes = self.center.panes();
         if let Some(pane) = panes.get(action.0).map(|p| (*p).clone()) {
             window.focus(&pane.focus_handle(cx), cx);
+            self.leave_center_layer(window, cx);
         } else {
             self.split_and_clone(self.active_pane.clone(), SplitDirection::Right, window, cx)
                 .detach();
@@ -5322,34 +5347,37 @@ impl Workspace {
         )
     }
 
-    pub fn activate_next_pane(&mut self, window: &mut Window, cx: &mut App) {
+    pub fn activate_next_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panes = self.center.panes();
         if let Some(ix) = panes.iter().position(|pane| **pane == self.active_pane) {
             let next_ix = (ix + 1) % panes.len();
             let next_pane = panes[next_ix].clone();
             window.focus(&next_pane.focus_handle(cx), cx);
+            self.leave_center_layer(window, cx);
         }
     }
 
-    pub fn activate_previous_pane(&mut self, window: &mut Window, cx: &mut App) {
+    pub fn activate_previous_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panes = self.center.panes();
         if let Some(ix) = panes.iter().position(|pane| **pane == self.active_pane) {
             let prev_ix = cmp::min(ix.wrapping_sub(1), panes.len() - 1);
             let prev_pane = panes[prev_ix].clone();
             window.focus(&prev_pane.focus_handle(cx), cx);
+            self.leave_center_layer(window, cx);
         }
     }
 
-    pub fn activate_last_pane(&mut self, window: &mut Window, cx: &mut App) {
+    pub fn activate_last_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let last_pane = self.center.last_pane();
         window.focus(&last_pane.focus_handle(cx), cx);
+        self.leave_center_layer(window, cx);
     }
 
     pub fn activate_pane_in_direction(
         &mut self,
         direction: SplitDirection,
         window: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) {
         use ActivateInDirectionTarget as Target;
         enum Origin {
@@ -5433,6 +5461,9 @@ impl Workspace {
             _ => None,
         };
 
+        if target.is_some() {
+            self.leave_center_layer(window, cx);
+        }
         match target {
             Some(ActivateInDirectionTarget::Pane(pane)) => {
                 let pane = pane.read(cx);
@@ -5709,6 +5740,9 @@ impl Workspace {
                     pane.track_alternate_file_items();
                 });
                 serialize_workspace = *focus_changed || pane != self.active_pane();
+                if *focus_changed && !self.restoring_workspace {
+                    self.leave_center_layer(window, cx);
+                }
                 if pane == self.active_pane() {
                     self.active_item_path_changed(*focus_changed, window, cx);
                 } else if *local {
@@ -6445,15 +6479,19 @@ impl Workspace {
     ) {
         let removing_active_pane = self.active_pane() == pane;
         self.panes.retain(|p| p != pane);
+        // Under a center layer the focus stays where it is.
+        let covered = self.shown_center_layer().is_some();
         if let Some(focus_on) = focus_on {
             if removing_active_pane {
                 self.set_active_pane(focus_on, window, cx);
             }
-            focus_on.update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
+            if !covered {
+                focus_on.update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
+            }
         } else if removing_active_pane {
             let fallback_pane = self.panes.last().unwrap().clone();
             self.set_active_pane(&fallback_pane, window, cx);
-            if !self.has_active_modal(window, cx) {
+            if !covered && !self.has_active_modal(window, cx) {
                 fallback_pane.update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
             }
         }
@@ -7342,6 +7380,7 @@ impl Workspace {
             )
             .on_action(cx.listener(|workspace, _: &FocusCenterPane, window, cx| {
                 workspace.focus_center_pane(window, cx);
+                workspace.leave_center_layer(window, cx);
             }))
             .on_action(cx.listener(Workspace::clear_bookmarks))
             .on_action(cx.listener(Workspace::cancel))
@@ -7506,7 +7545,10 @@ impl Workspace {
         }
 
         if let Some(maximized) = self.maximized_pane.take() {
-            if maximized.upgrade().as_ref() == Some(&self.active_pane) {
+            // Under a center layer it is not on screen, so this shows it rather than restore it.
+            if maximized.upgrade().as_ref() == Some(&self.active_pane)
+                && self.shown_center_layer().is_none()
+            {
                 cx.notify();
                 return;
             }
@@ -7514,6 +7556,7 @@ impl Workspace {
 
         self.maximized_pane = Some(self.active_pane.downgrade());
         window.focus(&self.active_pane.focus_handle(cx), cx);
+        self.leave_center_layer(window, cx);
         cx.notify();
     }
 
@@ -7840,6 +7883,7 @@ impl Workspace {
             // its first control rather than the toolbar container.
             parts.push(FocusablePart::toolbar(self.titlebar_focus_handle.clone()));
         }
+        let first_coverable = parts.len();
         if self.activity_bar_side(cx).is_some() {
             parts.push(FocusablePart::toolbar(
                 self.region_focus_handles.activity_bar.clone(),
@@ -7870,6 +7914,11 @@ impl Workspace {
             &self.right_dock,
             &self.region_focus_handles.right_dock,
         ));
+        // A center layer is the one region in place of everything it covers.
+        if let Some(layer) = self.center_layer.covering_focus_handle() {
+            parts.truncate(first_coverable);
+            parts.push(FocusablePart::landmark(layer.clone(), layer));
+        }
         // The status bar is an ARIA toolbar, so region navigation lands on its
         // first control rather than the toolbar container.
         parts.push(FocusablePart::toolbar(
@@ -8641,7 +8690,9 @@ fn adjust_open_docks_size_by_px(
 
 impl Focusable for Workspace {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.active_pane.focus_handle(cx)
+        self.center_layer
+            .covering_focus_handle()
+            .unwrap_or_else(|| self.active_pane.focus_handle(cx))
     }
 }
 
@@ -8724,6 +8775,8 @@ impl Render for Workspace {
 
         night_mode::sync_chrome_fade(cx);
         let hides_chrome = night_mode::omits_chrome(cx);
+        let center_layer = self.render_center_layer(window, cx);
+        let covered = center_layer.is_some();
         let left_edge_rails = if hides_chrome {
             Vec::new()
         } else {
@@ -8748,7 +8801,7 @@ impl Render for Workspace {
         };
         let left_edge_rails = fade_rails(left_edge_rails);
         let right_edge_rails = fade_rails(right_edge_rails);
-        let right_rail_width = if hides_chrome {
+        let right_rail_width = if hides_chrome || covered {
             gpui::Pixels::ZERO
         } else {
             edge_rail::total_width_on(edge_rail::EdgeSide::Right, cx)
@@ -8947,7 +9000,7 @@ impl Render for Workspace {
                                     },
                                 ))
                             })
-                            .child(
+                            .children((!covered).then(|| {
                                 h_flex()
                                     .flex_1()
                                     .w_full()
@@ -9222,9 +9275,10 @@ impl Render for Workspace {
                                             == Some(settings::ActivityBarPosition::Right),
                                         |this| this.child(self.render_activity_bar_region(cx)),
                                     )
-                                    .children(right_edge_rails),
-                            )
-                            .children(self.zoomed.as_ref().and_then(|view| {
+                                    .children(right_edge_rails)
+                            }))
+                            .children(center_layer)
+                            .children(self.zoomed.as_ref().filter(|_| !covered).and_then(|view| {
                                 let zoomed_view = view.upgrade()?;
                                 let zoomed_element = match zoomed_paddings {
                                     (None, None) => zoomed_view.into_any_element(),
