@@ -859,6 +859,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_limit_reads_the_same_in_a_chat_with_a_person() {
+        let frame = super::super::wire::parse_frame(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1798534800,"rateLimitType":"five_hour"}}"#,
+        )
+        .expect("frame");
+        let events = Normalizer::new().normalize(frame, false);
+        assert!(matches!(
+            events.as_slice(),
+            [AgentEvent::Error { message }] if message
+                == "Claude 5-hour limit reached and the turn was blocked. Try again after it resets."
+        ));
+    }
+
+    #[test]
     fn decodes_typed_tools() {
         assert_eq!(
             decode_tool_use("Bash", &json!({"command": "ls -la"})),

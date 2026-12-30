@@ -969,8 +969,24 @@ impl ClaudeHarness {
         if let Some(confinement) = &confinement {
             // A run without a person has no slash commands to offer.
             commands_scan = None;
-            let checked = verify_settings(&mut stdout_lines, &stdin_tx, confinement);
-            if let Err(error) = checked.await {
+            let checked = verify_settings(
+                &mut stdout_lines,
+                &stdin_tx,
+                confinement,
+                &controls.interrupt,
+            );
+            let checked = checked.await;
+            if let Ok(SettingsCheck::Stopped) = checked {
+                shutdown_child(&mut child, self.kill_grace).await;
+                let stopped = AgentEvent::Done {
+                    status: DoneStatus::Interrupted,
+                    result: None,
+                    error: None,
+                    session_id: None,
+                };
+                return Ok(futures::stream::iter([Ok(stopped)]).boxed());
+            }
+            if let Err(error) = checked {
                 shutdown_child(&mut child, self.kill_grace).await;
                 if let Some(reader) = stderr_reader
                     && tokio::time::timeout(self.kill_grace, reader).await.is_err()

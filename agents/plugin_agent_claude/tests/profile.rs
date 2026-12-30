@@ -164,7 +164,7 @@ async fn run(
 
 #[tokio::test]
 async fn profile_code_command_line_is_the_measured_one() {
-    const HOME: &str = "/home/someone";
+    const HOME: &str = "/home/user";
     let fake = Fake::new();
     let measured = std::fs::read_to_string(fixture("code-command-line.json"))
         .expect("measured command line")
@@ -483,6 +483,25 @@ async fn profile_environment_reaches_the_cli_without_shell_keys() {
     }
 }
 
+/// The test above sees nothing to drop unless Moon itself was started with these variables.
+#[test]
+fn profile_environment_is_clean_when_moon_runs_inside_another_session() {
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "profile_environment_reaches_the_cli_without_shell_keys",
+        ])
+        .env("CLAUDECODE", "1")
+        .env("CLAUDE_CODE_USE_BEDROCK", "1")
+        .env("ANTHROPIC_API_KEY", "forgotten")
+        .env("ANTHROPIC_AUTH_TOKEN", "forgotten")
+        .output()
+        .expect("test binary starts");
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{printed}");
+    assert!(printed.contains("1 passed"), "{printed}");
+}
+
 #[tokio::test]
 async fn profile_stops_before_the_first_message_when_settings_are_not_kept() {
     for behaviour in [
@@ -554,7 +573,7 @@ async fn profile_is_refused_by_a_cli_older_than_the_measured_one() {
 
 #[tokio::test]
 async fn profile_paths_a_rule_would_misread_are_refused() {
-    for path in ["relative/secret", "/home/someone/[work]", "/home/someone/*"] {
+    for path in ["relative/secret", "/home/user/[work]", "/home/user/*"] {
         let fake = Fake::new();
         let mut profile = tools(BuiltInTools::Code);
         profile.unreadable_paths = vec![path.into()];
@@ -562,6 +581,80 @@ async fn profile_paths_a_rule_would_misread_are_refused() {
             .await
             .expect_err(path);
     }
+}
+
+#[tokio::test]
+async fn profile_paths_the_cli_would_read_as_a_pattern_are_refused() {
+    let odd = PathBuf::from("/work/[client]/worktree/.git");
+    let code = || tools(BuiltInTools::Code);
+    for profile in [
+        RunProfile {
+            protected_directories: vec![odd.clone()],
+            ..code()
+        },
+        RunProfile {
+            extra_directories: vec![ExtraDirectory {
+                path: odd.clone(),
+                writable: false,
+            }],
+            ..code()
+        },
+        RunProfile {
+            unreadable_paths: vec![r"/work/back\slash/.env".into()],
+            ..code()
+        },
+    ] {
+        let fake = Fake::new();
+        assert!(
+            run(&fake.harness(), fake.request(profile), None)
+                .await
+                .is_err(),
+            "started with {:?}",
+            fake.settings()
+        );
+    }
+}
+
+#[tokio::test]
+async fn profile_folders_must_be_absolute() {
+    let fake = Fake::new();
+    let mut profile = tools(BuiltInTools::Code);
+    profile.protected_directories = vec!["repo/.git".into()];
+    run(&fake.harness(), fake.request(profile), None)
+        .await
+        .expect_err("relative");
+    assert!(fake.arguments().is_empty());
+}
+
+#[tokio::test]
+async fn profile_run_stops_while_the_settings_are_still_unconfirmed() {
+    let fake = Fake::new();
+    let mut profile = tools(BuiltInTools::Code);
+    profile
+        .environment
+        .insert("FAKE_SETTINGS".into(), "silent".into());
+    let (controls, _steer) = controls(None);
+    let interrupt = controls.interrupt.clone();
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        interrupt.cancel();
+    };
+    let harness = fake.harness();
+    let (stream, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(harness.run(fake.request(profile), controls), stop)
+    })
+    .await
+    .expect("stopped before the settings check gave up");
+
+    let events: Vec<_> = stream.expect("a stopped run").collect().await;
+    assert!(matches!(
+        events.as_slice(),
+        [Ok(AgentEvent::Done {
+            status: DoneStatus::Interrupted,
+            ..
+        })]
+    ));
+    assert!(!fake.recorded("stdin").contains(r#""type":"user""#));
 }
 
 #[tokio::test]

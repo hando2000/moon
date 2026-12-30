@@ -120,10 +120,10 @@ impl Confinement {
 
         let mut deny_write = Vec::new();
         for directory in &profile.protected_directories {
-            deny_write.push(absolute(directory)?.to_owned());
+            deny_write.push(literal(directory)?.to_owned());
         }
         for directory in &profile.extra_directories {
-            let path = absolute(&directory.path)?;
+            let path = literal(&directory.path)?;
             arguments.extend(["--add-dir".to_owned(), path.to_owned()]);
             if !directory.writable {
                 deny_write.push(path.to_owned());
@@ -196,12 +196,13 @@ fn absolute(path: &Path) -> Result<&str, HarnessError> {
     text(path)
 }
 
-/// A permission rule reads these as a pattern, which would leave the path they spell readable.
+/// The CLI can read these as a pattern, in which case a rule or a sandbox entry would not mean
+/// the path it spells.
 fn literal(path: &Path) -> Result<&str, HarnessError> {
     let text = absolute(path)?;
-    if text.contains(['*', '?', '[', ']', '{', '}']) {
+    if text.contains(['*', '?', '[', ']', '{', '}', '\\']) {
         return Err(refusal(ui_text::text!(
-            "Claude Code can't keep {path} unreadable because of the characters in its name.",
+            "Claude Code can't confine {path} because of the characters in its name.",
             path = text
         )));
     }
