@@ -1,6 +1,7 @@
 //! How a git command is started, and which folder it works on.
 
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     path::{Path, PathBuf},
     process::Output,
@@ -43,6 +44,26 @@ const KEPT_ENVIRONMENT: [&str; 9] = [
     "GIT_TEMPLATE_DIR",
 ];
 
+/// What `git lfs install` writes, also with `--skip-smudge`.
+const STANDARD_LFS: [(&str, &str); 6] = [
+    ("clean", "git-lfs clean -- %f"),
+    ("smudge", "git-lfs smudge -- %f"),
+    ("smudge", "git-lfs smudge --skip -- %f"),
+    ("process", "git-lfs filter-process"),
+    ("process", "git-lfs filter-process --skip"),
+    ("required", "true"),
+];
+/// Stops git at a file that uses the filter. Files without it are handled as always.
+const SWITCHED_OFF: [(&str, &str); 4] = [
+    ("clean", "false"),
+    ("smudge", "false"),
+    ("process", ""),
+    ("required", "true"),
+];
+/// Merges as git does without a driver. Git takes an exit code above 128 for a crash.
+const PLAIN_MERGE: &str = "git merge-file --quiet --marker-size=%L -L ours -L base -L theirs \
+    %A %O %B || exit 1";
+
 const LOCK_LIMIT: Duration = Duration::from_secs(10);
 /// Longer than another program can need between creating a lock and showing up as a process.
 const LOCK_AGE: Duration = Duration::from_secs(1);
@@ -58,6 +79,21 @@ pub(super) struct Invocation {
     command: Command,
     description: String,
     input: Vec<u8>,
+    /// Set for a command that reads or writes files.
+    programs: Option<Box<Programs>>,
+}
+
+/// Where the person's filters and merge drivers are configured.
+struct Programs {
+    settings: Invocation,
+    may_download: bool,
+}
+
+/// Settings for one command that replace the person's.
+#[derive(Default)]
+struct Replacements {
+    settings: Vec<(String, &'static str)>,
+    filters: BTreeSet<String>,
 }
 
 pub(super) struct Answer {
@@ -65,6 +101,7 @@ pub(super) struct Answer {
     pub stdout: Vec<u8>,
     pub stderr: String,
     description: String,
+    switched_off: BTreeSet<String>,
 }
 
 impl Git {
@@ -80,7 +117,30 @@ impl Git {
         let mut invocation = self.bare_command(&place.work_tree);
         invocation.command.arg("--git-dir").arg(&place.git_dir);
         invocation.command.arg("--work-tree").arg(&place.work_tree);
+        invocation.programs = Some(self.programs(&place.git_dir, false));
         invocation.args(words.split_whitespace())
+    }
+
+    /// Only a new worktree may fetch large files that this computer does not have yet.
+    pub(super) fn add_worktree(&self, may_download: bool) -> Result<Invocation> {
+        let mut invocation = self.command("worktree add --quiet")?;
+        invocation.programs = Some(self.programs(&self.common_dir()?, may_download));
+        Ok(invocation)
+    }
+
+    fn programs(&self, git_dir: &Path, may_download: bool) -> Box<Programs> {
+        let mut settings = self.bare_command(git_dir);
+        settings.command.arg("--git-dir").arg(git_dir);
+        Box::new(Programs {
+            settings: settings.args(["config", "-z", "--get-regexp", r"^(filter|merge|lfs)\..*"]),
+            may_download,
+        })
+    }
+
+    /// The person's filters that Studio does not run in this folder.
+    pub(super) async fn filters_switched_off(&self, place: &Place) -> Result<BTreeSet<String>> {
+        let programs = self.programs(&place.git_dir, false);
+        Ok(programs.replacements().await?.filters)
     }
 
     pub(super) async fn run(&self, words: &str) -> Result<Vec<u8>> {
@@ -118,6 +178,17 @@ impl Git {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_EDITOR", ":")
             .env("GIT_LITERAL_PATHSPECS", "1");
+        // Absolute folders only.
+        if let Some(path) = std::env::var_os("PATH") {
+            let folders: Vec<_> = std::env::split_paths(&path)
+                .filter(|folder| folder.is_absolute())
+                .collect();
+            match std::env::join_paths(&folders) {
+                Ok(path) if !folders.is_empty() => command.env("PATH", path),
+                // An empty list would stand for the current folder.
+                _ => command.env_remove("PATH"),
+            };
+        }
         // Some answers are read from git's messages. Filters still need the person's character set.
         if let Some(locale) = std::env::var_os("LC_ALL") {
             command.env_remove("LC_ALL").env("LANG", locale);
@@ -130,6 +201,7 @@ impl Git {
             command,
             description: "git".into(),
             input: Vec::new(),
+            programs: None,
         }
     }
 
@@ -328,6 +400,70 @@ pub(super) fn real_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
+impl Programs {
+    async fn replacements(self) -> Result<Replacements> {
+        // Boxed because every command may first run this one.
+        let answer = Box::pin(self.settings.answer()).await?;
+        if !matches!(answer.code, Some(0 | 1)) {
+            return Err(answer.error());
+        }
+        let mut replaced = replacements(&answer.stdout)?;
+        if !self.may_download {
+            replaced
+                .settings
+                .push(("lfs.url".into(), "file:///dev/null"));
+        }
+        Ok(replaced)
+    }
+}
+
+/// Switches off every filter and merge driver in `settings` but git-lfs as it installs itself.
+fn replacements(settings: &[u8]) -> Result<Replacements> {
+    let mut replaced = Replacements::default();
+    let mut is_standard_lfs = true;
+    for setting in items(settings) {
+        let setting = String::from_utf8(setting.to_vec())
+            .context("A git filter or merge setting is not valid Unicode")?;
+        let (key, value) = setting.split_once('\n').unwrap_or((&setting, ""));
+        // Git-lfs does not tell capital letters apart.
+        let lowercase = key.to_lowercase();
+        if lowercase.starts_with("lfs.extension.") || lowercase.starts_with("lfs.customtransfer.") {
+            is_standard_lfs = false;
+        }
+        let Some((name, variable)) = key
+            .split_once('.')
+            .and_then(|(_, setting)| setting.rsplit_once('.'))
+        else {
+            continue;
+        };
+        if key.starts_with("filter.") {
+            replaced.filters.insert(name.to_string());
+            if name == "lfs" && !STANDARD_LFS.contains(&(variable, value)) {
+                is_standard_lfs = false;
+            }
+        } else if key.starts_with("merge.") && variable == "driver" {
+            replaced.settings.push((key.to_string(), PLAIN_MERGE));
+        }
+    }
+    if is_standard_lfs {
+        replaced.filters.remove("lfs");
+    }
+    for name in &replaced.filters {
+        for (variable, value) in SWITCHED_OFF {
+            let key = format!("filter.{name}.{variable}");
+            replaced.settings.push((key, value));
+        }
+    }
+    Ok(replaced)
+}
+
+pub(super) fn unsupported_filter(name: &str) -> anyhow::Error {
+    anyhow!(
+        "This repository uses the git filter \"{name}\". Studio can't run it safely yet, so it \
+         can't work on these files."
+    )
+}
+
 impl Invocation {
     pub fn args<S: AsRef<OsStr>>(mut self, arguments: impl IntoIterator<Item = S>) -> Self {
         for argument in arguments {
@@ -353,6 +489,17 @@ impl Invocation {
     /// Whatever the exit code is. Dropping the future does not stop git: half a command is worse
     /// than one nobody waits for.
     pub async fn answer(mut self) -> Result<Answer> {
+        let mut replaced = Replacements::default();
+        if let Some(programs) = self.programs.take() {
+            replaced = programs.replacements().await?;
+            // Not `-c`, which ends the name of a filter at its first `=`.
+            let count = replaced.settings.len().to_string();
+            self.command.env("GIT_CONFIG_COUNT", count);
+            for (index, (key, value)) in replaced.settings.iter().enumerate() {
+                self.command.env(format!("GIT_CONFIG_KEY_{index}"), key);
+                self.command.env(format!("GIT_CONFIG_VALUE_{index}"), value);
+            }
+        }
         let context = || format!("Cannot run {}", self.description);
         let mut child = self.command.spawn().with_context(context)?;
         let stdin = child.stdin.take();
@@ -381,6 +528,7 @@ impl Invocation {
             stdout,
             stderr: String::from_utf8_lossy(&stderr).into_owned(),
             description: self.description,
+            switched_off: replaced.filters,
         })
     }
 
@@ -411,6 +559,21 @@ impl Invocation {
 
 impl Answer {
     pub fn error(&self) -> anyhow::Error {
+        let stopped = self.switched_off.iter().find(|name| {
+            self.stderr
+                .contains(&format!("clean filter '{name}' failed"))
+                || self
+                    .stderr
+                    .contains(&format!("smudge filter {name} failed"))
+        });
+        if let Some(name) = stopped {
+            return unsupported_filter(name);
+        }
+        if self.stderr.contains("Error downloading object") {
+            return anyhow!(
+                "Some large files are not on this computer. Run \"git lfs fetch\", then try again."
+            );
+        }
         let code = self
             .code
             .map_or("was killed".to_string(), |code| format!("failed ({code})"));

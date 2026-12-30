@@ -10,6 +10,9 @@
 //! - `SAFE_CONFIG` goes on every command line.
 //! - After an agent run, `nested_repositories` comes first. While it finds something, no other git
 //!   command touches the worktree.
+//! - Filters and merge drivers of the person's configuration are switched off for every command that
+//!   reads or writes file contents, except git-lfs in its standard form. `PATH` keeps absolute
+//!   entries only.
 
 use std::path::{Path, PathBuf};
 
@@ -191,7 +194,8 @@ impl Git {
             .with_context(|| format!("{base} has no commit to start from"))?;
         self.forget_worktree(path)?;
         let created = self
-            .command("worktree add --quiet --no-track -b")?
+            .add_worktree(true)?
+            .args(["--no-track", "-b"])
             .args([branch.as_ref(), path.as_os_str(), commit.as_ref()])
             .run()
             .await;
@@ -229,7 +233,7 @@ impl Git {
             self.remove_worktree(path).await?;
         }
         self.forget_worktree(path)?;
-        self.command("worktree add --quiet")?
+        self.add_worktree(false)?
             .args([path.as_os_str(), branch.as_ref()])
             .run()
             .await?;

@@ -19,7 +19,7 @@ use super::{
     Concluded, Git,
     hooks::is_executable,
     nested::read_small,
-    process::{Answer, Place, items, path_list, paths, real_path},
+    process::{Answer, Place, items, path_list, paths, real_path, unsupported_filter},
 };
 
 /// Names the commit that a worktree is being moved to, while git moves it.
@@ -180,6 +180,7 @@ impl Git {
             let message = format!("Merge {base} into the thread");
             self.merge_commit(&tree, &ours, &theirs, &message).await?
         };
+        self.check_filters(&place, &commit).await?;
         self.start_move(&place, &commit)?;
         // An ignored file here is something a build made, and the base now has its own.
         let forward = self.fast_forward(&place, &commit, true).await?;
@@ -211,6 +212,7 @@ impl Git {
         if !merge_head.exists() {
             let theirs = self.existing_tip(base).await?;
             let (tree, _) = self.preview(&place, &theirs).await?;
+            self.check_filters(&place, &tree).await?;
             self.start_move(&place, &tree)?;
             let answer = self
                 .command_in(&place, "merge --no-commit --no-ff --no-squash --quiet")
@@ -414,6 +416,7 @@ impl Git {
         if !in_the_way.is_empty() {
             return refuse(unsaved_work(&in_the_way));
         }
+        self.check_filters(&place, merge_commit).await?;
         let answer = match self.fast_forward(&place, merge_commit, false).await? {
             Forward::Done => return Ok(merged),
             Forward::InTheWay(files) => return refuse(unsaved_work(&files)),
@@ -434,6 +437,35 @@ impl Git {
             )),
             Concluded::PersonChanged { .. } => Err(answer.error()),
         }
+    }
+
+    /// Refuses to go to `target` when git would stop half-way, at a file with a filter that is
+    /// switched off.
+    async fn check_filters(&self, place: &Place, target: &str) -> Result<()> {
+        let switched_off = self.filters_switched_off(place).await?;
+        if switched_off.is_empty() {
+            return Ok(());
+        }
+        let changes = self.changes(place, "HEAD", target).await?;
+        let files = changes
+            .iter()
+            .filter(|change| change.new.mode.starts_with("100"))
+            .map(|change| &change.path);
+        let source = format!("--source={target}");
+        let answer = self
+            .command_in(place, "check-attr -z --stdin")
+            .args([&source, "filter"])
+            .input(path_list(files))
+            .run()
+            .await?;
+        // Path, attribute, value.
+        for filter in answer.split(|byte| *byte == 0).skip(2).step_by(3) {
+            let filter = String::from_utf8_lossy(filter);
+            if switched_off.contains(filter.as_ref()) {
+                return Err(unsupported_filter(&filter));
+            }
+        }
+        Ok(())
     }
 
     /// Changes that git would not mind losing or does not know of.

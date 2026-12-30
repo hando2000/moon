@@ -5,6 +5,7 @@
 
 use std::{
     fs,
+    net::TcpListener,
     os::unix::{fs::PermissionsExt as _, fs::symlink, process::CommandExt as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -1413,4 +1414,271 @@ async fn hostile_hook_stays_inside_the_worktree() {
     executable(&worktree.join("hooks/commit-msg"), &script);
     hook("#!/bin/sh\n".into());
     assert!(commit().await.is_err());
+}
+
+// Filters and merge drivers of the person
+
+fn unsupported(filter: &str) -> String {
+    format!(
+        "This repository uses the git filter \"{filter}\". Studio can't run it safely yet, so it \
+         can't work on these files."
+    )
+}
+
+async fn commit_error(fixture: &Fixture, worktree: &Path) -> String {
+    let committed = fixture.git.commit(worktree, "Work", CommitHooks::Skip);
+    committed.await.expect_err("a commit").to_string()
+}
+
+#[tokio::test]
+async fn programs_filter_stops_the_command() {
+    let fixture = Fixture::new();
+    executable(&fixture.repo().join("filter.sh"), "#!/bin/sh\ncat\n");
+    fixture.save("Add a filter");
+    let names = ["plain", "a=b.c"];
+    for (name, variable) in names.iter().zip(["clean", "process"]) {
+        fixture.run(&[
+            "config",
+            &format!("filter.{name}.{variable}"),
+            "./filter.sh",
+        ]);
+    }
+    let worktree = fixture.thread().await;
+    fs::remove_file(worktree.join("filter.sh")).expect("remove");
+    symlink(trap(&fixture), worktree.join("filter.sh")).expect("link");
+    write(&worktree.join("Totals.tsx"), "changed\n");
+    let index = || fs::read(fixture.repo().join(".git/worktrees/repo/index")).expect("index");
+    let before = index();
+    for name in names {
+        write(
+            &worktree.join(".gitattributes"),
+            &format!("*.tsx filter={name}\n"),
+        );
+        assert_eq!(commit_error(&fixture, &worktree).await, unsupported(name));
+        let diff = fixture.git.diff(&worktree, "HEAD").await;
+        assert_eq!(diff.expect_err("a diff").to_string(), unsupported(name));
+        assert!(index() == before, "{name}");
+        assert!(!has_sprung(&fixture), "{name}");
+    }
+    write(&worktree.join(".gitattributes"), "*.tsx filter=plain\n");
+    fixture.run_in(&worktree, &["add", "--all"]);
+    assert!(has_sprung(&fixture), "the trap does not work");
+
+    fixture.write(".gitattributes", "*.tsx filter=a=b.c\n");
+    fixture.run(&["-c", "filter.a=b.c.process=", "add", "--all"]);
+    fixture.run(&["commit", "--quiet", "-m", "Use it"]);
+    let path = fixture.root().join("worktrees/studio-08-new/repo");
+    let created = fixture
+        .git
+        .create_worktree(&path, "moon/08-new", "main")
+        .await;
+    let error = created.expect_err("a worktree").to_string();
+    assert_eq!(error, unsupported("a=b.c"));
+    assert!(!path.exists() && !fixture.has_branch("moon/08-new").await);
+}
+
+#[tokio::test]
+async fn programs_filter_is_noticed_before_files_move() {
+    let fixture = Fixture::new();
+    let worktree = fixture.thread().await;
+    write(&worktree.join("Totals.tsx"), "changed\n");
+    write(&worktree.join("notes/tháng một.md"), "changed\n");
+    write(
+        &worktree.join(".gitattributes"),
+        "*.tsx filter=late\n*.md filter=late\n",
+    );
+    fixture.commit(&worktree).await;
+    let journal = fixture.journal().await;
+    let filter = trap(&fixture);
+    fixture.run(&["config", "filter.late.smudge", &filter]);
+    let status = fixture.status();
+    let error = fixture.git.apply_merge(&journal, &[]).await;
+    assert_eq!(error.expect_err("a merge").to_string(), unsupported("late"));
+    assert_eq!(fixture.status(), status);
+    assert_eq!(fixture.conclude(&journal).await, Concluded::PutBack);
+
+    fixture.write("other.txt", "from the base\n");
+    fixture.save("Move on");
+    let error = fixture.git.update_from_base(&worktree, "main").await;
+    assert_eq!(
+        error.expect_err("an update").to_string(),
+        unsupported("late")
+    );
+    assert_eq!(fixture.run_in(&worktree, &["status", "--porcelain"]), "");
+    assert!(!has_sprung(&fixture));
+}
+
+#[tokio::test]
+async fn programs_unused_filter_changes_nothing() {
+    let fixture = Fixture::new();
+    let filter = trap(&fixture);
+    for variable in ["clean", "smudge", "process"] {
+        fixture.run(&["config", &format!("filter.unused.{variable}"), &filter]);
+    }
+    let (_, journal) = fixture.finished_thread().await;
+    fixture.merge(&journal).await;
+    assert_eq!(fixture.read("Totals.tsx"), "one\n2\nthree\n");
+    assert!(!has_sprung(&fixture));
+}
+
+#[tokio::test]
+async fn programs_merge_driver_gives_way_to_a_plain_merge() {
+    let fixture = Fixture::new();
+    let driver = trap(&fixture);
+    fixture.run(&["config", "merge.own.driver", &driver]);
+    fixture.write(".gitattributes", "*.txt merge=own\n*.bin merge=own\n");
+    fixture.write("list.txt", "1\n2\n3\n4\n5\n");
+    fixture.write("image.bin", "\0old");
+    fixture.save("Add a list");
+    let worktree = fixture.thread().await;
+    write(&worktree.join("list.txt"), "one\n2\n3\n4\n5\n");
+    fixture.commit(&worktree).await;
+    fixture.write("list.txt", "1\n2\n3\n4\nfive\n");
+    fixture.save("Change the end");
+    let result = fixture.git.update_from_base(&worktree, "main").await;
+    assert!(
+        matches!(result, Ok(UpdateResult::Merged { .. })),
+        "{result:?}"
+    );
+    let list = || fs::read_to_string(worktree.join("list.txt")).expect("list");
+    assert_eq!(list(), "one\n2\n3\n4\nfive\n");
+
+    write(&worktree.join("list.txt"), "one\n2\nmine\n4\nfive\n");
+    write(&worktree.join("image.bin"), "\0mine");
+    fixture.commit(&worktree).await;
+    fixture.write("list.txt", "1\n2\ntheirs\n4\nfive\n");
+    fixture.write("image.bin", "\0theirs");
+    fixture.save("Change the same");
+    let files = vec![PathBuf::from("image.bin"), PathBuf::from("list.txt")];
+    let result = fixture.git.update_from_base(&worktree, "main").await;
+    let conflict = UpdateResult::Conflict {
+        files: files.clone(),
+    };
+    assert_eq!(result.expect("update"), conflict);
+    let opened = fixture.git.open_conflict(&worktree, "main").await;
+    assert_eq!(opened.expect("opened"), files);
+    assert!(list().contains("mine\n=======\ntheirs\n"), "{}", list());
+    assert!(!has_sprung(&fixture));
+
+    fixture.run_in(&worktree, &["merge", "--abort"]);
+    fixture.run_in(&worktree, &["merge", "--quiet", "main"]);
+    assert!(has_sprung(&fixture), "the trap does not work");
+}
+
+/// A repository where git-lfs keeps `*.bin`, or `None` when git-lfs is not installed.
+fn with_large_files() -> Option<Fixture> {
+    if which::which("git-lfs").is_err() {
+        eprintln!("skipped: git-lfs is not installed");
+        return None;
+    }
+    let fixture = Fixture::new();
+    fixture.run(&["lfs", "install", "--local", "--skip-repo"]);
+    fixture.write(".gitattributes", "*.bin filter=lfs -text\n");
+    fixture.write("large.bin", "large contents\n");
+    fixture.save("Add a large file");
+    Some(fixture)
+}
+
+#[tokio::test]
+async fn programs_lfs_runs_only_as_it_installs_itself() {
+    let path = std::env::var("PATH").expect("PATH");
+    if !path.starts_with(".:") {
+        // The same test in a Moon that looks for programs in the current folder first.
+        let status = Command::new(std::env::current_exe().expect("test"))
+            .args(["--exact", "programs_lfs_runs_only_as_it_installs_itself"])
+            .env("PATH", format!(".:{path}"))
+            .status();
+        assert!(status.expect("test").success());
+        return;
+    }
+    let Some(fixture) = with_large_files() else {
+        return;
+    };
+    let worktree = fixture.thread().await;
+    let trap = trap(&fixture);
+    symlink(&trap, worktree.join("git-lfs")).expect("link");
+    let change = |contents: &str| write(&worktree.join("large.bin"), contents);
+    change("changed\n");
+    fixture.commit(&worktree).await;
+    let stored = fixture.run(&["show", &format!("{BRANCH}:large.bin")]);
+    assert!(stored.contains("git-lfs"), "{stored}");
+
+    for (key, usual) in [
+        ("filter.lfs.clean", Some("git-lfs clean -- %f")),
+        ("filter.lfs.process", Some("git-lfs filter-process")),
+        ("lfs.extension.own.clean", None),
+        ("lfs.customtransfer.own.path", None),
+    ] {
+        fixture.run(&["config", key, &trap]);
+        change(key);
+        assert_eq!(commit_error(&fixture, &worktree).await, unsupported("lfs"));
+        match usual {
+            Some(usual) => fixture.run(&["config", key, usual]),
+            None => fixture.run(&["config", "--unset", key]),
+        };
+    }
+    fixture.run(&[
+        "lfs",
+        "install",
+        "--local",
+        "--skip-repo",
+        "--skip-smudge",
+        "--force",
+    ]);
+    fixture.commit(&worktree).await;
+    assert!(!has_sprung(&fixture));
+
+    change("control\n");
+    let mut control = Command::new(&fixture.git.binary);
+    control.args(["add", "--all"]).current_dir(&worktree);
+    control.output().expect("git");
+    assert!(has_sprung(&fixture), "the trap does not work");
+}
+
+#[tokio::test]
+async fn programs_lfs_offline_after_the_start() {
+    let Some(fixture) = with_large_files() else {
+        return;
+    };
+    let worktree = fixture.thread().await;
+    let server = TcpListener::bind("127.0.0.1:0").expect("server");
+    let address = server.local_addr().expect("address");
+    write(
+        &worktree.join(".lfsconfig"),
+        &format!("[lfs]\n\turl = http://{address}/\n"),
+    );
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{:064}\nsize 5\n",
+        7
+    );
+    write(&worktree.join("elsewhere.bin"), &pointer);
+    fixture.commit(&worktree).await;
+
+    for file in ["elsewhere.bin", "large.bin"] {
+        write(&worktree.join(file), "changed\n");
+    }
+    let put_back = async |file: &str| fixture.git.put_back(&worktree, &[file.into()]).await;
+    put_back("large.bin").await.expect("put back");
+    let text = fs::read_to_string(worktree.join("large.bin"));
+    assert_eq!(text.expect("file"), "large contents\n");
+    assert_eq!(
+        put_back("elsewhere.bin")
+            .await
+            .expect_err("a file")
+            .to_string(),
+        "Some large files are not on this computer. Run \"git lfs fetch\", then try again."
+    );
+    server.set_nonblocking(true).expect("server");
+    assert!(server.accept().is_err(), "git-lfs called a server");
+
+    server.set_nonblocking(false).expect("server");
+    let mut control = Command::new(&fixture.git.binary)
+        .args(["restore", "elsewhere.bin"])
+        .current_dir(&worktree)
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("git");
+    server.accept().expect("the control calls the server");
+    drop(server);
+    control.wait().expect("git");
 }
