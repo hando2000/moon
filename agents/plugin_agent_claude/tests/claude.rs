@@ -935,11 +935,16 @@ async fn tool_permissions_route_through_gate_and_keep_user_questions_separate() 
     ]));
     let mut req = request("scenario:askuser");
     req.permission = PermissionMode::Ask;
-    let (controls, _steer) = permission_controls(Some(gate.clone()), AgentMode::Agent, asked.clone());
+    let (controls, _steer) =
+        permission_controls(Some(gate.clone()), AgentMode::Agent, asked.clone());
     let events = run_to_end(&harness(), req, controls).await;
 
     let seen = gate.requests();
-    assert_eq!(seen.len(), 1, "Bash must go through PermissionGate: {seen:?}");
+    assert_eq!(
+        seen.len(),
+        1,
+        "Bash must go through PermissionGate: {seen:?}"
+    );
     assert_eq!(seen[0].0.provider, CLAUDE_CODE_PROFILE_ID);
     assert_eq!(seen[0].1, AgentMode::Agent);
     assert!(matches!(
@@ -1358,9 +1363,8 @@ async fn transcript_replay_builds_pending_hunk_via_permission_gate(cx: &mut gpui
     let canonical_root = workspace.path().canonicalize().expect("canonical root");
     let canonical_file = file_path.canonicalize().expect("canonical file");
 
-    let ledger = Arc::new(
-        agent_changes::ledger::Ledger::open(data.path().join("ledger")).expect("ledger"),
-    );
+    let ledger =
+        Arc::new(agent_changes::ledger::Ledger::open(data.path().join("ledger")).expect("ledger"));
     let restored = agent_changes::disk_backend::DiskBackend::load(&ledger).expect("load");
     let backend = cx
         .update(|cx| {
@@ -1386,7 +1390,8 @@ async fn transcript_replay_builds_pending_hunk_via_permission_gate(cx: &mut gpui
         .await
         .expect("begin turn");
 
-    let (broker, mut approvals, captures) = agent_permissions::PermissionBroker::with_baseline_bridge();
+    let (broker, mut approvals, captures) =
+        agent_permissions::PermissionBroker::with_baseline_bridge();
     let broker = Arc::new(
         broker
             .with_allowlist(&canonical_root, &data.path().join("allowlist.db"))
@@ -1455,7 +1460,10 @@ async fn transcript_replay_builds_pending_hunk_via_permission_gate(cx: &mut gpui
     });
     let edit_events = edit_rx.await.expect("edit run");
     assert_eq!(done_statuses(&edit_events), [DoneStatus::Completed]);
-    assert!(approvals.try_recv().is_err(), "in-workspace edit auto-allows after baseline");
+    assert!(
+        approvals.try_recv().is_err(),
+        "in-workspace edit auto-allows after baseline"
+    );
 
     let mut transcript = Vec::new();
     plugin_agent_fake::Transcript::record(&mut transcript, &edit_events).expect("record");
@@ -1482,7 +1490,10 @@ async fn transcript_replay_builds_pending_hunk_via_permission_gate(cx: &mut gpui
     });
     assert_eq!(hunks.len(), 1, "expected 1 pending hunk: {hunks:?}");
     assert_eq!(hunks[0].status, agent_changes::HunkStatus::Pending);
-    assert_eq!(hunks[0].baseline_source, agent_changes::BaselineSource::PreWrite);
+    assert_eq!(
+        hunks[0].baseline_source,
+        agent_changes::BaselineSource::PreWrite
+    );
     assert_eq!(hunks[0].additions, 1);
     assert_eq!(hunks[0].deletions, 1);
     assert_eq!(

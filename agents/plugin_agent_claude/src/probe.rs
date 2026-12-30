@@ -138,7 +138,10 @@ mod tests {
             }
         );
 
-        std::fs::write(&credentials_file, r#"{"claudeAiOauth":{"accessToken":"tok"}}"#)?;
+        std::fs::write(
+            &credentials_file,
+            r#"{"claudeAiOauth":{"accessToken":"tok"}}"#,
+        )?;
         assert_eq!(
             probe.probe(CancellationToken::new()).await,
             ProviderAvailability::Ready {

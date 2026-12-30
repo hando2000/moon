@@ -162,6 +162,9 @@ pub(crate) struct RateLimitInfo {
     pub status: String,
     #[serde(rename = "rateLimitType", default)]
     pub rate_limit_type: Option<String>,
+    /// Unix seconds. A `Value` so an unexpected shape doesn't lose the whole frame.
+    #[serde(rename = "resetsAt", default)]
+    pub resets_at: Value,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -394,6 +397,15 @@ pub(crate) fn initialize_request_line(request_id: &str) -> String {
         "type": "control_request",
         "request_id": request_id,
         "request": { "subtype": "initialize" },
+    })
+    .to_string()
+}
+
+pub(crate) fn get_settings_line(request_id: &str) -> String {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "get_settings" },
     })
     .to_string()
 }

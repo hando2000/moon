@@ -1,5 +1,6 @@
 mod accounts;
 pub mod catalog;
+mod confinement;
 mod discovery;
 mod history;
 mod normalize;
@@ -29,9 +30,12 @@ use agent_harness::{
     url_host,
 };
 
+use agent_spi::BuiltInTools;
+
 use agent_harness::process::{Child, ChildStdin, Command, Stdio};
 use agent_harness::{Harness, HarnessError, RunControls, Steer, TurnSettings, shutdown_child};
 use catalog::{apply_ultrathink, to_effort};
+use confinement::Confinement;
 use normalize::Normalizer;
 use wire::{
     ControlRequestBody, ControlRequestFrame, Frame, allow_response, control_error_line,
@@ -174,6 +178,14 @@ fn claude_command(executable: &std::path::Path) -> Command {
     command
 }
 
+/// Variables of a Claude Code session around Moon, which would change how this one behaves.
+/// Where the CLI keeps its files and how it signs in stay.
+fn belongs_to_another_session(variable: &str) -> bool {
+    variable.starts_with("CLAUDE")
+        && variable != "CLAUDE_CONFIG_DIR"
+        && variable != "CLAUDE_CODE_OAUTH_TOKEN"
+}
+
 fn option_is_on(options: &serde_json::Map<String, Value>, key: &str) -> bool {
     match options.get(key) {
         Some(Value::Bool(b)) => *b,
@@ -190,6 +202,7 @@ pub struct ClaudeHarness {
     kill_grace: Duration,
     initialize: discovery::InitializeCache,
     models_cache: agent_harness::catalog::Catalog,
+    measuring: Option<BuiltInTools>,
 }
 
 impl Default for ClaudeHarness {
@@ -202,6 +215,7 @@ impl Default for ClaudeHarness {
             kill_grace: Duration::from_secs(3),
             initialize: discovery::InitializeCache::default(),
             models_cache: agent_harness::catalog::Catalog::default(),
+            measuring: None,
         }
     }
 }
@@ -233,6 +247,19 @@ impl ClaudeHarness {
 
     fn config_dir(&self) -> PathBuf {
         self.config_dir.clone().unwrap_or_else(claude_config_dir)
+    }
+
+    /// Lets profile runs use a tool set that isn't measured yet. Only the tests that measure it
+    /// call this.
+    #[doc(hidden)]
+    pub fn measuring(mut self, tools: BuiltInTools) -> Self {
+        self.measuring = Some(tools);
+        self
+    }
+
+    fn cli_version(executable: &std::path::Path) -> Option<confinement::CliVersion> {
+        agent_harness::executable::binary_version(executable)
+            .map(|version| (version.major, version.minor, version.patch))
     }
 
     pub fn with_graces(mut self, interrupt_grace: Duration, kill_grace: Duration) -> Self {
@@ -268,6 +295,7 @@ impl ClaudeHarness {
         exe: &PathBuf,
         request: &RunRequest,
         discovered: Option<&[agent_harness::Model]>,
+        confinement: Option<&Confinement>,
     ) -> Command {
         let mut cmd = claude_command(exe);
         cmd.args([
@@ -298,13 +326,23 @@ impl ClaudeHarness {
         if let Some(effort) = to_effort(request.reasoning, request.model.as_deref()) {
             cmd.args(["--effort", effort]);
         }
-        cmd.args(permission_args(request.permission));
-        // Headless sessions only connect the Chrome extension when asked to.
-        cmd.arg(if uses_chrome(&request) {
-            "--chrome"
+        if confinement.is_some() {
+            cmd.args([
+                "--no-chrome",
+                "--restricted",
+                "--permission-mode",
+                "default",
+                "--strict-mcp-config",
+            ]);
         } else {
-            "--no-chrome"
-        });
+            cmd.args(permission_args(request.permission));
+            // Headless sessions only connect the Chrome extension when asked to.
+            cmd.arg(if uses_chrome(&request) {
+                "--chrome"
+            } else {
+                "--no-chrome"
+            });
+        }
         if let Some(resume) = &request.resume {
             cmd.arg(format!("--resume={resume}"));
         } else if let Some(fork) = &request.fork {
@@ -314,7 +352,12 @@ impl ClaudeHarness {
         if request.ephemeral {
             cmd.arg("--no-session-persistence");
         }
-        let settings = flag_settings(request);
+        let mut settings = flag_settings(request);
+        if let Some(confinement) = confinement {
+            cmd.args(&confinement.arguments);
+            settings.insert("sandbox".into(), confinement.sandbox.clone());
+            settings.insert("permissions".into(), confinement.permissions.clone());
+        }
         if !settings.is_empty() {
             cmd.arg("--settings");
             cmd.arg(Value::Object(settings).to_string());
@@ -323,6 +366,14 @@ impl ClaudeHarness {
             cmd.current_dir(agent_harness::executable::scratch_dir());
         } else {
             cmd.current_dir(&request.cwd);
+        }
+        if let Some(profile) = &request.profile {
+            for (name, _) in std::env::vars_os() {
+                if name.to_str().is_some_and(belongs_to_another_session) {
+                    cmd.env_remove(name);
+                }
+            }
+            cmd.envs(&profile.environment);
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -726,6 +777,13 @@ impl Harness for ClaudeHarness {
     fn update_args(&self) -> &'static [&'static str] {
         &["update"]
     }
+    fn run_profile_support(&self) -> agent_spi::RunProfileSupport {
+        let version = self
+            .resolve_executable()
+            .ok()
+            .and_then(|executable| Self::cli_version(&executable));
+        confinement::support(version, self.measuring)
+    }
     fn model_context(&self) -> Result<Option<agent_harness::ModelContext>, HarnessError> {
         self.discovery_context().map(Some)
     }
@@ -803,9 +861,29 @@ impl ClaudeHarness {
     async fn run_with_mode(
         &self,
         mut request: RunRequest,
-        controls: RunControls,
+        mut controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         let exe = self.resolve_executable()?;
+        let confinement = match &request.profile {
+            Some(profile) => {
+                confinement::check_measured(
+                    profile.built_in_tools,
+                    Self::cli_version(&exe),
+                    self.measuring,
+                )?;
+                let config_dir = profile
+                    .environment
+                    .get("CLAUDE_CONFIG_DIR")
+                    .map_or_else(|| self.config_dir(), PathBuf::from);
+                Some(Confinement::new(profile, &config_dir)?)
+            }
+            None => None,
+        };
+        if confinement.is_some() {
+            // Nobody is there to pick a mode, and the gate is the only thing that may allow.
+            request.permission = PermissionMode::Ask;
+            controls.permission = tokio::sync::watch::channel(PermissionMode::Ask).1;
+        }
         let mut resume_at = None;
         let mut drop_problem = None;
         if let (Some(session_id), Some(prompt)) =
@@ -817,6 +895,14 @@ impl ClaudeHarness {
             })
             .await
             .unwrap_or(history::ResumePoint::NotFound);
+            if confinement.is_some() && !matches!(point, history::ResumePoint::At(_)) {
+                return Err(HarnessError::Protocol(
+                    ui_text::text!(
+                        "Claude Code couldn't find your earlier message, so the run can't resume."
+                    )
+                    .to_string(),
+                ));
+            }
             match point {
                 history::ResumePoint::At(id) => resume_at = Some(id),
                 history::ResumePoint::Empty => request.resume = None,
@@ -829,16 +915,18 @@ impl ClaudeHarness {
             }
         }
         let discovered = self.models_cache.peek();
-        let mut cmd = self.build_command(&exe, &request, discovered.as_deref());
+        let mut cmd =
+            self.build_command(&exe, &request, discovered.as_deref(), confinement.as_ref());
         if let Some(id) = &resume_at {
             cmd.arg(format!("--resume-session-at={id}"));
         }
-        let normalizer = if let Some(session_id) = request.resume.as_ref().or(request.fork.as_ref())
-        {
-            Normalizer::for_resume(&self.config_dir(), session_id).await
-        } else {
-            Normalizer::new()
-        };
+        let mut normalizer =
+            if let Some(session_id) = request.resume.as_ref().or(request.fork.as_ref()) {
+                Normalizer::for_resume(&self.config_dir(), session_id).await
+            } else {
+                Normalizer::new()
+            };
+        normalizer.report_reset_time = confinement.is_some();
         let mut child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 HarnessError::NotInstalled(agent_harness::executable::binary_hint(&exe))
@@ -856,25 +944,46 @@ impl ClaudeHarness {
             .take()
             .ok_or_else(|| HarnessError::Protocol("claude child has no stdout".into()))?;
         let stderr_tail = agent_harness::StderrTail::default();
+        let mut stderr_reader = None;
         if let Some(stderr) = child.stderr.take() {
             let tail = stderr_tail.clone();
-            tokio::spawn(async move {
+            stderr_reader = Some(tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     log::debug!("stderr: {line}");
                     tail.push(&line);
                 }
-            });
+            }));
         }
 
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<StdinMsg>();
         tokio::spawn(stdin_writer(stdin, stdin_rx));
 
-        let commands_scan =
+        let mut commands_scan =
             (!request.cwd.is_empty()).then(|| (PathBuf::from(&request.cwd), self.config_dir()));
         if commands_scan.is_some() {
             let line = wire::initialize_request_line(RUN_INITIALIZE_REQUEST);
             stdin_tx.send(StdinMsg::Line(line)).ok();
+        }
+        let mut stdout_lines = BufReader::new(stdout).lines();
+        if let Some(confinement) = &confinement {
+            // A run without a person has no slash commands to offer.
+            commands_scan = None;
+            let checked = verify_settings(&mut stdout_lines, &stdin_tx, confinement);
+            if let Err(error) = checked.await {
+                shutdown_child(&mut child, self.kill_grace).await;
+                if let Some(reader) = stderr_reader
+                    && tokio::time::timeout(self.kill_grace, reader).await.is_err()
+                {
+                    log::debug!("claude stderr stayed open after the run was stopped");
+                }
+                return Err(match (error, stderr_tail.snapshot()) {
+                    (HarnessError::Protocol(message), Some(tail)) => {
+                        HarnessError::Protocol(format!("{message}\n{tail}"))
+                    }
+                    (error, _) => error,
+                });
+            }
         }
 
         let (images, image_problems) = load_image_blocks(&request.attachments).await;
@@ -904,7 +1013,7 @@ impl ClaudeHarness {
             cwd: PathBuf::from(&request.cwd),
             skip_prompts: request.permission.skips_prompts(),
             child,
-            stdout_lines: BufReader::new(stdout).lines(),
+            stdout_lines,
             stdin_tx,
             event_tx,
             controls,

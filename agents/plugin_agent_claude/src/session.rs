@@ -144,6 +144,37 @@ pub(super) fn report_commands(
     });
 }
 
+const SETTINGS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Asks the CLI what it holds before it is given anything to do.
+pub(super) async fn verify_settings(
+    stdout_lines: &mut tokio::io::Lines<BufReader<agent_harness::process::ChildStdout>>,
+    stdin_tx: &mpsc::UnboundedSender<StdinMsg>,
+    confinement: &Confinement,
+) -> Result<(), HarnessError> {
+    let request = wire::get_settings_line(confinement::SETTINGS_REQUEST);
+    stdin_tx.send(StdinMsg::Line(request)).ok();
+    let answer = async {
+        while let Some(line) = stdout_lines.next_line().await? {
+            if let Some(response) = wire::control_response_to(&line, confinement::SETTINGS_REQUEST)
+            {
+                return confinement.check_settings(&response);
+            }
+        }
+        Err(unconfirmed())
+    };
+    tokio::time::timeout(SETTINGS_TIMEOUT, answer)
+        .await
+        .unwrap_or_else(|_| Err(unconfirmed()))
+}
+
+fn unconfirmed() -> HarnessError {
+    HarnessError::Protocol(
+        ui_text::text!("Claude Code didn't confirm its settings, so the run was stopped.")
+            .to_string(),
+    )
+}
+
 /// Returns false when the consumer is gone.
 pub(super) async fn release_held_done(
     held_done: &mut Option<(AgentEvent, tokio::time::Instant)>,
@@ -625,9 +656,11 @@ pub(super) fn handle_control_request(
                 | agent_harness::PermissionDecision::AllowAlways(_) => {
                     allow_response(req.request.input)
                 }
-                agent_harness::PermissionDecision::Deny { reason } => {
-                    deny_response(reason.as_deref().unwrap_or("The user declined this action."))
-                }
+                agent_harness::PermissionDecision::Deny { reason } => deny_response(
+                    reason
+                        .as_deref()
+                        .unwrap_or("The user declined this action."),
+                ),
                 agent_harness::PermissionDecision::Cancelled => {
                     if cancel.is_cancelled() {
                         return;
