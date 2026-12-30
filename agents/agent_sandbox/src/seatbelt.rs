@@ -43,10 +43,10 @@ const BASE: &str = r#"(version 1)
 "#;
 
 /// Seatbelt's `localhost` is every address that this computer has, not only the loopback ones.
-/// Inbound is limited by the end that connects.
+/// Inbound cannot be limited by the other end: `listen` asks for it before there is one.
 const LOOPBACK: &str = r#"(allow system-socket)
 (allow network-bind (local ip "localhost:*"))
-(allow network-inbound (remote ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))
 (allow network-outbound (remote ip "localhost:*"))
 "#;
 
