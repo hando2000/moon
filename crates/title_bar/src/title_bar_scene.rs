@@ -12,6 +12,7 @@ pub const MOON_BAR_MODE_HINTS: &str = "> @ # : /";
 const AGENT_STATUS_HEIGHT: Pixels = px(24.0);
 const AGENT_STATUS_ICON_SIZE: Pixels = px(14.0);
 const AGENT_STATUS_LOADER_SIZE: Pixels = px(12.0);
+const LAYER_SWITCH_SEGMENT_HEIGHT: Pixels = px(22.0);
 /// Scenes pin the phase loader so goldens do not depend on the animation clock.
 const SCENE_PHASE: f32 = 0.25;
 
@@ -58,32 +59,35 @@ impl AgentStatus {
     }
 }
 
-/// A session waiting on the person wins over a working one; with neither, the slot shows the
-/// first ready provider, or nothing when no provider is ready.
+/// The session the status slot is about: one waiting on the person wins over a working one.
+pub fn leading_session(sessions: &[SessionSummary]) -> Option<&SessionSummary> {
+    sessions
+        .iter()
+        .find(|session| matches!(session.phase, SessionPhase::WaitingInput))
+        .or_else(|| {
+            sessions.iter().find(|session| {
+                matches!(
+                    session.phase,
+                    SessionPhase::Working | SessionPhase::WarmingUp
+                )
+            })
+        })
+}
+
+/// With no [`leading_session`], the slot shows the first ready provider, or nothing when no
+/// provider is ready.
 pub fn agent_status_from_sessions(
     sessions: &[SessionSummary],
     provider_name: impl Fn(&AgentProfileId) -> SharedString,
     idle_provider: Option<(SharedString, IconName)>,
 ) -> Option<AgentStatus> {
-    if let Some(session) = sessions
-        .iter()
-        .find(|session| matches!(session.phase, SessionPhase::WaitingInput))
-    {
-        return Some(AgentStatus::NeedsYou {
-            provider: provider_name(&session.provider),
-        });
-    }
-    if let Some(session) = sessions.iter().find(|session| {
-        matches!(
-            session.phase,
-            SessionPhase::Working | SessionPhase::WarmingUp
-        )
-    }) {
+    if let Some(session) = leading_session(sessions) {
+        let provider = provider_name(&session.provider);
+        if matches!(session.phase, SessionPhase::WaitingInput) {
+            return Some(AgentStatus::NeedsYou { provider });
+        }
         let detail = (!session.title.trim().is_empty()).then(|| session.title.clone());
-        return Some(AgentStatus::Working {
-            provider: provider_name(&session.provider),
-            detail,
-        });
+        return Some(AgentStatus::Working { provider, detail });
     }
     idle_provider.map(|(provider, icon)| AgentStatus::Idle { provider, icon })
 }
@@ -229,6 +233,61 @@ pub fn agent_status_pill(
     }
 }
 
+/// The frame of the "Code | Studio" switch; [`layer_switch_segment`]s go inside.
+pub fn layer_switch(cx: &App) -> Div {
+    h_flex()
+        .flex_none()
+        .p(px(2.0))
+        .gap(px(2.0))
+        .rounded(px(8.0))
+        .bg(cx.theme().moon().surface_sunken)
+}
+
+pub fn layer_switch_segment(label: SharedString, selected: bool, cx: &App) -> Div {
+    let colors = cx.theme().colors();
+    h_flex()
+        .flex_none()
+        .h(LAYER_SWITCH_SEGMENT_HEIGHT)
+        .px(px(10.0))
+        .items_center()
+        .rounded(px(6.0))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .map(|this| {
+            if selected {
+                this.bg(colors.element_selected).text_color(colors.text)
+            } else {
+                this.text_color(colors.text_muted)
+            }
+        })
+        .child(label)
+}
+
+/// A center layer's own status in the right slot, such as "2 working · 1 needs you".
+pub fn layer_status_pill(text: SharedString, needs_person: bool, cx: &App) -> Div {
+    let colors = cx.theme().colors();
+    h_flex()
+        .flex_none()
+        .h(AGENT_STATUS_HEIGHT)
+        .px(px(8.0))
+        .gap(px(6.0))
+        .items_center()
+        .rounded(px(6.0))
+        .text_size(px(12.0))
+        .whitespace_nowrap()
+        .map(|this| {
+            if needs_person {
+                this.text_color(colors.text)
+                    .bg(colors.ghost_element_hover)
+                    .child(needs_you_dot(cx))
+            } else {
+                this.text_color(colors.text_muted)
+            }
+        })
+        .child(text)
+}
+
 pub fn agent_status_aria_label(status: &AgentStatus) -> SharedString {
     ui_text::text!("{status}. Open Orbit", status = status.label())
 }
@@ -246,6 +305,16 @@ fn traffic_lights() -> impl IntoElement {
 pub struct TitleBarScene {
     pub project: Option<ProjectIdentity>,
     pub agent: Option<AgentStatus>,
+    pub layer: Option<LayerScene>,
+}
+
+/// A registered center layer as the title bar shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerScene {
+    pub label: SharedString,
+    pub shown: bool,
+    pub status: SharedString,
+    pub needs_person: bool,
 }
 
 impl TitleBarScene {
@@ -264,6 +333,7 @@ impl TitleBarScene {
                 provider: SharedString::new_static("Claude Code"),
                 icon: IconName::AgentClaude,
             }),
+            layer: None,
         }
     }
 
@@ -274,6 +344,7 @@ impl TitleBarScene {
                 provider: SharedString::new_static("Claude Code"),
                 detail: Some(SharedString::new_static("editing client.rs")),
             }),
+            layer: None,
         }
     }
 
@@ -283,6 +354,7 @@ impl TitleBarScene {
             agent: Some(AgentStatus::NeedsYou {
                 provider: SharedString::new_static("Codex"),
             }),
+            layer: None,
         }
     }
 
@@ -290,6 +362,7 @@ impl TitleBarScene {
         Self {
             project: None,
             agent: None,
+            layer: None,
         }
     }
 
@@ -335,11 +408,26 @@ impl RenderOnce for TitleBarScene {
             .font_ui(cx)
             .child(
                 h_flex()
-                    .w(TITLE_BAR_SIDE_WIDTH)
+                    .map(|this| match self.layer {
+                        // The switch must not slide under the Moon Bar.
+                        Some(_) => this.min_w(TITLE_BAR_SIDE_WIDTH),
+                        None => this.w(TITLE_BAR_SIDE_WIDTH),
+                    })
                     .flex_none()
                     .gap(px(14.0))
                     .child(traffic_lights())
-                    .child(identity),
+                    .child(identity)
+                    .when_some(self.layer.as_ref(), |this, layer| {
+                        this.child(
+                            layer_switch(cx)
+                                .child(layer_switch_segment(
+                                    ui_text::text!("Code"),
+                                    !layer.shown,
+                                    cx,
+                                ))
+                                .child(layer_switch_segment(layer.label.clone(), layer.shown, cx)),
+                        )
+                    }),
             )
             .child(
                 h_flex()
@@ -358,6 +446,14 @@ impl RenderOnce for TitleBarScene {
                     .w(TITLE_BAR_SIDE_WIDTH)
                     .flex_none()
                     .justify_end()
+                    .gap(px(4.0))
+                    .when_some(self.layer.as_ref(), |this, layer| {
+                        this.child(layer_status_pill(
+                            layer.status.clone(),
+                            layer.needs_person,
+                            cx,
+                        ))
+                    })
                     .when_some(self.agent.as_ref(), |this, status| {
                         this.child(agent_status_pill(
                             status,
@@ -471,6 +567,23 @@ mod tests {
                 provider: "Codex".into()
             })
         );
+    }
+
+    #[test]
+    fn leading_session_prefers_the_one_waiting() {
+        let sessions = [
+            session("claude-code", SessionPhase::Working, "editing"),
+            session("codex", SessionPhase::WaitingInput, "review"),
+        ];
+        assert_eq!(
+            leading_session(&sessions).map(|session| session.title.as_ref()),
+            Some("review")
+        );
+        assert_eq!(
+            leading_session(&sessions[..1]).map(|session| session.title.as_ref()),
+            Some("editing")
+        );
+        assert!(leading_session(&[session("codex", SessionPhase::Ready, "done")]).is_none());
     }
 
     #[test]
