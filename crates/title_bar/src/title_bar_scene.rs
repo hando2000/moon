@@ -408,7 +408,11 @@ impl RenderOnce for TitleBarScene {
             .font_ui(cx)
             .child(
                 h_flex()
-                    .w(TITLE_BAR_SIDE_WIDTH)
+                    .map(|this| match self.layer {
+                        // The switch must not slide under the Moon Bar.
+                        Some(_) => this.min_w(TITLE_BAR_SIDE_WIDTH),
+                        None => this.w(TITLE_BAR_SIDE_WIDTH),
+                    })
                     .flex_none()
                     .gap(px(14.0))
                     .child(traffic_lights())

@@ -1661,9 +1661,10 @@ mod tests {
         }
     }
 
-    async fn window_with_title_bar(
-        cx: &mut gpui::TestAppContext,
-    ) -> (Entity<Workspace>, &mut gpui::VisualTestContext) {
+    async fn window_with_title_bar<'a>(
+        project_directory: &str,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut gpui::VisualTestContext) {
         use project::{FakeFs, Fs as _};
 
         cx.update(|cx| {
@@ -1674,11 +1675,10 @@ mod tests {
             init(cx);
         });
         let fs = FakeFs::new(cx.executor());
-        fs.create_dir(Path::new("/project"))
+        fs.create_dir(Path::new(project_directory))
             .await
             .expect("create the project directory");
-        fs.insert_file("/project/file", Vec::new()).await;
-        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let project = Project::test(fs, [Path::new(project_directory)], cx).await;
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
         cx.update(|_, cx| {
@@ -1724,7 +1724,7 @@ mod tests {
     async fn fr_bar_01_title_bar_is_unchanged_without_a_center_layer(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (_, cx) = window_with_title_bar(cx).await;
+        let (_, cx) = window_with_title_bar("/project", cx).await;
         let moon_bar = cx.debug_bounds("test-moon-bar").expect("moon bar trigger");
         assert!(cx.debug_bounds("title-bar-layer-0").is_none());
         assert!(cx.debug_bounds("title-bar-layer-status-0").is_none());
@@ -1749,7 +1749,7 @@ mod tests {
     async fn fr_bar_01_ac1_title_bar_switch_keeps_the_focus(cx: &mut gpui::TestAppContext) {
         use workspace::dock::{DockPosition, test::TestPanel};
 
-        let (workspace, cx) = window_with_title_bar(cx).await;
+        let (workspace, cx) = window_with_title_bar("/project", cx).await;
         // A panel, not the editor: nothing but the remembered focus leads back to it.
         let panel = workspace.update_in(cx, |workspace, window, cx| {
             let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
@@ -1780,10 +1780,30 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn fr_bar_01_switch_stays_clear_of_the_moon_bar_when_space_is_short(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, cx) = window_with_title_bar("/a-project-with-a-very-long-directory-name", cx).await;
+        let _registration = cx.update(|_, cx| {
+            workspace::center_layer::register_center_layer(cx, studio_layer(None, Rc::default()))
+        });
+        cx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
+        cx.run_until_parked();
+
+        let switch = cx.debug_bounds("title-bar-layer-1").expect("switch");
+        let moon_bar = cx.debug_bounds("test-moon-bar").expect("moon bar trigger");
+        assert!(switch.size.width > px(0.0));
+        assert!(
+            switch.right() <= moon_bar.left(),
+            "{switch:?} overlaps {moon_bar:?}"
+        );
+    }
+
+    #[gpui::test]
     async fn fr_bar_02_ac3_layer_status_shows_in_code_and_opens_the_layer(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (workspace, cx) = window_with_title_bar(cx).await;
+        let (workspace, cx) = window_with_title_bar("/project", cx).await;
         let clicks = Rc::new(std::cell::Cell::new(0));
         let _registration = cx.update(|_, cx| {
             workspace::center_layer::register_center_layer(
