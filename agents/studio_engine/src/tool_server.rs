@@ -447,7 +447,10 @@ mod platform {
     }
 
     fn reply(output: &mut impl std::io::Write, id: Value, result: Value) -> Result<()> {
-        answer(output, json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+        answer(
+            output,
+            json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        )
     }
 
     fn fail(output: &mut impl std::io::Write, id: Value, code: i64, message: &str) -> Result<()> {
@@ -459,8 +462,8 @@ mod platform {
 
     /// Returns when the CLI closes its end, and fails when Moon's end goes away first.
     pub(super) fn relay(socket: &Path) -> Result<()> {
-        let token =
-            std::env::var(TOKEN_VARIABLE).with_context(|| format!("{TOKEN_VARIABLE} is not set"))?;
+        let token = std::env::var(TOKEN_VARIABLE)
+            .with_context(|| format!("{TOKEN_VARIABLE} is not set"))?;
         let mut moon = UnixStream::connect(socket)
             .with_context(|| format!("Cannot reach Moon at {}", socket.display()))?;
         send(

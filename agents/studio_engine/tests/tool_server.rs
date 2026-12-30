@@ -91,7 +91,11 @@ impl ToolHandler for Handler {
     }
 
     fn call(&self, name: String, arguments: Value) -> BoxFuture<'static, ToolAnswer> {
-        self.0.seen.lock().expect("lock").push((name.clone(), arguments));
+        self.0
+            .seen
+            .lock()
+            .expect("lock")
+            .push((name.clone(), arguments));
         let release = self.0.release.lock().expect("lock").take();
         async move {
             if name == "wait"
@@ -118,12 +122,9 @@ impl Studio {
     fn new() -> Self {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let executable = stand_in(directory.path());
-        let host = ToolServerHost::start(
-            &directory.path().join("run"),
-            executable,
-            unique_instance(),
-        )
-        .expect("start the host");
+        let host =
+            ToolServerHost::start(&directory.path().join("run"), executable, unique_instance())
+                .expect("start the host");
         Self {
             directory,
             host,
@@ -263,7 +264,9 @@ fn a_ping_is_answered_while_a_tool_runs() {
     *studio.calls.release.lock().expect("lock") = Some(released);
     let mut client = Client::start(&registration);
 
-    client.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "wait" } }));
+    client.send(
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "wait" } }),
+    );
     assert_eq!(client.request(2, "ping", json!({}))["result"], json!({}));
     release.send(()).expect("the call is waiting");
     assert_eq!(client.receive()["id"], 1);
@@ -303,7 +306,9 @@ fn greet(socket: &Path, greeting: &str) -> String {
     stream.set_read_timeout(Some(PATIENCE)).expect("timeout");
     writeln!(stream, "{greeting}").expect("greet");
     let mut answer = String::new();
-    stream.read_to_string(&mut answer).expect("an answer, then the end");
+    stream
+        .read_to_string(&mut answer)
+        .expect("an answer, then the end");
     answer
 }
 
@@ -357,9 +362,7 @@ fn a_lost_socket_ends_the_relay() {
         host,
         calls,
     } = Studio::new();
-    let registration = host
-        .serve(None, Arc::new(Handler(calls)))
-        .expect("serve");
+    let registration = host.serve(None, Arc::new(Handler(calls))).expect("serve");
     let mut client = Client::start(&registration);
     client.request(1, "tools/list", json!({}));
     let socket = host.socket.clone();
@@ -402,7 +405,10 @@ fn alive(process: u32) -> bool {
     let mut system = System::new();
     system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
     system.process(pid).is_some_and(|process| {
-        !matches!(process.status(), ProcessStatus::Zombie | ProcessStatus::Dead)
+        !matches!(
+            process.status(),
+            ProcessStatus::Zombie | ProcessStatus::Dead
+        )
     })
 }
 
@@ -426,7 +432,13 @@ fn assert_gone_within(processes: &[u32], limit: Duration) {
 fn tree(depth: u32, list: &Path, environment: &[(&str, &str)]) -> Child {
     let mut command = Command::new(std::env::current_exe().expect("the test binary"));
     command
-        .args(["helper_tree", "--exact", "--ignored", "--nocapture", "--quiet"])
+        .args([
+            "helper_tree",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--quiet",
+        ])
         .env(ARGUMENT, format!("{depth} {}", list.display()))
         .envs(environment.iter().copied())
         .stdin(Stdio::null())
@@ -479,8 +491,9 @@ fn helper_moon() {
         parts.next().expect("a file"),
     );
     let _reaper = Reaper::start(Path::new(executable), instance).expect("start the reaper");
-    let _tree = tree(3, Path::new(list), &[(INSTANCE_VARIABLE, instance)]);
-    std::thread::sleep(Duration::from_secs(120));
+    tree(3, Path::new(list), &[(INSTANCE_VARIABLE, instance)])
+        .wait()
+        .expect("wait");
 }
 
 // Covers: E-07
@@ -492,7 +505,13 @@ fn fr_ctrl_04_ac3_reaper_kills_the_tree_when_moon_is_killed() {
     let list = directory.path().join("processes");
     let instance = unique_instance();
     let mut moon = Command::new(std::env::current_exe().expect("the test binary"))
-        .args(["helper_moon", "--exact", "--ignored", "--nocapture", "--quiet"])
+        .args([
+            "helper_moon",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--quiet",
+        ])
         .env(
             ARGUMENT,
             format!("{instance} {} {}", executable.display(), list.display()),

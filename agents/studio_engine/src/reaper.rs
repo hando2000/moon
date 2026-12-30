@@ -246,8 +246,11 @@ mod platform {
         let mut processes = Vec::new();
         for (denied, allowed) in markers {
             match agent_sandbox::processes_in_sandbox(denied, allowed) {
-                Ok(found) => processes
-                    .extend(found.into_iter().filter_map(|process| u32::try_from(process).ok())),
+                Ok(found) => processes.extend(
+                    found
+                        .into_iter()
+                        .filter_map(|process| u32::try_from(process).ok()),
+                ),
                 // The environment marker still works.
                 Err(error) => log::error!("Cannot look inside sandboxes: {error:#}"),
             }
@@ -277,7 +280,10 @@ mod platform {
         let mut found = sandboxed_processes(markers);
         let mut dead = HashSet::new();
         for (pid, process) in system.processes() {
-            if matches!(process.status(), ProcessStatus::Zombie | ProcessStatus::Dead) {
+            if matches!(
+                process.status(),
+                ProcessStatus::Zombie | ProcessStatus::Dead
+            ) {
                 dead.insert(pid.as_u32());
                 continue;
             }

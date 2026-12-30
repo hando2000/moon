@@ -106,7 +106,10 @@ pub(crate) fn kill_descendants(staging: &Staging) {
 }
 
 /// The processes whose sandbox denies reading `denied` and allows reading `allowed`.
-pub(crate) fn processes_in_marked_sandbox(denied: &Path, allowed: &Path) -> Result<Vec<libc::pid_t>> {
+pub(crate) fn processes_in_marked_sandbox(
+    denied: &Path,
+    allowed: &Path,
+) -> Result<Vec<libc::pid_t>> {
     let denied = CString::new(denied.as_os_str().as_bytes())?;
     let allowed = CString::new(allowed.as_os_str().as_bytes())?;
     let sandbox_check =
