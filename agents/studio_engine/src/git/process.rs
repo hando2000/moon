@@ -233,7 +233,8 @@ impl Git {
     /// The same for a branch that no folder has open.
     pub(super) async fn settle_branch(&self, branch: &str) -> Result<()> {
         let folders = [real_path(&self.repository), self.common_dir()?];
-        settle_locks(&[self.lock_of(branch)?], &folders, None).await
+        let packed = self.common_dir()?.join("packed-refs.lock");
+        settle_locks(&[self.lock_of(branch)?, packed], &folders, None).await
     }
 }
 

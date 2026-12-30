@@ -8,8 +8,9 @@
 //! - Every command on a worktree gets `--git-dir=<repository>/.git/worktrees/<name>` and
 //!   `--work-tree`. The `.git` file inside the worktree is never trusted.
 //! - `SAFE_CONFIG` goes on every command line.
-//! - After an agent run, `nested_repositories` comes first. While it finds something, no other git
-//!   command touches the worktree.
+//! - After an agent run, `nested_repositories` comes first, and again after `put_back`,
+//!   `update_from_base` and `open_conflict`. While it finds something, no other git command touches
+//!   the worktree.
 
 use std::path::{Path, PathBuf};
 
@@ -185,11 +186,21 @@ impl Git {
             !self.branch_exists(branch).await?,
             "The branch {branch} already exists"
         );
+        // A branch is a file, so `moon` and `moon/07-total` cannot both be there.
+        for outer in Path::new(branch).ancestors().skip(1) {
+            let outer = outer.to_string_lossy();
+            ensure!(
+                outer.is_empty() || !self.branch_exists(&outer).await?,
+                "Git can't add the branch {branch} next to your branch {outer}. Rename {outer}, \
+                 then try again."
+            );
+        }
         let commit = self
             .tip(base)
             .await?
             .with_context(|| format!("{base} has no commit to start from"))?;
         self.forget_worktree(path)?;
+        self.settle_branch(branch).await?;
         let created = self
             .command("worktree add --quiet --no-track -b")?
             .args([branch.as_ref(), path.as_os_str(), commit.as_ref()])
@@ -224,7 +235,10 @@ impl Git {
             if !half_made {
                 let place = self.place(path)?;
                 hooks::repair_link(&place)?;
-                return self.after_checkout(&place).await;
+                if self.find_nested(&place).await?.is_empty() {
+                    self.after_checkout(&place).await?;
+                }
+                return Ok(());
             }
             self.remove_worktree(path).await?;
         }
@@ -271,7 +285,7 @@ impl Git {
         }
     }
 
-    /// Fills in submodules and notes where they are, for `nested_repositories`.
+    /// Fills in submodules.
     async fn after_checkout(&self, place: &Place) -> Result<()> {
         let mut levels = vec![(place.clone(), self.common_dir()?.join("modules"))];
         while let Some((place, modules)) = levels.pop() {
@@ -317,32 +331,20 @@ impl Git {
                 }
             }
         }
-        self.record_submodules(place).await
-    }
-
-    async fn record_submodules(&self, place: &Place) -> Result<()> {
-        let list = self.run_in(place, "ls-files --stage -z").await?;
-        let mut record = Vec::new();
-        for entry in items(&list).filter(|entry| entry.starts_with(b"160000 ")) {
-            let tab = entry.iter().position(|byte| *byte == b'\t');
-            if let Some(path) = tab.and_then(|tab| entry.get(tab + 1..)) {
-                record.extend_from_slice(path);
-                record.push(0);
-            }
-        }
-        std::fs::write(place.git_dir.join(nested::SUBMODULE_RECORD), record)
-            .context("Cannot note the submodules of a worktree")
+        Ok(())
     }
 
     /// Every `.git` (any case) below the root of `worktree` that the base commit does not explain:
     /// a repository made inside the thread, or a submodule whose `.git` file no longer says what it
-    /// said. Walks the disk and runs no git command. Skips folders that git ignores.
+    /// said. Also a `.git*` entry that is a pipe or a device, which git would wait for.
+    ///
+    /// Walks the disk. Of git it only asks the index (`ls-files`) and which folders are ignored
+    /// (`check-ignore`); neither opens a repository inside. Skips a folder only when git itself
+    /// ignores it, nothing in the index is at or below it, and it is not inside a submodule.
     ///
     /// The paths are those of the `.git` entries, relative to `worktree`.
     pub async fn nested_repositories(&self, worktree: &Path) -> Result<Vec<PathBuf>> {
-        let place = self.place(worktree)?;
-        let common_dir = self.common_dir()?;
-        tokio::task::spawn_blocking(move || nested::find(&place, &common_dir)).await?
+        self.find_nested(&self.place(worktree)?).await
     }
 
     /// Changes in `worktree` since `since`, committed or not, untracked files included. Leaves the
@@ -439,8 +441,8 @@ impl Git {
 
     /// Commits everything in `worktree` and ends a merge that `open_conflict` began.
     ///
-    /// Conflict markers that are still there, and a repository that a hook made, are reported like
-    /// a hook's refusal: Build has to repair them.
+    /// Looks for nested repositories first. These, and conflict markers that are still there, are
+    /// reported like a hook's refusal: Build has to repair them.
     pub async fn commit(
         &self,
         worktree: &Path,
@@ -448,6 +450,9 @@ impl Git {
         hooks: CommitHooks,
     ) -> Result<Committed> {
         let place = self.place(worktree)?;
+        if let Some(refused) = self.refuse_nested(&place).await? {
+            return Ok(refused);
+        }
         self.finish_interrupted_move(&place).await?;
         hooks::repair_link(&place)?;
         let unsolved = self.files_with_conflict_markers(&place).await?;
@@ -473,14 +478,8 @@ impl Git {
                 }
                 hooks::Verdict::Passed { message: changed } => {
                     message = changed;
-                    let nested = self.nested_repositories(worktree).await?;
-                    if !nested.is_empty() {
-                        return Ok(Committed::HookRefused {
-                            output_tail: format!(
-                                "A commit hook left repositories inside the project. Remove them:\n{}",
-                                merge::lines(&nested)
-                            ),
-                        });
+                    if let Some(refused) = self.refuse_nested(&place).await? {
+                        return Ok(refused);
                     }
                     self.stage_everything(&place).await?;
                     if !merging && self.nothing_is_staged(&place).await? {
@@ -495,9 +494,18 @@ impl Git {
             .input(message)
             .run()
             .await?;
-        self.record_submodules(&place).await?;
         let commit = self.head(&place).await?;
         Ok(Committed::Commit(commit))
+    }
+
+    async fn refuse_nested(&self, place: &Place) -> Result<Option<Committed>> {
+        let nested = self.find_nested(place).await?;
+        Ok((!nested.is_empty()).then(|| Committed::HookRefused {
+            output_tail: format!(
+                "There are repositories inside the project. Remove them:\n{}",
+                merge::lines(&nested)
+            ),
+        }))
     }
 
     async fn stage_everything(&self, place: &Place) -> Result<()> {
@@ -590,6 +598,7 @@ impl Git {
         if !is_open {
             orders.push_str(&format!("delete {reference} {tip}\n"));
         }
+        self.settle_branch(branch).await?;
         self.command("update-ref --stdin")?
             .input(orders)
             .run()

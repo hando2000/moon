@@ -149,6 +149,7 @@ impl Fixture {
 
     async fn nested(&self, worktree: &Path) -> Vec<PathBuf> {
         let found = self.git.nested_repositories(worktree).await;
+        assert!(!has_sprung(self), "the search ran a program");
         found.expect("nested")
     }
 
@@ -635,6 +636,31 @@ async fn e_23_large_files_are_written_and_stored() {
     assert_eq!(fixture.read("large.bin"), "large contents\n");
     fixture.merge(&journal).await;
     assert_eq!(fixture.read("large.bin"), "changed contents\n");
+}
+
+#[tokio::test]
+async fn interrupted_git_leaves_no_lock_behind() {
+    let fixture = Fixture::new();
+    fixture.write(".git/refs/heads/moon/07-total.lock", "");
+    let worktree = fixture.thread().await;
+    let removed = fixture.git.remove_worktree(&worktree).await;
+    removed.expect("removed");
+    fixture.run(&["pack-refs", "--all"]);
+    fixture.write(".git/packed-refs.lock", "");
+    let aside = fixture.git.put_branch_aside(BRANCH, 7, 1).await;
+    aside.expect("put aside");
+    assert!(!fixture.has_branch(BRANCH).await);
+}
+
+#[tokio::test]
+async fn names_a_branch_called_moon_is_explained() {
+    let fixture = Fixture::new();
+    fixture.run(&["branch", "moon"]);
+    let path = fixture.root().join("worktrees/studio-07-total/repo");
+    let created = fixture.git.create_worktree(&path, BRANCH, "main").await;
+    let error = created.expect_err("a worktree").to_string();
+    assert!(error.contains("next to your branch moon."), "{error}");
+    assert!(!path.exists());
 }
 
 // Hooks
@@ -1262,7 +1288,7 @@ fn set_trap(fixture: &Fixture, folder: &Path) {
 }
 
 #[tokio::test]
-async fn hostile_repositories_inside_are_found_without_git() {
+async fn hostile_repositories_inside_are_found() {
     let fixture = Fixture::new();
     let worktree = fixture.thread().await;
     set_trap(&fixture, &worktree.join("a/new project"));
@@ -1272,13 +1298,9 @@ async fn hostile_repositories_inside_are_found_without_git() {
     fs::create_dir(worktree.join("d")).expect("folder");
     symlink("/elsewhere", worktree.join("d/.git")).expect("link");
     symlink(worktree.join("a"), worktree.join("link")).expect("link");
-    let without_git = Git {
-        binary: "/nonexistent/git".into(),
-        ..fixture.git.clone()
-    };
-    let found = without_git.nested_repositories(&worktree).await;
     let expected = ["a/new project/.git", "b/.GIT", "c/.git", "d/.git"];
-    assert_eq!(found.expect("found"), expected.map(PathBuf::from));
+    let found = fixture.nested(&worktree).await;
+    assert_eq!(found, expected.map(PathBuf::from));
 
     // The control: what happens when nobody looks first.
     for folder in ["b", "c", "d"] {
@@ -1315,6 +1337,137 @@ async fn hostile_ignored_submodule_is_still_found() {
         fixture.run_in(&worktree, &["add", "--all"]);
     }
     assert!(has_sprung(&fixture), "the trap does not work");
+}
+
+/// `commit` looks by itself, with a hook as well as without.
+async fn is_refused(fixture: &Fixture, worktree: &Path, repository: &str) {
+    for hooks in [CommitHooks::Run, CommitHooks::Skip] {
+        let committed = fixture.git.commit(worktree, "Work", hooks).await;
+        assert!(!has_sprung(fixture), "{repository}: {committed:?}");
+        match committed.expect("commit") {
+            Committed::HookRefused { output_tail } => {
+                assert!(output_tail.contains(repository), "{output_tail}");
+            }
+            other => panic!("{repository}: {other:?}"),
+        }
+    }
+}
+
+fn with_hook() -> Fixture {
+    let fixture = Fixture::new();
+    let hook = fixture.repo().join(".git/hooks/pre-commit");
+    executable(&hook, "#!/bin/sh\nexit 0\n");
+    fixture
+}
+
+#[tokio::test]
+async fn hostile_ignored_folders_match_git() {
+    for (folder, rules) in [
+        ("foo", "nothing\n"),
+        ("foo", "foo/\n!foo/\r\n"),
+        ("a\\b", "b\n"),
+        ("xé", "x?\n"),
+        ("xé", "x[!a]\n"),
+        (":(top)x", "x\n"),
+    ] {
+        let fixture = with_hook();
+        let worktree = fixture.thread().await;
+        set_trap(&fixture, &worktree.join(folder));
+        write(&worktree.join(".gitignore"), rules);
+        let expected = Path::new(folder).join(".git");
+        assert_eq!(fixture.nested(&worktree).await, [expected], "{rules:?}");
+        is_refused(&fixture, &worktree, folder).await;
+    }
+}
+
+#[tokio::test]
+async fn hostile_tracked_path_is_always_searched() {
+    for name in ["other.txt", "notes", "OTHER.txt"] {
+        let fixture = with_hook();
+        let worktree = fixture.thread().await;
+        let path = worktree.join(name);
+        fs::remove_file(&path)
+            .or_else(|_| fs::remove_dir_all(&path))
+            .ok();
+        set_trap(&fixture, &path);
+        write(&worktree.join(".gitignore"), &format!("{name}/\n"));
+        let expected = Path::new(name).join(".git");
+        assert_eq!(fixture.nested(&worktree).await, [expected]);
+        is_refused(&fixture, &worktree, name).await;
+    }
+}
+
+#[tokio::test]
+async fn hostile_submodule_is_searched_in_full() {
+    let library = Fixture::new();
+    let (_inner, inner_path) = library.add_library();
+    let fixture = Fixture::new();
+    let url = library.repo().display().to_string();
+    let allow = "protocol.file.allow=always";
+    fixture.run(&["-c", allow, "submodule", "--quiet", "add", &url, "lib"]);
+    fixture.save("Add a library");
+    let worktree = fixture.thread().await;
+    assert!(worktree.join("lib/Totals.tsx").exists());
+    let inside = Path::new("lib").join(inner_path);
+    fs::remove_dir_all(worktree.join(&inside)).ok();
+    set_trap(&fixture, &worktree.join(&inside));
+    write(&worktree.join(".gitignore"), "thư viện/\n");
+    assert_eq!(fixture.nested(&worktree).await, [inside.join(".git")]);
+    is_refused(&fixture, &worktree, inner_path).await;
+}
+
+#[tokio::test]
+async fn hostile_pipe_is_reported() {
+    let fixture = Fixture::new();
+    let worktree = fixture.thread().await;
+    write(&worktree.join("a/b/c"), "x");
+    let pipe = worktree.join("a/.gitignore");
+    let made = Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.expect("mkfifo").success());
+    let search = async {
+        let expected = PathBuf::from("a/.gitignore");
+        assert_eq!(fixture.nested(&worktree).await, [expected]);
+        is_refused(&fixture, &worktree, "a/.gitignore").await;
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(10), search).await;
+    // Lets a git that waits go on.
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pipe)
+        .ok();
+    assert!(ended.is_ok(), "git still waits after ten seconds");
+}
+
+#[tokio::test]
+async fn hostile_repository_is_found_again_after_put_back() {
+    let fixture = Fixture::new();
+    let worktree = fixture.thread().await;
+    set_trap(&fixture, &worktree.join("cache"));
+    write(&worktree.join(".gitignore"), "cache/\n");
+    assert_eq!(fixture.nested(&worktree).await, Vec::<PathBuf>::new());
+    let ignore = [PathBuf::from(".gitignore")];
+    let put_back = fixture.git.put_back(&worktree, &ignore).await;
+    put_back.expect("put back");
+    is_refused(&fixture, &worktree, "cache/.git").await;
+}
+
+#[tokio::test]
+async fn hostile_submodule_is_left_alone_when_a_thread_opens_again() {
+    let fixture = Fixture::new();
+    let (library, path) = fixture.add_library();
+    let worktree = fixture.thread().await;
+    let inside = worktree.join(path);
+    fs::remove_dir_all(&inside).expect("remove");
+    // It has the commit of the submodule, and another one is checked out.
+    let source = library.repo().display().to_string();
+    let target = inside.display().to_string();
+    fixture.run(&["clone", "--quiet", &source, &target]);
+    set_trap(&fixture, &inside);
+    let rebuilt = fixture.git.rebuild_worktree(&worktree, BRANCH).await;
+    rebuilt.expect("rebuilt");
+    let expected = Path::new(path).join(".git");
+    assert_eq!(fixture.nested(&worktree).await, [expected]);
 }
 
 /// The `.git` file of the worktree itself leads to a repository of the agent's.
