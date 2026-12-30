@@ -1066,26 +1066,6 @@ pub async fn prepare(
     Ok(Prepared::Ready(secrets))
 }
 
-/// Each `[section "name"] key = value` of a git configuration file.
-pub(crate) fn git_settings(text: &str, section: &str) -> Vec<(String, String, String)> {
-    let mut name = None;
-    let mut settings = Vec::new();
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') {
-            name = line
-                .strip_prefix(&format!("[{section} \""))
-                .and_then(|line| line.strip_suffix("\"]"));
-        } else if let (Some(name), Some((key, value))) = (name, line.split_once('=')) {
-            settings.push((
-                name.to_owned(),
-                key.trim().to_owned(),
-                value.trim().trim_matches('"').to_owned(),
-            ));
-        }
-    }
-    settings
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

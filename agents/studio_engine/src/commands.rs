@@ -13,8 +13,6 @@ use anyhow::{Context as _, Result, bail, ensure};
 use regex::Regex;
 use studio_core::model::CommandResult;
 
-use crate::project_setup::git_settings;
-
 /// How long a project's install or test command may run (`FR-SES-05.AC2`).
 pub const PROJECT_COMMAND_LIMIT: Duration = Duration::from_secs(20 * 60);
 const OUTPUT_BYTES: usize = 1024 * 1024;
@@ -33,9 +31,13 @@ pub struct ConfinedCommand {
     /// Run by `/bin/sh -c`.
     pub command: String,
     pub directory: PathBuf,
-    /// Besides `directory`. The `.git` at the root of any of them stays read-only, and so do those of
-    /// the submodules.
+    /// Besides `directory`. The `.git` at the root of any of them stays read-only.
     pub writable: Vec<PathBuf>,
+    /// More files and folders inside those that stay read-only. For a command that runs in the
+    /// person's own checkout: the `.git` of its submodules, the whole folder of one that was not
+    /// fetched, and `.git` and `HEAD` of a project that is a folder inside a repository. One that
+    /// does not exist is protected by name on macOS; on Linux the command is refused.
+    pub locked: Vec<PathBuf>,
     /// Where this project's package managers keep what they download, instead of in the home
     /// directory. Writable only with `Reach::Internet`: what a test could change here, a command
     /// with more rights would run. The after-merge command has a folder of its own.
@@ -62,6 +64,7 @@ impl ConfinedCommand {
             command,
             directory,
             writable: Vec::new(),
+            locked: Vec::new(),
             packages,
             caches: None,
             unreadable: Vec::new(),
@@ -146,6 +149,9 @@ pub(crate) fn repository_root(directory: &Path) -> &Path {
         .unwrap_or(directory)
 }
 
+/// Everything that protects files is set up before the command starts. Afterwards nothing is removed,
+/// renamed or written, because the command may have changed where a path leads.
+///
 /// `commit` goes into the result, so a stale result can be told from a fresh one. The output is
 /// already masked (`SBR-23`).
 ///
@@ -156,7 +162,7 @@ pub async fn run(
     commit: String,
     stop: CancellationToken,
 ) -> Result<CommandResult> {
-    let (policy, absent) = policy(&command)?;
+    let policy = policy(&command)?;
     // The app may live in a folder of a repository whose secret files are at the top.
     let mut secrets = Secrets::in_directory(repository_root(&command.directory));
     for directory in command.writable.iter().chain([&command.directory]) {
@@ -194,12 +200,7 @@ pub async fn run(
             output_bytes: OUTPUT_BYTES,
         },
     )
-    .await;
-    // However the command ended. Only a `.git` that was already there could be protected from it.
-    for git in &absent {
-        remove(git)?;
-    }
-    let output = output?;
+    .await?;
     let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -218,8 +219,7 @@ pub async fn run(
     })
 }
 
-/// The rules for a command, and the places where it must not leave a `.git` behind.
-fn policy(command: &ConfinedCommand) -> Result<(SandboxPolicy, Vec<PathBuf>)> {
+fn policy(command: &ConfinedCommand) -> Result<SandboxPolicy> {
     let surroundings = Surroundings::current()?;
     let home = surroundings
         .home
@@ -242,30 +242,19 @@ fn policy(command: &ConfinedCommand) -> Result<(SandboxPolicy, Vec<PathBuf>)> {
         writable.push(open(path)?);
     }
 
-    let mut roots = writable.clone();
-    for checkout in writable.iter().map(PathBuf::as_path) {
-        submodules(checkout, 0, &mut roots);
-    }
-    submodules(repository_root(&directory), 0, &mut roots);
     let mut read_only = Vec::new();
-    let mut absent = Vec::new();
-    for root in &roots {
-        let git = root.join(".git");
-        // A link could be replaced by another one, even with what it leads to protected.
-        ensure!(
-            !git.is_symlink(),
-            "{} is a link, so Moon cannot protect it",
-            git.display()
-        );
-        let there = git.exists();
-        if !there && writable.iter().any(|path| git.starts_with(path)) {
-            absent.push(git.clone());
-        }
-        // Linux can only protect what exists.
-        if there || cfg!(target_os = "macos") {
-            read_only.push(git);
-        }
+    let mut pinned = Vec::new();
+    // Linux can only protect what exists, so there a root without a `.git` stays without one.
+    let roots = writable.iter().map(|root| root.join(".git"));
+    let roots = roots.filter(|git| cfg!(target_os = "macos") || git.exists() || git.is_symlink());
+    for path in roots.chain(command.locked.iter().cloned()) {
+        let (path, parents) = lock(&path, &writable)?;
+        read_only.push(path);
+        pinned.extend(parents);
     }
+    // A folder in its own right inside a protected one would be writable again.
+    pinned.retain(|folder| !read_only.iter().any(|path| folder.starts_with(path)));
+    writable.extend(pinned);
 
     let installs = command.reach == Reach::Internet;
     std::fs::create_dir_all(&command.packages)
@@ -298,40 +287,33 @@ fn policy(command: &ConfinedCommand) -> Result<(SandboxPolicy, Vec<PathBuf>)> {
             Reach::Internet => Network::Internet,
         },
     };
-    Ok((policy, absent))
+    Ok(policy)
 }
 
-/// The folders that `.gitmodules` names in this checkout, and in those, and so on.
-fn submodules(checkout: &Path, depth: usize, found: &mut Vec<PathBuf>) {
-    if depth > 8 || !checkout.join(".gitmodules").is_file() {
-        return;
-    }
-    let contents = match read_file(checkout, Path::new(".gitmodules")) {
-        Ok(contents) => String::from_utf8_lossy(&contents).into_owned(),
-        Err(error) => return log::warn!("Cannot read .gitmodules: {error:#}"),
-    };
-    for (_, key, value) in git_settings(&contents, "submodule") {
-        let path = Path::new(&value);
-        // A path that leaves the checkout names nothing of it.
-        let inside = path
-            .components()
-            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
-        if key.eq_ignore_ascii_case("path") && inside {
-            let submodule = checkout.join(path);
-            submodules(&submodule, depth + 1, found);
-            found.push(submodule);
-        }
-    }
-}
-
-fn remove(made: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(made) {
-        Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(made),
-        Ok(_) => std::fs::remove_file(made),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => Err(error),
-    }
-    .with_context(|| format!("Cannot remove {}, which the command made", made.display()))
+/// The path that a read-only rule names, and the folders between it and the folder that the command
+/// writes to. Those become writable in their own right, which keeps the command from renaming one
+/// and putting something else where the protected path was.
+fn lock(path: &Path, writable: &[PathBuf]) -> Result<(PathBuf, Vec<PathBuf>)> {
+    // The outermost one, so that no folder below it is left free to be renamed.
+    let inside = path.ancestors().skip(1).filter_map(|folder| {
+        let root = folder.canonicalize().ok()?;
+        writable.contains(&root).then_some((folder, root))
+    });
+    let (folder, root) = inside
+        .last()
+        .with_context(|| format!("The command does not write to where {} is", path.display()))?;
+    let relative = path.strip_prefix(folder)?;
+    let real = root.join(relative);
+    let around = real.parent().context("A path has a folder around it")?;
+    // A link anywhere on the way, or a `..`, makes the real path another one.
+    ensure!(
+        !real.is_symlink() && around.canonicalize().is_ok_and(|other| other == around),
+        "{} is or goes through a link, so Moon cannot protect it",
+        real.display()
+    );
+    let folders = relative.ancestors().skip(1);
+    let folders = folders.filter(|folder| !folder.as_os_str().is_empty());
+    Ok((real, folders.map(|folder| root.join(folder)).collect()))
 }
 
 /// Replaces the values of copied secret files and common key shapes with `[secret]`.

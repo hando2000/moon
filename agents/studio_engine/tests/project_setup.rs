@@ -263,34 +263,25 @@ fn fr_perm_02_ac3_the_fingerprint_follows_every_script_a_command_leads_to() {
     let manifest = package(
         r#""a": "npm run b", "b": "sh scripts/build.sh", "postinstall": "node tools/after.js""#,
     );
-    write(
-        &root,
-        &[
-            ("package.json", &manifest),
-            ("scripts/build.sh", "python3 generate.py\n"),
-            ("generate.py", "print(1)\n"),
-            ("tools/after.js", "1\n"),
-            ("package-lock.json", "{}"),
-        ],
-    );
+    let files = [
+        ("package.json", manifest.as_str()),
+        ("scripts/build.sh", "python3 generate.py\n"),
+        ("generate.py", "print(1)\n"),
+        ("tools/after.js", "1\n"),
+        ("package-lock.json", "{}"),
+    ];
+    write(&root, &files);
     let of = |command: &str| block_on(fingerprint(&root, command)).expect("fingerprint");
     let run = of("npm run a");
-    let install = of("(npm ci || { npm install && git checkout-index -f -- package-lock.json; })");
+    let ci = "(npm ci || { npm install && git checkout-index -f -- package-lock.json; })";
+    let install = of(ci);
 
     // Neither a new library nor its lock file changes what a command runs.
     write(&root, &[("package-lock.json", "{\"a\": 1}")]);
-    write(
-        &root,
-        &[(
-            "package.json",
-            &manifest.replace("\"name\"", "\"dependencies\": {\"x\": \"1\"}, \"name\""),
-        )],
-    );
+    let added = manifest.replace("\"name\"", "\"dependencies\": {\"x\": \"1\"}, \"name\"");
+    write(&root, &[("package.json", &added)]);
     assert_eq!(of("npm run a"), run);
-    assert_eq!(
-        of("(npm ci || { npm install && git checkout-index -f -- package-lock.json; })"),
-        install
-    );
+    assert_eq!(of(ci), install);
 
     write(&root, &[("generate.py", "print(2)\n")]);
     assert_ne!(of("npm run a"), run);
@@ -299,39 +290,29 @@ fn fr_perm_02_ac3_the_fingerprint_follows_every_script_a_command_leads_to() {
         of("cd scripts && sh missing.sh")
     );
     write(&root, &[("tools/after.js", "2\n")]);
-    assert_ne!(
-        of("(npm ci || { npm install && git checkout-index -f -- package-lock.json; })"),
-        install
-    );
+    assert_ne!(of(ci), install);
 
     let before = of("npm run a");
-    write(
-        &root,
-        &[(
-            "package.json",
-            &manifest.replace("\"a\":", "\"prea\": \"true\", \"a\":"),
-        )],
-    );
+    let hooked = manifest.replace("\"a\":", "\"prea\": \"true\", \"a\":");
+    write(&root, &[("package.json", &hooked)]);
     assert_ne!(of("npm run a"), before);
 }
 
 #[test]
 fn sbr_23_secrets_and_key_shapes_are_masked() {
     let (_directory, root) = scratch();
-    write(
-        &root,
-        &[
-            (
-                ".env",
-                "# a comment\nexport TOKEN=\"s3cr3t-value\"\nURL=https://example.com/hook # note\nKEY='first-line\nsecond-line'\nNODE_ENV=development\n",
-            ),
-            (
-                "config/credentials.json",
-                r#"{"client": {"secret": "from-json-file"}}"#,
-            ),
-            (".env.example", "TOKEN=placeholder-value\n"),
-        ],
-    );
+    let files = [
+        (
+            ".env",
+            "# a comment\nexport TOKEN=\"s3cr3t-value\"\nURL=https://example.com/hook # note\nKEY='first-line\nsecond-line'\nNODE_ENV=development\n",
+        ),
+        (
+            "config/credentials.json",
+            r#"{"client": {"secret": "from-json-file"}}"#,
+        ),
+        (".env.example", "TOKEN=placeholder-value\n"),
+    ];
+    write(&root, &files);
     // Put together here, so that no scanner takes the made-up token for a real one.
     let token = format!("ghp_{}", "a1".repeat(18));
     let text = Secrets::in_directory(&root).mask(&format!(
@@ -391,14 +372,12 @@ fn pp_06_a_command_writes_only_where_it_was_told() {
         return;
     }
     let (_directory, root) = scratch();
-    write(
-        &root,
-        &[
-            ("project/file", ""),
-            ("outside/file", "original"),
-            ("extra/file", ""),
-        ],
-    );
+    let files = [
+        ("project/file", ""),
+        ("outside/file", "original"),
+        ("extra/file", ""),
+    ];
+    write(&root, &files);
     let script = "echo x > ../outside/file; echo x > ../extra/file; \
                   mkdir -p \"$CARGO_HOME\" && echo x > \"$CARGO_HOME/kept\"; true";
     let mut command = confined(script, root.join("project"));
@@ -480,41 +459,125 @@ fn pp_06_a_command_leaves_git_directories_as_they_were() {
 
     symlink(project.join(".git"), root.join("other/.git")).expect("link");
     assert!(try_run(confined("true", root.join("other"))).is_err());
+
+    // Nor where something that was named cannot be protected.
+    let files = ["app/sub/file", "kept/.git/HEAD"];
+    write(&root, &files.map(|file| (file, "kept")));
+    symlink(root.join("kept"), root.join("app/linked")).expect("link");
+    symlink(root.join("kept/.git"), root.join("app/sub/.git")).expect("link");
+    let named = "app/linked/.git app/linked app/sub/.git app/missing/.git".split(' ');
+    for locked in named.map(|path| root.join(path)).chain(["app/sub".into()]) {
+        let mut command = confined("echo x > made", root.join("app"));
+        command.locked.push(locked.clone());
+        assert!(try_run(command).is_err(), "{}", locked.display());
+    }
+    assert!(!root.join("app/made").exists());
+    assert_eq!(read(root.join("kept/.git/HEAD")), "kept");
 }
 
 #[test]
-fn pp_06_a_command_leaves_the_git_files_of_submodules_and_folders() {
+fn pp_06_a_command_cannot_move_or_change_what_is_locked() {
     if !sandbox_available() {
         return;
     }
     let (_directory, root) = scratch();
-    for name in ["inner", "library"] {
-        write(&root.join(name), &[("code", "")]);
+    write(&root, &[("library/code", ""), ("super/file", "")]);
+    for name in ["library", "super"] {
         git(&root.join(name), &["init", "--quiet"]);
         git(&root.join(name), &["add", "-A"]);
         git(&root.join(name), &["commit", "--quiet", "-m", "first"]);
     }
-    let add = ["submodule", "--quiet", "add"];
-    git(&root.join("library"), &[&add[..], &["../inner"]].concat());
-    git(&root.join("library"), &["commit", "--quiet", "-m", "inner"]);
-    let project = repository(&root, &[("apps/web/file", "")]).root;
-    git(&project, &[&add[..], &["../library", "vendored"]].concat());
-    git(
-        &project,
-        &["submodule", "--quiet", "update", "--init", "--recursive"],
-    );
-    let links = || ["vendored/.git", "vendored/inner/.git"].map(|file| read(project.join(file)));
-    let before = links();
+    let add = "submodule --quiet add ../library unfetched";
+    git(&root.join("super"), &add.split(' ').collect::<Vec<_>>());
+    git(&root.join("super"), &["commit", "--quiet", "-m", "second"]);
+    git(&root, &["clone", "--quiet", "super", "app"]);
+    let links = ["app/apps/web/.git", "app/vendored/.git"];
+    write(&root, &links.map(|file| (file, "gitdir: elsewhere")));
+    write(&root, &[("app/.git/inner/file", "")]);
+    let (app, folder) = (root.join("app"), root.join("app/apps/web"));
 
-    let script = "for f in vendored/.git vendored/inner/.git; do echo 'gitdir: x' > $f; done; true";
-    run(confined(script, &project));
-    assert_eq!(links(), before);
-    // A folder that was opened has no `.git` of its own, and a command does not give it one.
-    let folder = project.join("apps/web");
-    // macOS refuses the `git init`, and Linux removes what it made.
-    run(confined("git init --quiet .; echo x > made", &folder));
-    assert_eq!(read(folder.join("made")), "x\n");
-    assert!(!folder.join(".git").exists());
+    let script = "cd ../..; for d in apps apps/web vendored unfetched; do mv $d $d.old; done; \
+                  echo x > vendored/.git; echo x > apps/web/.git; rm -rf unfetched; \
+                  ln -sfn ../library unfetched; echo x > unfetched/made; git init --quiet unfetched; \
+                  echo x > .git/inner/made; echo x > .GIT/made; echo x > made";
+    let mut command = confined(script, &folder);
+    command.writable.push(app.clone());
+    let named = ["vendored/.git", "unfetched", ".git/inner/file"];
+    command.locked = named.map(|path| app.join(path)).to_vec();
+    let result = run(command);
+
+    assert_eq!(read(app.join("made")), "x\n", "{}", result.output_tail);
+    for file in links {
+        assert_eq!(read(root.join(file)), "gitdir: elsewhere");
+    }
+    let gone = "apps.old apps/web.old vendored.old unfetched.old .git/made .git/inner/made";
+    for gone in gone.split(' ') {
+        assert!(!app.join(gone).exists(), "{gone}");
+    }
+    let unfetched = app.join("unfetched");
+    assert!(!unfetched.is_symlink());
+    assert_eq!(std::fs::read_dir(&unfetched).expect("folder").count(), 0);
+    // Nothing is left behind that would stop the person from fetching it now.
+    git(&app, &["submodule", "--quiet", "update", "--init"]);
+    assert!(unfetched.join("code").exists());
+}
+
+/// Git takes a folder with a `HEAD` for a repository, whatever its `.git` is.
+#[test]
+fn pp_06_a_project_in_a_folder_cannot_be_made_a_repository_of_its_own() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    write(&root, &[("app/apps/web/file", "")]);
+    git(&root.join("app"), &["init", "--quiet"]);
+    let (folder, marker) = (root.join("app/apps/web"), root.join("marker"));
+    let script = format!(
+        "git init --quiet .; mkdir .GIT; echo x > head; echo 'ref: refs/heads/main' > HEAD; \
+         mkdir objects refs; echo . > commondir; \
+         printf '[core]\nbare = false\nworktree = .\nfsmonitor = \"touch {};false\"\n' > config; \
+         echo x > made",
+        marker.display()
+    );
+    let mut command = confined(&script, &folder);
+    command.locked = vec![folder.join(".git"), folder.join("HEAD")];
+    // Linux cannot protect a name that is not there, so nothing runs.
+    let ran = try_run(command).is_ok();
+    assert_eq!(ran, cfg!(target_os = "macos"));
+    assert_eq!(folder.join("made").exists(), ran);
+    for name in [".git", "HEAD"] {
+        assert!(!folder.join(name).exists(), "{name}");
+    }
+    git(&folder, &["status", "--short"]);
+    assert!(!marker.exists());
+}
+
+/// Renaming across the pinned folders is refused, which a package manager must live with.
+#[test]
+fn pp_06_a_workspace_installs_and_tests_from_one_of_its_folders() {
+    if !sandbox_available() || Command::new("npm").arg("--version").output().is_err() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    let web = r#"{"name": "web", "version": "1.0.0", "dependencies": {"lib": "1.0.0"},
+        "scripts": {"test": "node -e \"require('lib')\""}}"#;
+    let workspace = r#"{"workspaces": ["apps/*", "libs/*"]}"#;
+    let lib = r#"{"name": "lib", "version": "1.0.0"}"#;
+    let manifests = [
+        ("app/package.json", workspace),
+        ("app/libs/lib/package.json", lib),
+        ("app/libs/lib/index.js", ""),
+        ("app/apps/web/package.json", web),
+    ];
+    write(&root, &manifests);
+    let script = "cd ../.. && npm install --offline && npm ci --offline && npm test --workspaces --if-present";
+    let folder = root.join("app/apps/web");
+    let mut install = ConfinedCommand::project(script.to_owned(), folder, root.join("packages"));
+    install.writable.push(root.join("app"));
+    install.locked = vec![root.join(manifests[1].0), root.join(manifests[3].0)];
+    install.reach = Reach::Internet;
+    let result = run(install);
+    assert_eq!(result.exit_code, Some(0), "{}", result.output_tail);
 }
 
 #[test]
@@ -720,14 +783,12 @@ fn pp_06_a_command_inherits_nothing_from_moon() {
 fn moon_reads_writes_and_copies_without_following_links() {
     let (_directory, root) = scratch();
     let (inside, outside, to) = (root.join("inside"), root.join("outside"), root.join("to"));
-    write(
-        &root,
-        &[
-            ("outside/secret", "secret"),
-            ("inside/dir/file", "data"),
-            ("to/keep", ""),
-        ],
-    );
+    let files = [
+        ("outside/secret", "secret"),
+        ("inside/dir/file", "data"),
+        ("to/keep", ""),
+    ];
+    write(&root, &files);
     symlink(outside.join("secret"), inside.join("link")).expect("link");
     symlink(&outside, inside.join("linked")).expect("link");
     std::fs::hard_link(outside.join("secret"), inside.join("hard")).expect("link");
@@ -749,11 +810,8 @@ fn moon_reads_writes_and_copies_without_following_links() {
         assert_eq!(read(inside.join(path)), "new");
         assert_eq!(read(outside.join("secret")), "secret");
     }
-    std::fs::set_permissions(
-        inside.join("dir/file"),
-        std::fs::Permissions::from_mode(0o600),
-    )
-    .expect("mode");
+    let private = std::fs::Permissions::from_mode(0o600);
+    std::fs::set_permissions(inside.join("dir/file"), private).expect("mode");
     commands::copy_file(&inside, &to, Path::new("dir/file")).expect("copy");
     assert_eq!(read(to.join("dir/file")), "data");
     let mode = std::fs::metadata(to.join("dir/file"))
@@ -764,21 +822,10 @@ fn moon_reads_writes_and_copies_without_following_links() {
 }
 
 fn git(directory: &Path, arguments: &[&str]) {
+    let settings = "-c user.name=a -c user.email=a@b -c protocol.file.allow=always \
+                    -c init.defaultBranch=main -c commit.gpgsign=false";
     let status = Command::new("git")
-        .args([
-            "-c",
-            "user.name=a",
-            "-c",
-            "user.email=a@b",
-            "-c",
-            "protocol.file.allow=always",
-        ])
-        .args([
-            "-c",
-            "init.defaultBranch=main",
-            "-c",
-            "commit.gpgsign=false",
-        ])
+        .args(settings.split_whitespace())
         .args(arguments)
         .current_dir(directory)
         .status()
