@@ -55,6 +55,26 @@ fn rate_limit_blocked_text(kind: &str) -> String {
     .to_string()
 }
 
+/// This crate has no date library. The day-to-date steps are Howard Hinnant's `civil_from_days`.
+fn rfc3339_utc(seconds: u64) -> String {
+    let days = seconds / 86_400 + 719_468;
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    let (hour, minute, second) = (seconds / 3_600 % 24, seconds / 60 % 60, seconds % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 fn result_error_text(subtype: &str) -> SharedString {
     match subtype {
         "error_max_turns" => ui_text::text!("The run hit the maximum number of turns."),
@@ -228,6 +248,8 @@ fn is_synthetic_user_text(text: &str) -> bool {
 }
 
 pub(crate) struct Normalizer {
+    /// Set for a run without a person, whose caller waits until the limit lifts.
+    pub report_reset_time: bool,
     // The CLI re-emits init (same session id) on every wake turn.
     saw_init: bool,
     compacting: bool,
@@ -244,6 +266,7 @@ pub(crate) struct Normalizer {
 impl Normalizer {
     pub fn new() -> Self {
         Self {
+            report_reset_time: false,
             saw_init: false,
             compacting: false,
             retry_reported: false,
@@ -714,11 +737,21 @@ impl Normalizer {
                 if f.rate_limit_info.status != "rejected" {
                     return Vec::new();
                 }
-                vec![AgentEvent::Error {
-                    message: rate_limit_blocked_text(
-                        f.rate_limit_info.rate_limit_type.as_deref().unwrap_or(""),
-                    ),
-                }]
+                let mut message = rate_limit_blocked_text(
+                    f.rate_limit_info.rate_limit_type.as_deref().unwrap_or(""),
+                );
+                if self.report_reset_time
+                    && let Some(seconds) = f.rate_limit_info.resets_at.as_u64()
+                {
+                    // `error_classify` reads "usage limit" and then the first RFC 3339 time.
+                    let time = rfc3339_utc(seconds);
+                    message = ui_text::text!(
+                        "Claude usage limit reached. It resets at {time}.",
+                        time = time
+                    )
+                    .to_string();
+                }
+                vec![AgentEvent::Error { message }]
             }
 
             Frame::Result(f) => {
@@ -824,6 +857,20 @@ impl Normalizer {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_limit_reads_the_same_in_a_chat_with_a_person() {
+        let frame = super::super::wire::parse_frame(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1798534800,"rateLimitType":"five_hour"}}"#,
+        )
+        .expect("frame");
+        let events = Normalizer::new().normalize(frame, false);
+        assert!(matches!(
+            events.as_slice(),
+            [AgentEvent::Error { message }] if message
+                == "Claude 5-hour limit reached and the turn was blocked. Try again after it resets."
+        ));
+    }
 
     #[test]
     fn decodes_typed_tools() {
