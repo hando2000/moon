@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use super::draft::{Draft, Handled};
 use super::{Effect, Ignored, MergeResult};
 use crate::board::{Board, Change};
-use crate::config::{MoonTask, StepAction};
+use crate::config::{AgentWork, MoonTask, StepAction};
 use crate::model::*;
 use crate::outcome::{OutcomeResult, Problem};
 use crate::policy::GateBlock;
@@ -180,6 +180,7 @@ impl Draft<'_> {
         let row = self.thread_mut(thread)?;
         let old = row.version;
         row.version += 1;
+        row.branch = None;
         row.worktree = None;
         row.base_commit = None;
         let kept: Vec<_> = self
@@ -455,22 +456,31 @@ impl Draft<'_> {
         Ok(())
     }
 
-    /// `T-TH-12`, for every ready thread that was checked against an older base.
+    /// `T-TH-12`, for every ready thread that was checked against an older base. Undo must not
+    /// bring an old Ready card back either.
     pub fn base_moved(&mut self, project: ProjectId, to: &str) -> Handled {
         let stale: Vec<_> = self
             .board
             .threads
             .values()
-            .filter(|thread| thread.project == project && thread.state == ThreadState::Ready)
+            .filter(|thread| thread.project == project)
+            .filter(|thread| match &thread.state {
+                ThreadState::Deleted { before, .. } => **before == ThreadState::Ready,
+                state => *state == ThreadState::Ready,
+            })
             .filter(|thread| {
                 self.board.open_card(thread.id).is_none_or(
                     |card| !matches!(&card.body, CardBody::Ready(ready) if ready.base == to),
                 )
             })
-            .map(|thread| thread.id)
+            .map(|thread| (thread.id, thread.state.clone()))
             .collect();
-        for thread in stale {
+        for (thread, state) in stale {
             self.release_again(thread, "main changed, so Release runs again.")?;
+            if let ThreadState::Deleted { at, .. } = state {
+                let before = Box::new(ThreadState::Waiting);
+                self.set_state(thread, ThreadState::Deleted { at, before })?;
+            }
         }
         Ok(())
     }
@@ -492,18 +502,20 @@ impl Draft<'_> {
         self.set_state(thread, ThreadState::Waiting)
     }
 
+    /// Moon's own step takes the place of a configured one that runs no tests.
     fn update_step(&self, release: SessionId) -> usize {
         let steps = self.steps(release);
         steps
             .iter()
             .position(|step| {
-                matches!(
-                    step.action,
-                    StepAction::Moon {
-                        task: MoonTask::UpdateFromBase,
-                        ..
-                    }
-                )
+                step.run_project_tests
+                    && matches!(
+                        step.action,
+                        StepAction::Moon {
+                            task: MoonTask::UpdateFromBase,
+                            ..
+                        }
+                    )
             })
             .unwrap_or(steps.len())
     }
@@ -524,6 +536,16 @@ impl Draft<'_> {
         self.say(thread, format!("You added {commits} commit{plural}."))?;
         if ready {
             self.release_again(thread, "You added commits, so Release runs again.")?;
+            // The recording shows the code from before these commits (`FR-REC-01.AC3`).
+            if let Some(release) = self.session_for(thread, StudioKind::Release) {
+                for step in 0..self.steps(release).len() {
+                    let action = self.step_setup(release, step).action;
+                    if matches!(action, StepAction::Agents { does, .. } if does == AgentWork::RecordApp)
+                    {
+                        self.restart_step(release, step)?;
+                    }
+                }
+            }
         }
         Ok(())
     }

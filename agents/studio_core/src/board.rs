@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::model::*;
+use crate::outcome::OutcomeResult;
 
 /// The engine keeps exactly one `Board`, on the foreground. The UI reads it instead of the
 /// database, except for logs and old file contents. A `Done` thread has only its `Thread` row
@@ -253,7 +254,25 @@ impl AgentRun {
     /// The agent did its part, and Moon has not committed it yet. `ended_at` is set once Moon has
     /// nothing left to do for the run.
     pub(crate) fn is_uncommitted(&self) -> bool {
-        self.state == AgentRunState::Finished && self.ended_at.is_none()
+        self.is_done() && self.ended_at.is_none()
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        let result = self.outcome.as_ref().map(|outcome| &outcome.result);
+        matches!(result, Some(OutcomeResult::Done { .. }))
+    }
+
+    /// The question that no card has shown yet (`SBR-07`). Its card sets `ended_at`.
+    pub(crate) fn unasked_question(&self) -> Option<CardBody> {
+        match &self.outcome.as_ref()?.result {
+            OutcomeResult::Question { question, options } if self.ended_at.is_none() => {
+                Some(CardBody::Question {
+                    question: question.clone(),
+                    options: options.clone(),
+                })
+            }
+            _ => None,
+        }
     }
 }
 

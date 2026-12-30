@@ -402,13 +402,10 @@ impl Draft<'_> {
     /// `T-TH-07`, unless another agent of the step has a question too (`SBR-07`).
     fn question_answered(&mut self, thread: ThreadId) -> Handled {
         let step = self.current_step_run(thread)?;
-        match self.unasked_question(step) {
-            Some(question) => {
-                let session = self.live(thread)?;
-                self.open_card(thread, Some(session), question)
-            }
-            None => self.queue(thread),
+        if self.ask_next_question(step)? {
+            return Ok(());
         }
+        self.queue(thread)
     }
 
     /// The agent is in the middle of something, so it goes on at once, even when that is one
@@ -515,7 +512,11 @@ impl Draft<'_> {
         if same_step {
             let row = self.step_run(step)?;
             let (session, index) = (row.session, row.step);
-            self.restart_step(session, index)?;
+            if row.command.is_some() {
+                self.command_again(step)?;
+            } else {
+                self.restart_step(session, index)?;
+            }
             return self.queue(thread);
         }
         if let Some(model) = model {
@@ -571,6 +572,22 @@ impl Draft<'_> {
             if which(agent) {
                 agent.chosen = to.clone();
                 agent.instead_because = Some("You chose this model.".into());
+            }
+        }
+        // Runs that still wait for a place were given their model when they were queued.
+        let board = &mut self.board;
+        let setup = board
+            .sessions
+            .get(&session)
+            .and_then(|row| row.setup.as_ref());
+        let agents = setup.map_or(&[][..], |setup| &setup.agents);
+        for run in board.agent_runs.values_mut() {
+            let step = board.step_runs.get(&run.step_run);
+            let ours = step.is_some_and(|step| step.session == session);
+            let agent = agents.iter().find(|agent| agent.setup.name == run.agent);
+            if let (true, AgentRunState::Queued, Some(agent)) = (ours, run.state, agent) {
+                run.provider = agent.chosen.provider.clone();
+                run.model = agent.chosen.model.clone();
             }
         }
         Ok(())

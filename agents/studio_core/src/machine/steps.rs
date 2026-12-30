@@ -84,8 +84,8 @@ impl Draft<'_> {
                 ..
             } => (agent, copies, does),
         };
-        if let Some(question) = self.unasked_question(step_run) {
-            return self.open_card(thread, Some(session), question);
+        if self.ask_next_question(step_run)? {
+            return Ok(());
         }
         if self.died_twice(session, step_run) {
             // The second one died while the thread waited for something else.
@@ -130,6 +130,10 @@ impl Draft<'_> {
                 ),
                 _ => {}
             }
+        }
+        // A hook refused some of the work. It waited until every task of the step was written.
+        if let Some(refused) = self.step_run(step_run)?.command.clone() {
+            return self.command_failed(step_run, refused, problems);
         }
         if !problems.is_empty() {
             return self.not_passed(step_run, problems);
@@ -489,7 +493,7 @@ impl Draft<'_> {
     }
 
     pub fn command_ended(&mut self, step_run: StepRunId, result: CommandResult) -> Handled {
-        let (session, thread) = self.running_step(step_run)?;
+        let (_, thread) = self.running_step(step_run)?;
         let project = self.thread(thread)?.project;
         let start = self.project(project)?.setup.start.clone();
         let alive = self.board.runs_of(step_run).any(AgentRun::is_live);
@@ -503,33 +507,77 @@ impl Draft<'_> {
             .map(|run| run.id)
             .collect();
         let passed = result.exit_code == Some(0);
-        if alive || (passed && !committing.is_empty()) {
+        let unfinished = self
+            .board
+            .runs_of(step_run)
+            .any(|run| run.is_live() || run.state == AgentRunState::Queued);
+        let fits = if committing.is_empty() {
+            !unfinished
+        } else {
+            !passed
+        };
+        if !fits {
             return Err(Ignored("the step does not wait for a command"));
         }
+        self.step_run_mut(step_run)?.command = Some(result.clone());
+        if passed {
+            return self.complete_step(step_run);
+        }
+        if committing.is_empty() {
+            return self.command_failed(step_run, result, Vec::new());
+        }
+        // The agents share one folder, so the next commit takes all of the refused work along.
         let now = self.now;
         for run in committing {
             self.agent_run_mut(run)?.ended_at = Some(now);
         }
-        let command = result.command.clone();
-        self.step_run_mut(step_run)?.command = Some(result.clone());
-        match result.exit_code {
-            Some(0) => self.complete_step(step_run),
+        self.advance(step_run, false)
+    }
+
+    fn command_failed(
+        &mut self,
+        step_run: StepRunId,
+        result: CommandResult,
+        mut problems: Vec<Problem>,
+    ) -> Handled {
+        let command = result.command;
+        let Some(code) = result.exit_code else {
             // Not a red test: there is nothing in the output for an agent to repair.
-            None => self.stuck_without_failing(
-                step_run,
-                None,
-                format!("`{command}` took longer than 20 minutes."),
-            ),
-            Some(code) => {
-                let mut problems = vec![Problem {
-                    place: command,
-                    sentence: format!("The command ended with {code}."),
-                    requirement: None,
-                }];
-                problems.extend(self.merged_meanwhile(session, thread)?);
-                self.not_passed(step_run, problems)
+            let problem = format!("`{command}` took longer than 20 minutes.");
+            return self.stuck_without_failing(step_run, None, problem);
+        };
+        let session = self.step_run(step_run)?.session;
+        let thread = self.session(session)?.thread;
+        problems.insert(
+            0,
+            Problem {
+                place: command,
+                sentence: format!("The command ended with {code}."),
+                requirement: None,
+            },
+        );
+        problems.extend(self.merged_meanwhile(session, thread)?);
+        self.not_passed(step_run, problems)
+    }
+
+    /// "Try again" after a command that took too long: only the command runs again, and for a hook
+    /// that is the commit.
+    pub fn command_again(&mut self, step_run: StepRunId) -> Handled {
+        let row = self.step_run_mut(step_run)?;
+        row.state = StepState::NotStarted;
+        let command = row.command.take().map(|result| result.command);
+        let session = row.session;
+        let project = self.thread(self.session(session)?.thread)?.project;
+        let test = self.project(project)?.setup.test.as_ref();
+        if test.map(|test| &test.command) == command.as_ref() {
+            return Ok(());
+        }
+        for run in self.board.agent_runs.values_mut() {
+            if run.step_run == step_run && run.is_done() {
+                run.ended_at = None;
             }
         }
+        Ok(())
     }
 
     /// `E-13`: a test that turned red in Release may be about what other threads brought in.
@@ -579,13 +627,14 @@ impl Draft<'_> {
             sentence: format!("The app does not start.\n{log_tail}"),
             requirement: None,
         };
-        self.step_run_mut(step_run)?.command = Some(result);
         if tried {
             let thread = self.session(session)?.thread;
             let sentence = "The app does not start.".into();
             return self.stop_with_card(thread, ErrorCode::E15, sentence, log_tail);
         }
-        self.step_run_mut(step_run)?.problems = vec![problem.clone()];
+        let row = self.step_run_mut(step_run)?;
+        row.command = Some(result);
+        row.problems = vec![problem.clone()];
         self.send_back(step_run, vec![problem])
     }
 
@@ -888,10 +937,10 @@ impl Draft<'_> {
         row.state = AgentRunState::Finished;
         row.outcome = Some(outcome.clone());
         let agent = row.agent.clone();
-        let is_done = matches!(outcome.result, OutcomeResult::Done { .. });
+        let is_done = row.is_done();
         if is_done {
             self.effects.push(Effect::CommitWork(run));
-        } else {
+        } else if row.unasked_question().is_none() {
             row.ended_at = Some(now);
         }
         let step = self.step_run(step_run)?.step;
@@ -964,44 +1013,37 @@ impl Draft<'_> {
     pub fn work_committed(&mut self, run: AgentRunId, commit: Option<String>) -> Handled {
         let now = self.now;
         let row = self.agent_run_mut(run)?;
-        if !row.is_uncommitted() {
-            return Err(Ignored("the work of this agent run is already committed"));
+        if !row.is_done() {
+            return Err(Ignored("this agent run has no work to commit"));
         }
-        row.ended_at = Some(now);
         let step_run = row.step_run;
+        // A hook that refused the work of another agent already closed this one.
+        let waited = row.ended_at.replace(now).is_none();
         if commit.is_some() {
             self.step_run_mut(step_run)?.commit_after = commit;
         }
         // The work of a step that was sent back meanwhile is kept, but nobody waits for it.
-        if self.running_step(step_run).is_ok() {
+        if waited && self.running_step(step_run).is_ok() {
             self.advance(step_run, false)
         } else {
             Ok(())
         }
     }
 
-    /// The question of the oldest run that has not reached the person yet (`SBR-07`): runs and
-    /// cards of a step are in the same order.
-    pub fn unasked_question(&self, step_run: StepRunId) -> Option<CardBody> {
-        let session = self.board.step_runs.get(&step_run)?.session;
-        let asked = self
+    /// Shows the question of the oldest run that nobody has seen yet. `false` when there is none.
+    pub fn ask_next_question(&mut self, step_run: StepRunId) -> Result<bool, Ignored> {
+        let next = self
             .board
-            .cards
-            .values()
-            .filter(|card| card.session == Some(session) && card.id.0 > step_run.0)
-            .filter(|card| card.state != CardState::Withdrawn)
-            .filter(|card| matches!(card.body, CardBody::Question { .. }))
-            .count();
-        self.board
             .runs_of(step_run)
-            .filter_map(|run| match &run.outcome.as_ref()?.result {
-                OutcomeResult::Question { question, options } => Some(CardBody::Question {
-                    question: question.clone(),
-                    options: options.clone(),
-                }),
-                _ => None,
-            })
-            .nth(asked)
+            .find_map(|run| Some((run.id, run.unasked_question()?)));
+        let Some((run, question)) = next else {
+            return Ok(false);
+        };
+        let now = self.now;
+        self.agent_run_mut(run)?.ended_at = Some(now);
+        let (session, thread) = self.thread_of(run)?;
+        self.open_card(thread, Some(session), question)?;
+        Ok(true)
     }
 }
 

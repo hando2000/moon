@@ -21,9 +21,15 @@
 //!   up during `run_in_app` (`E-15`), recognized by its text while the agent is still running.
 //! - **A second permission request** while a card is open leaves the run in
 //!   `WaitingForPermission`. The engine still holds the request and sends `AgentRunAsks` again
-//!   once the thread has no open card (`SBR-07`). A request that is ignored gets the answer no.
-//! - **A thread that stops working** stops its command too. Its late result is ignored, and the
-//!   step asks for the command again.
+//!   once the thread has no open card (`SBR-07`). `AnswerPermission` is about the card answered
+//!   last, and `CommitWork` asks only about files that have no answer yet. A request that is
+//!   ignored gets the answer no.
+//! - **A thread that stops working** stops its command too. The engine never sends the result of
+//!   a command that it stopped: the step asks again under the same id.
+//! - **A hook that refuses** the work of one agent speaks for everything not committed yet, and
+//!   the step goes back once all its tasks are written. The engine commits one work at a time.
+//! - **`CleanUp` without `drop_branch`** commits what is not saved yet before it removes the
+//!   directory.
 //! - **`Delete` on a deleted thread** starts the time for Undo again: the pointer is on the toast.
 //! - **`RemoveThread` comes with `CleanUp`**, so the engine reads the worktree and the branch
 //!   before it applies the change.
@@ -58,7 +64,7 @@ pub struct Transition {
 }
 
 /// The event does not fit the current state, such as a second press on Merge. The engine logs it
-/// and moves on.
+/// and moves on. An event that fits but changes nothing gives an empty `Transition` instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ignored(pub &'static str);
 
@@ -315,11 +321,7 @@ pub fn handle(
     }
     draft.start_queued_runs();
     draft.tidy_shared_cards();
-    let transition = draft.finish();
-    if transition.changes.is_empty() && transition.effects.is_empty() {
-        return Err(Ignored("nothing changed"));
-    }
-    Ok(transition)
+    Ok(draft.finish())
 }
 
 /// Called once after the database is opened. Everything that was running becomes `Lost` or

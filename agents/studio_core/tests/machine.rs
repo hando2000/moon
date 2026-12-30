@@ -45,6 +45,10 @@ struct Moon {
     /// What ran, by the same names.
     log: Vec<String>,
     events: Vec<Event>,
+    /// Requests that came while another card was open.
+    held: Vec<AllowCard>,
+    /// What the person changed in the setup that Moon ships with.
+    edit: fn(&mut SessionSetup),
 }
 
 #[derive(Clone)]
@@ -310,6 +314,8 @@ impl Moon {
             script: Vec::new(),
             log: Vec::new(),
             events: Vec::new(),
+            held: Vec::new(),
+            edit: |_| {},
         }
     }
 
@@ -366,8 +372,15 @@ impl Moon {
         let event_copy = event.clone();
         let transition = handle(&self.board, event, self.limits, self.now, &mut self.ids)?;
         let before = (self.working(), self.board.agents_running());
-        self.events.push(event_copy);
         self.take(transition);
+        if let Event::AgentRunAsks { card, .. } = &event_copy {
+            let shown = CardBody::Allow(card.clone());
+            let mut cards = self.board.cards.values();
+            if !cards.any(|card| card.state == CardState::Open && card.body == shown) {
+                self.held.push(card.clone());
+            }
+        }
+        self.events.push(event_copy);
         self.check(before);
         Ok(())
     }
@@ -404,6 +417,7 @@ impl Moon {
     fn restart(&mut self) {
         let transition = recover(&self.board, self.now, &mut self.ids);
         self.pending.clear();
+        self.held.clear();
         self.take(transition);
     }
 
@@ -411,7 +425,9 @@ impl Moon {
         for thread in next_threads(&self.board, self.limits) {
             let fresh = self.session(thread, Se::Waiting).cloned();
             if let Some(mut session) = fresh.filter(|session| session.setup.is_none()) {
-                session.setup = Some(setup(session.studio));
+                let mut copy = setup(session.studio);
+                (self.edit)(&mut copy);
+                session.setup = Some(copy);
                 self.board.apply(Change::Session(session));
             }
             self.ok(Event::Start(thread));
@@ -445,6 +461,7 @@ impl Moon {
                 let asks = self.board.open_card(thread).is_some_and(
                     |card| matches!(&card.body, CardBody::Allow(asked) if asked.agent_run == *id),
                 );
+                let asks = asks || self.held.iter().any(|asked| asked.agent_run == *id);
                 let waits = run(id)?.ended_at.is_none() && !asks;
                 (thread, "commit".into(), waits)
             }
@@ -505,6 +522,10 @@ impl Moon {
                 };
                 ended(run, end)
             }
+            (Effect::CommitWork(run), Some(Exit(code))) => {
+                let step = self.board.agent_runs[&run].step_run;
+                self.command_ended(step, "pre-commit", code)
+            }
             (Effect::CommitWork(run), _) => Event::WorkCommitted {
                 run,
                 commit: Some(commit),
@@ -552,18 +573,22 @@ impl Moon {
         }
     }
 
+    /// Once no card is open, the gate asks again for what it still holds.
+    fn ask_again(&mut self) {
+        for card in std::mem::take(&mut self.held) {
+            let run = Effect::StartAgentRun(card.agent_run);
+            match self.about(&run) {
+                Some((thread, ..)) if self.state(thread) != &Th::Working => self.held.push(card),
+                // Ignored when the agent is gone.
+                _ => drop(self.send(asks(card.agent_run, &card.what, card.after_the_fact))),
+            }
+        }
+    }
+
     /// The effect that ends next. Nobody is asked to do what no one waits for any more.
     fn next(&mut self) -> Option<Effect> {
         self.give_slots();
-        // The gate still holds a request that came while another card was open.
-        let held = self.board.agent_runs.values().find(|run| {
-            let session = self.board.step_runs[&run.step_run].session;
-            let thread = self.board.sessions[&session].thread;
-            run.state == AgentRunState::WaitingForPermission && self.state(thread) == &Th::Working
-        });
-        if let Some(run) = held.map(|run| run.id) {
-            self.ok(asks(run, "npm i zod", false));
-        }
+        self.ask_again();
         let waits = |effect: &Effect| self.about(effect).is_some_and(|(.., waits)| waits);
         let index = self.pending.iter().position(waits)?;
         Some(self.pending.remove(index))
@@ -651,6 +676,13 @@ impl Moon {
         &self.board.step_runs[&self.board.agent_runs[&run].step_run].problems[index]
     }
 
+    fn question(&self, thread: ThreadId) -> &str {
+        match &self.card(thread).body {
+            CardBody::Question { question, .. } => question,
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn stopped(&self, thread: ThreadId) -> (ErrorCode, &str, &str) {
         match &self.card(thread).body {
             CardBody::Stopped {
@@ -728,6 +760,39 @@ impl Moon {
                 );
             }
         }
+        for run in board.agent_runs.values() {
+            let step = &board.step_runs[&run.step_run];
+            let session = &board.sessions[&step.session];
+            let state = &board.threads[&session.thread].state;
+            let stopped = !matches!(state, Th::Working | Th::Waiting | Th::NeedsYou);
+            let lives = matches!(
+                run.state,
+                AgentRunState::Running | AgentRunState::WaitingForPermission
+            );
+            assert!(
+                !(stopped && lives),
+                "an agent outlives its thread {}",
+                why()
+            );
+            if run.state == AgentRunState::Queued {
+                let over = matches!(step.state, St::Done | St::SentBack);
+                assert!(!over, "a waiting task was dropped {}", why());
+                let mut agents = session.setup.iter().flat_map(|setup| &setup.agents);
+                let agent = agents.find(|agent| agent.setup.name == run.agent).unwrap();
+                assert_eq!(agent.chosen, model(&run.provider, &run.model), "{}", why());
+            }
+            let result = run.outcome.as_ref().map(|outcome| &outcome.result);
+            if let (
+                Some(OutcomeResult::Question {
+                    question: asked, ..
+                }),
+                St::Done,
+            ) = (result, step.state)
+            {
+                let shown = |card: &Card| matches!(&card.body, CardBody::Question { question, .. } if question == asked);
+                assert!(board.cards.values().any(shown), "never asked {}", why());
+            }
+        }
         let allowed = matches!(
             event,
             Some(Event::CardAnswered {
@@ -766,7 +831,7 @@ impl Moon {
     fn is_busy(&self, thread: ThreadId) -> bool {
         let ends = self.pending.iter().any(|effect| {
             self.about(effect).is_some_and(|(about, _, waits)| {
-                let asks = matches!(effect, Effect::StartAgentRun(run) if self.board.agent_runs[run].state == AgentRunState::WaitingForPermission);
+                let asks = matches!(effect, Effect::StartAgentRun(run) if self.board.agent_runs[run].state == AgentRunState::WaitingForPermission) || self.held.iter().any(|asked| *effect == Effect::CommitWork(asked.agent_run));
                 about == thread && (waits || asks)
             })
         });
@@ -814,7 +879,7 @@ fn random_ending(random: &mut StdRng, effect: &Effect) -> Option<Ending> {
         (_, 0..10) => None,
         (Effect::StartAgentRun(_), kind) => match kind {
             10 | 11 => Some(not_passed("January is wrong.")),
-            12 | 13 => Some(question("Which month?")),
+            12 | 13 => Some(question(&random.random::<u32>().to_string())),
             14 => Some(outcome(OutcomeResult::Cannot {
                 reason: "No.".into(),
             })),
@@ -833,8 +898,10 @@ fn random_ending(random: &mut StdRng, effect: &Effect) -> Option<Ending> {
             21 => Some(done(&[], &[could_not])),
             _ => Some(crashed()),
         },
-        (Effect::RunProjectTests(_), 10..18) => Some(Exit(Some(1))),
-        (Effect::RunProjectTests(_), 18..20) => Some(Exit(None)),
+        (Effect::RunProjectTests(_), 10..18) | (Effect::CommitWork(_), 10..12) => {
+            Some(Exit(Some(1)))
+        }
+        (Effect::RunProjectTests(_), 18..20) | (Effect::CommitWork(_), 12) => Some(Exit(None)),
         (Effect::UpdateFromBase(_), 10..16) => Some(Ending::Update(UpdateResult::Conflict {
             files: vec!["src/totals.ts".into()],
         })),
@@ -946,12 +1013,17 @@ impl Moon {
                 answer: random_answer(random),
             },
             kind => {
+                // Agents do not end in the order they started in.
+                let ends_later = random.random_range(0..=self.pending.len());
+                self.pending.rotate_left(ends_later);
                 let Some(effect) = self.next() else {
                     return;
                 };
                 self.pending.insert(0, effect.clone());
                 match (kind, &effect) {
-                    (32..36, Effect::StartAgentRun(run)) => asks(*run, "npm i zod", false),
+                    (32..36, Effect::StartAgentRun(run)) => {
+                        asks(*run, pick(random, &["npm i zod", "curl"]), false)
+                    }
                     (32..36, Effect::CommitWork(run)) => asks(*run, "package.json", true),
                     (36, Effect::StartAgentRun(run)) => {
                         let step = self.board.agent_runs[run].step_run;
@@ -962,8 +1034,10 @@ impl Moon {
                         let ending = random_ending(random, &effect);
                         let (_, name, _) = self.about(&effect).unwrap();
                         self.script = ending.map(|ending| (name, ending)).into_iter().collect();
+                        // Nobody waits for a late refusal: the next commit takes that work along.
+                        let late = matches!(effect, Effect::CommitWork(_));
                         let result = self.end(effect);
-                        assert!(result.is_ok(), "{result:?} {:?}", self.events);
+                        assert!(result.is_ok() || late, "{result:?} {:?}", self.events);
                         return;
                     }
                 }
@@ -1173,9 +1247,7 @@ fn t_th_06_a_question_opens_one_card_and_frees_the_slot() {
         (moon.state(asking), moon.state(other)),
         (&Th::NeedsYou, &Th::Ready)
     );
-    assert!(
-        matches!(&moon.card(asking).body, CardBody::Question { question, .. } if question == "Which month?")
-    );
+    assert_eq!(moon.question(asking), "Which month?");
     assert_eq!(moon.board.needs_you(Some(PROJECT)), [asking, other]);
 }
 
@@ -1270,7 +1342,8 @@ fn t_th_12_a_moved_base_updates_and_tests_again_without_agents() {
         project: PROJECT,
         to: to.into(),
     };
-    assert!(moon.send(moved("main1")).is_err());
+    moon.ok(moved("main1"));
+    assert_eq!((moon.state(thread), moon.changes.len()), (&Th::Ready, 0));
     moon.ok(moved("main2"));
     assert_eq!(moon.state(thread), &Th::Waiting);
     let because = moon.board.cards[&old].withdrawn_because.as_deref();
@@ -1516,29 +1589,29 @@ fn t_se_01_a_session_keeps_the_setup_it_started_with() {
 // Covers: FR-SES-02, SBR-07
 #[test]
 fn t_se_02_other_agents_finish_and_the_second_question_follows_the_first() {
-    let (mut moon, thread) = Moon::with_thread(&[Research, Build, Test, Release]);
-    moon.write(vec![
-        ("Compare what exists", question("First?")),
-        ("Compare what exists", question("Second?")),
-    ]);
-    let first = moon.agent("Compare what exists");
-    moon.pending.remove(0);
-    moon.end(Effect::StartAgentRun(first)).unwrap();
-    assert_eq!(
-        (moon.state(thread), moon.board.agents_running()),
-        (&Th::NeedsYou, 1)
-    );
-    assert_eq!(moon.sessions(thread), [(Research, Se::NeedsYou)]);
-    moon.play();
-    for asked in ["First?", "Second?"] {
-        assert!(
-            matches!(&moon.card(thread).body, CardBody::Question { question, .. } if question == asked)
+    for later_agent_first in [false, true] {
+        let (mut moon, thread) = Moon::with_thread(&[Research, Build, Test, Release]);
+        let asks = |asked| ("Compare what exists", question(asked));
+        moon.write(vec![asks("First?"), asks("Second?")]);
+        moon.until("Compare what exists");
+        if later_agent_first {
+            moon.pending.reverse();
+        }
+        moon.play_one();
+        assert_eq!(
+            (moon.state(thread), moon.board.agents_running()),
+            (&Th::NeedsYou, 1)
         );
-        moon.answer(thread, option(0));
+        assert_eq!(moon.sessions(thread), [(Research, Se::NeedsYou)]);
+        moon.play();
+        for asked in ["First?", "Second?"] {
+            assert_eq!(moon.question(thread), asked);
+            moon.answer(thread, option(0));
+        }
+        assert_eq!(moon.state(thread), &Th::Waiting);
+        moon.play();
+        assert!(matches!(moon.card(thread).body, CardBody::Build { .. }));
     }
-    assert_eq!(moon.state(thread), &Th::Waiting);
-    moon.play();
-    assert!(matches!(moon.card(thread).body, CardBody::Build { .. }));
 }
 
 #[test]
@@ -2724,4 +2797,235 @@ fn the_board_groups_threads_and_finds_the_card_for_the_shortcut() {
     );
     moon.answer(first, option(0));
     assert_eq!(moon.board.primary_card(Some(card), Some(first)), None);
+}
+
+// Covers: SBR-03, SBR-07, FR-SES-04
+#[test]
+fn sbr_07_a_question_after_a_repair_reaches_the_person() {
+    let (mut moon, thread) = sent_back();
+    let questions = [
+        ("Write the code", "Round up?"),
+        ("Review the code", "Is it needed?"),
+    ];
+    moon.write(
+        questions
+            .map(|(step, asked)| (step, question(asked)))
+            .into(),
+    );
+    for (_, asked) in questions {
+        moon.play();
+        assert_eq!(moon.question(thread), asked);
+        moon.answer(thread, option(0));
+    }
+    moon.finishes(thread);
+}
+
+// Covers: SBR-03, SBR-07, FR-CARD-09
+#[test]
+fn sbr_07_two_requests_of_one_agent_are_both_shown() {
+    for after_the_fact in [false, true] {
+        let (mut moon, thread) = Moon::with_thread(&SHORT);
+        let run = moon.agent("Write the code");
+        if after_the_fact {
+            moon.play_one();
+        }
+        for what in ["ci.yml", "build.rs"] {
+            moon.ok(asks(run, what, after_the_fact));
+        }
+        for asked in ["ci.yml", "build.rs"] {
+            let body = &moon.card(thread).body;
+            assert!(
+                matches!(body, CardBody::Allow(card) if card.what == asked),
+                "{body:?}"
+            );
+            moon.answer(thread, Answer::DoNotAllow);
+            moon.ask_again();
+        }
+    }
+}
+
+const TWO_TASKS: [(&str, &str); 2] = [("One", "a.ts"), ("Two", "b.ts")];
+
+// Covers: E-04, E-05, SBR-12
+#[test]
+fn e_05_a_switch_also_moves_the_tasks_that_wait_for_a_place() {
+    let (mut moon, thread) = Moon::with_thread(&SHORT);
+    moon.limits.agent_places = 1;
+    moon.write(vec![
+        ("Split into tasks", done(&TWO_TASKS, &[])),
+        ("Write the code", Agent(RunEnd::RateLimited { until: None })),
+    ]);
+    moon.play();
+    let switched = model("codex", "gpt");
+    moon.answer(
+        thread,
+        Answer::Switch {
+            to: switched.clone(),
+        },
+    );
+    moon.finishes(thread);
+    let runs = moon.board.agent_runs.values();
+    let runs = runs.filter(|run| run.task.is_some() && run.state == AgentRunState::Finished);
+    let models: Vec<_> = runs.map(|run| model(&run.provider, &run.model)).collect();
+    assert_eq!(models, [switched.clone(), switched]);
+}
+
+// Covers: FR-SES-02, FR-SES-03, SBR-17
+#[test]
+fn fr_ses_02_a_hook_that_refuses_one_task_waits_for_the_others() {
+    for (places, code) in [(1, Some(1)), (3, Some(1)), (1, None), (3, None)] {
+        let (mut moon, thread) = Moon::with_thread(&SHORT);
+        moon.limits.agent_places = places;
+        moon.write(vec![("Split into tasks", done(&TWO_TASKS, &[]))]);
+        moon.agent("Write the code");
+        moon.play_one();
+        // The commit of One ends while Two still writes or waits.
+        let commit = Effect::CommitWork(first_task(&moon));
+        moon.pending.retain(|effect| *effect != commit);
+        moon.write(vec![("commit", Exit(code))]);
+        moon.end(commit).unwrap();
+        assert_eq!(moon.state(thread), &Th::Working);
+        moon.played();
+        if code.is_none() {
+            moon.play();
+            assert!(matches!(
+                moon.card(thread).body,
+                CardBody::Stuck { times: 0, .. }
+            ));
+            moon.answer(thread, try_again());
+            assert_eq!(moon.next().unwrap(), Effect::CommitWork(first_task(&moon)));
+            continue;
+        }
+        moon.until("Review the code");
+        assert_eq!(moon.played(), "Write the code, Write the code");
+        let runs = moon.board.agent_runs.values();
+        let written = runs.filter(|run| run.task.is_some() && run.state == AgentRunState::Finished);
+        assert_eq!(written.count(), 2);
+        let repair = moon
+            .steps(Build)
+            .into_iter()
+            .rfind(|step| step.step == 1)
+            .unwrap();
+        assert_eq!(repair.problems[0].place, "pre-commit");
+        moon.finishes(thread);
+    }
+}
+
+fn first_task(moon: &Moon) -> AgentRunId {
+    let mut runs = moon.board.agent_runs.values();
+    runs.find(|run| run.task.is_some()).unwrap().id
+}
+
+// Covers: FR-SES-05
+#[test]
+fn fr_mrg_01_ac3_moon_tests_when_the_update_step_does_not() {
+    let (mut moon, thread) = Moon::with_thread(&SHORT);
+    moon.edit = |setup| {
+        for step in &mut setup.studio.steps {
+            step.run_project_tests &= step.name != "Update from main";
+        }
+    };
+    moon.until("gate");
+    moon.played();
+    moon.write(vec![("gate", Gate(vec![GateBlock::TestsNotRun]))]);
+    moon.finishes(thread);
+    assert_eq!(moon.played(), "gate, update, tests, gate");
+}
+
+#[test]
+fn fr_ses_05_try_again_runs_only_the_slow_command() {
+    let (mut moon, thread) = Moon::with_thread(&SHORT);
+    moon.edit = |setup| {
+        for step in &mut setup.studio.steps {
+            step.run_project_tests |= step.name == "Review the code";
+        }
+    };
+    moon.write(vec![("tests", Exit(None))]);
+    moon.play();
+    moon.played();
+    moon.answer(thread, try_again());
+    moon.play_one();
+    assert_eq!(moon.played(), "tests");
+    moon.finishes(thread);
+}
+
+// Covers: FR-THR-06
+#[test]
+fn fr_mrg_04_undo_does_not_bring_back_an_old_ready_card() {
+    let (mut moon, thread) = ready();
+    moon.ok(Event::Delete(thread));
+    moon.ok(Event::BaseMoved {
+        project: PROJECT,
+        to: "main2".into(),
+    });
+    assert!(matches!(moon.state(thread), Th::Deleted { .. }));
+    moon.ok(Event::UndoDelete(thread));
+    assert_eq!(moon.state(thread), &Th::Waiting);
+    moon.finishes(thread);
+    assert_eq!(moon.played(), "update, tests, gate");
+}
+
+#[test]
+fn a_commit_of_the_person_is_recorded_again() {
+    let (mut moon, thread) = ready();
+    moon.ok(Event::PersonCommitted { thread, commits: 1 });
+    moon.finishes(thread);
+    assert_eq!(moon.played(), "update, tests, Record the feature, gate");
+}
+
+// ----- Rows with more than one start or end -----
+
+#[test]
+fn t_th_16_keep_for_later_takes_a_waiting_thread_and_stops_a_working_agent() {
+    let (mut moon, thread) = Moon::with_thread(&SHORT);
+    moon.ok(Event::KeepForLater(thread));
+    assert_eq!(moon.sessions(thread), [(Build, Se::Dropped)]);
+    moon.ok(Event::Start(thread));
+    let run = moon.agent("Write the code");
+    moon.ok(Event::KeepForLater(thread));
+    assert!(moon.effects.contains(&Effect::StopAgentRuns(vec![run])));
+}
+
+#[test]
+fn t_th_14_wait_until_pauses_until_the_limit_is_over() {
+    let (mut moon, thread) = Moon::played_with(vec![("Split into tasks", question("Which?"))]);
+    let (provider, until) = (String::from("claude-code"), Some(9_000));
+    let mut card = moon.card(thread).clone();
+    card.body = CardBody::Limit {
+        provider: provider.clone(),
+        until,
+        instead: None,
+    };
+    moon.board.apply(Change::Card(card));
+    moon.answer(thread, Answer::Wait);
+    let reason = PauseReason::Limit { provider, until };
+    assert_eq!(moon.state(thread), &Th::Paused { reason });
+    moon.now = 9_000;
+    moon.ok(Event::Tick);
+    assert_eq!(moon.state(thread), &Th::Waiting);
+}
+
+#[test]
+fn t_th_18_undo_brings_a_question_back() {
+    let (mut moon, thread) = Moon::played_with(vec![("Write the code", question("Which?"))]);
+    let body = moon.card(thread).body.clone();
+    moon.ok(Event::Delete(thread));
+    moon.ok(Event::UndoDelete(thread));
+    assert_eq!(
+        (moon.state(thread), &moon.card(thread).body),
+        (&Th::NeedsYou, &body)
+    );
+}
+
+#[test]
+fn t_st_06_a_step_is_done_when_its_requirement_is_left_out() {
+    let (mut moon, thread) = stuck();
+    let steps = moon.steps(Build);
+    let step = steps
+        .iter()
+        .rfind(|step| step.state == St::Stuck)
+        .unwrap()
+        .id;
+    moon.answer(thread, Answer::LeaveOut);
+    assert_eq!(moon.board.step_runs[&step].state, St::Done);
 }
