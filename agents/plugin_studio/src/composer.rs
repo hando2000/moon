@@ -32,6 +32,8 @@ pub struct DraftKey {
 struct Draft {
     text: String,
     attachments: Vec<PathBuf>,
+    /// Why a file was refused after the person had left the field.
+    error: Option<SharedString>,
 }
 
 fn check_attachment(path: &Path) -> Result<PathBuf, SharedString> {
@@ -228,6 +230,7 @@ impl Composer {
             let draft = Draft {
                 text: self.text(cx),
                 attachments: std::mem::take(&mut self.attachments),
+                error: None,
             };
             self.drafts.insert(key, draft);
         }
@@ -241,7 +244,7 @@ impl Composer {
             window.focus(&self.editor.focus_handle(cx), cx);
         }
         self.attachments = draft.attachments;
-        self.error = None;
+        self.error = draft.error;
         cx.notify();
     }
 
@@ -296,11 +299,16 @@ impl Composer {
                         }
                     }
                 } else if let Some(key) = key {
-                    // The person has moved on: the files go to the draft they were added to.
+                    // The person has moved on: the files, or why one was refused, go to the draft
+                    // they were added to.
                     let draft = this.drafts.entry(key).or_default();
-                    for path in results.into_iter().flatten() {
-                        if !draft.attachments.contains(&path) {
-                            draft.attachments.push(path);
+                    for result in results {
+                        match result {
+                            Ok(path) if !draft.attachments.contains(&path) => {
+                                draft.attachments.push(path)
+                            }
+                            Ok(_) => {}
+                            Err(sentence) => draft.error = Some(sentence),
                         }
                     }
                 }
@@ -631,9 +639,10 @@ mod tests {
         std::fs::write(&picture, [1]).expect("a picture");
         let (composer, _, cx) = open(directory, cx);
         cx.simulate_input("half a thought");
-        // The person moves on while the image is still being checked.
+        // The person moves on while the files are still being checked.
+        let refused = PathBuf::from("notes.txt");
         composer.update(cx, |composer, cx| {
-            composer.attach(vec![picture.clone()], cx)
+            composer.attach(vec![picture.clone(), refused.clone()], cx)
         });
         set_key(&composer, Some(OTHER), cx);
         assert_eq!(text(&composer, cx), "");
@@ -641,7 +650,8 @@ mod tests {
         cx.run_until_parked();
         set_key(&composer, Some(KEY), cx);
         assert_eq!(text(&composer, cx), "half a thought");
-        assert_eq!(files(&composer, cx), (vec![picture], None));
+        let sentence = check_attachment(&refused).err();
+        assert_eq!(files(&composer, cx), (vec![picture], sentence));
         set_key(&composer, Some(OTHER), cx);
         assert_eq!(text(&composer, cx), "another");
         assert_eq!(files(&composer, cx), (Vec::new(), None));
