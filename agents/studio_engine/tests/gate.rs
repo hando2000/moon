@@ -304,8 +304,10 @@ async fn fr_card_09_ac4_a_compound_command_asks_every_time() {
 async fn pp_07_a_confined_command_is_allowed() {
     let mut fixture = Fixture::new();
     let request = |fixture: &Fixture, command| fixture.request(exec(command)).contained(true);
-    let verdict = fixture.judge(request(&fixture, "npm run build")).await;
-    assert_eq!(verdict, Verdict::Allow(PolicyLine::Pp07));
+    for command in ["npm run build", "python3 -c 'print(1 << 2)'"] {
+        let verdict = fixture.judge(request(&fixture, command)).await;
+        assert_eq!(verdict, Verdict::Allow(PolicyLine::Pp07), "{command}");
+    }
     // Moon could not read these to the end.
     for command in [
         "echo 'open",
@@ -371,6 +373,7 @@ async fn pp_10_what_only_the_person_does_is_denied() {
         "mv ../other/a src/a",
         "find ../other -name '*.ts' -delete",
         "find ../other -exec rm {} \\;",
+        "find -L ../other -delete",
         &format!("rm '{elsewhere}'"),
     ];
     let outward = [
@@ -421,6 +424,14 @@ async fn pp_10_what_only_the_person_does_is_denied() {
         "env A=1 nohup git push",
         "timeout 5 bash -c 'git push'",
         "echo a | xargs -n 1 git push",
+        "timeout -k 5 1.5m git push",
+        "env -S 'git push'",
+        "npx --call='git push'",
+        "find . -exec git push \\;",
+        "sudo -u me mail -s hi a@example.com",
+        "cargo +nightly publish",
+        "git checkout -btopic",
+        "git branch -Dmain",
     ];
     for command in outside.iter().chain(&outward) {
         let verdict = fixture.run(command).await;
@@ -457,6 +468,14 @@ async fn pp_10_what_only_the_person_does_is_denied() {
         &format!("rm {scratch}"),
         "find src -name '*.js' -delete",
         "cat <<END\ngit push\nEND",
+        // A folder or a workspace with the name of a program.
+        "npx vitest run src/mail",
+        "uv run pytest tests/mail",
+        "timeout 5 ls mail",
+        "npx -w mail vitest",
+        "tools/mail --check",
+        "find src/mail -name '*.ts'",
+        "find mail -exec cat {} \\;",
     ] {
         let verdict = fixture.run(command).await;
         assert_eq!(verdict, Verdict::Ask(PolicyLine::Pp08), "{command}");
@@ -472,6 +491,17 @@ async fn deeply_nested_commands_end_in_a_question() {
         "`\\`".repeat(5_000),
     ] {
         assert_eq!(fixture.run(&command).await, Verdict::Ask(PolicyLine::Pp08));
+    }
+}
+
+#[test]
+fn a_short_command_is_read_in_a_short_time() {
+    let fixture = Fixture::new();
+    for command in ["env eval ".repeat(20), "env -a ".repeat(5_000)] {
+        let started = std::time::Instant::now();
+        read_request(&fixture.request(exec(&command)));
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
     }
 }
 
@@ -852,7 +882,7 @@ async fn fr_perm_03_ac1_a_new_library_is_told_from_a_new_script() {
         (
             "Cargo.toml",
             cargo.into(),
-            cargo_with("a = '''\n[dependencies]\n'''\n"),
+            cargo_with("[lib]\nname = '''\n[dependencies]\n'''\n"),
             RunsSomewhere,
         ),
         (
@@ -885,6 +915,7 @@ async fn changed_files_are_sorted_by_what_they_can_do() {
         ("package-lock.json", Dependencies),
         ("api/go.mod", Dependencies),
         ("requirements-dev.txt", Dependencies),
+        ("app/pubspec.yaml", Dependencies),
         ("build.rs", RunsSomewhere),
         (".github/workflows/ci.yml", RunsSomewhere),
         (".github/workflows/package.json", RunsSomewhere),
@@ -892,6 +923,11 @@ async fn changed_files_are_sorted_by_what_they_can_do() {
         (".circleci/config.yml", RunsSomewhere),
         ("android/build.gradle", RunsSomewhere),
         ("Makefile", RunsSomewhere),
+        ("Package.swift", RunsSomewhere),
+        ("web/.npmrc", RunsSomewhere),
+        ("pnpm-workspace.yaml", RunsSomewhere),
+        (".lefthook.yml", RunsSomewhere),
+        ("lefthook.toml", RunsSomewhere),
         (".claude/settings.json", AgentSettings),
         (".agents/skills/a/SKILL.md", AgentSettings),
         ("docs/Claude.md", AgentSettings),
@@ -929,6 +965,102 @@ async fn a_file_behind_a_sensitive_link_is_sensitive() {
     let kinds = changes.kinds().await;
     let runs = ChangedFileKind::RunsSomewhere;
     assert_eq!(kinds, [runs, runs, ChangedFileKind::Ordinary]);
+}
+
+#[tokio::test]
+async fn a_toml_manifest_is_compared_by_what_it_says() {
+    use ChangedFileKind::{Dependencies, RunsSomewhere};
+    let python = "[project]\nname = \"a\"\ndependencies = [\n  \"httpx\",\n]";
+    let build = "[build-system] # tools\nrequires = [] # none\nbuild-backend = \"backend\"\n";
+    let scripts = "scripts = { test = \"run:main\" }\nkeywords = [\"a\"]\n";
+    let pipfile = "[packages]\na = \"*\"";
+    for (path, old, added, expected) in [
+        ("pyproject.toml", python, " # libraries\n", Dependencies),
+        (
+            "pyproject.toml",
+            python,
+            &format!(" # libraries\n{build}"),
+            RunsSomewhere,
+        ),
+        (
+            "pyproject.toml",
+            python,
+            &format!(" # libraries\n{scripts}"),
+            RunsSomewhere,
+        ),
+        (
+            "pyproject.toml",
+            python,
+            "\n[dependency-groups]\ndev = [\"b\"]\n",
+            Dependencies,
+        ),
+        ("pyproject.toml", python, "\nnot toml\n", RunsSomewhere),
+        ("Pipfile", pipfile, "\nb = \"*\"\n", Dependencies),
+        ("Pipfile", pipfile, "\nnot toml\n", RunsSomewhere),
+        (
+            "Pipfile",
+            pipfile,
+            "\n[scripts]\ntest = \"run\"\n",
+            RunsSomewhere,
+        ),
+    ] {
+        let mut changes = Changes::after(&[(path, old)]).await;
+        changes.commit().await;
+        changes.change(path, Some(&format!("{old}{added}")));
+        assert_eq!(changes.kinds().await, [expected], "{path}: {added}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_manifest_that_is_a_link_is_compared_too() {
+    use ChangedFileKind::{Dependencies, RunsSomewhere};
+    let package = r#"{"scripts":{"test":"vitest"}}"#;
+    let script = r#"{"scripts":{"test":"vitest","postinstall":"node setup.js"}}"#;
+    let library = r#"{"scripts":{"test":"vitest"},"dependencies":{"a":"1"}}"#;
+    let cargo = "[package]\nname = \"a\"\n";
+    let build = "[package]\nname = \"a\"\nbuild = \"x.rs\"\n";
+    for (name, target, old, new, expected) in [
+        (
+            "package.json",
+            "config/app.json",
+            package,
+            script,
+            RunsSomewhere,
+        ),
+        (
+            "package.json",
+            "config/app.json",
+            package,
+            library,
+            Dependencies,
+        ),
+        ("Cargo.toml", "config/app.toml", cargo, build, RunsSomewhere),
+    ] {
+        let mut changes = Changes::after(&[(target, old)]).await;
+        link(target, changes.fixture.path("work").join(name));
+        changes.commit().await;
+        changes.change(target, Some(new));
+        assert_eq!(changes.kinds().await, [expected], "{name}: {new}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn every_link_on_the_way_to_a_hook_is_sensitive() {
+    let files = [("tools/first", ""), ("tools/second", ""), (".husky/a", "")];
+    for next in [Some("second"), None] {
+        let mut changes = Changes::after(&files).await;
+        let worktree = changes.fixture.path("work");
+        link("../tools/current", worktree.join(".husky/pre-commit"));
+        link("first", worktree.join("tools/current"));
+        changes.commit().await;
+        changes.change("tools/current", None);
+        if let Some(next) = next {
+            link(next, worktree.join("tools/current"));
+        }
+        assert_eq!(changes.kinds().await, [ChangedFileKind::RunsSomewhere]);
+    }
 }
 
 /// The edit itself was allowed, so the question about the build script has to come here.

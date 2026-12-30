@@ -2,8 +2,7 @@
 
 use std::{
     io::ErrorKind,
-    path::{Path, PathBuf},
-    sync::LazyLock,
+    path::{Component, Path, PathBuf},
 };
 
 use agent_sandbox::{
@@ -19,8 +18,7 @@ use futures::{
     FutureExt as _,
     channel::{mpsc, oneshot},
 };
-use regex::Regex;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use studio_core::{
     model::{AgentRunId, AllowCard},
     policy::{self, Action, ChangedFile, ChangedFileKind, PolicyLine, Territory, Verdict},
@@ -357,11 +355,13 @@ const LIBRARY_FILES: &[&str] = &[
     "go.sum",
     "npm-shrinkwrap.json",
     "package-lock.json",
+    "package.resolved",
     "pdm.lock",
-    "pipfile",
     "pipfile.lock",
     "pnpm-lock.yaml",
     "poetry.lock",
+    "pubspec.lock",
+    "pubspec.yaml",
     "uv.lock",
     "yarn.lock",
 ];
@@ -369,6 +369,11 @@ const LIBRARY_FILES: &[&str] = &[
 /// Build scripts and CI that `protected_paths` does not list (`PP-05`).
 const RUN_BY_TOOLS: &[&str] = &[
     ".circleci",
+    ".lefthook.json",
+    ".lefthook.toml",
+    ".lefthook.yaml",
+    ".lefthook.yml",
+    ".npmrc",
     ".pnpmfile.cjs",
     ".travis.yml",
     ".yarnrc.yml",
@@ -379,6 +384,10 @@ const RUN_BY_TOOLS: &[&str] = &[
     "cmakelists.txt",
     "gemfile",
     "jenkinsfile",
+    "lefthook.json",
+    "lefthook.toml",
+    "package.swift",
+    "pnpm-workspace.yaml",
     "pom.xml",
     "rakefile",
     "settings.gradle",
@@ -444,21 +453,19 @@ pub async fn classify_changes(
     let root = worktree
         .canonicalize()
         .with_context(|| format!("Cannot open {}", worktree.display()))?;
-    let run_through_links = run_through_links(&root, since, files).await?;
+    let links = links(&root, since, files).await?;
     let mut changed = Vec::new();
     for file in files {
-        let mut kind = kind_by_name(&root, &file.path);
-        if kind == ChangedFileKind::Dependencies
-            && !changes_only_libraries(&root, since, file).await?
-        {
-            kind = ChangedFileKind::RunsSomewhere;
-        }
-        if !needs_answer(kind)
-            && let Some((_, through)) = run_through_links
-                .iter()
-                .find(|(target, _)| file.path.starts_with(target))
-        {
-            kind = *through;
+        let mut kind = kind_of(&root, since, file, &file.path).await?;
+        for (step, link) in &links {
+            // The same file has a second name, and tools may know it by that one.
+            if let Ok(rest) = file.path.strip_prefix(step) {
+                let name = link.iter().chain(rest).collect::<PathBuf>();
+                let other = kind_of(&root, since, file, &name).await?;
+                if weight(other) > weight(kind) {
+                    kind = other;
+                }
+            }
         }
         if kind == ChangedFileKind::Ordinary
             && !file.is_new
@@ -474,11 +481,30 @@ pub async fn classify_changes(
     Ok(changed)
 }
 
-fn needs_answer(kind: ChangedFileKind) -> bool {
-    matches!(
-        kind,
-        ChangedFileKind::RunsSomewhere | ChangedFileKind::AgentSettings
-    )
+fn weight(kind: ChangedFileKind) -> u8 {
+    match kind {
+        ChangedFileKind::Ordinary => 0,
+        ChangedFileKind::ExistingTest => 1,
+        ChangedFileKind::Dependencies => 2,
+        ChangedFileKind::RunsSomewhere => 3,
+        ChangedFileKind::AgentSettings => 4,
+    }
+}
+
+/// The kind of `file` for a tool that opens it as `name`.
+async fn kind_of(
+    root: &Path,
+    since: &str,
+    file: &DiffFile,
+    name: &Path,
+) -> Result<ChangedFileKind> {
+    let kind = kind_by_name(root, name);
+    if kind == ChangedFileKind::Dependencies
+        && !changes_only_libraries(root, since, file, name).await?
+    {
+        return Ok(ChangedFileKind::RunsSomewhere);
+    }
+    Ok(kind)
 }
 
 /// `Dependencies` for a manifest means that its two sides still have to be compared.
@@ -529,6 +555,7 @@ fn folded(name: &str) -> String {
 enum Manifest {
     Json,
     Cargo,
+    Pipfile,
     Python,
 }
 
@@ -537,63 +564,73 @@ impl Manifest {
         match folded_name {
             "package.json" | "composer.json" => Some(Self::Json),
             "cargo.toml" => Some(Self::Cargo),
+            "pipfile" => Some(Self::Pipfile),
             "pyproject.toml" => Some(Self::Python),
             _ => None,
         }
     }
 
-    /// `None` when Moon cannot read the file well enough to be sure.
-    fn without_libraries(self, text: &str) -> Option<String> {
-        static CARGO: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^\[(workspace\.|target\..+\.)?(dev-|build-)?dependencies(\.[\w-]+)?\]$")
-                .expect("a valid pattern")
-        });
-        static PYTHON: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^\[(project\.optional-dependencies|dependency-groups|tool\.poetry\.(group\.[\w-]+\.)?(dev-)?dependencies(\.[\w-]+)?)\]$")
-                .expect("a valid pattern")
-        });
-        let tables = match self {
+    /// Everything in the file except the libraries. `None` when Moon cannot read it, and then the
+    /// person has to look.
+    fn without_libraries(self, text: &str) -> Option<Map<String, Value>> {
+        let libraries: &[&str] = match self {
             Self::Json => {
                 let mut keys = match text {
-                    "" => serde_json::Map::new(),
+                    "" => Map::new(),
                     text => serde_json::from_str(text).ok()?,
                 };
                 keys.retain(|key, _| !QUIET_KEYS.contains(&key.as_str()));
-                return serde_json::to_string(&keys).ok();
+                return Some(keys);
             }
-            Self::Cargo => &CARGO,
-            Self::Python => &PYTHON,
+            Self::Cargo => &[
+                "build-dependencies",
+                "dependencies",
+                "dev-dependencies",
+                "target.*.build-dependencies",
+                "target.*.dependencies",
+                "target.*.dev-dependencies",
+                "workspace.dependencies",
+            ],
+            Self::Pipfile => &["dev-packages", "packages"],
+            Self::Python => &[
+                "dependency-groups",
+                "project.dependencies",
+                "project.optional-dependencies",
+                "tool.poetry.dependencies",
+                "tool.poetry.dev-dependencies",
+                "tool.poetry.group.*.dependencies",
+            ],
         };
-        // Inside a long string, a line can look like the start of a table.
-        if text.contains("\"\"\"") || text.contains("'''") {
-            return None;
+        let mut tables = toml::from_str(text).ok()?;
+        for path in libraries {
+            remove(&mut tables, path);
         }
-        let mut rest = String::new();
-        let (mut table, mut in_list) = ("", false);
-        for line in text.lines().map(str::trim) {
-            if in_list {
-                in_list = !line.ends_with(']');
-                continue;
-            }
-            if line.starts_with('[') {
-                table = line;
-            }
-            if line.is_empty() || line.starts_with('#') || tables.is_match(table) {
-                continue;
-            }
-            if table == "[project]" && line.starts_with("dependencies = [") {
-                in_list = !line.ends_with(']');
-                continue;
-            }
-            rest.push_str(line);
-            rest.push('\n');
-        }
-        (!in_list).then_some(rest)
+        Some(tables)
     }
 }
 
-async fn changes_only_libraries(root: &Path, since: &str, file: &DiffFile) -> Result<bool> {
-    let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+/// Removes the value at `path`, and the tables that are empty without it. `*` is any key.
+fn remove(table: &mut Map<String, Value>, path: &str) {
+    let Some((first, rest)) = path.split_once('.') else {
+        table.remove(path);
+        return;
+    };
+    table.retain(|key, value| match value {
+        Value::Object(inner) if first == "*" || first == key => {
+            remove(inner, rest);
+            !inner.is_empty()
+        }
+        _ => true,
+    });
+}
+
+async fn changes_only_libraries(
+    root: &Path,
+    since: &str,
+    file: &DiffFile,
+    name: &Path,
+) -> Result<bool> {
+    let name = name.file_name().unwrap_or_default().to_string_lossy();
     let Some(manifest) = Manifest::of(&folded(&name)) else {
         return Ok(true);
     };
@@ -618,13 +655,9 @@ async fn changes_only_libraries(root: &Path, since: &str, file: &DiffFile) -> Re
     Ok(old.is_some() && old == manifest.without_libraries(&new))
 }
 
-/// What the links with a sensitive name lead to inside the worktree: changing `scripts/hook`
-/// changes the hook when `.husky/pre-commit` is a link to it.
-async fn run_through_links(
-    root: &Path,
-    since: &str,
-    files: &[DiffFile],
-) -> Result<Vec<(PathBuf, ChangedFileKind)>> {
+/// Every link of the worktree, once for each place it leads through and for the place where it
+/// ends: `.husky/pre-commit` runs `scripts/hook` when it is a link to it.
+async fn links(root: &Path, since: &str, files: &[DiffFile]) -> Result<Vec<(PathBuf, PathBuf)>> {
     let tree = git(
         root,
         &["ls-tree", "-r", "-z", "--full-tree", since].map(AsRef::as_ref),
@@ -642,13 +675,52 @@ async fn run_through_links(
     Ok(links
         .into_iter()
         .filter(|link| root.join(link).is_symlink())
-        .filter_map(|link| {
-            let kind = kind_by_name(root, &link);
-            let target = root.join(&link).canonicalize().ok()?;
-            let target = target.strip_prefix(root).ok()?.to_path_buf();
-            needs_answer(kind).then_some((target, kind))
+        .flat_map(|link| {
+            steps(root, &link)
+                .into_iter()
+                .map(move |step| (step, link.clone()))
         })
         .collect())
+}
+
+/// The places inside `root` that opening `link` goes through, also when the last one is missing.
+fn steps(root: &Path, link: &Path) -> Vec<PathBuf> {
+    /// As many as Linux follows.
+    const LINK_LIMIT: usize = 40;
+    let parts = |path: &Path| {
+        let mut parts = path
+            .components()
+            .map(|part| part.as_os_str().to_os_string())
+            .collect::<Vec<_>>();
+        parts.reverse();
+        parts
+    };
+    let mut steps = Vec::new();
+    let mut here = root.to_path_buf();
+    let mut ahead = parts(link);
+    while let Some(part) = ahead.pop() {
+        if part == Component::ParentDir.as_os_str() {
+            here.pop();
+            continue;
+        }
+        if part == Component::CurDir.as_os_str() {
+            continue;
+        }
+        here.push(part);
+        if let Ok(target) = std::fs::read_link(&here) {
+            if steps.len() == LINK_LIMIT {
+                break;
+            }
+            steps.push(here.clone());
+            here.pop();
+            ahead.extend(parts(&target));
+        }
+    }
+    steps.push(here);
+    steps
+        .iter()
+        .filter_map(|step| Some(step.strip_prefix(root).ok()?.to_path_buf()))
+        .collect()
 }
 
 /// Only for commands that read objects. The `.git` file of the worktree says where they are, and
@@ -728,11 +800,17 @@ pub fn is_secret(path: &PathBuf) -> bool {
 /// Reads a command line far enough to find the commands of `PP-10` in it. It never decides that a
 /// command is harmless: what it does not understand still goes to the person.
 mod shell {
-    use std::path::{Path, PathBuf};
+    use std::{
+        collections::HashSet,
+        path::{Path, PathBuf},
+    };
 
     use super::{folded, real_path};
 
     const DEPTH_LIMIT: usize = 8;
+
+    /// How many programs to look at in one request.
+    const PROGRAM_LIMIT: usize = 1000;
 
     const SHELLS: &[&str] = &["bash", "dash", "fish", "ksh", "sh", "zsh"];
 
@@ -741,7 +819,7 @@ mod shell {
         "!", "do", "elif", "else", "if", "then", "until", "while", "{", "}",
     ];
 
-    /// Programs that run the command in their arguments.
+    /// Programs that run the command in their arguments. `find` does too, after `-exec`.
     const WRAPPERS: &[&str] = &[
         "bun x",
         "bundle exec",
@@ -752,7 +830,6 @@ mod shell {
         "doas",
         "env",
         "exec",
-        "find",
         "ionice",
         "nice",
         "nohup",
@@ -801,7 +878,6 @@ mod shell {
         "glab mr create|merge",
         "hatch publish",
         "helm push",
-        "mail|mailx|msmtp|mutt|neomutt|sendmail|ssmtp|swaks",
         "mvn deploy",
         "netlify deploy",
         "npm|pnpm access|deprecate|dist-tag|owner|publish|unpublish",
@@ -816,6 +892,10 @@ mod shell {
         "wrangler deploy|publish",
         "yarn npm publish",
         "yarn publish",
+    ];
+
+    const MAILERS: &[&str] = &[
+        "mail", "mailx", "msmtp", "mutt", "neomutt", "sendmail", "ssmtp", "swaks",
     ];
 
     pub struct Reading {
@@ -842,6 +922,7 @@ mod shell {
             cwd: Some(cwd.to_path_buf()),
             roots,
             depth: 0,
+            programs: 0,
         };
         match argv {
             Some(argv) => {
@@ -891,6 +972,14 @@ mod shell {
         cwd: Option<PathBuf>,
         roots: &'a [&'a Path],
         depth: usize,
+        programs: usize,
+    }
+
+    /// Where a program could start in the words of a command.
+    struct Place<'a> {
+        words: &'a [Word],
+        /// `false` when this can also be the value of the option before it.
+        is_certain: bool,
     }
 
     type Characters<'a> = std::iter::Peekable<std::str::Chars<'a>>;
@@ -1068,23 +1157,92 @@ mod shell {
                 return;
             }
             self.reading.commands += 1;
-            self.program(words);
-            if matches_any(WRAPPERS, words) {
-                // Which options take a value differs per program, so look at every place where the
-                // command could start.
-                for start in 1..words.len() {
-                    self.program(&words[start..]);
+            let mut places = vec![Place {
+                words,
+                is_certain: true,
+            }];
+            let mut seen = HashSet::new();
+            while let Some(place) = places.pop() {
+                if !seen.insert((place.words.len(), place.is_certain)) {
+                    continue;
+                }
+                if self.programs == PROGRAM_LIMIT {
+                    self.reading.understood = false;
+                    return;
+                }
+                self.programs += 1;
+                self.program(&place);
+                self.wrapped(place.words, &mut places);
+            }
+        }
+
+        /// The commands in the arguments of a program that runs them.
+        fn wrapped<'a>(&mut self, words: &'a [Word], places: &mut Vec<Place<'a>>) {
+            let Some((first, arguments)) = words.split_first() else {
+                return;
+            };
+            if program_name(first) == "find" {
+                let commands = arguments.iter().enumerate().filter(|(_, word)| {
+                    matches!(word.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+                });
+                places.extend(commands.map(|(index, _)| Place {
+                    words: &arguments[index + 1..],
+                    is_certain: true,
+                }));
+                return;
+            }
+            let arguments = after_any(WRAPPERS, words).unwrap_or_default();
+            // What `python -c` takes is not for a shell.
+            let takes_lines = !program_name(first).starts_with("python");
+            let mut may_be_value = false;
+            for (index, word) in arguments.iter().enumerate() {
+                let text = word.text.as_str();
+                // `env -S 'a b'` and `npx --call='a b'` take a whole command line in one word.
+                let line = if let Some(line) = text.strip_prefix("-S") {
+                    line
+                } else if text.starts_with('-') {
+                    text.split_once('=').map_or("", |(_, value)| value)
+                } else {
+                    text
+                };
+                if takes_lines && line.contains(char::is_whitespace) && !is_assignment(text) {
+                    self.nested(line, word.is_known);
+                } else if text.starts_with('-') {
+                    may_be_value = text != "--" && !text.contains('=');
+                    continue;
+                } else if !word.is_known {
+                    self.reading.understood = false;
+                    continue;
+                } else if is_assignment(text)
+                    || text.starts_with(|first: char| first.is_ascii_digit())
+                {
+                    // A variable for `env`, or the time for `timeout`.
+                    may_be_value = false;
+                    continue;
+                } else {
+                    places.push(Place {
+                        words: &arguments[index..],
+                        is_certain: !may_be_value,
+                    });
+                }
+                if !std::mem::take(&mut may_be_value) {
+                    break;
                 }
             }
         }
 
-        fn program(&mut self, words: &[Word]) {
-            let [first, arguments @ ..] = words else {
+        fn program(&mut self, place: &Place<'_>) {
+            let [first, arguments @ ..] = place.words else {
                 return;
             };
             self.reading.understood &= first.is_known;
             let name = program_name(first);
-            let is_dangerous = matches_any(OUTWARD, words)
+            // A folder can have this name too, so the word alone says little.
+            let is_mailer = MAILERS.contains(&name.as_str())
+                && (first.text.starts_with('/') || !first.text.contains('/'));
+            self.reading.understood &= !is_mailer || place.is_certain;
+            let is_dangerous = is_mailer && place.is_certain
+                || after_any(OUTWARD, place.words).is_some()
                 || match name.as_str() {
                     "git" => changes_a_ref(arguments),
                     "find" => self.find_deletes_outside(arguments),
@@ -1144,11 +1302,16 @@ mod shell {
             let deletes = arguments
                 .iter()
                 .any(|word| word.text == "-delete" || program_name(word) == "rm");
-            let end = arguments
+            // How to follow links comes before the folders, and the conditions after them.
+            let is_early = |word: &&Word| {
+                matches!(word.text.as_str(), "-H" | "-L" | "-P") || word.text.starts_with("-O")
+            };
+            let start = arguments.iter().take_while(is_early).count();
+            let folders = arguments[start..]
                 .iter()
-                .position(|word| word.text.starts_with(['-', '(', '!']))
-                .unwrap_or(arguments.len());
-            deletes && self.any_outside(&arguments[..end])
+                .take_while(|word| !word.text.starts_with(['-', '(', '!']))
+                .count();
+            deletes && self.any_outside(&arguments[start..start + folders])
         }
 
         /// Whether one of the paths leads out of the folders of this run, or into `.git`.
@@ -1205,31 +1368,29 @@ mod shell {
         folded(word.text.rsplit('/').next().unwrap_or_default())
     }
 
-    /// A rule is the program and its subcommands, with `|` between alternatives.
-    fn matches_any(rules: &[&str], words: &[Word]) -> bool {
-        let Some((first, arguments)) = words.split_first() else {
-            return false;
-        };
+    /// What follows the first rule that `words` start with. A rule is the program and its
+    /// subcommands, with `|` between alternatives.
+    fn after_any<'a>(rules: &[&str], words: &'a [Word]) -> Option<&'a [Word]> {
+        let (first, arguments) = words.split_first()?;
         let program = program_name(first);
-        rules.iter().any(|rule| {
+        rules.iter().find_map(|rule| {
             let mut parts = rule.split(' ');
-            parts
-                .next()
-                .is_some_and(|names| names.split('|').any(|name| name == program))
-                && has_subcommands(parts, arguments)
+            let is_program = parts.next()?.split('|').any(|name| name == program);
+            is_program.then(|| after_subcommands(parts, arguments))?
         })
     }
 
-    fn has_subcommands<'a>(
-        mut parts: impl Iterator<Item = &'a str> + Clone,
-        arguments: &[Word],
-    ) -> bool {
+    fn after_subcommands<'a, 'b>(
+        mut parts: impl Iterator<Item = &'b str> + Clone,
+        arguments: &'a [Word],
+    ) -> Option<&'a [Word]> {
         let Some(names) = parts.next() else {
-            return true;
+            return Some(arguments);
         };
-        subcommands(arguments).into_iter().any(|(found, rest)| {
-            names.split('|').any(|name| name == found) && has_subcommands(parts.clone(), rest)
-        })
+        subcommands(arguments)
+            .into_iter()
+            .filter(|(found, _)| names.split('|').any(|name| name == *found))
+            .find_map(|(_, rest)| after_subcommands(parts.clone(), rest))
     }
 
     /// The word that can be the subcommand, with what follows it. After an option there are two:
@@ -1239,8 +1400,9 @@ mod shell {
         let mut found = Vec::new();
         let mut may_be_value = false;
         for (index, word) in arguments.iter().enumerate() {
-            if word.text.starts_with('-') {
-                may_be_value = !word.text.contains('=');
+            // `+nightly` picks a toolchain.
+            if word.text.starts_with(['-', '+']) {
+                may_be_value = word.text.starts_with('-') && !word.text.contains('=');
                 continue;
             }
             found.push((word.text.as_str(), &arguments[index + 1..]));
@@ -1258,6 +1420,14 @@ mod shell {
                 rest.iter()
                     .any(|word| options.contains(&word.text.as_str()))
             };
+            // Short options may be joined with each other and with their value.
+            let has_letter = |letters: &[char]| {
+                rest.iter().any(|word| {
+                    word.text
+                        .strip_prefix('-')
+                        .is_some_and(|text| !text.starts_with('-') && text.contains(letters))
+                })
+            };
             let names = rest
                 .iter()
                 .map(|word| word.text.as_str())
@@ -1265,40 +1435,36 @@ mod shell {
                 .collect::<Vec<_>>();
             match name {
                 "branch" | "tag" => {
-                    has(&[
-                        "-C",
-                        "-D",
-                        "-M",
-                        "-c",
-                        "-d",
-                        "-f",
-                        "-m",
-                        "-u",
-                        "--copy",
-                        "--delete",
-                        "--force",
-                        "--move",
-                        "--unset-upstream",
-                    ]) || !names.is_empty()
-                        && !has(&[
-                            "-l",
-                            "-n",
-                            "-v",
-                            "--contains",
-                            "--format",
-                            "--list",
-                            "--merged",
-                            "--no-contains",
-                            "--no-merged",
-                            "--points-at",
-                            "--sort",
-                            "--verify",
+                    has_letter(&['C', 'D', 'M', 'c', 'd', 'f', 'm', 'u'])
+                        || has(&[
+                            "--copy",
+                            "--delete",
+                            "--force",
+                            "--move",
+                            "--unset-upstream",
                         ])
+                        || !names.is_empty()
+                            && !has(&[
+                                "-l",
+                                "-n",
+                                "-v",
+                                "--contains",
+                                "--format",
+                                "--list",
+                                "--merged",
+                                "--no-contains",
+                                "--no-merged",
+                                "--points-at",
+                                "--sort",
+                                "--verify",
+                            ])
                 }
-                "checkout" => has(&["-B", "-b", "--orphan"]),
+                "checkout" => has_letter(&['B', 'b']) || has(&["--orphan"]),
                 "fetch" => names.iter().skip(1).any(|name| name.contains(':')),
                 "stash" => !matches!(names.first(), Some(&("list" | "show"))),
-                "switch" => has(&["-C", "-c", "--create", "--force-create", "--orphan"]),
+                "switch" => {
+                    has_letter(&['C', 'c']) || has(&["--create", "--force-create", "--orphan"])
+                }
                 "symbolic-ref" => names.len() > 1 || has(&["-d", "--delete"]),
                 "worktree" => names.first() != Some(&"list"),
                 _ => false,

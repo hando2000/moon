@@ -37,6 +37,7 @@ studio_core.workspace = true
 sysinfo.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+toml.workspace = true
 util.workspace = true
 which.workspace = true
 
