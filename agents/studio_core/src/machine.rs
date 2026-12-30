@@ -21,7 +21,9 @@
 //!   up during `run_in_app` (`E-15`), recognized by its text while the agent is still running.
 //! - **A second permission request** while a card is open leaves the run in
 //!   `WaitingForPermission`. The engine still holds the request and sends `AgentRunAsks` again
-//!   once the thread has no open card (`SBR-07`).
+//!   once the thread has no open card (`SBR-07`). A request that is ignored gets the answer no.
+//! - **A thread that stops working** stops its command too. Its late result is ignored, and the
+//!   step asks for the command again.
 //! - **`Delete` on a deleted thread** starts the time for Undo again: the pointer is on the toast.
 //! - **`RemoveThread` comes with `CleanUp`**, so the engine reads the worktree and the branch
 //!   before it applies the change.

@@ -199,6 +199,7 @@ impl Draft<'_> {
     pub fn agent_run_asks(&mut self, run: AgentRunId, card: AllowCard) -> Handled {
         let (session, thread) = self.thread_of(run)?;
         let row = self.agent_run(run)?;
+        let current = self.step_run(row.step_run)?.state == StepState::Running;
         let fits = if card.after_the_fact {
             row.is_uncommitted()
         } else {
@@ -209,7 +210,7 @@ impl Draft<'_> {
             state,
             ThreadState::Working | ThreadState::Waiting | ThreadState::NeedsYou
         );
-        if !fits || !active || card.agent_run != run {
+        if !fits || !current || !active || card.agent_run != run {
             return Err(Ignored("the agent run cannot ask now"));
         }
         if !card.after_the_fact {
@@ -430,7 +431,9 @@ impl Draft<'_> {
             always_in_project,
         });
         self.session_mut(session)?.state = SessionState::Running;
-        self.set_state(thread, ThreadState::Working)
+        self.set_state(thread, ThreadState::Working)?;
+        // Other agents or a command of the step may have ended while the card was open.
+        self.go_on(thread)
     }
 
     /// `FR-CARD-09.AC3`: asking twice for the same thing means the agent knows no other way.

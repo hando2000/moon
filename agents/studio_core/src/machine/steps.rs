@@ -87,7 +87,7 @@ impl Draft<'_> {
         if let Some(question) = self.unasked_question(step_run) {
             return self.open_card(thread, Some(session), question);
         }
-        if resuming && self.died_twice(session, step_run) {
+        if self.died_twice(session, step_run) {
             // The second one died while the thread waited for something else.
             let provider = self.board.stopped_provider(session).unwrap_or_default();
             let sentence = died_twice_sentence(provider, &agent);
@@ -808,7 +808,7 @@ impl Draft<'_> {
         if was_asking {
             self.request_is_gone(run, thread)?;
         }
-        let working = self.thread(thread)?.state == ThreadState::Working;
+        let working = self.running_step(step_run).is_ok();
         let (code, log_tail) = match end {
             RunEnd::Outcome(outcome) => {
                 return self.outcome_arrived(run, step_run, outcome, working);
@@ -963,7 +963,6 @@ impl Draft<'_> {
 
     pub fn work_committed(&mut self, run: AgentRunId, commit: Option<String>) -> Handled {
         let now = self.now;
-        let (_, thread) = self.thread_of(run)?;
         let row = self.agent_run_mut(run)?;
         if !row.is_uncommitted() {
             return Err(Ignored("the work of this agent run is already committed"));
@@ -973,7 +972,8 @@ impl Draft<'_> {
         if commit.is_some() {
             self.step_run_mut(step_run)?.commit_after = commit;
         }
-        if self.thread(thread)?.state == ThreadState::Working {
+        // The work of a step that was sent back meanwhile is kept, but nobody waits for it.
+        if self.running_step(step_run).is_ok() {
             self.advance(step_run, false)
         } else {
             Ok(())
