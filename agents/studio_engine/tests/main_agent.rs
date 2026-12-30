@@ -12,7 +12,7 @@ use agent_spi::{
     AgentEvent, AgentProfileId, BuiltInTools, CancellationToken, DoneStatus, Harness, HarnessError,
     Model, ReasoningLevel, RunControls, RunProfileSupport, RunRequest, SteeringMode,
 };
-use futures::{StreamExt as _, channel::mpsc, stream::BoxStream};
+use futures::{StreamExt as _, channel::mpsc, executor::block_on, stream::BoxStream};
 use parking_lot::Mutex;
 use plugin_agent_claude::ClaudeHarness;
 use plugin_agent_codex::CodexHarness;
@@ -33,6 +33,7 @@ use studio_engine::{
     reaper::kill_marked,
     tool_server::ToolServerHost,
 };
+use util::command::new_command;
 
 const PROJECT: ProjectId = ProjectId(1);
 const FAKE_CLI: &str = env!("CARGO_BIN_EXE_studio_fake_cli");
@@ -513,7 +514,8 @@ impl Bench {
         }
         let program = self.root.path().join(format!("{voice}-cli"));
         // A shell writes it, so that no process started by a test beside this one holds it open.
-        let status = std::process::Command::new("/bin/sh")
+        let mut shell = new_command("/bin/sh");
+        shell
             .args([
                 "-c",
                 "ln -sf \"$2\" \"$3\"; printf %s \"$1\" > \"$0\" && chmod 755 \"$0\"",
@@ -523,9 +525,8 @@ impl Bench {
                 "#!/bin/sh\nexport STUDIO_FAKE_SCRIPT='{0}'\nexec '{0}/{voice}' \"$@\" {more}\n",
                 folder.display()
             ))
-            .args([Path::new(FAKE_CLI), &folder.join(voice)])
-            .status();
-        assert!(status.expect("a shell").success());
+            .args([Path::new(FAKE_CLI), &folder.join(voice)]);
+        assert!(block_on(shell.status()).expect("a shell").success());
         harness(voice, Some(&self.root.path().join("config")), &program)
     }
 
