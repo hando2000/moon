@@ -365,6 +365,7 @@ mod platform {
                 signal(process, libc::SIGKILL);
                 killed.insert(process);
             }
+            // A killed process takes a moment to leave the process table.
             std::thread::sleep(Duration::from_millis(5));
         }
         for process in stopped {
