@@ -682,7 +682,8 @@ impl Moon {
     /// The runs of the steps of the last session of `studio`.
     fn steps(&self, studio: StudioKind) -> Vec<&StepRun> {
         let sessions = self.board.sessions.values();
-        let session = sessions.filter(|row| row.studio == studio).last().unwrap();
+        let mut sessions = sessions.filter(|row| row.studio == studio);
+        let session = sessions.next_back().unwrap();
         let steps = self.board.step_runs.values();
         steps.filter(|step| step.session == session.id).collect()
     }
@@ -701,7 +702,7 @@ impl Moon {
     fn check(&self, (working, running): (usize, usize)) {
         let board = &self.board;
         let event = self.events.last();
-        let why = || format!("after {:?}\n{board:?}", &self.events);
+        let why = || format!("after {:?}\n{board:?}", self.events);
         for thread in board.threads.values() {
             let cards = board
                 .cards
@@ -1056,7 +1057,7 @@ fn random_sequence(seed: u64) {
         moon.random_step(&mut random);
     }
     // Ten times as slow as the rest, so only some of them.
-    if seed % 10 == 0 {
+    if seed.is_multiple_of(10) {
         moon.finish_everything();
     }
 }
