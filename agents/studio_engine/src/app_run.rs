@@ -637,7 +637,7 @@ async fn fetch(directory: &Path, downloads: &[Download], patience: Duration) -> 
         std::fs::create_dir_all(&into)?;
         if download.address.ends_with(".zip") {
             let archive = futures::io::AllowStdIo::new(std::fs::File::open(&archive)?);
-            util::archive::extract_seekable_zip(&into, archive).await?;
+            util::archive::extract_zip(&into, archive).await?;
         } else {
             let mut command = util::command::new_command("tar");
             command.arg("-xzf").arg(&archive).arg("-C").arg(&into);
