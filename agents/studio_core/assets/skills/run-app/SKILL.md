@@ -27,6 +27,9 @@ export const parts = [
 - **Before you delete or replace something, `expect` that it is there. Then act, then `expect` the result.** Otherwise nobody can see that it was ever there.
 - Write what the requirement promises into `expect`, not what the app did. Read the code only to find labels.
 - Assert exact texts and whole lists: every row, its order, and what must not be there.
+- A locator that matches two elements fails. Pick one with its text or `exact: true`: `getByRole("alert")` can also match an element of the framework.
+- If a tick can take the row off the list, as under a filter, use `click()`, not `check()` or `uncheck()`: those wait for a tick on a row that is gone.
+- Choose data that proves one thing at a time. To show that a search looks at emails, search for a part of the email that is not in the name.
 
 A script has only `page` and `expect` of Playwright, and `url`. It is not run if one of these words stands outside of a text or comment, also as a property, or if a property is read as `page["name"]`:
 
