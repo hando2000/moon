@@ -1,6 +1,7 @@
 //! `StudioGate`: the permission gate of one agent run (ADR-24).
 
 use std::{
+    collections::{BTreeSet, HashSet},
     io::ErrorKind,
     path::{Component, Path, PathBuf},
 };
@@ -82,9 +83,8 @@ fn read_actions(request: &PermissionRequest, roots: &[&Path]) -> Vec<Action> {
             let reading = shell::read(command, argv.as_deref(), cwd, roots);
             Action::Command {
                 command: command.clone(),
-                forbidden: reading.forbidden,
-                // The CLI asks only for what its own sandbox does not let through.
-                wants_out: !request.contained || !reading.understood,
+                forbidden: reading.is_outward || (reading.is_unclear && !request.contained),
+                wants_out: !request.contained || !reading.is_single,
             }
         }
         PermissionKind::Edit { paths } if !paths.is_empty() => {
@@ -132,15 +132,19 @@ fn network(host: &str) -> Action {
 }
 
 fn read_files(tool: &str, input: &Value, cwd: &Path, roots: &[&Path]) -> Option<Action> {
-    let text = |field: &str| input.get(field).and_then(Value::as_str);
+    // `Some(None)` when it is not there, `None` when it is not a text.
+    let text = |field: &str| match input.get(field) {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => value.as_str().map(Some),
+    };
     let mut asked = PathBuf::from(match tool {
-        "Read" => text("file_path")?,
-        _ => text("path").unwrap_or("."),
+        "Read" => text("file_path")??,
+        _ => text("path")?.unwrap_or("."),
     });
     let mut secret = false;
     if tool == "Glob" {
         // The part before the first wildcard is a folder, and it may lead anywhere.
-        let mut parts = Path::new(text("pattern")?).components();
+        let mut parts = Path::new(text("pattern")??).components();
         asked.extend(parts.by_ref().take_while(|part| {
             !part
                 .as_os_str()
@@ -150,11 +154,10 @@ fn read_files(tool: &str, input: &Value, cwd: &Path, roots: &[&Path]) -> Option<
         if parts.any(|part| part.as_os_str() == "..") {
             return None;
         }
-    } else if let Some(names) = text("glob") {
-        // A glob makes the search open files that it would skip otherwise.
-        secret = names
-            .split(['{', ',', '}'])
-            .any(|name| is_secret(&name.into()));
+    } else if tool == "Grep" {
+        text("pattern")??;
+        let globs = text("glob")?.unwrap_or_default();
+        secret = globs.split_whitespace().any(may_name_a_secret);
     }
     let path = requested_path(cwd, &asked)?;
     let is_inside = roots.iter().any(|root| path.starts_with(root));
@@ -165,6 +168,50 @@ fn read_files(tool: &str, input: &Value, cwd: &Path, roots: &[&Path]) -> Option<
             || !is_inside && is_private_place(&path),
         path,
     })
+}
+
+/// A glob makes a search open files that it skips otherwise, such as `.env`. The CLI keeps those
+/// closed; this only lets through what cannot mean them: `total.ts`, `src/**/*Total*.{ts,tsx}`.
+/// Working out what any other pattern matches would take the CLI's own matcher.
+fn may_name_a_secret(glob: &str) -> bool {
+    /// What usually follows `.env`.
+    const ENV_ENDINGS: &[&str] = &[
+        "dev",
+        "development",
+        "local",
+        "prod",
+        "production",
+        "staging",
+    ];
+    if glob.starts_with('!') {
+        return false;
+    }
+    let is_plain = |text: &str, others: &str| {
+        text.chars()
+            .all(|character| character.is_alphanumeric() || others.contains(character))
+    };
+    let (folders, name) = glob.rsplit_once('/').unwrap_or(("", glob));
+    let (start, rest) = name.split_once('{').unwrap_or((name, "}"));
+    let Some((alternatives, end)) = rest.split_once('}') else {
+        return true;
+    };
+    !is_plain(folders, "-_.*/{,}")
+        || folders
+            .split(['/', '{', ',', '}'])
+            .any(|name| is_secret(&name.into()))
+        || alternatives.split(',').any(|alternative| {
+            let name = folded(&format!("{start}{alternative}{end}"));
+            let ending = name.rsplit_once('*').map(|(_, ending)| ending);
+            !is_plain(&name, "-_.*")
+                || name.starts_with('.')
+                || is_secret(&name.replace('*', "").into())
+                || ending.is_some_and(|ending| {
+                    ending
+                        .strip_prefix('.')
+                        .is_none_or(|ending| ending.is_empty() || ENV_ENDINGS.contains(&ending))
+                        || is_secret(&ending.into())
+                })
+        })
 }
 
 /// The keys, sign-ins and histories that Moon's sandbox hides from every command. Moon's own data
@@ -237,7 +284,12 @@ impl StudioGate {
         let what = actions.iter().map(describe).collect::<Vec<_>>().join(", ");
         let verdict = actions
             .iter()
-            .map(|action| policy::decide(action, &self.territory))
+            .map(|action| match policy::decide(action, &self.territory) {
+                Verdict::Deny(line, _) if is_unclear(request, &roots) => {
+                    Verdict::Deny(line, UNCLEAR.into())
+                }
+                verdict => verdict,
+            })
             .reduce(|strictest, verdict| {
                 if strictness(&verdict) > strictness(&strictest) {
                     verdict
@@ -258,7 +310,7 @@ impl StudioGate {
         };
         self.approved_commands.contains(command)
             && real_path(&request.cwd).as_ref() == Some(&self.territory.worktree)
-            && shell::read(command, argv.as_deref(), &request.cwd, roots).is_simple()
+            && shell::read(command, argv.as_deref(), &request.cwd, roots).is_single
     }
 
     fn record(&self, what: &str, verdict: Verdict) {
@@ -277,6 +329,18 @@ impl StudioGate {
             reason: Some(reason.into()),
         }
     }
+}
+
+/// Tells the agent how to ask, because it has only a few refusals (`E-21`).
+const UNCLEAR: &str = "Moon only lets you ask for plain commands outside the sandbox, one at a time: \
+    a program and its arguments, with no variables, wildcards, substitution, redirection to a file, \
+    `sh -c`, `env` or `sudo`, and no place outside the thread's folder.";
+
+fn is_unclear(request: &PermissionRequest, roots: &[&Path]) -> bool {
+    matches!(&request.kind, PermissionKind::Exec { command, argv } if {
+        let reading = shell::read(command, argv.as_deref(), &request.cwd, roots);
+        reading.is_unclear && !reading.is_outward
+    })
 }
 
 fn strictness(verdict: &Verdict) -> u8 {
@@ -453,18 +517,30 @@ pub async fn classify_changes(
     let root = worktree
         .canonicalize()
         .with_context(|| format!("Cannot open {}", worktree.display()))?;
-    let links = links(&root, since, files).await?;
+    let tracked = tracked(&root, since, files).await?;
+    let links = links(&root, &tracked);
+    let scripts = scripts(&root, &tracked);
     let mut changed = Vec::new();
     for file in files {
-        let mut kind = kind_of(&root, since, file, &file.path).await?;
-        for (step, link) in &links {
-            // The same file has a second name, and tools may know it by that one.
-            if let Ok(rest) = file.path.strip_prefix(step) {
-                let name = link.iter().chain(rest).collect::<PathBuf>();
-                let other = kind_of(&root, since, file, &name).await?;
-                if weight(other) > weight(kind) {
-                    kind = other;
-                }
+        let mut kind = ChangedFileKind::Ordinary;
+        // One file can have several names, and tools may know it by any of them.
+        let Some(names) = names(&file.path, &links) else {
+            changed.push(ChangedFile {
+                path: file.path.clone(),
+                kind: ChangedFileKind::RunsSomewhere,
+            });
+            continue;
+        };
+        for name in names {
+            let mut other = kind_of(&root, since, file, &name).await?;
+            if other == ChangedFileKind::Ordinary
+                && scripts.contains(&folded_path(&name))
+                && !agent_evidence::is_test_file(&name)
+            {
+                other = ChangedFileKind::RunsSomewhere;
+            }
+            if weight(other) > weight(kind) {
+                kind = other;
             }
         }
         if kind == ChangedFileKind::Ordinary
@@ -655,32 +731,126 @@ async fn changes_only_libraries(
     Ok(old.is_some() && old == manifest.without_libraries(&new))
 }
 
-/// Every link of the worktree, once for each place it leads through and for the place where it
-/// ends: `.husky/pre-commit` runs `scripts/hook` when it is a link to it.
-async fn links(root: &Path, since: &str, files: &[DiffFile]) -> Result<Vec<(PathBuf, PathBuf)>> {
+/// The symlinks and the `package.json` files of the worktree, from the last commit and from the
+/// changes since.
+async fn tracked(root: &Path, since: &str, files: &[DiffFile]) -> Result<BTreeSet<PathBuf>> {
     let tree = git(
         root,
         &["ls-tree", "-r", "-z", "--full-tree", since].map(AsRef::as_ref),
     )
     .await?;
-    let mut links = Vec::new();
+    let mut tracked = BTreeSet::from_iter(files.iter().map(|file| file.path.clone()));
     for entry in tree.split(|byte| *byte == 0) {
-        if entry.starts_with(b"120000 ")
-            && let Some(tab) = entry.iter().position(|byte| *byte == b'\t')
+        if let Some(tab) = entry.iter().position(|byte| *byte == b'\t')
+            && (entry.starts_with(b"120000 ") || entry.ends_with(b"package.json"))
         {
-            links.push(PathBuf::try_from_bytes(&entry[tab + 1..])?);
+            tracked.insert(PathBuf::try_from_bytes(&entry[tab + 1..])?);
         }
     }
-    links.extend(files.iter().map(|file| file.path.clone()));
-    Ok(links
-        .into_iter()
+    Ok(tracked)
+}
+
+/// Every link, once for each place it leads through and for the place where it ends:
+/// `.husky/pre-commit` runs `scripts/hook` when it is a link to it.
+fn links(root: &Path, tracked: &BTreeSet<PathBuf>) -> Vec<(PathBuf, PathBuf)> {
+    tracked
+        .iter()
         .filter(|link| root.join(link).is_symlink())
         .flat_map(|link| {
-            steps(root, &link)
+            steps(root, link)
                 .into_iter()
                 .map(move |step| (step, link.clone()))
         })
-        .collect())
+        .collect()
+}
+
+/// Every name that leads to `path`, also through several links one after another. `None` when
+/// there are too many to look at.
+fn names(path: &Path, links: &[(PathBuf, PathBuf)]) -> Option<Vec<PathBuf>> {
+    const NAME_LIMIT: usize = 1000;
+    let mut found = vec![(path.to_path_buf(), Vec::new())];
+    let mut next = 0;
+    while let Some((name, used)) = found.get(next).cloned() {
+        next += 1;
+        for (step, link) in links {
+            // Links that lead into each other would give names without end.
+            if let Ok(rest) = name.strip_prefix(step)
+                && !used.contains(&link)
+            {
+                let other = link.iter().chain(rest).collect::<PathBuf>();
+                if !found.iter().any(|(name, _)| *name == other) {
+                    found.push((other, [used.as_slice(), &[link]].concat()));
+                }
+            }
+        }
+        if found.len() > NAME_LIMIT {
+            return None;
+        }
+    }
+    Some(found.into_iter().map(|(name, _)| name).collect())
+}
+
+/// The files that the `scripts` of a `package.json` run, also under the shorter names that Node
+/// takes. What such a file loads in turn is not followed. The app itself is not a script.
+fn scripts(root: &Path, tracked: &BTreeSet<PathBuf>) -> HashSet<PathBuf> {
+    const STARTS_THE_APP: &[&str] = &["dev", "preview", "serve", "start"];
+    const INTERPRETERS: &[&str] = &[
+        "bash", "bun", "deno", "jiti", "node", "perl", "php", "python", "python3", "ruby", "sh",
+        "ts-node", "tsx", "zsh",
+    ];
+    let mut found = HashSet::new();
+    for manifest in tracked.iter().filter(|path| path.ends_with("package.json")) {
+        let place = root.join(manifest);
+        let text = place
+            .canonicalize()
+            .ok()
+            .filter(|real| real.starts_with(root))
+            .and_then(|real| std::fs::read_to_string(real).ok())
+            .unwrap_or_default();
+        // One that cannot be read is `RunsSomewhere` itself as soon as it changes.
+        let package = serde_json::from_str::<Value>(&text).unwrap_or_default();
+        let scripts = package.get("scripts").and_then(Value::as_object);
+        for (_, script) in scripts
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| !STARTS_THE_APP.contains(&name.as_str()))
+        {
+            for command in script
+                .as_str()
+                .unwrap_or_default()
+                .split(['&', '|', ';', '(', ')', '\n'])
+            {
+                let words = command
+                    .split_whitespace()
+                    .map(|word| word.trim_matches(['"', '\'', '`']))
+                    .filter(|word| !shell::is_assignment(word))
+                    .collect::<Vec<_>>();
+                let runs_a_file = words.iter().any(|word| {
+                    INTERPRETERS.contains(&word.rsplit('/').next().unwrap_or_default())
+                });
+                let count = if runs_a_file { words.len() } else { 1 };
+                for word in words.into_iter().take(count) {
+                    let mut path = manifest.parent().map(Path::to_path_buf).unwrap_or_default();
+                    for part in Path::new(word).components() {
+                        match part {
+                            Component::Normal(name) => path.push(name),
+                            Component::ParentDir => drop(path.pop()),
+                            _ => {}
+                        }
+                    }
+                    for ending in ["", ".js", ".cjs", ".mjs", ".ts", "/index.js"] {
+                        let path = format!("{}{ending}", path.display());
+                        found.insert(folded_path(path.as_ref()));
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+fn folded_path(path: &Path) -> PathBuf {
+    folded(&path.to_string_lossy()).into()
 }
 
 /// The places inside `root` that opening `link` goes through, also when the last one is missing.
@@ -797,45 +967,72 @@ pub fn is_secret(path: &PathBuf) -> bool {
         || names.iter().any(|name| FOLDERS.contains(&name.as_str()))
 }
 
-/// Reads a command line far enough to find the commands of `PP-10` in it. It never decides that a
-/// command is harmless: what it does not understand still goes to the person.
+/// Reads the one kind of command line that has a single meaning: a program and its arguments, or
+/// several of those in a row. Everything else is unclear, and nobody is asked about what is
+/// unclear: a person could not judge it either. The sandbox keeps commands inside the worktree and
+/// off the network; this is only about the ones that ask to leave it.
 mod shell {
-    use std::{
-        collections::HashSet,
-        path::{Path, PathBuf},
-    };
+    use std::path::{Path, PathBuf};
 
     use super::{folded, real_path};
 
-    const DEPTH_LIMIT: usize = 8;
-
-    /// How many programs to look at in one request.
-    const PROGRAM_LIMIT: usize = 1000;
-
-    const SHELLS: &[&str] = &["bash", "dash", "fish", "ksh", "sh", "zsh"];
-
-    /// Words before the command itself.
-    const KEYWORDS: &[&str] = &[
-        "!", "do", "elif", "else", "if", "then", "until", "while", "{", "}",
-    ];
-
-    /// Programs that run the command in their arguments. `find` does too, after `-exec`.
-    const WRAPPERS: &[&str] = &[
-        "bun x",
-        "bundle exec",
-        "bunx",
+    /// Words that only a shell understands, and programs that run what is in their arguments.
+    const NOT_PLAIN: &[&str] = &[
+        "!",
+        ".",
+        "[[",
+        "builtin",
         "busybox",
         "caffeinate",
+        "case",
         "command",
+        "coproc",
+        "do",
         "doas",
+        "done",
+        "elif",
+        "else",
         "env",
+        "esac",
+        "eval",
         "exec",
+        "fi",
+        "flock",
+        "for",
+        "function",
+        "if",
         "ionice",
         "nice",
         "nohup",
-        "npm exec|x",
-        "npx",
+        "osascript",
         "parallel",
+        "popd",
+        "script",
+        "select",
+        "setsid",
+        "source",
+        "stdbuf",
+        "su",
+        "sudo",
+        "then",
+        "time",
+        "timeout",
+        "trap",
+        "until",
+        "watch",
+        "while",
+        "xargs",
+    ];
+
+    const SHELLS: &[&str] = &["bash", "dash", "fish", "ksh", "sh", "zsh"];
+
+    /// Programs of a project's packages. The program they start is one of their arguments.
+    const RUNNERS: &[&str] = &[
+        "bun x",
+        "bundle exec",
+        "bunx",
+        "npm exec|explore|x",
+        "npx",
         "pipenv run",
         "pipx run",
         "pnpm dlx|exec",
@@ -843,19 +1040,12 @@ mod shell {
         "poetry run",
         "python",
         "python3",
-        "setsid",
-        "stdbuf",
-        "sudo",
-        "time",
-        "timeout",
         "uv run",
         "uvx",
-        "xargs",
         "yarn dlx|exec",
     ];
 
-    /// Pushing, publishing, writing to other people and changing a branch or another ref.
-    /// `read_git` adds the git commands that only sometimes do.
+    /// Pushing, publishing and writing to other people.
     const OUTWARD: &[&str] = &[
         "bun publish",
         "cargo owner|publish|yank",
@@ -871,10 +1061,6 @@ mod shell {
         "gh release create|delete|edit|upload",
         "gh repo archive|create|delete|edit|rename|sync",
         "gh workflow run",
-        "git am|cherry-pick|commit|fast-import|filter-branch|filter-repo|merge|pull|push|rebase",
-        "git http-push|reset|revert|send-email|send-pack|update-ref",
-        "git lfs|subtree push",
-        "git svn dcommit",
         "glab mr create|merge",
         "hatch publish",
         "helm push",
@@ -894,467 +1080,251 @@ mod shell {
         "yarn publish",
     ];
 
-    const MAILERS: &[&str] = &[
-        "mail", "mailx", "msmtp", "mutt", "neomutt", "sendmail", "ssmtp", "swaks",
+    /// Programs that do nothing but send mail or move money.
+    const ONLY_OUTWARD: &[&str] = &[
+        "mail", "mailx", "msmtp", "mutt", "neomutt", "sendmail", "ssmtp", "stripe", "swaks",
     ];
 
+    /// The git commands that change nothing. Moon does the rest itself, and the person pushes.
+    const GIT_READS: &[&str] = &[
+        "git blame|describe|diff|fetch|grep|log|ls-files|ls-remote|ls-tree|merge-base",
+        "git branch --contains|--list|--merged|--no-merged|--show-current",
+        "git rev-list|rev-parse|shortlog|show|status",
+        "git stash|worktree list",
+        "git tag --list|-l",
+    ];
+
+    #[derive(Default)]
     pub struct Reading {
         /// One of the commands of `PP-10` is in there.
-        pub forbidden: bool,
-        pub understood: bool,
-        commands: usize,
-    }
-
-    impl Reading {
-        /// One command, with nothing left to guess.
-        pub fn is_simple(&self) -> bool {
-            self.understood && self.commands == 1
-        }
+        pub is_outward: bool,
+        /// Nobody can say what it does, or it names a place outside the folders of the run.
+        pub is_unclear: bool,
+        /// One command, and nothing else on the line.
+        pub is_single: bool,
     }
 
     pub fn read(command: &str, argv: Option<&[String]>, cwd: &Path, roots: &[&Path]) -> Reading {
-        let mut reader = Reader {
-            reading: Reading {
-                forbidden: false,
-                understood: true,
-                commands: 0,
-            },
-            cwd: Some(cwd.to_path_buf()),
-            roots,
-            depth: 0,
-            programs: 0,
+        let line = read_line(command)
+            // What runs is `argv`, and the person is shown `command`.
+            .filter(|line| argv.is_none_or(|argv| line.commands == [argv]))
+            .and_then(|line| match line.commands.as_slice() {
+                [words] => match script_of(words) {
+                    Some(script) => read_line(script),
+                    None => Some(line),
+                },
+                _ => Some(line),
+            });
+        let Some(line) = line else {
+            return Reading {
+                is_unclear: true,
+                ..Reading::default()
+            };
         };
-        match argv {
-            Some(argv) => {
-                let words = argv.iter().map(|text| Word {
-                    text: text.clone(),
-                    is_known: true,
-                });
-                reader.command(&words.collect::<Vec<_>>());
+        let mut reading = Reading {
+            is_single: line.is_single,
+            ..Reading::default()
+        };
+        let mut folders = vec![cwd.to_path_buf()];
+        for words in &line.commands {
+            let start = words.iter().take_while(|word| is_assignment(word)).count();
+            reading.is_single &= start == 0;
+            let command = &words[start..];
+            reading.is_outward |= is_outward(command);
+            // Tools of the system lie elsewhere, and are named by their full path.
+            let is_local = |program: &String| program.contains('/') && !program.starts_with('/');
+            let first = usize::from(!command.first().is_some_and(is_local));
+            reading.is_unclear |= !is_plain(command)
+                || command
+                    .iter()
+                    .skip(first)
+                    .chain(&words[..start])
+                    .any(|word| leads_out(word, &folders, roots));
+            if let [program, folder, ..] = command
+                && matches!(program.as_str(), "cd" | "pushd")
+            {
+                reading.is_unclear |= folders.len() > 1;
+                // A pipe or a failure may keep the shell where it was, so both count.
+                folders.extend(real_path(&cwd.join(folder)));
             }
-            None => reader.script(command),
         }
-        reader.reading
+        reading.is_unclear |= line.commands.is_empty();
+        reading.is_single &= !reading.is_unclear;
+        reading
     }
 
-    struct Word {
-        text: String,
-        /// `false` when the shell would put something else in its place.
-        is_known: bool,
-    }
-
-    #[derive(Default)]
     struct Line {
-        words: Vec<Word>,
-        word: Option<Word>,
-        /// The next word is the file of a `>` or `<`.
-        is_target: bool,
+        commands: Vec<Vec<String>>,
+        is_single: bool,
     }
 
-    impl Line {
-        fn end_word(&mut self) {
-            if let Some(word) = self.word.take()
-                && !std::mem::take(&mut self.is_target)
-            {
-                self.words.push(word);
+    /// `None` as soon as a character could mean more than itself.
+    fn read_line(text: &str) -> Option<Line> {
+        let mut commands = vec![Vec::new()];
+        let mut is_single = true;
+        let mut word: Option<String> = None;
+        let mut rest = text;
+        loop {
+            if word.is_none() {
+                rest = after_quiet_redirection(rest).unwrap_or(rest);
             }
-        }
-
-        fn take(&mut self) -> Vec<Word> {
-            self.end_word();
-            std::mem::take(self).words
-        }
-    }
-
-    struct Reader<'a> {
-        reading: Reading,
-        /// `None` once a `cd` led somewhere unknown.
-        cwd: Option<PathBuf>,
-        roots: &'a [&'a Path],
-        depth: usize,
-        programs: usize,
-    }
-
-    /// Where a program could start in the words of a command.
-    struct Place<'a> {
-        words: &'a [Word],
-        /// `false` when this can also be the value of the option before it.
-        is_certain: bool,
-    }
-
-    type Characters<'a> = std::iter::Peekable<std::str::Chars<'a>>;
-
-    impl Reader<'_> {
-        fn script(&mut self, text: &str) {
-            let characters = &mut text.chars().peekable();
-            while self.nest(characters) {
-                // A bracket that nothing opened, as in `case`.
-                self.reading.understood = false;
-            }
-        }
-
-        /// A `$(…)`, `(…)` or `<(…)`, after its opening bracket. What it does to the folder ends
-        /// with it.
-        fn group(&mut self, characters: &mut Characters<'_>) {
-            let cwd = self.cwd.clone();
-            self.reading.understood &= self.nest(characters);
-            self.cwd = cwd;
-        }
-
-        fn nest(&mut self, characters: &mut Characters<'_>) -> bool {
-            if self.depth == DEPTH_LIMIT {
-                self.give_up(characters);
-                return false;
-            }
-            self.depth += 1;
-            let is_closed = self.list(characters);
-            self.depth -= 1;
-            is_closed
-        }
-
-        fn give_up(&mut self, characters: &mut Characters<'_>) {
-            self.reading.understood = false;
-            characters.for_each(drop);
-        }
-
-        /// Commands up to a closing bracket, or up to the end, which gives `false`.
-        fn list(&mut self, characters: &mut Characters<'_>) -> bool {
-            let mut line = Line::default();
-            let mut is_closed = false;
-            while let Some(character) = characters.next() {
-                match character {
-                    ' ' | '\t' | '\r' => line.end_word(),
-                    '#' if line.word.is_none() => {
-                        while characters.next_if(|next| *next != '\n').is_some() {}
-                    }
-                    '&' if characters.peek() == Some(&'>') => line.end_word(),
-                    '\n' | ';' | '&' | '|' => self.command(&line.take()),
-                    '(' => {
-                        self.command(&line.take());
-                        self.group(characters);
-                    }
-                    ')' => {
-                        is_closed = true;
-                        break;
-                    }
-                    '<' | '>' => {
-                        // The number in `2>` is not an argument.
-                        line.word.take_if(|word| word.text.parse::<u32>().is_ok());
-                        line.end_word();
-                        if characters.next_if_eq(&'(').is_some() {
-                            self.group(characters);
-                            continue;
-                        }
-                        let mut arrow = String::from(character);
-                        while let Some(next) =
-                            characters.next_if(|next| matches!(next, '<' | '>' | '&' | '|'))
-                        {
-                            arrow.push(next);
-                        }
-                        if arrow == "<<" {
-                            // Text follows, and nothing here looks for the word that ends it.
-                            self.give_up(characters);
-                        }
-                        line.is_target = true;
-                    }
-                    _ => {
-                        let word = line.word.get_or_insert_with(|| Word {
-                            text: String::new(),
-                            is_known: true,
-                        });
-                        self.in_word(character, characters, word);
-                    }
-                }
-            }
-            self.command(&line.take());
-            is_closed
-        }
-
-        fn in_word(&mut self, character: char, characters: &mut Characters<'_>, word: &mut Word) {
+            let mut characters = rest.chars();
+            let Some(character) = characters.next() else {
+                break;
+            };
+            rest = characters.as_str();
             match character {
-                '\'' => loop {
-                    match characters.next() {
-                        Some('\'') => break,
-                        Some(character) => word.text.push(character),
-                        None => {
-                            self.reading.understood = false;
-                            break;
+                ' ' | '\t' | '\n' | ';' | '&' | '|' => {
+                    commands.last_mut()?.extend(word.take());
+                    if !matches!(character, ' ' | '\t') {
+                        is_single = false;
+                        commands.push(Vec::new());
+                    }
+                }
+                '\'' => {
+                    let (quoted, after) = rest.split_once('\'')?;
+                    word.get_or_insert_default().push_str(quoted);
+                    rest = after;
+                }
+                '"' => {
+                    let word = word.get_or_insert_default();
+                    let mut characters = rest.chars();
+                    loop {
+                        match characters.next()? {
+                            '"' => break,
+                            '$' | '`' => return None,
+                            '\\' => match characters.next()? {
+                                '\n' => return None,
+                                next if "$`\"\\".contains(next) => word.push(next),
+                                next => word.extend(['\\', next]),
+                            },
+                            next => word.push(next),
                         }
                     }
-                },
-                '"' => loop {
-                    match characters.next() {
-                        Some('"') => break,
-                        Some('\\') => match characters.next() {
-                            Some('\n') => {}
-                            Some(next) => {
-                                if !matches!(next, '$' | '`' | '"' | '\\') {
-                                    word.text.push('\\');
-                                }
-                                word.text.push(next);
-                            }
-                            None => self.reading.understood = false,
-                        },
-                        Some(character @ ('$' | '`')) => {
-                            self.expansion(character, characters, word);
-                        }
-                        Some(character) => word.text.push(character),
-                        None => {
-                            self.reading.understood = false;
-                            break;
-                        }
-                    }
-                },
-                '\\' => match characters.next() {
-                    Some('\n') => {}
-                    Some(next) => word.text.push(next),
-                    None => self.reading.understood = false,
-                },
-                '$' | '`' => self.expansion(character, characters, word),
-                '{' if characters
-                    .peek()
-                    .is_some_and(|next| !next.is_whitespace() && *next != '}') =>
-                {
-                    word.is_known = false;
-                    word.text.push('{');
+                    rest = characters.as_str();
                 }
-                _ => word.text.push(character),
+                // Here `=` names a program in zsh and `~` a home directory.
+                '=' | '~' if word.is_none() => return None,
+                '~' if word.as_ref()?.ends_with(['=', ':']) => return None,
+                _ if character.is_alphanumeric() || "_@%+=:,./^~-".contains(character) => {
+                    word.get_or_insert_default().push(character);
+                }
+                _ => return None,
             }
         }
+        commands.last_mut()?.extend(word);
+        commands.retain(|words| !words.is_empty());
+        Some(Line {
+            commands,
+            is_single,
+        })
+    }
 
-        fn expansion(&mut self, character: char, characters: &mut Characters<'_>, word: &mut Word) {
-            word.is_known = false;
-            if character == '`' {
-                let mut script = String::new();
-                loop {
-                    match characters.next() {
-                        Some('`') => break,
-                        Some('\\') => script.extend(characters.next()),
-                        Some(character) => script.push(character),
-                        None => {
-                            self.reading.understood = false;
-                            break;
-                        }
-                    }
-                }
-                let cwd = self.cwd.clone();
-                self.script(&script);
-                self.cwd = cwd;
-            } else if characters.next_if_eq(&'(').is_some() {
-                self.group(characters);
-            } else {
-                word.text.push('$');
-            }
-        }
+    /// `2>&1` and `>/dev/null` change no file.
+    fn after_quiet_redirection(text: &str) -> Option<&str> {
+        let arrow = text.strip_prefix(['1', '2']).unwrap_or(text);
+        let rest = [">&1", ">&2", ">/dev/null", "> /dev/null"]
+            .iter()
+            .find_map(|redirection| arrow.strip_prefix(redirection))?;
+        let ends_there = rest.is_empty() || rest.starts_with([' ', '\t', '\n', ';', '&', '|']);
+        ends_there.then_some(rest)
+    }
 
-        fn command(&mut self, mut words: &[Word]) {
-            while let [first, rest @ ..] = words
-                && (is_assignment(&first.text) || KEYWORDS.contains(&first.text.as_str()))
-            {
-                words = rest;
-            }
-            if words.is_empty() {
-                return;
-            }
-            self.reading.commands += 1;
-            let mut places = vec![Place {
-                words,
-                is_certain: true,
-            }];
-            let mut seen = HashSet::new();
-            while let Some(place) = places.pop() {
-                if !seen.insert((place.words.len(), place.is_certain)) {
-                    continue;
-                }
-                if self.programs == PROGRAM_LIMIT {
-                    self.reading.understood = false;
-                    return;
-                }
-                self.programs += 1;
-                self.program(&place);
-                self.wrapped(place.words, &mut places);
-            }
-        }
+    /// Codex sends every command as `/bin/zsh -lc '<script>'`. Takes off this one layer only.
+    fn script_of(words: &[String]) -> Option<&str> {
+        let [shell, option, script] = words else {
+            return None;
+        };
+        let (folder, name) = shell.rsplit_once('/')?;
+        let is_shell = ["bash", "sh", "zsh"].contains(&name)
+            && ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"].contains(&folder);
+        (is_shell && ["-c", "-lc"].contains(&option.as_str())).then_some(script)
+    }
 
-        /// The commands in the arguments of a program that runs them.
-        fn wrapped<'a>(&mut self, words: &'a [Word], places: &mut Vec<Place<'a>>) {
-            let Some((first, arguments)) = words.split_first() else {
-                return;
-            };
-            if program_name(first) == "find" {
-                let commands = arguments.iter().enumerate().filter(|(_, word)| {
-                    matches!(word.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
-                });
-                places.extend(commands.map(|(index, _)| Place {
-                    words: &arguments[index + 1..],
-                    is_certain: true,
-                }));
-                return;
-            }
-            let arguments = after_any(WRAPPERS, words).unwrap_or_default();
-            // What `python -c` takes is not for a shell.
-            let takes_lines = !program_name(first).starts_with("python");
-            let mut may_be_value = false;
-            for (index, word) in arguments.iter().enumerate() {
-                let text = word.text.as_str();
-                // `env -S 'a b'` and `npx --call='a b'` take a whole command line in one word.
-                let line = if let Some(line) = text.strip_prefix("-S") {
-                    line
-                } else if text.starts_with('-') {
-                    text.split_once('=').map_or("", |(_, value)| value)
-                } else {
-                    text
-                };
-                if takes_lines && line.contains(char::is_whitespace) && !is_assignment(text) {
-                    self.nested(line, word.is_known);
-                } else if text.starts_with('-') {
-                    may_be_value = text != "--" && !text.contains('=');
-                    continue;
-                } else if !word.is_known {
-                    self.reading.understood = false;
-                    continue;
-                } else if is_assignment(text)
-                    || text.starts_with(|first: char| first.is_ascii_digit())
-                {
-                    // A variable for `env`, or the time for `timeout`.
-                    may_be_value = false;
-                    continue;
-                } else {
-                    places.push(Place {
-                        words: &arguments[index..],
-                        is_certain: !may_be_value,
-                    });
-                }
-                if !std::mem::take(&mut may_be_value) {
-                    break;
-                }
-            }
-        }
-
-        fn program(&mut self, place: &Place<'_>) {
-            let [first, arguments @ ..] = place.words else {
-                return;
-            };
-            self.reading.understood &= first.is_known;
-            let name = program_name(first);
-            // A folder can have this name too, so the word alone says little.
-            let is_mailer = MAILERS.contains(&name.as_str())
-                && (first.text.starts_with('/') || !first.text.contains('/'));
-            self.reading.understood &= !is_mailer || place.is_certain;
-            let is_dangerous = is_mailer && place.is_certain
-                || after_any(OUTWARD, place.words).is_some()
-                || match name.as_str() {
-                    "git" => changes_a_ref(arguments),
-                    "find" => self.find_deletes_outside(arguments),
-                    "rm" | "rmdir" | "unlink" | "shred" | "trash" | "mv" => {
-                        self.any_outside(arguments)
-                    }
-                    _ => false,
-                };
-            self.reading.forbidden |= is_dangerous;
-            match name.as_str() {
-                "cd" | "pushd" => {
-                    self.cwd = match arguments {
-                        [folder] if folder.is_known && !folder.text.starts_with(['-', '~']) => self
-                            .cwd
-                            .as_ref()
-                            .and_then(|cwd| real_path(&cwd.join(&folder.text))),
-                        _ => None,
-                    };
-                }
-                "eval" => {
-                    let script = arguments
-                        .iter()
-                        .map(|word| word.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    self.nested(&script, arguments.iter().all(|word| word.is_known));
-                }
-                name if SHELLS.contains(&name) => {
-                    let option = arguments.iter().position(|word| {
-                        word.text.starts_with('-')
-                            && !word.text.starts_with("--")
-                            && word.text.contains('c')
-                    });
-                    let script = option.and_then(|option| {
-                        arguments[option + 1..]
-                            .iter()
-                            .find(|word| !word.text.starts_with(['-', '+']))
-                    });
-                    match script {
-                        Some(script) => self.nested(&script.text, script.is_known),
-                        // It runs a file, or what it reads.
-                        None => self.reading.understood = false,
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        /// The shell that runs `script` is not a command of its own.
-        fn nested(&mut self, script: &str, is_known: bool) {
-            self.reading.understood &= is_known;
-            self.reading.commands = self.reading.commands.saturating_sub(1);
-            self.script(script);
-        }
-
-        fn find_deletes_outside(&mut self, arguments: &[Word]) -> bool {
-            let deletes = arguments
+    fn is_plain(words: &[String]) -> bool {
+        let Some((program, arguments)) = words.split_first() else {
+            return true;
+        };
+        let name = program_name(program);
+        let starts_with = |starts: &[&str]| {
+            arguments
                 .iter()
-                .any(|word| word.text == "-delete" || program_name(word) == "rm");
-            // How to follow links comes before the folders, and the conditions after them.
-            let is_early = |word: &&Word| {
-                matches!(word.text.as_str(), "-H" | "-L" | "-P") || word.text.starts_with("-O")
-            };
-            let start = arguments.iter().take_while(is_early).count();
-            let folders = arguments[start..]
-                .iter()
-                .take_while(|word| !word.text.starts_with(['-', '(', '!']))
-                .count();
-            deletes && self.any_outside(&arguments[start..start + folders])
-        }
+                .any(|word| starts.iter().any(|start| word.starts_with(start)))
+        };
+        let runs_a_line = !name.starts_with("python")
+            && after_any(RUNNERS, words).is_some()
+            && starts_with(&["-c", "--call", "--shell-mode"]);
+        !NOT_PLAIN.contains(&name.as_str())
+            && !runs_a_line
+            && !(SHELLS.contains(&name.as_str()) && starts_with(&["-", "+"]))
+            && !(name == "find" && starts_with(&["-delete", "-exec", "-fls", "-fprint", "-ok"]))
+            && !(matches!(name.as_str(), "cd" | "pushd")
+                && !matches!(arguments, [folder] if !folder.starts_with(['-', '+'])))
+    }
 
-        /// Whether one of the paths leads out of the folders of this run, or into `.git`.
-        fn any_outside(&mut self, arguments: &[Word]) -> bool {
-            let mut only_paths = false;
-            let mut found = false;
-            for word in arguments {
-                if !only_paths && word.text.starts_with('-') {
-                    only_paths = word.text == "--";
-                    continue;
-                }
-                if word.text.starts_with('~') {
-                    found = true;
-                    continue;
-                }
-                let path = self
-                    .cwd
-                    .as_ref()
-                    .filter(|_| word.is_known)
-                    .and_then(|cwd| real_entry(&cwd.join(&word.text)));
-                match path {
-                    Some(path) => {
-                        found |= !self.roots.iter().any(|root| path.starts_with(root))
+    fn is_outward(words: &[String]) -> bool {
+        let runs = |words: &[String]| {
+            after_any(OUTWARD, words).is_some()
+                || words.len() > 1 && program_name(&words[0]) == "git" && !only_reads(words)
+        };
+        let Some((program, arguments)) = words.split_first() else {
+            return false;
+        };
+        // A folder can have the name of a mailer too.
+        let is_a_path = program.contains('/') && !program.starts_with('/');
+        runs(words)
+            || !is_a_path && ONLY_OUTWARD.contains(&program_name(program).as_str())
+            || after_any(RUNNERS, words).is_some()
+                && (0..arguments.len()).any(|start| runs(&arguments[start..]))
+    }
+
+    /// The command comes right after `git`, because an option before it can change its meaning.
+    fn only_reads(words: &[String]) -> bool {
+        let is_read = GIT_READS.iter().any(|rule| {
+            let names = rule.split(' ').map(|names| names.split('|'));
+            names
+                .zip(words)
+                .skip(1)
+                .all(|(mut names, word)| names.any(|name| name == word))
+                && words.len() >= rule.split(' ').count()
+        });
+        let talks = ["fetch", "grep", "ls-remote"].contains(&words[1].as_str());
+        is_read
+            && words[2..].iter().all(|word| {
+                // These write a file, start a program or name a ref to change.
+                !word.starts_with("--ou")
+                    && !word.starts_with("--ext")
+                    && !(talks && word.starts_with(['-', '+']))
+                    && !(words[1] == "fetch" && word.contains(':'))
+            })
+    }
+
+    /// Whether one of the paths in `word` lies outside the folders of this run, or in `.git`.
+    /// Nothing that a Studio does outside the sandbox needs one.
+    fn leads_out(word: &str, folders: &[PathBuf], roots: &[&Path]) -> bool {
+        if word.contains("://") {
+            return word.contains("file:");
+        }
+        let is_option = word.starts_with('-') && !word.starts_with("--");
+        // `-C../other` has its value in the same word.
+        let value = word.char_indices().nth(2).filter(|_| is_option);
+        word.split(['=', ':', ','])
+            .chain(value.map(|(start, _)| &word[start..]))
+            // Too long for the name of a file, so it is some other text.
+            .filter(|path| Path::new(path).iter().all(|part| part.len() < 256))
+            .any(|path| {
+                folders.iter().any(|folder| {
+                    real_path(&folder.join(path)).is_none_or(|path| {
+                        !roots.iter().any(|root| path.starts_with(root))
                             || path
                                 .iter()
-                                .any(|part| folded(&part.to_string_lossy()) == ".git");
-                    }
-                    None => self.reading.understood = false,
-                }
-            }
-            found
-        }
+                                .any(|part| folded(&part.to_string_lossy()) == ".git")
+                    })
+                })
+            })
     }
 
-    /// Like `real_path`, but a link at the end stays: deleting it leaves its target alone.
-    fn real_entry(path: &Path) -> Option<PathBuf> {
-        match (path.parent(), path.file_name()) {
-            (Some(parent), Some(name)) => Some(real_path(parent)?.join(name)),
-            _ => real_path(path),
-        }
-    }
-
-    fn is_assignment(text: &str) -> bool {
+    pub fn is_assignment(text: &str) -> bool {
         text.split_once('=').is_some_and(|(name, _)| {
             !name.is_empty()
                 && !name.starts_with(|first: char| first.is_ascii_digit())
@@ -1364,13 +1334,13 @@ mod shell {
         })
     }
 
-    fn program_name(word: &Word) -> String {
-        folded(word.text.rsplit('/').next().unwrap_or_default())
+    fn program_name(word: &str) -> String {
+        folded(word.rsplit('/').next().unwrap_or_default())
     }
 
     /// What follows the first rule that `words` start with. A rule is the program and its
     /// subcommands, with `|` between alternatives.
-    fn after_any<'a>(rules: &[&str], words: &'a [Word]) -> Option<&'a [Word]> {
+    fn after_any<'a>(rules: &[&str], words: &'a [String]) -> Option<&'a [String]> {
         let (first, arguments) = words.split_first()?;
         let program = program_name(first);
         rules.iter().find_map(|rule| {
@@ -1382,8 +1352,8 @@ mod shell {
 
     fn after_subcommands<'a, 'b>(
         mut parts: impl Iterator<Item = &'b str> + Clone,
-        arguments: &'a [Word],
-    ) -> Option<&'a [Word]> {
+        arguments: &'a [String],
+    ) -> Option<&'a [String]> {
         let Some(names) = parts.next() else {
             return Some(arguments);
         };
@@ -1394,81 +1364,22 @@ mod shell {
     }
 
     /// The word that can be the subcommand, with what follows it. After an option there are two:
-    /// `-C` in `git -C folder push` takes a value and `--locked` in `cargo --locked publish` does
+    /// `-w` in `npm -w web publish` takes a value and `--locked` in `cargo --locked publish` does
     /// not.
-    fn subcommands(arguments: &[Word]) -> Vec<(&str, &[Word])> {
+    fn subcommands(arguments: &[String]) -> Vec<(&str, &[String])> {
         let mut found = Vec::new();
         let mut may_be_value = false;
         for (index, word) in arguments.iter().enumerate() {
             // `+nightly` picks a toolchain.
-            if word.text.starts_with(['-', '+']) {
-                may_be_value = word.text.starts_with('-') && !word.text.contains('=');
+            if word.starts_with(['-', '+']) {
+                may_be_value = word.starts_with('-') && !word.contains('=');
                 continue;
             }
-            found.push((word.text.as_str(), &arguments[index + 1..]));
+            found.push((word.as_str(), &arguments[index + 1..]));
             if !std::mem::take(&mut may_be_value) {
                 break;
             }
         }
         found
-    }
-
-    /// The git commands that change a ref in some of their forms and only read in others.
-    fn changes_a_ref(arguments: &[Word]) -> bool {
-        subcommands(arguments).into_iter().any(|(name, rest)| {
-            let has = |options: &[&str]| {
-                rest.iter()
-                    .any(|word| options.contains(&word.text.as_str()))
-            };
-            // Short options may be joined with each other and with their value.
-            let has_letter = |letters: &[char]| {
-                rest.iter().any(|word| {
-                    word.text
-                        .strip_prefix('-')
-                        .is_some_and(|text| !text.starts_with('-') && text.contains(letters))
-                })
-            };
-            let names = rest
-                .iter()
-                .map(|word| word.text.as_str())
-                .filter(|text| !text.starts_with('-'))
-                .collect::<Vec<_>>();
-            match name {
-                "branch" | "tag" => {
-                    has_letter(&['C', 'D', 'M', 'c', 'd', 'f', 'm', 'u'])
-                        || has(&[
-                            "--copy",
-                            "--delete",
-                            "--force",
-                            "--move",
-                            "--unset-upstream",
-                        ])
-                        || !names.is_empty()
-                            && !has(&[
-                                "-l",
-                                "-n",
-                                "-v",
-                                "--contains",
-                                "--format",
-                                "--list",
-                                "--merged",
-                                "--no-contains",
-                                "--no-merged",
-                                "--points-at",
-                                "--sort",
-                                "--verify",
-                            ])
-                }
-                "checkout" => has_letter(&['B', 'b']) || has(&["--orphan"]),
-                "fetch" => names.iter().skip(1).any(|name| name.contains(':')),
-                "stash" => !matches!(names.first(), Some(&("list" | "show"))),
-                "switch" => {
-                    has_letter(&['C', 'c']) || has(&["--create", "--force-create", "--orphan"])
-                }
-                "symbolic-ref" => names.len() > 1 || has(&["-d", "--delete"]),
-                "worktree" => names.first() != Some(&"list"),
-                _ => false,
-            }
-        })
     }
 }

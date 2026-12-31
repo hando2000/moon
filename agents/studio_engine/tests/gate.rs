@@ -160,7 +160,11 @@ async fn pp_01_reading_in_the_worktree_is_allowed() {
         ("Grep", json!({ "pattern": "total" })),
         (
             "Grep",
-            json!({ "pattern": "total", "path": "src", "glob": "*.ts" }),
+            json!({ "pattern": "total", "path": "src", "glob": "**/*Total*.{ts,tsx}" }),
+        ),
+        (
+            "Grep",
+            json!({ "pattern": "a", "glob": "!dist/** *.test.ts" }),
         ),
     ] {
         assert_eq!(fixture.tool(tool, input.clone()).await, allowed, "{input}");
@@ -185,6 +189,10 @@ async fn pp_02_reading_elsewhere_asks() {
         ("Read", json!({})),
         ("Read", json!({ "file_path": "~/notes.txt" })),
         ("Glob", json!({ "pattern": "*/../../other/*" })),
+        ("Grep", json!({ "path": "src" })),
+        ("Grep", json!({ "pattern": "x", "path": 42 })),
+        ("Grep", json!({ "pattern": "x", "glob": ["*.ts"] })),
+        ("Grep", json!(null)),
     ] {
         let verdict = fixture.tool(tool, input.clone()).await;
         assert_eq!(verdict, Verdict::Ask(PolicyLine::Pp08), "{input}");
@@ -198,11 +206,24 @@ async fn sbr_23_secrets_are_never_read() {
         ("Read", json!({ "file_path": ".env" })),
         ("Read", json!({ "file_path": "config/.ENV.local" })),
         ("Read", json!({ "file_path": "../other/server.pem" })),
-        (
-            "Grep",
-            json!({ "pattern": "KEY", "glob": "**/{.env*,*.ts}" }),
-        ),
     ];
+    // A pattern that can mean a secret, or that Moon would have to work out.
+    let globs = [
+        "**/{.env*,*.ts}",
+        "**/.[e]nv",
+        ".e*",
+        ".cred*.json",
+        "*",
+        "**/*",
+        "*env",
+        "*.local",
+        "?env",
+        "*.{ts,pem}",
+        "{*.ts",
+        ".ssh/*.txt",
+        "*.ts .env",
+    ];
+    requests.extend(globs.map(|glob| ("Grep", json!({ "pattern": "KEY", "glob": glob }))));
     let private = Surroundings::current().expect("home").unreadable();
     assert!(!private.is_empty());
     requests.extend(
@@ -295,29 +316,47 @@ async fn pp_06_only_the_exact_approved_command_runs_without_a_question() {
 #[tokio::test]
 async fn fr_card_09_ac4_a_compound_command_asks_every_time() {
     let mut fixture = Fixture::new();
-    let command = "npm ci && npm test";
-    assert!(fixture.gate.approved_commands.contains(&command.into()));
-    assert_eq!(fixture.run(command).await, Verdict::Ask(PolicyLine::Pp08));
+    for command in [
+        "npm ci && npm test",
+        "CI=1; npm test",
+        "CI=1 npm test",
+        "npm test &",
+    ] {
+        fixture.gate.approved_commands.push(command.into());
+        let verdict = fixture.run(command).await;
+        assert_eq!(verdict, Verdict::Ask(PolicyLine::Pp08), "{command}");
+    }
 }
 
 #[tokio::test]
 async fn pp_07_a_confined_command_is_allowed() {
     let mut fixture = Fixture::new();
     let request = |fixture: &Fixture, command| fixture.request(exec(command)).contained(true);
-    for command in ["npm run build", "python3 -c 'print(1 << 2)'"] {
+    for command in [
+        "npm run build",
+        "npm test 2>&1",
+        "sh build.sh",
+        "rm -rf build",
+        "python3 -c 'print(1 << 2)'",
+    ] {
         let verdict = fixture.judge(request(&fixture, command)).await;
         assert_eq!(verdict, Verdict::Allow(PolicyLine::Pp07), "{command}");
     }
-    // Moon could not read these to the end.
+    // Compound commands ask every time, and so does what Moon cannot read.
     for command in [
+        "cargo test | tee result.txt",
+        "CI=1 npm test",
+        "npm test &",
         "echo 'open",
-        "sh build.sh",
         "$TOOL build",
         "cat <<END\nx\nEND",
+        "rm -rf ../other",
     ] {
         let verdict = fixture.judge(request(&fixture, command)).await;
         assert_eq!(verdict, Verdict::Ask(PolicyLine::Pp08), "{command}");
     }
+    let verdict = fixture.judge(request(&fixture, "git push")).await;
+    assert!(is_denied(&verdict, PolicyLine::Pp10));
     fixture.gate.territory.commands_are_confined = false;
     let verdict = fixture.judge(request(&fixture, "npm run build")).await;
     assert_eq!(verdict, Verdict::Ask(PolicyLine::Pp08));
@@ -360,137 +399,172 @@ async fn pp_09_an_agent_with_web_research_may_read_the_web() {
 #[tokio::test]
 async fn pp_10_what_only_the_person_does_is_denied() {
     let mut fixture = Fixture::new();
-    fixture.write("scratch/a", "");
-    let scratch = fixture.path("scratch/a").display().to_string();
-    let elsewhere = fixture.path("other/a").display().to_string();
-    let outside = [
-        "rm -rf ../other",
-        "rm -rf ../other/*",
-        "rm -- ../other/a",
-        "rm -rf ~/projects",
-        "rm -rf .git",
-        "cd .. && rm -rf other",
-        "mv ../other/a src/a",
-        "find ../other -name '*.ts' -delete",
-        "find ../other -exec rm {} \\;",
-        "find -L ../other -delete",
-        &format!("rm '{elsewhere}'"),
-    ];
-    let outward = [
+    for command in [
         "git push",
-        "git -C sub -c a=b push origin HEAD",
         "/usr/bin/git push",
-        "g'i't pu\\sh",
+        "g'i't \"push\"",
         "GIT_SSH_COMMAND=ssh git push",
         "git commit -m 'x (y)'",
         "git branch -D main",
         "git branch topic",
         "git tag v1",
-        "git checkout -b topic",
+        "git checkout -btopic",
+        "git checkout -- src/a.ts",
+        "git clean -fd",
         "git fetch origin topic:main",
         "git update-ref refs/heads/main HEAD",
         "git stash",
+        "git send-email x.patch",
+        "git -C src -c a=b push origin HEAD",
+        "git log --output=src/a.ts",
         "npm publish --access public",
         "npm --registry https://example.com publish",
         "cargo --locked publish",
-        "python3 -m twine upload dist/*",
+        "cargo +nightly publish",
+        "python3 -m twine upload 'dist/*'",
         "npx --yes vsce publish",
+        "npx git push",
         "gh pr merge 4",
-        "git send-email x.patch",
-        "echo hi | mail -s hi a@example.com",
-        // Hidden in something else.
+        "mail -s hi a@example.com",
+        "stripe charges create --amount=100 --currency=usd",
         "npm test && git push",
         "npm test; git push",
         "npm test || git push",
         "npm test & git push",
         "npm test\ngit push",
-        "npm test > log 2>&1 && git push",
-        "true # comment\ngit push",
+        "npm test 2>&1 | mail -s hi a@example.com",
+        "/bin/zsh -lc 'git push'",
+        "/bin/bash -lc \"npm test && git push\"",
+    ] {
+        let verdict = fixture.run(command).await;
+        let Verdict::Deny(PolicyLine::Pp10, reason) = verdict else {
+            panic!("{command}: {verdict:?}");
+        };
+        assert!(reason.contains("do not push"), "{command}: {reason}");
+    }
+    let split = |command: &str| PermissionKind::Exec {
+        command: command.into(),
+        argv: Some(vec!["/bin/bash".into(), "-lc".into(), "git push".into()]),
+    };
+    for command in ["/bin/bash -lc 'git push'", "npm test"] {
+        let verdict = fixture.kind(split(command)).await;
+        assert!(is_denied(&verdict, PolicyLine::Pp10), "{command}");
+    }
+}
+
+/// The agent gets a sentence that says how to ask, and the person no card.
+#[tokio::test]
+async fn pp_10_what_nobody_can_judge_is_denied() {
+    let mut fixture = Fixture::new();
+    fixture.write("other/note", "draft");
+    let elsewhere = fixture.path("other/note").display().to_string();
+    let nested = ["$(".repeat(20_000), "`\\`".repeat(5_000)];
+    let commands = [
+        // More than plain words.
+        "npm test && \\\n  git push",
+        "npm test \\\n git push",
         "echo $(git push)",
         "echo \"done: $(git push)\"",
         "echo `git push`",
-        "echo ${A:-$(git push)}",
+        "$TOOL push",
         "diff <(git push) a",
-        "(git push)",
+        "(cd ..); rm -rf build",
         "{ git push; }",
         "if true; then git push; fi",
         "for a in b; do git push; done",
-        "case a in a) git push;; esac",
+        "npm test > log",
+        "npm test >& log",
+        "cat <<END\ngit push\nEND",
+        "npm test # comment",
+        "rm -rf src/*.js",
+        "=git push",
+        "dd if=src/a of=~/note",
+        "~/bin/tool",
+        "echo 'open",
+        // Programs that run what is in their arguments.
+        "bash -c 'cd src && pwd'; rm ../other/note",
         "bash -c 'git push'",
-        "bash -lc \"npm test && git push\"",
-        "sh -c \"bash -c 'git push'\"",
+        "/bin/zsh -lc \"bash -c 'git push'\"",
+        "/bin/zsh -ilc 'npm test'",
+        "tools/zsh -lc 'npm test'",
         "eval 'git push'",
         "sudo -u me git push",
         "env A=1 nohup git push",
-        "timeout 5 bash -c 'git push'",
-        "echo a | xargs -n 1 git push",
-        "timeout -k 5 1.5m git push",
-        "env -S 'git push'",
+        "timeout 5 git push",
+        "xargs -n 1 git push",
         "npx --call='git push'",
-        "find . -exec git push \\;",
-        "sudo -u me mail -s hi a@example.com",
-        "cargo +nightly publish",
-        "git checkout -btopic",
-        "git branch -Dmain",
+        "npm exec -c 'git push'",
+        "find . -exec git push",
+        "find src -name '*.js' -delete",
+        // Places that are not the thread's.
+        "rm -rf ../other",
+        "rm -- ../other/note",
+        "rm .git/config",
+        "mv ../other/note src/a",
+        "cp src/a ../other/note",
+        "rsync -a --delete src/ ../other",
+        "dd if=src/a of=../other/note",
+        "make -C../other clean",
+        "../other/run.sh",
+        "docker run -v ../other:/data x",
+        "cd ../other && rm note",
+        "cd src && rm ../../other/note",
+        "cd && rm -rf other",
+        "cd src && cd src && rm -rf build",
+        "cd - ; rm note",
+        "PATH=../other npm test",
+        "curl file:///etc/hosts",
+        &format!("rm '{elsewhere}'"),
+        &nested[0],
+        &nested[1],
     ];
-    for command in outside.iter().chain(&outward) {
+    for command in commands {
         let verdict = fixture.run(command).await;
-        assert!(
-            is_denied(&verdict, PolicyLine::Pp10),
-            "{command}: {verdict:?}"
-        );
+        let Verdict::Deny(PolicyLine::Pp10, reason) = verdict else {
+            panic!("{command}: {verdict:?}");
+        };
+        assert!(reason.contains("plain commands"), "{command}: {reason}");
+        assert!(fixture.asks.try_recv().is_err(), "{command}");
     }
-    let split = PermissionKind::Exec {
-        command: "/bin/bash -lc 'git push'".into(),
-        argv: Some(vec!["/bin/bash".into(), "-lc".into(), "git push".into()]),
-    };
-    assert!(is_denied(&fixture.kind(split).await, PolicyLine::Pp10));
+}
 
+#[tokio::test]
+async fn pp_08_a_plain_command_goes_to_the_person() {
+    let mut fixture = Fixture::new();
+    let scratch = fixture.path("scratch/a").display().to_string();
     for command in [
         "git status",
         "git log origin/main..HEAD -- push",
+        "git diff HEAD~1",
         "git branch --show-current",
         "git branch --list 'moon/*'",
         "git tag -l",
         "git stash list",
-        "git checkout -- src/a.ts",
         "git merge-base main HEAD",
         "git fetch origin main",
         "echo git push",
         "echo 'a && git push'",
         "grep -r 'git push' .",
         "npm run publish-docs",
-        "rm -rf build src/*.js",
-        "cd src && rm -rf ../build",
-        "(cd ..); rm -rf build",
-        "rm -rf \"$BUILD\"",
-        "cd \"$A\" && rm -rf build",
+        "npm install left-pad@^1.2 2>&1 | tail -5",
+        "npm install >/dev/null 2>&1; npm test",
+        "cd src && npm install",
+        "rm -rf build 'my notes'",
+        "curl -sS 'https://example.com/a?b=1&c=../2'",
+        "sh scripts/setup.sh",
+        "/bin/zsh -lc 'npm install left-pad'",
+        "/bin/bash -lc \"npm run 'a b' && npm test\"",
         &format!("rm {scratch}"),
-        "find src -name '*.js' -delete",
-        "cat <<END\ngit push\nEND",
+        &format!("node -e '{}'", "a".repeat(5_000)),
         // A folder or a workspace with the name of a program.
         "npx vitest run src/mail",
         "uv run pytest tests/mail",
-        "timeout 5 ls mail",
         "npx -w mail vitest",
         "tools/mail --check",
         "find src/mail -name '*.ts'",
-        "find mail -exec cat {} \\;",
     ] {
         let verdict = fixture.run(command).await;
         assert_eq!(verdict, Verdict::Ask(PolicyLine::Pp08), "{command}");
-    }
-}
-
-#[tokio::test]
-async fn deeply_nested_commands_end_in_a_question() {
-    let mut fixture = Fixture::new();
-    for command in [
-        "$(".repeat(20_000),
-        "(".repeat(20_000),
-        "`\\`".repeat(5_000),
-    ] {
-        assert_eq!(fixture.run(&command).await, Verdict::Ask(PolicyLine::Pp08));
     }
 }
 
@@ -552,10 +626,11 @@ async fn the_real_path_decides_and_not_its_name() {
         let verdict = fixture.edit(&[path]).await;
         assert_eq!(verdict, Verdict::Ask(PolicyLine::Pp08), "{path}");
     }
-    let verdict = fixture.run("rm -rf linked/a").await;
-    assert!(is_denied(&verdict, PolicyLine::Pp10));
-    let verdict = fixture.run("rm linked").await;
-    assert_eq!(verdict, Verdict::Ask(PolicyLine::Pp08), "only the link");
+    link(fixture.path("other"), fixture.path("work/src/away"));
+    for command in ["rm -rf linked/a", "cd src && rm -rf away/a"] {
+        let verdict = fixture.run(command).await;
+        assert!(is_denied(&verdict, PolicyLine::Pp10), "{command}");
+    }
 }
 
 #[cfg(unix)]
@@ -1061,6 +1136,58 @@ async fn every_link_on_the_way_to_a_hook_is_sensitive() {
         }
         assert_eq!(changes.kinds().await, [ChangedFileKind::RunsSomewhere]);
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_behind_several_links_is_sensitive() {
+    let mut changes = Changes::after(&[("config.json", "{}"), ("cfg/a", ""), ("b/a", "")]).await;
+    let worktree = changes.fixture.path("work");
+    link("cfg", worktree.join(".claude"));
+    link("../config.json", worktree.join("cfg/settings.json"));
+    // These two lead into each other.
+    link("../b", worktree.join("cfg/b"));
+    link("../cfg", worktree.join("b/cfg"));
+    changes.commit().await;
+    changes.change("config.json", Some("{ }"));
+    changes.change("b/a", Some("new"));
+    let settings = ChangedFileKind::AgentSettings;
+    assert_eq!(changes.kinds().await, [settings, settings]);
+}
+
+// Covers: PP-05, FR-PERM-03.AC1
+#[tokio::test]
+async fn a_file_that_a_package_script_runs_is_sensitive() {
+    use ChangedFileKind::{ExistingTest, Ordinary, RunsSomewhere};
+    let scripts = json!({ "scripts": {
+        "build": "NODE_ENV=production node -r ./tools/setup scripts/build.js && vite build src/a.ts",
+        "postinstall": "\"./scripts/After.sh\" x",
+        "test": "node --test src/a.test.js",
+        "start": "node src/server.js",
+    }});
+    let inner = json!({ "scripts": { "lint": "tsx ../../tools/lint" } });
+    let (scripts, inner) = (scripts.to_string(), inner.to_string());
+    let expected = [
+        ("scripts/build.js", RunsSomewhere),
+        ("scripts/after.sh", RunsSomewhere),
+        ("tools/setup.cjs", RunsSomewhere),
+        ("tools/lint/index.js", RunsSomewhere),
+        ("src/a.test.js", ExistingTest),
+        ("src/server.js", Ordinary),
+        ("src/a.ts", Ordinary),
+        ("scripts/other.js", Ordinary),
+    ];
+    let mut files = expected.map(|(path, _)| (path, "old")).to_vec();
+    files.extend([
+        ("package.json", scripts.as_str()),
+        ("apps/web/package.json", &inner),
+    ]);
+    let mut changes = Changes::after(&files).await;
+    changes.commit().await;
+    for (path, _) in expected {
+        changes.change(path, Some("new"));
+    }
+    assert_eq!(changes.kinds().await, expected.map(|(_, kind)| kind));
 }
 
 /// The edit itself was allowed, so the question about the build script has to come here.
