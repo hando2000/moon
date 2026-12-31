@@ -176,12 +176,17 @@ fn read_files(tool: &str, input: &Value, cwd: &Path, roots: &[&Path]) -> Option<
 fn may_name_a_secret(glob: &str) -> bool {
     /// What usually follows `.env`.
     const ENV_ENDINGS: &[&str] = &[
+        "backup",
+        "ci",
         "dev",
         "development",
+        "docker",
         "local",
+        "preview",
         "prod",
         "production",
         "staging",
+        "test",
     ];
     if glob.starts_with('!') {
         return false;
@@ -208,7 +213,8 @@ fn may_name_a_secret(glob: &str) -> bool {
                 || ending.is_some_and(|ending| {
                     ending
                         .strip_prefix('.')
-                        .is_none_or(|ending| ending.is_empty() || ENV_ENDINGS.contains(&ending))
+                        .and_then(|ending| ending.rsplit('.').next())
+                        .is_none_or(|last| last.is_empty() || ENV_ENDINGS.contains(&last))
                         || is_secret(&ending.into())
                 })
         })
@@ -795,8 +801,28 @@ fn names(path: &Path, links: &[(PathBuf, PathBuf)]) -> Option<Vec<PathBuf>> {
 fn scripts(root: &Path, tracked: &BTreeSet<PathBuf>) -> HashSet<PathBuf> {
     const STARTS_THE_APP: &[&str] = &["dev", "preview", "serve", "start"];
     const INTERPRETERS: &[&str] = &[
-        "bash", "bun", "deno", "jiti", "node", "perl", "php", "python", "python3", "ruby", "sh",
-        "ts-node", "tsx", "zsh",
+        "babel-node",
+        "bash",
+        "bun",
+        "dash",
+        "deno",
+        "esno",
+        "jiti",
+        "ksh",
+        "node",
+        "nodemon",
+        "perl",
+        "php",
+        "pwsh",
+        "python",
+        "python3",
+        "ruby",
+        "sh",
+        "ts-node",
+        "tsx",
+        "vite-node",
+        "zsh",
+        "zx",
     ];
     let mut found = HashSet::new();
     for manifest in tracked.iter().filter(|path| path.ends_with("package.json")) {
@@ -829,7 +855,12 @@ fn scripts(root: &Path, tracked: &BTreeSet<PathBuf>) -> HashSet<PathBuf> {
                     INTERPRETERS.contains(&word.rsplit('/').next().unwrap_or_default())
                 });
                 let count = if runs_a_file { words.len() } else { 1 };
-                for word in words.into_iter().take(count) {
+                // `--import=./setup.js` names a file too.
+                for word in words
+                    .into_iter()
+                    .take(count)
+                    .flat_map(|word| word.split('='))
+                {
                     let mut path = manifest.parent().map(Path::to_path_buf).unwrap_or_default();
                     for part in Path::new(word).components() {
                         match part {
@@ -838,7 +869,7 @@ fn scripts(root: &Path, tracked: &BTreeSet<PathBuf>) -> HashSet<PathBuf> {
                             _ => {}
                         }
                     }
-                    for ending in ["", ".js", ".cjs", ".mjs", ".ts", "/index.js"] {
+                    for ending in ["", ".js", ".cjs", ".mjs", ".ts", "/index.js", "/index.ts"] {
                         let path = format!("{}{ending}", path.display());
                         found.insert(folded_path(path.as_ref()));
                     }
@@ -972,76 +1003,120 @@ pub fn is_secret(path: &PathBuf) -> bool {
 /// unclear: a person could not judge it either. The sandbox keeps commands inside the worktree and
 /// off the network; this is only about the ones that ask to leave it.
 mod shell {
-    use std::path::{Path, PathBuf};
+    use std::path::{Component, Path, PathBuf};
 
     use super::{folded, real_path};
 
     /// Words that only a shell understands, and programs that run what is in their arguments.
     const NOT_PLAIN: &[&str] = &[
         "!",
+        "-",
         ".",
         "[[",
+        "alias",
+        "autoload",
         "builtin",
         "busybox",
         "caffeinate",
         "case",
+        "chroot",
         "command",
+        "compgen",
         "coproc",
+        "declare",
         "do",
         "doas",
         "done",
         "elif",
         "else",
+        "emulate",
+        "enable",
+        "end",
         "env",
         "esac",
         "eval",
         "exec",
+        "export",
         "fi",
+        "float",
         "flock",
         "for",
+        "foreach",
         "function",
+        "getln",
+        "gtimeout",
+        "hash",
         "if",
+        "integer",
         "ionice",
+        "jobs",
+        "let",
+        "local",
+        "mapfile",
         "nice",
+        "nocorrect",
+        "noglob",
         "nohup",
         "osascript",
         "parallel",
         "popd",
+        "private",
+        "read",
+        "readarray",
+        "readonly",
+        "repeat",
+        "sandbox-exec",
         "script",
         "select",
+        "set",
+        "setopt",
         "setsid",
+        "shopt",
         "source",
         "stdbuf",
+        "strace",
         "su",
         "sudo",
+        "taskset",
         "then",
         "time",
         "timeout",
+        "toybox",
         "trap",
+        "typeset",
+        "unset",
         "until",
         "watch",
         "while",
         "xargs",
+        "zmodload",
     ];
 
-    const SHELLS: &[&str] = &["bash", "dash", "fish", "ksh", "sh", "zsh"];
+    const SHELLS: &[&str] = &[
+        "ash", "bash", "csh", "dash", "fish", "ksh", "pwsh", "sh", "tcsh", "zsh",
+    ];
 
     /// Programs of a project's packages. The program they start is one of their arguments.
     const RUNNERS: &[&str] = &[
+        "arch",
         "bun x",
         "bundle exec",
         "bunx",
+        "corepack",
+        "dotenv",
+        "mise exec|x",
         "npm exec|explore|x",
         "npx",
+        "pdm run",
         "pipenv run",
         "pipx run",
         "pnpm dlx|exec",
         "pnpx",
         "poetry run",
         "python",
-        "python3",
         "uv run",
         "uvx",
+        "xcrun",
         "yarn dlx|exec",
     ];
 
@@ -1049,40 +1124,54 @@ mod shell {
     const OUTWARD: &[&str] = &[
         "bun publish",
         "cargo owner|publish|yank",
-        "docker push",
+        "changeset publish",
+        "docker|podman compose|image|manifest push",
+        "docker|podman push",
         "dotnet nuget push",
         "firebase deploy",
         "flit publish",
         "fly|flyctl deploy",
         "gem push|yank",
         "gh gist create|delete|edit",
-        "gh issue close|comment|create|delete|edit|reopen",
-        "gh pr close|comment|create|edit|merge|ready|reopen|review",
-        "gh release create|delete|edit|upload",
-        "gh repo archive|create|delete|edit|rename|sync",
+        "gh issue close|comment|create|delete|edit|lock|new|reopen|transfer",
+        "gh pr close|comment|create|edit|lock|merge|new|ready|reopen|review|update-branch",
+        "gh release create|delete|edit|new|upload",
+        "gh repo archive|create|delete|edit|new|rename|sync",
         "gh workflow run",
         "glab mr create|merge",
         "hatch publish",
         "helm push",
+        "lerna publish",
         "mvn deploy",
         "netlify deploy",
-        "npm|pnpm access|deprecate|dist-tag|owner|publish|unpublish",
+        "npm|pnpm access|author|deprecate|dist-tags|owner|pu|publish|unpublish",
         "ovsx publish",
         "pod trunk push",
-        "podman push",
         "poetry publish",
-        "twine upload",
+        "twine|-mtwine upload",
         "uv publish",
         "vercel deploy",
         "vsce publish",
         "wrangler deploy|publish",
+        "wrangler pages|versions deploy|publish",
         "yarn npm publish",
         "yarn publish",
     ];
 
     /// Programs that do nothing but send mail or move money.
     const ONLY_OUTWARD: &[&str] = &[
-        "mail", "mailx", "msmtp", "mutt", "neomutt", "sendmail", "ssmtp", "stripe", "swaks",
+        "git-push",
+        "git-send-email",
+        "git-send-pack",
+        "mail",
+        "mailx",
+        "msmtp",
+        "mutt",
+        "neomutt",
+        "sendmail",
+        "ssmtp",
+        "stripe",
+        "swaks",
     ];
 
     /// The git commands that change nothing. Moon does the rest itself, and the person pushes.
@@ -1130,11 +1219,19 @@ mod shell {
             let start = words.iter().take_while(|word| is_assignment(word)).count();
             reading.is_single &= start == 0;
             let command = &words[start..];
-            reading.is_outward |= is_outward(command);
+            // `GIT_DIR=a git status` is `git --git-dir=a status`.
+            reading.is_outward |= is_outward(command)
+                || command
+                    .first()
+                    .is_some_and(|word| program_name(word) == "git")
+                    && words[..start].iter().any(|word| word.starts_with("GIT_"));
             // Tools of the system lie elsewhere, and are named by their full path.
             let is_local = |program: &String| program.contains('/') && !program.starts_with('/');
             let first = usize::from(!command.first().is_some_and(is_local));
+            // In these zsh puts the path of `program` for `=program`.
+            let finds_a_program = |word: &String| word.contains("==") || word.contains(":=");
             reading.is_unclear |= !is_plain(command)
+                || words[..start].iter().any(finds_a_program)
                 || command
                     .iter()
                     .skip(first)
@@ -1143,7 +1240,13 @@ mod shell {
             if let [program, folder, ..] = command
                 && matches!(program.as_str(), "cd" | "pushd")
             {
-                reading.is_unclear |= folders.len() > 1;
+                // A shell takes `link/..` for the place of the link, and a program for the place
+                // above its target.
+                let goes_back = Path::new(folder)
+                    .components()
+                    .skip_while(|part| matches!(part, Component::ParentDir | Component::CurDir))
+                    .any(|part| part == Component::ParentDir);
+                reading.is_unclear |= folders.len() > 1 || goes_back;
                 // A pipe or a failure may keep the shell where it was, so both count.
                 folders.extend(real_path(&cwd.join(folder)));
             }
@@ -1174,6 +1277,8 @@ mod shell {
             };
             rest = characters.as_str();
             match character {
+                // `git &>/dev/null push` is one command in bash and two in sh.
+                '&' if rest.starts_with('>') => return None,
                 ' ' | '\t' | '\n' | ';' | '&' | '|' => {
                     commands.last_mut()?.extend(word.take());
                     if !matches!(character, ' ' | '\t') {
@@ -1203,8 +1308,8 @@ mod shell {
                     }
                     rest = characters.as_str();
                 }
-                // Here `=` names a program in zsh and `~` a home directory.
-                '=' | '~' if word.is_none() => return None,
+                // Here `=` names a program in zsh and `~` a home directory, also after `''`.
+                '=' | '~' if word.as_ref().is_none_or(String::is_empty) => return None,
                 '~' if word.as_ref()?.ends_with(['=', ':']) => return None,
                 _ if character.is_alphanumeric() || "_@%+=:,./^~-".contains(character) => {
                     word.get_or_insert_default().push(character);
@@ -1251,12 +1356,25 @@ mod shell {
                 .iter()
                 .any(|word| starts.iter().any(|start| word.starts_with(start)))
         };
+        // Short options can share one dash, as in `npx -yc`.
+        let has_short_c = arguments.iter().any(|word| {
+            let letters = word.split('=').next().unwrap_or_default();
+            letters.strip_prefix('-').is_some_and(|letters| {
+                letters.contains('c') && letters.chars().all(|letter| letter.is_ascii_alphabetic())
+            })
+        });
         let runs_a_line = !name.starts_with("python")
             && after_any(RUNNERS, words).is_some()
-            && starts_with(&["-c", "--call", "--shell-mode"]);
+            && (has_short_c || starts_with(&["-c", "--call", "---", "--shell-mode"]));
         !NOT_PLAIN.contains(&name.as_str())
             && !runs_a_line
-            && !(SHELLS.contains(&name.as_str()) && starts_with(&["-", "+"]))
+            // Without a file it runs what it is sent.
+            && !(SHELLS.contains(&name.as_str())
+                && (arguments.is_empty() || starts_with(&["-", "+"])))
+            // These take the name of a variable, and a name can hold a command.
+            && !(["[", "printf", "test"].contains(&name.as_str()) && starts_with(&["-v"]))
+            && !(["fd", "fdfind"].contains(&name.as_str())
+                && starts_with(&["-x", "-X", "--exec"]))
             && !(name == "find" && starts_with(&["-delete", "-exec", "-fls", "-fprint", "-ok"]))
             && !(matches!(name.as_str(), "cd" | "pushd")
                 && !matches!(arguments, [folder] if !folder.starts_with(['-', '+'])))
@@ -1267,15 +1385,19 @@ mod shell {
             after_any(OUTWARD, words).is_some()
                 || words.len() > 1 && program_name(&words[0]) == "git" && !only_reads(words)
         };
+        let is_a_path = |word: &String| word.contains('/') && !word.starts_with('/');
         let Some((program, arguments)) = words.split_first() else {
             return false;
         };
-        // A folder can have the name of a mailer too.
-        let is_a_path = program.contains('/') && !program.starts_with('/');
+        // A folder can have the name of one of these programs too.
         runs(words)
-            || !is_a_path && ONLY_OUTWARD.contains(&program_name(program).as_str())
-            || after_any(RUNNERS, words).is_some()
-                && (0..arguments.len()).any(|start| runs(&arguments[start..]))
+            || !is_a_path(program) && ONLY_OUTWARD.contains(&program_name(program).as_str())
+            || (after_any(RUNNERS, words).is_some() || after_any(&["pnpm|yarn"], words).is_some())
+                && (0..arguments.len()).any(|start| {
+                    let is_folder =
+                        is_a_path(&arguments[start]) && program_name(&arguments[start]) == "git";
+                    !is_folder && runs(&arguments[start..])
+                })
     }
 
     /// The command comes right after `git`, because an option before it can change its meaning.
@@ -1296,46 +1418,87 @@ mod shell {
                     && !word.starts_with("--ext")
                     && !(talks && word.starts_with(['-', '+']))
                     && !(words[1] == "fetch" && word.contains(':'))
+                    // Takes `--list` or `--show-current` back, and then a name is a new branch.
+                    && !(words[1] == "branch"
+                        && (word.starts_with("--no-l") || word.starts_with("--no-s")))
             })
     }
 
     /// Whether one of the paths in `word` lies outside the folders of this run, or in `.git`.
     /// Nothing that a Studio does outside the sandbox needs one.
     fn leads_out(word: &str, folders: &[PathBuf], roots: &[&Path]) -> bool {
-        if word.contains("://") {
-            return word.contains("file:");
+        // An address is not a path, but what stands around it can be one.
+        let mut around = String::new();
+        let mut rest = word;
+        while let Some((before, after)) = rest.split_once("://") {
+            let start = before
+                .rfind(|character: char| !character.is_ascii_alphanumeric())
+                .map_or(0, |index| index + 1);
+            if folded(&before[start..]) == "file" {
+                return true;
+            }
+            around.push_str(&before[..start]);
+            rest = &after[after.find([' ', ',', '\n']).unwrap_or(after.len())..];
         }
-        let is_option = word.starts_with('-') && !word.starts_with("--");
-        // `-C../other` has its value in the same word.
-        let value = word.char_indices().nth(2).filter(|_| is_option);
-        word.split(['=', ':', ','])
-            .chain(value.map(|(start, _)| &word[start..]))
-            // Too long for the name of a file, so it is some other text.
-            .filter(|path| Path::new(path).iter().all(|part| part.len() < 256))
-            .any(|path| {
-                folders.iter().any(|folder| {
-                    real_path(&folder.join(path)).is_none_or(|path| {
-                        !roots.iter().any(|root| path.starts_with(root))
-                            || path
-                                .iter()
-                                .any(|part| folded(&part.to_string_lossy()) == ".git")
-                    })
+        around.push_str(rest);
+        let leaves = |path: &str| {
+            folders.iter().any(|folder| {
+                real_path(&folder.join(path)).is_none_or(|path| {
+                    !roots.iter().any(|root| path.starts_with(root))
+                        || path
+                            .iter()
+                            .any(|part| folded(&part.to_string_lossy()) == ".git")
                 })
             })
+        };
+        // Too long for the name of a file, so it is some other text.
+        let is_short = |path: &&str| Path::new(path).iter().all(|part| part.len() < 256);
+        // `-C../other` has its value in the same word, and `-xzC../other` after more letters.
+        let is_option = word.starts_with('-') && !word.starts_with("--");
+        let letters = word
+            .char_indices()
+            .skip(1)
+            .take(8)
+            .take_while(|(_, letter)| is_option && letter.is_ascii_alphanumeric());
+        let mut values = letters
+            .map(|(index, _)| &word[index + 1..])
+            .filter(is_short)
+            // The `/lib` of `-Isrc/lib` is not a place, and the `/etc` of `-xC/etc` is one.
+            .filter(|value| {
+                let top = Path::new(value).components().take(2).collect::<PathBuf>();
+                word.len() - value.len() == 2 || !value.starts_with('/') || top.exists()
+            });
+        // A folder can be called `a:`, so an address is looked at as a path too.
+        let address = word.contains("://").then_some(word);
+        address
+            .into_iter()
+            .chain(around.split(['=', ':', ',', '@']))
+            .filter(is_short)
+            .any(leaves)
+            || values.any(leaves)
     }
 
+    /// Also `A+=1`, and the names that only zsh takes, such as `1`.
     pub fn is_assignment(text: &str) -> bool {
         text.split_once('=').is_some_and(|(name, _)| {
+            let name = name.strip_suffix('+').unwrap_or(name);
             !name.is_empty()
-                && !name.starts_with(|first: char| first.is_ascii_digit())
                 && name
                     .chars()
-                    .all(|character| character.is_ascii_alphanumeric() || character == '_')
+                    .all(|character| character.is_alphanumeric() || character == '_')
         })
     }
 
+    /// `python` for `/usr/bin/python3.12`, and `vsce` for `@vscode/vsce@latest`.
     fn program_name(word: &str) -> String {
-        folded(word.rsplit('/').next().unwrap_or_default())
+        let name = folded(word.rsplit('/').next().unwrap_or_default());
+        if name.starts_with("python") {
+            return "python".into();
+        }
+        match name.find(['@', '=']) {
+            Some(end) if end > 0 => name[..end].into(),
+            _ => name,
+        }
     }
 
     /// What follows the first rule that `words` start with. A rule is the program and its
@@ -1359,7 +1522,13 @@ mod shell {
         };
         subcommands(arguments)
             .into_iter()
-            .filter(|(found, _)| names.split('|').any(|name| name == *found))
+            .filter(|(found, _)| {
+                // npm takes `publi` for `publish`.
+                let is_short_for = |name: &str| found.len() > 2 && name.starts_with(found);
+                names
+                    .split('|')
+                    .any(|name| name == *found || is_short_for(name))
+            })
             .find_map(|(_, rest)| after_subcommands(parts.clone(), rest))
     }
 
