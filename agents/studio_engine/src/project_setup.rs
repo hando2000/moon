@@ -654,6 +654,23 @@ fn takes_port_flag(script: &str) -> bool {
         }
 }
 
+/// The same folder with its name written the way git writes it. On macOS the accents of a name can
+/// be stored in two ways, and a worktree need not have the one that the person's checkout has.
+async fn as_git_writes(git: &Git, folder: &Path) -> Option<PathBuf> {
+    if folder.to_str()?.is_ascii() {
+        return None;
+    }
+    let mut command = util::command::new_command(&git.binary);
+    for setting in SAFE_CONFIG {
+        command.arg("-c").arg(setting);
+    }
+    command.args(["rev-parse", "--show-prefix"]);
+    let output = command.current_dir(folder).output().await.ok()?;
+    let name = String::from_utf8(output.stdout).ok()?;
+    let written = git.repository.join(name.trim_end_matches(['\n', '/']));
+    (written.canonicalize().ok()? == folder).then_some(written)
+}
+
 /// SHA-256 over every script in the repository that `command` leads to (`FR-PERM-02.AC3`), when it
 /// runs in the folder `root`. A new worktree has neither the files that git ignores nor the
 /// submodules, so the first do not count and the second count as the commit they are at.
@@ -666,6 +683,7 @@ pub async fn fingerprint(root: &Path, command: &str) -> Result<String> {
         binary: "git".into(),
         repository: repository.to_path_buf(),
     };
+    let folder = as_git_writes(&git, &root).await.unwrap_or(root.clone());
     let list = async |options: &[&str]| {
         list_files(&git, repository, &[], options)
             .await
@@ -687,7 +705,7 @@ pub async fn fingerprint(root: &Path, command: &str) -> Result<String> {
         found: BTreeMap::new(),
         followed: BTreeSet::new(),
     };
-    scripts.follow(command, &root, 0);
+    scripts.follow(command, &folder, 0);
     let mut hasher = Sha256::new();
     for (name, contents) in &scripts.found {
         // Lengths keep one script's end from reading as the next one's start.

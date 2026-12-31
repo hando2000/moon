@@ -889,7 +889,8 @@ fn install(project: &mut Project, command: &str) {
     project.setup.approved_at = Some(Default::default());
     project.setup.install = Some(ProjectCommand {
         command: command.to_owned(),
-        fingerprint: block_on(fingerprint(&project.root, command)).expect("fingerprint"),
+        fingerprint: block_on(fingerprint(&project.root.join(&project.app_dir), command))
+            .expect("fingerprint"),
     });
 }
 
@@ -1294,17 +1295,33 @@ fn fr_setup_03_a_folder_can_have_a_name_with_accents() {
     }
     let (_directory, root) = scratch();
     let name = "u\u{31b}\u{301}ng du\u{323}ng";
-    let mut project = repository(&root, &[(&format!("{name}/file"), "")]);
+    let (script, ignored) = (format!("{name}/setup.sh"), format!("{name}/made"));
+    let files = [(script.as_str(), "echo : > made"), (".gitignore", "made\n")];
+    let mut project = repository(&root, &files);
+    // Only in the person's checkout, so it cannot count.
+    write(&project.root, &[(&ignored, "")]);
     let opened = project.root.join(name).canonicalize().expect("folder");
     project.app_dir = opened
         .strip_prefix(&project.root)
         .expect("inside")
         .to_owned();
-    install(&mut project, "echo x > made");
+    install(&mut project, "sh setup.sh; sh made");
     let worktree = root.join("worktree");
     let result = prepared(&worktree, &project).expect("prepare");
     assert!(matches!(result, Prepared::Ready(_)), "{result:?}");
-    assert!(worktree.join(name).join("made").exists());
+    assert!(worktree.join(&ignored).exists());
+
+    write(&worktree, &[(&script, "false")]);
+    let result = prepared(&worktree, &project).expect("prepare");
+    assert!(matches!(result, Prepared::InstallChanged), "{result:?}");
+
+    // A link is another matter, even one that stays in the worktree.
+    install(&mut project, "true");
+    symlink(name, worktree.join("link")).expect("link");
+    for elsewhere in ["link", "../project"] {
+        project.app_dir = elsewhere.into();
+        assert!(prepared(&worktree, &project).is_err(), "{elsewhere}");
+    }
 }
 
 #[test]

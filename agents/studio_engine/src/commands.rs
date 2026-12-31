@@ -269,12 +269,21 @@ fn policy(command: &ConfinedCommand, opened: &Opened) -> Result<SandboxPolicy> {
         );
         anyhow::Ok(path)
     };
-    let mut writable = Vec::new();
-    for path in command.writable.iter().chain([&command.directory]) {
-        let real = open(path)?;
-        // An agent can put a link where a folder of its worktree was.
-        ensure!(real == *path, "{} leads through a link", path.display());
-        writable.push(real);
+    let paths = command.writable.iter().chain([&command.directory]);
+    let paths = paths.map(|path| Ok((path, open(path)?)));
+    let paths = paths.collect::<Result<Vec<_>>>()?;
+    let (same, other): (Vec<_>, Vec<_>) = paths.into_iter().partition(|(path, real)| *path == real);
+    let mut writable: Vec<PathBuf> = same.into_iter().map(|(_, real)| real).collect();
+    for (path, real) in other {
+        // macOS opens a folder whatever way the accents of its name are written. An agent can also
+        // put a link where a folder of its worktree was. That is refused, and if it does so right
+        // now, the link still opens nothing outside the worktree.
+        let inside = |root: &PathBuf| path.starts_with(root) && real.starts_with(root);
+        ensure!(
+            writable.iter().any(inside) && !path.ancestors().any(Path::is_symlink),
+            "{} leads through a link",
+            path.display()
+        );
     }
     // Only the outermost ones are opened by name. What lies inside can still become a link before
     // the sandbox starts, and then leads nowhere that the command may write.
