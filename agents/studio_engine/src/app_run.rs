@@ -758,7 +758,7 @@ mod tests {
             width: WIDTH,
             height: HEIGHT,
             duration_ms: 1000,
-            parts: vec![part.clone()],
+            parts: vec![part],
             not_filmed: Vec::new(),
             frames: vec![frame(0, 0, 3), frame(100, 3, 3)],
         };
