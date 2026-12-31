@@ -1286,6 +1286,27 @@ fn fr_setup_03_the_worktree_is_taken_by_its_real_path_and_as_a_whole() {
     assert!(root.join("worktree/installed").exists());
 }
 
+/// Finder writes an accent as a letter of its own, and git writes the same name in one piece.
+#[test]
+fn fr_setup_03_a_folder_can_have_a_name_with_accents() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    let name = "u\u{31b}\u{301}ng du\u{323}ng";
+    let mut project = repository(&root, &[(&format!("{name}/file"), "")]);
+    let opened = project.root.join(name).canonicalize().expect("folder");
+    project.app_dir = opened
+        .strip_prefix(&project.root)
+        .expect("inside")
+        .to_owned();
+    install(&mut project, "echo x > made");
+    let worktree = root.join("worktree");
+    let result = prepared(&worktree, &project).expect("prepare");
+    assert!(matches!(result, Prepared::Ready(_)), "{result:?}");
+    assert!(worktree.join(name).join("made").exists());
+}
+
 #[test]
 fn sbr_23_secrets_in_other_formats_and_from_the_command_itself_are_masked() {
     let (_directory, root) = scratch();
