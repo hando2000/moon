@@ -1,13 +1,13 @@
 use std::{
     ffi::{CString, OsString, c_char, c_int, c_void},
-    os::unix::ffi::{OsStrExt as _, OsStringExt as _},
+    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
 
 use agent_spi::{SandboxCommand, SandboxOutput};
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result};
 
 use crate::{Rule, SandboxPolicy, Staging, seatbelt};
 
@@ -22,30 +22,6 @@ exec /usr/bin/sandbox-exec "$@""#;
 
 pub(crate) fn temporary_directory(staging: &Staging) -> PathBuf {
     staging.temporary()
-}
-
-/// The person's temporary and cache directories. Asked of the system, because `TMPDIR` can say
-/// something else.
-pub(crate) fn shared_directories() -> Result<Vec<PathBuf>> {
-    [
-        libc::_CS_DARWIN_USER_TEMP_DIR,
-        libc::_CS_DARWIN_USER_CACHE_DIR,
-    ]
-    .into_iter()
-    .map(|name| {
-        let mut buffer = vec![0u8; 1024];
-        // SAFETY: the buffer holds as many bytes as it says.
-        let length = unsafe { libc::confstr(name, buffer.as_mut_ptr().cast(), buffer.len()) };
-        ensure!(
-            length > 1 && length <= buffer.len(),
-            "macOS does not say where temporary files go"
-        );
-        buffer.truncate(length - 1);
-        let path = PathBuf::from(OsString::from_vec(buffer));
-        path.canonicalize()
-            .with_context(|| format!("Cannot open {}", path.display()))
-    })
-    .collect()
 }
 
 /// Seatbelt judges each connection when it is made, so there is nothing to list beforehand.

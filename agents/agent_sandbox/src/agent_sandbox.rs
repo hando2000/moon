@@ -376,6 +376,13 @@ fn run_blocking(
         let staging = Staging::new()?;
         let mut rules = resolve(policy)?;
         let sockets = platform::hide_sockets(&mut rules)?;
+        // What a command left running is found by what its profile lets it read, and the folder
+        // that this file is in can be a hidden one.
+        #[cfg(target_os = "macos")]
+        rules.push(Rule {
+            path: staging.empty_file(),
+            access: Access::Read,
+        });
         let mut process = platform::command(command, &working_directory, &rules, policy, &staging)?;
         process.env_clear().envs(environment(
             policy,
@@ -463,6 +470,39 @@ struct Rule {
     access: Access,
 }
 
+/// The person's temporary and cache directories. Asked of the system, because `TMPDIR` can say
+/// something else.
+#[cfg(target_os = "macos")]
+fn shared_directories() -> Result<Vec<PathBuf>> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    [
+        libc::_CS_DARWIN_USER_TEMP_DIR,
+        libc::_CS_DARWIN_USER_CACHE_DIR,
+    ]
+    .into_iter()
+    .map(|name| {
+        let mut buffer = vec![0u8; 1024];
+        // SAFETY: the buffer holds as many bytes as it says.
+        let length = unsafe { libc::confstr(name, buffer.as_mut_ptr().cast(), buffer.len()) };
+        ensure!(
+            length > 1 && length <= buffer.len(),
+            "macOS does not say where temporary files go"
+        );
+        buffer.truncate(length - 1);
+        let path = PathBuf::from(OsString::from_vec(buffer));
+        path.canonicalize()
+            .with_context(|| format!("Cannot open {}", path.display()))
+    })
+    .collect()
+}
+
+/// Linux gives every sandbox temporary directories of its own.
+#[cfg(target_os = "linux")]
+fn shared_directories() -> Result<Vec<PathBuf>> {
+    Ok(Vec::new())
+}
+
 /// Turns a policy into rules on real paths, outermost first. Both platforms apply the last rule
 /// that covers a path, and both check the real path rather than the symlink that led there.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -489,14 +529,10 @@ fn resolve(policy: &SandboxPolicy) -> Result<Vec<Rule>> {
         });
     }
     if matches!(policy.network, Network::LoopbackAndBrowser { .. }) {
-        rules.extend(
-            platform::shared_directories()?
-                .into_iter()
-                .map(|path| Rule {
-                    path,
-                    access: Access::Hidden,
-                }),
-        );
+        rules.extend(shared_directories()?.into_iter().map(|path| Rule {
+            path,
+            access: Access::Hidden,
+        }));
     }
     for path in &policy.readable {
         rules.push(Rule {
@@ -967,7 +1003,7 @@ mod tests {
         if std::env::var("MOON_SANDBOX_TESTS").is_ok_and(|value| value == "skip") {
             return;
         }
-        let [temporary, _] = platform::shared_directories()
+        let [temporary, _] = shared_directories()
             .expect("directories")
             .try_into()
             .expect("two of them");
