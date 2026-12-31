@@ -1,16 +1,16 @@
 //! Commands Moon runs itself, always confined (ADR-24).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
     sync::LazyLock,
     time::{Duration, Instant},
 };
 
 use agent_sandbox::{Network, SandboxLimits, SandboxPolicy, Surroundings};
-use agent_spi::{CancellationToken, SandboxCommand};
+use agent_spi::{CancellationToken, SandboxCommand, SandboxOutput};
 use anyhow::{Context as _, Result, bail, ensure};
-use regex::Regex;
+use regex::{Captures, Regex};
 use studio_core::model::CommandResult;
 
 /// How long a project's install or test command may run (`FR-SES-05.AC2`).
@@ -21,6 +21,8 @@ const OUTPUT_LINES: usize = 200;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
     LoopbackOnly,
+    /// Loopback, plus the system services that `chrome-headless-shell` needs. Only for `app_run`.
+    LoopbackAndBrowser,
     /// Only for the install and after-merge commands that the person approved. Tests are written by
     /// agents, so they get `LoopbackOnly`.
     Internet,
@@ -166,45 +168,14 @@ pub async fn run(
     commit: String,
     stop: CancellationToken,
 ) -> Result<CommandResult> {
-    let policy = policy(&command)?;
-    // The app may live in a folder of a repository whose secret files are at the top.
-    let mut secrets = Secrets::in_directory(repository_root(&command.directory));
-    for directory in command.writable.iter().chain([&command.directory]) {
-        secrets.0.extend(Secrets::in_directory(directory).0);
-    }
-    let writes = match (command.reach, &command.caches) {
-        (Reach::LoopbackOnly, Some(caches)) => caches,
-        _ => &command.packages,
-    };
-    let mut environment = package_environment(&command.packages, writes);
-    environment.extend(command.environment);
-    let mut arguments = Vec::new();
-    for (name, value) in &environment {
-        ensure!(
-            !name.is_empty() && !name.contains('='),
-            "{name:?} is not a name for a variable"
-        );
-        arguments.push(format!("{name}={value}"));
-    }
     // One stream, so that errors stay next to what led to them.
-    arguments.extend(["/bin/sh", "-c", "exec /bin/sh -c \"$1\" 2>&1", "sh"].map(str::to_owned));
+    let mut arguments = ["/bin/sh", "-c", "exec /bin/sh -c \"$1\" 2>&1", "sh"]
+        .map(str::to_owned)
+        .to_vec();
     arguments.push(command.command.clone());
-
     let started = Instant::now();
-    let output = agent_sandbox::run(
-        SandboxCommand {
-            program: "/usr/bin/env".into(),
-            arguments,
-            working_directory: command.directory,
-        },
-        &policy,
-        &stop,
-        SandboxLimits {
-            timeout: command.limit,
-            output_bytes: OUTPUT_BYTES,
-        },
-    )
-    .await?;
+    let (output, secrets) =
+        confine(&command, arguments, &Opened::default(), OUTPUT_BYTES, &stop).await?;
     let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -223,7 +194,65 @@ pub async fn run(
     })
 }
 
-fn policy(command: &ConfinedCommand) -> Result<SandboxPolicy> {
+/// What `app_run` opens besides a `ConfinedCommand`. Moon made all of it, so no agent chose it.
+#[derive(Debug, Default)]
+pub(crate) struct Opened {
+    pub readable: Vec<PathBuf>,
+    /// The only port on this computer that the command may use, where the system can tell.
+    pub port: Option<u16>,
+}
+
+/// Runs a program where `command` says, in place of its command line. What it printed is not masked
+/// yet: the values to mask come with it.
+pub(crate) async fn confine(
+    command: &ConfinedCommand,
+    program: Vec<String>,
+    opened: &Opened,
+    output_bytes: usize,
+    stop: &CancellationToken,
+) -> Result<(SandboxOutput, Secrets)> {
+    let policy = policy(command, opened)?;
+    // The app may live in a folder of a repository whose secret files are at the top.
+    let root = repository_root(&command.directory);
+    let folders = command.writable.iter().chain([&command.directory]);
+    let folders: Vec<&Path> = folders.map(PathBuf::as_path).chain([root]).collect();
+    let secrets = || folders.iter().flat_map(|it| Secrets::in_directory(it).0);
+    let mut values: BTreeSet<String> = secrets().collect();
+    let writes = match (command.reach, &command.caches) {
+        (Reach::LoopbackOnly | Reach::LoopbackAndBrowser, Some(caches)) => caches,
+        _ => &command.packages,
+    };
+    let mut environment = package_environment(&command.packages, writes);
+    environment.extend(command.environment.clone());
+    let mut arguments = Vec::new();
+    for (name, value) in &environment {
+        ensure!(
+            !name.is_empty() && !name.contains('='),
+            "{name:?} is not a name for a variable"
+        );
+        arguments.push(format!("{name}={value}"));
+    }
+    arguments.extend(program);
+    let output = agent_sandbox::run(
+        SandboxCommand {
+            program: "/usr/bin/env".into(),
+            arguments,
+            working_directory: command.directory.clone(),
+        },
+        &policy,
+        stop,
+        SandboxLimits {
+            timeout: command.limit,
+            output_bytes,
+        },
+    )
+    .await?;
+    // Again, because a setup script may have made one.
+    values.extend(secrets());
+    Ok((output, Secrets(values.into_iter().collect())))
+}
+
+fn policy(command: &ConfinedCommand, opened: &Opened) -> Result<SandboxPolicy> {
     let surroundings = Surroundings::current()?;
     let home = surroundings
         .home
@@ -270,7 +299,7 @@ fn policy(command: &ConfinedCommand) -> Result<SandboxPolicy> {
     std::fs::create_dir_all(&command.packages)
         .with_context(|| format!("Cannot create {}", command.packages.display()))?;
     let packages = open(&command.packages)?;
-    let mut readable = Vec::new();
+    let mut readable = opened.readable.clone();
     if installs {
         writable.push(packages);
     } else {
@@ -294,6 +323,7 @@ fn policy(command: &ConfinedCommand) -> Result<SandboxPolicy> {
         cargo_target: None,
         network: match command.reach {
             Reach::LoopbackOnly => Network::Loopback,
+            Reach::LoopbackAndBrowser => Network::LoopbackAndBrowser { port: opened.port },
             Reach::Internet => Network::Internet,
         },
     };
@@ -351,7 +381,7 @@ static KEY_SHAPES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 
 /// The password of an address such as `postgres://user:password@host`.
 static ADDRESS_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?P<before>[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*:)[^/\s@]+@")
+    Regex::new(r#"(?P<before>[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@"']*:)(?P<password>[^\s"']+)@"#)
         .expect("a valid pattern")
 });
 
@@ -375,17 +405,28 @@ impl Secrets {
             shape.replace_all(&text, "[secret]").into_owned()
         });
         ADDRESS_PASSWORD
-            .replace_all(&text, "${before}[secret]@")
+            .replace_all(&text, |found: &Captures| {
+                // `http://localhost:3000/@vite/client` has a port there, not a password.
+                let port = found["password"].split('/').next().unwrap_or_default();
+                if port.len() < found["password"].len() && port.parse::<u16>().is_ok() {
+                    found[0].to_owned()
+                } else {
+                    format!("{}[secret]@", &found["before"])
+                }
+            })
             .into_owned()
     }
 
     /// The values in files that hold secrets, `relative` to `directory`. A file that cannot be
-    /// read without following a link adds nothing.
+    /// read without following a link adds nothing. One with a second name still counts: what it
+    /// holds goes no further than this list.
     pub fn from_files(directory: &Path, relative: &[PathBuf]) -> Self {
         let mut values = Vec::new();
         for path in relative {
-            match read_file(directory, path) {
-                Ok(contents) => values_in(path, &String::from_utf8_lossy(&contents), &mut values),
+            match confined::read(directory, path, false) {
+                Ok((contents, _)) => {
+                    values_in(path, &String::from_utf8_lossy(&contents), &mut values)
+                }
                 Err(error) => log::debug!("Cannot mask what {} holds: {error}", path.display()),
             }
         }
@@ -412,15 +453,28 @@ pub(crate) fn looks_secret(path: &Path) -> bool {
     }
     name == ".env"
         || name.starts_with(".env.")
+        || name.starts_with(".env-")
+        || matches!(
+            name.as_str(),
+            "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519"
+        )
         || name.ends_with(".env")
         || matches!(name.as_str(), ".envrc" | ".npmrc" | ".pypirc" | ".netrc")
-        || [".pem", ".key", ".p12", ".pfx", ".keystore"]
+        || [".pem", ".key", ".p12", ".pfx", ".keystore", ".tfvars"]
             .iter()
             .any(|ending| name.ends_with(ending))
-        || (name.ends_with(".json")
-            && ["secret", "credential", "service-account", "serviceaccount"]
-                .iter()
-                .any(|word| name.contains(word)))
+        || ([".json", ".yml", ".yaml", ".toml"]
+            .iter()
+            .any(|ending| name.ends_with(ending))
+            && [
+                "secret",
+                "credential",
+                "service-account",
+                "service_account",
+                "serviceaccount",
+            ]
+            .iter()
+            .any(|word| name.contains(word)))
 }
 
 /// Directories that hold other people's files or build output.
@@ -483,7 +537,17 @@ fn values_in(path: &Path, contents: &str, values: &mut Vec<String>) {
         strings_in(&value, values);
         return;
     }
-    if matches!(extension, "pem" | "key") {
+    let name = path.file_name().and_then(|name| name.to_str());
+    if name == Some(".netrc") {
+        let words: Vec<&str> = contents.split_whitespace().collect();
+        let pairs = words.windows(2).filter_map(|pair| match pair {
+            ["password" | "account", value] => Some((*value).to_owned()),
+            _ => None,
+        });
+        values.extend(pairs);
+        return;
+    }
+    if matches!(extension, "pem" | "key") || name.is_some_and(|name| name.starts_with("id_")) {
         values.extend(
             contents
                 .lines()
@@ -499,7 +563,12 @@ fn values_in(path: &Path, contents: &str, values: &mut Vec<String>) {
         if line.starts_with('#') {
             continue;
         }
-        let Some((_, value)) = line.split_once('=') else {
+        let separator = if matches!(extension, "yml" | "yaml") {
+            ':'
+        } else {
+            '='
+        };
+        let Some((_, value)) = line.split_once(separator) else {
             continue;
         };
         let value = value.trim();
@@ -513,7 +582,14 @@ fn values_in(path: &Path, contents: &str, values: &mut Vec<String>) {
             continue;
         };
         let value = value.get(1..).unwrap_or_default();
-        if let Some((value, _)) = value.split_once(quote) {
+        let mut before = ' ';
+        let end = value.find(|character| {
+            let closes = character == quote && before != '\\';
+            before = character;
+            closes
+        });
+        if let Some(value) = end.and_then(|end| value.get(..end)) {
+            values.push(value.replace(&format!("\\{quote}"), &quote.to_string()));
             values.push(value.to_owned());
             continue;
         }
@@ -554,21 +630,24 @@ fn strings_in(value: &serde_json::Value, values: &mut Vec<String>) {
 // (ADR-24). They take a directory that Moon chose and a path inside it, and no part of that path
 // may be a link.
 
+/// More than the largest recording. A file with a hole can claim any size without using the disk.
+const LARGEST_FILE: u64 = 64 << 20;
+
 /// The contents of a regular file that has no other name. A hard link could be a second name of a
 /// file that the agent may not read.
 pub fn read_file(directory: &Path, relative: &Path) -> Result<Vec<u8>> {
-    confined::read(directory, relative).map(|(contents, _)| contents)
+    confined::read(directory, relative, true).map(|(contents, _)| contents)
 }
 
 /// Puts a new file in place of whatever has the name, so that what the name led to stays as it
-/// was. Creates the directories in between.
+/// was. Creates the directories in between. What was there stays until the new file is complete.
 pub fn write_file(directory: &Path, relative: &Path, contents: &[u8]) -> Result<()> {
     confined::write(directory, relative, contents, 0o644)
 }
 
 /// Copies one file from a directory to the same place in another, with its permissions.
 pub fn copy_file(from: &Path, to: &Path, relative: &Path) -> Result<()> {
-    let (contents, mode) = confined::read(from, relative)?;
+    let (contents, mode) = confined::read(from, relative, true)?;
     confined::write(to, relative, &contents, mode)
 }
 
@@ -604,6 +683,8 @@ mod confined {
     };
 
     use anyhow::{Context as _, Result, ensure};
+
+    use super::LARGEST_FILE;
 
     fn open_at(parent: &File, name: &OsStr, flags: libc::c_int) -> std::io::Result<File> {
         let name = CString::new(name.as_bytes())?;
@@ -643,20 +724,32 @@ mod confined {
         Ok(parent)
     }
 
-    pub(super) fn read(directory: &Path, relative: &Path) -> Result<(Vec<u8>, u32)> {
+    /// With `only_name`, a file that has a second name is refused.
+    pub(super) fn read(
+        directory: &Path,
+        relative: &Path,
+        only_name: bool,
+    ) -> Result<(Vec<u8>, u32)> {
         let (parents, name) = super::names(relative)?;
         let parent = open_parent(directory, &parents, false)?;
         // Opening a pipe would otherwise wait for someone to write to it.
-        let mut file = open_at(&parent, name, libc::O_RDONLY | libc::O_NONBLOCK)
+        let file = open_at(&parent, name, libc::O_RDONLY | libc::O_NONBLOCK)
             .with_context(|| format!("Cannot open {}", relative.display()))?;
         let metadata = file.metadata()?;
         ensure!(
-            metadata.is_file() && metadata.nlink() == 1,
+            metadata.is_file() && (metadata.nlink() == 1 || !only_name),
             "{} is not a file of its own",
             relative.display()
         );
         let mut contents = Vec::new();
-        file.read_to_end(&mut contents)?;
+        if metadata.len() <= LARGEST_FILE {
+            file.take(LARGEST_FILE + 1).read_to_end(&mut contents)?;
+        }
+        ensure!(
+            metadata.len() <= LARGEST_FILE && contents.len() as u64 <= LARGEST_FILE,
+            "{} is too large",
+            relative.display()
+        );
         Ok((contents, metadata.permissions().mode() & 0o777))
     }
 
@@ -668,19 +761,32 @@ mod confined {
     ) -> Result<()> {
         let (parents, name) = super::names(relative)?;
         let parent = open_parent(directory, &parents, true)?;
-        let c_name = CString::new(name.as_bytes())?;
-        // SAFETY: the name is a valid C string. This removes a link, never what it leads to.
-        let result = unsafe { libc::unlinkat(parent.as_raw_fd(), c_name.as_ptr(), 0) };
-        let error = std::io::Error::last_os_error();
-        ensure!(
-            result == 0 || error.kind() == std::io::ErrorKind::NotFound,
-            "Cannot replace {}: {error}",
-            relative.display()
-        );
-        let mut file = open_at(&parent, name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
-            .with_context(|| format!("Cannot create {}", relative.display()))?;
-        file.write_all(contents)?;
-        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        let name = CString::new(name.as_bytes())?;
+        let new = format!(".moon-{:032x}", rand::random::<u128>());
+        let mut file = open_at(
+            &parent,
+            OsStr::new(&new),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        )
+        .with_context(|| format!("Cannot create {}", relative.display()))?;
+        let new = CString::new(new)?;
+        let folder = parent.as_raw_fd();
+        let written = file
+            .write_all(contents)
+            .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(mode)))
+            .and_then(|()| {
+                // SAFETY: both names are valid C strings. This replaces a link, never what it leads
+                // to.
+                match unsafe { libc::renameat(folder, new.as_ptr(), folder, name.as_ptr()) } {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        if written.is_err() {
+            // SAFETY: the name is a valid C string.
+            unsafe { libc::unlinkat(folder, new.as_ptr(), 0) };
+        }
+        written.with_context(|| format!("Cannot write {}", relative.display()))?;
         Ok(())
     }
 }
@@ -691,7 +797,7 @@ mod confined {
 
     use anyhow::{Result, bail};
 
-    pub(super) fn read(_: &Path, _: &Path) -> Result<(Vec<u8>, u32)> {
+    pub(super) fn read(_: &Path, _: &Path, _: bool) -> Result<(Vec<u8>, u32)> {
         bail!("Studio cannot confine files on this computer")
     }
 
