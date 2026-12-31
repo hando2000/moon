@@ -1043,6 +1043,24 @@ pub async fn prepare(
     );
     let commit = head.output_tail.trim().to_owned();
 
+    // Submodules are fetched by a command of their own. It has to write into the repository's git
+    // directory, which the libraries' own install scripts must not be able to do.
+    let mut submodules = None;
+    let mut rest = install.command.as_str();
+    if let Some(after) = rest.strip_prefix(SUBMODULE_UPDATE)
+        && (after.is_empty() || after.starts_with(" && "))
+        && worktree.join(".gitmodules").exists()
+    {
+        let mut command = confined(SUBMODULE_UPDATE);
+        command.directory = worktree.clone();
+        let modules = submodules_directory(worktree, &project.root)?;
+        command.writable.push(modules);
+        command
+            .environment
+            .extend(submodule_settings(worktree, &project.root)?);
+        submodules = Some(command);
+        rest = after.strip_prefix(" && ").unwrap_or_default();
+    }
     let step = async |mut command: ConfinedCommand| {
         command.reach = Reach::Internet;
         let mut result = commands::run(command, commit.clone(), stop.clone()).await?;
@@ -1054,15 +1072,142 @@ pub async fn prepare(
         result.output_tail = secrets.mask(&result.output_tail);
         Ok(Some(result))
     };
+    if let Some(command) = submodules
+        && let Some(result) = step(command).await?
+    {
+        return Ok(Prepared::InstallFailed(result));
+    }
+    // Asked once the submodules are there, because their scripts count too.
     if !is_still_approved(&directory, install).await {
         return Ok(Prepared::InstallChanged);
     }
-    if !install.command.is_empty() {
-        if let Some(result) = step(confined(&install.command)).await? {
+    if !rest.is_empty() {
+        if let Some(result) = step(confined(rest)).await? {
             return Ok(Prepared::InstallFailed(result));
         }
     }
     Ok(Prepared::Ready(secrets))
+}
+
+/// The git directory that all worktrees of the repository share.
+fn common_git_directory(root: &Path) -> Result<PathBuf> {
+    let dot_git = root.join(".git");
+    let directory = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let private = root.join(git_file_target(root)?);
+        let common = std::fs::read_to_string(private.join("commondir"))?;
+        private.join(common.trim())
+    };
+    directory
+        .canonicalize()
+        .with_context(|| format!("Cannot open the git directory of {}", root.display()))
+}
+
+fn git_file_target(directory: &Path) -> Result<PathBuf> {
+    let contents = commands::read_file(directory, Path::new(".git"))?;
+    let contents = String::from_utf8(contents)?;
+    let target = contents
+        .strip_prefix("gitdir:")
+        .with_context(|| format!("{}/.git names no git directory", directory.display()))?;
+    Ok(PathBuf::from(target.trim()))
+}
+
+/// Where this worktree keeps its submodules. The `.git` file in the worktree is only believed when
+/// it points into the project's own repository.
+fn submodules_directory(worktree: &Path, root: &Path) -> Result<PathBuf> {
+    let private = worktree.join(git_file_target(worktree)?).canonicalize()?;
+    ensure!(
+        private.parent() == Some(common_git_directory(root)?.join("worktrees").as_path()),
+        "{} is not a worktree of {}",
+        worktree.display(),
+        root.display()
+    );
+    let modules = private.join("modules");
+    std::fs::create_dir_all(&modules)?;
+    Ok(modules)
+}
+
+/// Each `[section "name"] key = value` of a git configuration file.
+fn git_settings(text: &str, section: &str) -> Vec<(String, String, String)> {
+    let mut name = None;
+    let mut settings = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            name = line
+                .strip_prefix(&format!("[{section} \""))
+                .and_then(|line| line.strip_suffix("\"]"));
+        } else if let (Some(name), Some((key, value))) = (name, line.split_once('=')) {
+            settings.push((
+                name.to_owned(),
+                key.trim().to_owned(),
+                value.trim().trim_matches('"').to_owned(),
+            ));
+        }
+    }
+    settings
+}
+
+/// What `git submodule init` would write into the repository's configuration, which is read-only
+/// in the sandbox, handed to git as environment variables instead.
+fn submodule_settings(worktree: &Path, root: &Path) -> Result<BTreeMap<String, String>> {
+    let modules = commands::read_file(worktree, Path::new(".gitmodules"))?;
+    let config = std::fs::read_to_string(common_git_directory(root)?.join("config"))?;
+    let configured: BTreeSet<String> = git_settings(&config, "submodule")
+        .into_iter()
+        .filter(|(_, key, _)| key == "url")
+        .map(|(name, _, _)| name)
+        .collect();
+    let origin = git_settings(&config, "remote")
+        .into_iter()
+        .find(|(name, key, _)| name == "origin" && key == "url")
+        .map_or_else(|| root.to_string_lossy().into_owned(), |(_, _, url)| url);
+
+    let mut settings = Vec::new();
+    for (name, key, url) in git_settings(&String::from_utf8_lossy(&modules), "submodule") {
+        if key != "url" {
+            continue;
+        }
+        settings.push((format!("submodule.{name}.active"), "true".to_owned()));
+        if !configured.contains(&name) {
+            settings.push((format!("submodule.{name}.url"), absolute_url(&url, &origin)));
+        }
+    }
+    let mut environment =
+        BTreeMap::from([("GIT_CONFIG_COUNT".to_owned(), settings.len().to_string())]);
+    for (index, (key, value)) in settings.into_iter().enumerate() {
+        environment.insert(format!("GIT_CONFIG_KEY_{index}"), key);
+        environment.insert(format!("GIT_CONFIG_VALUE_{index}"), value);
+    }
+    Ok(environment)
+}
+
+/// A submodule address that starts with `./` or `../` is relative to where the repository came
+/// from.
+fn absolute_url(url: &str, origin: &str) -> String {
+    static RELATIVE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\.\.?/").expect("a valid pattern"));
+    if !RELATIVE.is_match(url) {
+        return url.to_owned();
+    }
+    let mut base = origin.trim_end_matches('/');
+    let mut rest = url;
+    loop {
+        if let Some(after) = rest.strip_prefix("./") {
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("../") {
+            rest = after;
+            base = base.rfind(['/', ':']).map_or(base, |end| {
+                // The colon of `git@host:repository` stays.
+                base.get(..end + usize::from(base.as_bytes().get(end) == Some(&b':')))
+                    .unwrap_or(base)
+            });
+        } else {
+            break;
+        }
+    }
+    let separator = if base.ends_with(':') { "" } else { "/" };
+    format!("{base}{separator}{rest}")
 }
 
 #[cfg(test)]

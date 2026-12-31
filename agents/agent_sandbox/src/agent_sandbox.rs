@@ -901,4 +901,47 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+
+    /// Without the resolver's socket every install would fail to find its registry.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn loopback_and_internet_differ_in_resolving_names() {
+        use std::net::ToSocketAddrs as _;
+
+        if std::env::var("MOON_SANDBOX_TESTS").is_ok_and(|value| value == "skip") {
+            return;
+        }
+        assert!(
+            ("github.com", 443).to_socket_addrs().is_ok(),
+            "this test needs a network"
+        );
+        let resolves = |network| {
+            let output = futures::executor::block_on(run(
+                SandboxCommand {
+                    program: "/usr/bin/curl".into(),
+                    arguments: [
+                        "-sS",
+                        "-o",
+                        "/dev/null",
+                        "--max-time",
+                        "20",
+                        "https://github.com",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                    working_directory: "/".into(),
+                },
+                &SandboxPolicy {
+                    network,
+                    ..SandboxPolicy::default()
+                },
+                &CancellationToken::new(),
+                SandboxLimits::default(),
+            ))
+            .expect("command");
+            output.exit_code == Some(0)
+        };
+        assert!(!resolves(Network::Loopback));
+        assert!(resolves(Network::Internet));
+    }
 }
