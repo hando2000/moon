@@ -59,6 +59,12 @@ pub enum Network {
     /// when the network is off. macOS shares the computer's and counts all of the computer's
     /// addresses as `localhost`, so a command can reach other services that listen here.
     Loopback,
+    /// `Loopback`, plus the system services that a headless Chromium needs on macOS. In return the
+    /// person's temporary and cache directories, where other programs keep their sockets, are hidden
+    /// there. With a `port` macOS opens no other; Linux needs no such limit.
+    LoopbackAndBrowser {
+        port: Option<u16>,
+    },
     Internet,
 }
 
@@ -481,6 +487,16 @@ fn resolve(policy: &SandboxPolicy) -> Result<Vec<Rule>> {
             path,
             access: Access::Hidden,
         });
+    }
+    if matches!(policy.network, Network::LoopbackAndBrowser { .. }) {
+        rules.extend(
+            platform::shared_directories()?
+                .into_iter()
+                .map(|path| Rule {
+                    path,
+                    access: Access::Hidden,
+                }),
+        );
     }
     for path in &policy.readable {
         rules.push(Rule {
@@ -943,5 +959,67 @@ mod tests {
         };
         assert!(!resolves(Network::Loopback));
         assert!(resolves(Network::Internet));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_browser_gets_one_port_and_no_shared_temporary_directory() {
+        if std::env::var("MOON_SANDBOX_TESTS").is_ok_and(|value| value == "skip") {
+            return;
+        }
+        let [temporary, _] = platform::shared_directories()
+            .expect("directories")
+            .try_into()
+            .expect("two of them");
+        let shared = tempfile::tempdir_in(&temporary).expect("directory");
+        let root = shared.path().canonicalize().expect("root");
+        std::fs::write(root.join("other"), "of another program").expect("file");
+        let own = root.join("own");
+        std::fs::create_dir(&own).expect("directory");
+        let listen = || std::net::TcpListener::bind(("127.0.0.1", 0)).expect("listen");
+        let (allowed, other) = (listen(), listen());
+        let port = |listener: &std::net::TcpListener| listener.local_addr().expect("port").port();
+        let script = r#"
+            cat ../other && exit 3
+            echo x > ../new && exit 4
+            test "$(realpath .)" = "$PWD" || exit 5
+            echo x > written || exit 6
+            (exec 3<>"/dev/tcp/127.0.0.1/$1") || exit 7
+            (exec 3<>"/dev/tcp/127.0.0.1/$2") && exit 8
+            exit 0
+        "#;
+        let run_with = |network| {
+            futures::executor::block_on(run(
+                SandboxCommand {
+                    program: "/bin/bash".into(),
+                    arguments: vec![
+                        "-c".into(),
+                        script.into(),
+                        "bash".into(),
+                        port(&allowed).to_string(),
+                        port(&other).to_string(),
+                    ],
+                    working_directory: own.clone(),
+                },
+                &SandboxPolicy {
+                    writable: vec![own.clone()],
+                    network,
+                    ..SandboxPolicy::default()
+                },
+                &CancellationToken::new(),
+                SandboxLimits::default(),
+            ))
+            .expect("command")
+        };
+        let port = Some(port(&allowed));
+        let output = run_with(Network::LoopbackAndBrowser { port });
+        assert_eq!(
+            output.exit_code,
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The same file is there for a command without a browser, so it was the rule that hid it.
+        assert_eq!(run_with(Network::Loopback).exit_code, Some(3));
     }
 }

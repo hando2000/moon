@@ -1,4 +1,4 @@
-use std::{ffi::OsString, path::Path};
+use std::{collections::BTreeSet, ffi::OsString, path::Path};
 
 use crate::{Access, Network, Rule};
 
@@ -68,6 +68,35 @@ const INTERNET: &str = r#"(allow system-socket)
 const WATCH_FILES: &str = r#"(allow mach-lookup (global-name "com.apple.FSEvents"))
 "#;
 
+/// What `chrome-headless-shell` was measured to need. `com.apple.coreservices.launchservicesd` is
+/// left out on purpose: through it a program can have the system start another one outside the
+/// sandbox. The full Chrome does not start without it.
+const BROWSER: &str = r#"(allow ipc-posix-shm)
+(allow iokit-open)
+(allow iokit-get-properties)
+(allow user-preference-read)
+(allow sysctl-read)
+(deny sysctl-read (sysctl-name-prefix "kern.procargs"))
+(allow mach-register
+  (global-name-regex #"^org\.chromium\.")
+  (global-name-regex #"^com\.google\.Chrome"))
+(allow mach-lookup
+  (global-name-regex #"^org\.chromium\.")
+  (global-name-regex #"^com\.google\.Chrome")
+  (global-name "com.apple.system.opendirectoryd.membership")
+  (global-name "com.apple.system.logger")
+  (global-name "com.apple.logd")
+  (global-name "com.apple.system.notification_center")
+  (global-name "com.apple.windowserver.active")
+  (global-name "com.apple.FontObjectsServer")
+  (global-name "com.apple.fonts")
+  (global-name "com.apple.cfprefsd.agent")
+  (global-name "com.apple.cfprefsd.daemon")
+  (global-name "com.apple.lsd.mapdb")
+  (global-name "com.apple.CoreServices.coreservicesd")
+  (global-name "com.apple.SystemConfiguration.configd"))
+"#;
+
 /// Programs that run as several processes talk through sockets in their own directories.
 fn sockets_in(path: &str) -> String {
     format!(
@@ -89,6 +118,22 @@ fn writable(path: &str) -> String {
     )
 }
 
+/// The hidden folders that hold something the command may open.
+fn folders_on_the_way<'a>(rules: &'a [Rule], temporary: &'a Path) -> BTreeSet<&'a Path> {
+    let hidden = |path: &&Path| {
+        let mut hidden = rules.iter().filter(|rule| rule.access == Access::Hidden);
+        hidden.any(|rule| path.starts_with(&rule.path))
+    };
+    let open = rules
+        .iter()
+        .filter(|rule| matches!(rule.access, Access::Read | Access::Write));
+    open.map(|rule| rule.path.as_path())
+        .chain([temporary])
+        .flat_map(|path| path.ancestors().skip(1))
+        .filter(hidden)
+        .collect()
+}
+
 /// The arguments for `sandbox-exec`, up to the program. Paths travel as `-D` parameters, so
 /// nothing in a file name can be read as part of the profile.
 pub(crate) fn arguments(
@@ -98,9 +143,15 @@ pub(crate) fn arguments(
     network: Network,
 ) -> Vec<OsString> {
     let mut profile = BASE.to_string();
+    let browser = matches!(network, Network::LoopbackAndBrowser { .. });
     match network {
         Network::Off => {}
         Network::Loopback => profile.extend([LOOPBACK, WATCH_FILES]),
+        Network::LoopbackAndBrowser { port } => {
+            let port = port.map_or("*".to_owned(), |port| port.to_string());
+            profile.push_str(&LOOPBACK.replace("localhost:*", &format!("localhost:{port}")));
+            profile.extend([WATCH_FILES, BROWSER]);
+        }
         Network::Internet => profile.extend([INTERNET, WATCH_FILES]),
     }
     let mut parameters: Vec<OsString> = Vec::new();
@@ -124,6 +175,13 @@ pub(crate) fn arguments(
                 format!("(deny file-read* file-write* file-link (subpath {path}))\n")
             }
         });
+    }
+    if browser {
+        // Node looks at every folder on the way to a file. What is in the hidden ones stays unread.
+        for folder in folders_on_the_way(rules, temporary) {
+            let folder = parameter(folder);
+            profile.push_str(&format!("(allow file-read-metadata (literal {folder}))\n"));
+        }
     }
     let temporary = parameter(temporary);
     profile.push_str(&writable(&temporary));
@@ -223,5 +281,50 @@ mod tests {
         assert!(internet.contains("(remote ip \"*:*\")"));
         // A bare `network-outbound` would also reach every Unix socket on the computer.
         assert!(!internet.contains("(allow network-outbound)"));
+    }
+
+    #[test]
+    fn a_browser_adds_services_to_loopback_and_can_be_held_to_one_port() {
+        let rules = [
+            rule("/shared", Access::Hidden),
+            rule("/shared/tools", Access::Read),
+        ];
+        let profile = |network| {
+            let arguments = arguments(
+                &rules,
+                Path::new("/shared/staging/tmp"),
+                Path::new("/denied"),
+                network,
+            );
+            let text = arguments.get(1).and_then(|profile| profile.to_str());
+            text.expect("profile").to_owned()
+        };
+        let browser = profile(Network::LoopbackAndBrowser { port: None });
+        assert!(browser.contains("(allow network-outbound (remote ip \"localhost:*\"))"));
+        for service in ["launchservicesd", "SecurityServer", "mDNSResponder", "*:*"] {
+            assert!(!browser.contains(service), "{service}");
+        }
+        // Everything that shows the environment of other processes comes back closed.
+        assert!(
+            browser.find("(allow sysctl-read)\n") < browser.find("(deny sysctl-read (sysctl-name")
+        );
+        // `/shared` and `/shared/staging`.
+        assert_eq!(browser.matches("(allow file-read-metadata").count(), 2);
+
+        let narrow = profile(Network::LoopbackAndBrowser { port: Some(43117) });
+        assert_eq!(narrow.matches("\"localhost:43117\"").count(), 3);
+        assert!(!narrow.contains("localhost:*"));
+
+        for network in [Network::Off, Network::Loopback, Network::Internet] {
+            let other = profile(network);
+            for line in [
+                "iokit",
+                "org\\.chromium",
+                "file-read-metadata",
+                "ipc-posix-shm",
+            ] {
+                assert!(!other.contains(line), "{line} with {network:?}");
+            }
+        }
     }
 }

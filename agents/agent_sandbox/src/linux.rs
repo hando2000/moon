@@ -27,6 +27,11 @@ pub(crate) fn temporary_directory(_: &Staging) -> PathBuf {
     "/tmp".into()
 }
 
+/// `REPLACED` already keeps the ones that programs share out of every sandbox.
+pub(crate) fn shared_directories() -> Result<Vec<PathBuf>> {
+    Ok(Vec::new())
+}
+
 pub(crate) fn stdin() -> Stdio {
     Stdio::null()
 }
