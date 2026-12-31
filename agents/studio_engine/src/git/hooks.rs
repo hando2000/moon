@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use agent_sandbox::{SandboxLimits, SandboxPolicy, Surroundings};
+use agent_sandbox::{Network, SandboxLimits, SandboxPolicy, Surroundings};
 use agent_spi::{CancellationToken, SandboxCommand};
 use anyhow::{Context as _, Result, bail};
 use util::paths::PathExt as _;
@@ -65,7 +65,7 @@ impl Git {
             unreadable: Surroundings::current()?.unreadable(),
             readable: vec![common_dir, folder.to_path_buf()],
             cargo_target: None,
-            network: false,
+            network: Network::Off,
         };
         for hook in hooks {
             let command = SandboxCommand {

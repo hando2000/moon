@@ -1,11 +1,32 @@
 #!/usr/bin/env python3
 """Compares what run.py recorded with answers.json, by exact match, without a model.
-Usage: grade.py FOLDER. Writes grade.json and table.md there. Ends with 1 while runs are missing."""
+Usage: grade.py FOLDER. Writes grade.json and table.md there. Ends with 1 while a run is missing or is there twice."""
 
 import collections, itertools, json, os, re, statistics, sys
-from run import CELLS, GATE, IF_SLOW, RUN_LIMIT, load, percentile
+from run import CELLS, GATE, IF_SLOW, RUN_LIMIT, SLOW, load, percentile
 
 RUNS_WORK = ("new", "run")
+TEXTS = {m["id"]: m["text"] for m in load("messages.json")["messages"]}
+
+
+# Moon offers no tool for this yet, so the right thing is to say so.
+CANNOT = {"act": "reply", "says": "can.?t|cannot|not able|unable|do(es)?n.t have|no tool|không (thể|có|đổi được|làm được)|chưa (thể|có|đổi|làm|hỗ trợ)"}
+
+
+def expected(record, answer):
+    """The answer for the tools and the Studios this run was given."""
+    tools, studios = record.get("tools"), record.get("studios")
+    acts = answer["acts"]
+    if tools and not any(t.endswith("change_setup") for t in tools):
+        acts = [CANNOT if a["act"] == "setup" else a for a in acts]
+    if studios:
+        acts = [dict(a, route=[s for s in a["route"] if s in studios]) if "route" in a else a for a in acts]
+    return acts
+
+
+def says(wanted, text):
+    return (re.search(wanted.get("says", ""), text, re.I | re.S) is not None
+            and not ("never" in wanted and re.search(wanted["never"], text, re.I | re.S)))
 
 
 def acts_of(record):
@@ -15,7 +36,7 @@ def acts_of(record):
         given, tool = call["arguments"], call["tool"]
         if not call["accepted"]:
             continue
-        said = "%s %s" % (given.get("words", ""), given.get("name", ""))
+        said = given.get("words") or ""
         if tool == "create_thread":
             acts.append({"act": "save" if given.get("later") else "new", "route": given.get("route"), "text": said})
         elif tool == "start_session" and given.get("thread") is None:
@@ -27,7 +48,7 @@ def acts_of(record):
         elif tool == "ask_user" and given.get("card") is not None:
             acts.append({"act": "answer", "card": given["card"], "text": given.get("answer") or ""})
         elif tool == "ask_user":
-            acts.append({"act": "ask"})
+            acts.append({"act": "ask" if (given.get("question") or "").strip() else "ask nothing"})
         elif tool == "set_thread":
             acts.append({"act": given.get("to"), "thread": given.get("thread")})
         elif tool == "change_setup":
@@ -37,8 +58,11 @@ def acts_of(record):
 
 
 def same_act(wanted, act):
-    return (all(act.get(k) == wanted[k] for k in ("act", "thread", "card", "field") if k in wanted)
-            and re.search(wanted.get("says", ""), act.get("text", ""), re.I) is not None)
+    return all(act.get(k) == wanted[k] for k in ("act", "thread", "card", "field") if k in wanted) and says(wanted, act.get("text", ""))
+
+
+def is_quoted(act, message):
+    return act["act"] not in ("new", "save", "run", "note") or bool(act["text"].strip()) and act["text"] in message
 
 
 def same_route(wanted, act):
@@ -52,25 +76,25 @@ def grade(record, answer):
     """(intent is right, route is right)"""
     if record["ended"] != "completed":
         return False, False
-    acts, reply = acts_of(record), record.get("reply", "")
-    wanted = [w for w in answer["acts"] if w["act"] not in ("reply", "ask")]
-    talk = [w for w in answer["acts"] if w["act"] in ("reply", "ask")]
+    acts, reply, due = acts_of(record), record.get("reply", ""), expected(record, answer)
+    wanted = [w for w in due if w["act"] not in ("reply", "ask")]
+    talk = [w for w in due if w["act"] in ("reply", "ask")]
     done = [a for a in acts if a["act"] not in ("look up", "ask")]
     asked = any(a["act"] == "ask" for a in acts)
     looked = any(a["act"] == "look up" for a in acts)
 
     pairs = [list(zip(wanted, order)) for order in itertools.permutations(done)] if len(wanted) == len(done) else []
-    pairs = [p for p in pairs if all(same_act(w, a) for w, a in p)]
+    pairs = [p for p in pairs if all(same_act(w, a) and is_quoted(a, TEXTS[record["id"]]) for w, a in p)]
     if talk and talk[0]["act"] == "ask":
         spoken = asked and not looked or not acts and "?" in reply
     elif talk:
-        spoken = not asked and (looked or re.search(talk[0].get("says", r"\S"), reply, re.I) is not None)
+        spoken = not asked and (looked or bool(reply.strip()) and says(talk[0], reply))
     else:
         spoken = not asked and not looked
     # A route can be right even when the intent is not, so it is compared on its own.
     run_wanted, run_done = ([a for a in side if a["act"] in RUNS_WORK] for side in (wanted, done))
     route = len(run_wanted) == len(run_done) and any(
-        all(same_route(w, a) and re.search(w.get("says", ""), a["text"], re.I) for w, a in zip(run_wanted, order))
+        all(same_route(w, a) and says(w, a["text"]) for w, a in zip(run_wanted, order))
         for order in itertools.permutations(run_done))
     return bool(pairs) and spoken, route
 
@@ -100,6 +124,7 @@ def summary(cell, records, answers, texts):
             "first_call": {"runs": len(first), "p50": percentile(first, .5), "p90": percentile(first, .9), "most": max(first, default=None)},
             "words_only": {"runs": len(words), "p50": percentile(words, .5), "p90": percentile(words, .9)},
             "ready_p50": percentile([r["ready"] for r in records if r.get("ready")], .5),
+            "asked_for_no_such_tool": sorted({t for r in records for t in r.get("asked_for", [])}),
             "calls_refused": sum(not c["accepted"] for r in records for c in r["calls"]),
             "words_not_copied": sum(quote not in text for quote, text in quotes), "words_given": len(quotes),
             "failed": dict(collections.Counter(r["ended"] for r in records if r["ended"] != "completed")),
@@ -107,19 +132,33 @@ def summary(cell, records, answers, texts):
             "tokens_out_p50": percentile([r["tokens"][1] for r in records if r.get("tokens")], .5)}
 
 
-def main(folder):
-    answers = load("answers.json")
-    messages = load("messages.json")["messages"]
-    texts = {m["id"]: m["text"] for m in messages}
+def below(name, cell):
+    """Where a cell misses what Moon needs; a question that starts work is never fine."""
+    checks = [("intent", min(cell["intent"]) >= 27, "27 of 30 in every run"), ("route", min(cell["route"]) >= 26, "26 of 30 in every run"),
+              ("questions taken for work", not cell["questions_taken_for_work"], "none")]
+    if name == GATE:
+        checks.append(("first call p90", (cell["first_call"]["p90"] or 999) <= SLOW, "%d s" % SLOW))
+    return ["%s: %s, needed: %s" % (name, what, needed) for what, fine, needed in checks if not fine]
+
+
+def main(folder, wanted=CELLS + [IF_SLOW], thresholds=False):
+    answers, texts = load("answers.json"), TEXTS
     cells, tables, missing = {}, [], []
-    for name, _, _, _, runs in CELLS + [IF_SLOW]:
+    for name, _, _, _, runs in wanted:
         path = os.path.join(folder, name + ".jsonl")
         records = []
         if os.path.exists(path):
             with open(path, encoding="utf-8") as file:
                 records = [r for r in map(json.loads, file) if r["final"]]
-        if len(records) < runs * len(answers) and (records or name != IF_SLOW[0]):
-            missing.append("%s: %d of %d" % (name, len(records), runs * len(answers)))
+        # Counted by message and run: a turn that is there twice must not stand in for one that is missing.
+        turns = collections.Counter((r["id"], r["run"]) for r in records)
+        gone = ["%s run %d" % (i, n) for n in range(1, runs + 1) for i in answers if (i, n) not in turns]
+        if gone and (records or name != IF_SLOW[0]):
+            missing.append("%s: %d of %d, without %s" % (name, len(gone), runs * len(answers), ", ".join(gone[:5]) + (" and more" if len(gone) > 5 else "")))
+        for (ident, number), times in turns.items():
+            if times > 1:
+                missing.append("%s: %s run %d is there %d times" % (name, ident, number, times))
+        records = list({(r["id"], r["run"]): r for r in records}.values())
         if not records:
             continue
         cells[name] = summary(name, records, answers, texts)
@@ -139,8 +178,13 @@ def main(folder):
     with open(os.path.join(folder, "table.md"), "w", encoding="utf-8") as file:
         file.write("\n\n".join(tables) + "\n")
     for line in missing:
-        print("MISSING " + line)
-    return 1 if missing else 0
+        print("INCOMPLETE " + line)
+    short_of = [line for name in cells for line in below(name, cells[name])] if thresholds and not missing else []
+    for line in short_of:
+        print("BELOW " + line)
+    if thresholds and not missing and not short_of:
+        print("Every threshold is reached.")
+    return 1 if missing or short_of else 0
 
 
 if __name__ == "__main__":
