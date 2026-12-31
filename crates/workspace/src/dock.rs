@@ -896,6 +896,11 @@ impl Dock {
                             this.set_open(true, window, cx);
                             this.activate_panel(ix, window, cx);
                             window.focus(&panel.read(cx).activation_focus_handle(cx), cx);
+                            workspace
+                                .update(cx, |workspace, cx| {
+                                    workspace.leave_center_layer(window, cx)
+                                })
+                                .ok();
                         }
                     }
                     PanelEvent::Close => {

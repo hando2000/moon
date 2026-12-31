@@ -8,7 +8,7 @@ use std::{
 use agent_spi::{SandboxCommand, SandboxOutput};
 use anyhow::{Context as _, Result, ensure};
 
-use crate::{Access, Rule, SandboxPolicy, Staging};
+use crate::{Access, Network, Rule, SandboxPolicy, Staging};
 
 /// Fixed places, because a project can put its own directory on `PATH`.
 const BUBBLEWRAP: &[&str] = &[
@@ -68,7 +68,7 @@ pub(crate) fn command(
         arguments.extend([option.into(), source.into(), destination.into()]);
     };
     mount("--bind", &staging.temporary(), Path::new("/tmp"));
-    if policy.network
+    if policy.network == Network::Internet
         && let Ok(resolver) = Path::new("/etc/resolv.conf").canonicalize()
         && resolver.starts_with("/run")
     {
@@ -110,7 +110,9 @@ pub(crate) fn command(
             }
         }
     }
-    if policy.network {
+    // Without it the command keeps the new namespace's own loopback, which is all that
+    // `Network::Loopback` asks for.
+    if policy.network == Network::Internet {
         arguments.push("--share-net".into());
     }
     arguments.extend(["--chdir".into(), working_directory.into(), "--".into()]);

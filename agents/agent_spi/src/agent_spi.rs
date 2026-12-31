@@ -251,6 +251,7 @@ mod run_profile;
 mod session_directory;
 mod session_phase;
 mod session_storage;
+mod shared_places;
 mod tool_result;
 mod turn_record;
 
@@ -270,6 +271,7 @@ pub use run_profile::*;
 pub use session_directory::*;
 pub use session_phase::*;
 pub use session_storage::*;
+pub use shared_places::*;
 pub use tool_result::*;
 pub use turn_record::*;
 
