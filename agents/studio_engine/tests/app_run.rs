@@ -396,16 +396,19 @@ fn stranger() -> (u16, Arc<AtomicUsize>) {
     (port, visits)
 }
 
-const LISTENS_AND_SAYS_SO: &str = r#"const wanted = Number(existsSync("port") ? process.argv[2] : given);
-serve(wanted, "app of " + process.argv[3], () => console.log(`Local: http://localhost:${wanted}/`));"#;
+/// Wants the port in its first argument, whatever it is given, and notes when it was in use.
+const WANTS_A_PORT: &str = r#"
+const [wanted, name] = process.argv.slice(2);
+const times = [Date.now()];
+const note = () => writeFileSync("times", String([times[0], Date.now()]));
+serve(Number(wanted), () => (note(), "app of " + name), () => console.log(`Local: http://localhost:${wanted}/`));"#;
 
 #[test]
 fn fr_setup_03_ac3_a_port_that_another_program_has_is_never_visited() {
     let Some(fixture) = Fixture::new() else {
         return;
     };
-    let fixture = fixture.app(LISTENS_AND_SAYS_SO);
-    write(&fixture.root, "worktree/port", "");
+    let fixture = fixture.app(WANTS_A_PORT);
     let (port, visits) = stranger();
     let request = fixture.request(&format!("node app.mjs {port} mine"), &part(1, "hello"));
     let failed = fixture.run(request).expect_err("the port is taken");
@@ -426,17 +429,22 @@ fn fr_setup_03_ac3_two_apps_that_want_one_port_each_see_only_themselves() {
     drop(listener);
     let threads = ["one", "two"].map(|name| {
         std::thread::spawn(move || {
-            let fixture = Fixture::new().expect("fixture").app(LISTENS_AND_SAYS_SO);
-            write(&fixture.root, "worktree/port", "");
+            let fixture = Fixture::new().expect("fixture").app(WANTS_A_PORT);
             let own = format!("app of {name}");
             let request = fixture.request(&format!("node app.mjs {port} {name}"), &part(1, &own));
             let result = fixture.run(request).expect("result");
             assert!(result.parts[0].ok, "{result:?}");
+            let times = read(fixture.root.join("worktree/times"));
+            let times: Vec<u64> = times
+                .split(',')
+                .filter_map(|time| time.parse().ok())
+                .collect();
+            (times[0], times[1])
         })
     });
-    for thread in threads {
-        thread.join().expect("an app that saw itself");
-    }
+    let mut times = threads.map(|thread| thread.join().expect("an app that saw itself"));
+    times.sort();
+    assert!(times[0].1 < times[1].0, "both ran at once: {times:?}");
 }
 
 /// Between the listing and the start, another program can take the port. The app then finds out,

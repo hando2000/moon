@@ -657,3 +657,159 @@ async fn fetch(directory: &Path, downloads: &[Download], patience: Duration) -> 
     }
     std::fs::rename(&new, &version).context("Cannot put the test browser in its place")
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{io::Write as _, net::TcpListener, sync::mpsc, time::Instant};
+
+    use futures::executor::block_on;
+    use studio_core::recording::{Frame, PartName};
+
+    use super::*;
+
+    fn download(listener: &TcpListener, sha256: &'static str) -> Download {
+        let port = listener.local_addr().expect("address").port();
+        Download {
+            address: format!("http://127.0.0.1:{port}/file.tgz"),
+            sha256,
+            into: "file",
+        }
+    }
+
+    #[test]
+    fn a_host_that_does_not_answer_is_named_as_a_network_problem() {
+        let directory = tempfile::tempdir().expect("directory");
+        // The system accepts the connection, and nobody ever reads from it.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+        let download = download(&listener, "");
+        let started = Instant::now();
+        let error = block_on(fetch(directory.path(), &[download], Duration::from_secs(1)))
+            .expect_err("no answer");
+        let host = listener.local_addr().expect("address").to_string();
+        let error = error.to_string();
+        assert!(error.contains(&format!("{host} did not answer")), "{error}");
+        assert!(error.contains("a problem with the network"), "{error}");
+        // Once more after the first time.
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        let mut left = std::fs::read_dir(directory.path()).expect("folder");
+        assert!(left.next().is_none(), "something was left behind");
+    }
+
+    #[test]
+    fn a_file_that_is_not_the_expected_one_is_not_installed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+        let download = download(&listener, "0000");
+        let (sender, served) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a visitor");
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\nx";
+            sender.send(stream.write_all(answer).is_ok()).ok();
+        });
+        let error = block_on(fetch(directory.path(), &[download], PATIENCE)).expect_err("wrong");
+        assert_eq!(served.recv(), Ok(true));
+        assert!(error.to_string().contains("something else than"), "{error}");
+        assert!(
+            block_on(BrowserTools::find(directory.path()))
+                .expect("find")
+                .is_none()
+        );
+    }
+
+    /// What the app or the script could have written instead of the runner.
+    #[test]
+    fn only_a_sound_recording_is_kept() {
+        let work = tempfile::tempdir().expect("directory");
+        let root = work.path().canonicalize().expect("root");
+        let from = root.join("from");
+        std::fs::create_dir(&from).expect("directory");
+        let request = AppRun {
+            worktree: root.clone(),
+            app_dir: PathBuf::new(),
+            commit: "abc".to_owned(),
+            start: ProjectCommand {
+                command: String::new(),
+                fingerprint: String::new(),
+            },
+            script: root.clone(),
+            evidence: root.clone(),
+            app_data: root.clone(),
+            packages: root.clone(),
+            caches: root.clone(),
+            unreadable: Vec::new(),
+            record_into: None,
+            not_filmed: Vec::new(),
+        };
+        let part = Part {
+            name: PartName::New,
+            sentence: String::new(),
+            start_ms: 0,
+            ok: true,
+            error: None,
+        };
+        let frame = |at_ms, offset, length| Frame {
+            at_ms,
+            offset,
+            length,
+        };
+        let good = RecordingFile {
+            version: RECORDING_VERSION,
+            commit: "abc".to_owned(),
+            width: WIDTH,
+            height: HEIGHT,
+            duration_ms: 1000,
+            parts: vec![part.clone()],
+            not_filmed: Vec::new(),
+            frames: vec![frame(0, 0, 3), frame(100, 3, 3)],
+        };
+        std::fs::write(from.join("frames.bin"), b"\xff\xd8a\xff\xd8b").expect("file");
+        let to = root.join("kept");
+        let keep = |file: &RecordingFile| {
+            let text = serde_json::to_string(file).expect("json");
+            std::fs::write(from.join("recording.json"), text).expect("file");
+            keep_recording(&from, &to, &request, &Secrets::default())
+        };
+        type Change = fn(&mut RecordingFile);
+        let changes: [(&str, Change); 8] = [
+            ("longer than 3", |file| {
+                file.duration_ms = MAX_DURATION_MS + 1
+            }),
+            ("a part failed", |file| file.parts[0].ok = false),
+            ("no picture", |file| file.frames.clear()),
+            ("damaged", |file| file.commit = "def".to_owned()),
+            ("damaged", |file| file.parts.push(file.parts[0].clone())),
+            ("damaged", |file| file.frames[1].offset = u64::MAX),
+            ("damaged", |file| file.frames[1].length = 4),
+            ("damaged", |file| file.frames[1].at_ms = 0),
+        ];
+        for (reason, change) in changes {
+            let mut file = good.clone();
+            change(&mut file);
+            let error = keep(&file).expect_err(reason).to_string();
+            assert!(error.contains(reason), "{reason}: {error}");
+        }
+        assert!(!to.exists());
+
+        std::os::unix::fs::symlink("/etc/hosts", from.join("demo.webm")).expect("link");
+        assert!(keep(&good).is_err());
+        std::fs::remove_file(from.join("demo.webm")).expect("remove");
+        keep(&good).expect("the control");
+        assert!(to.join("recording.json").is_file());
+
+        // The same for pictures: only from the runner's folder, and only pictures.
+        std::fs::write(root.join("other.png"), b"\x89PNG").expect("file");
+        std::fs::write(from.join("text.png"), "text").expect("file");
+        std::fs::write(from.join("real.png"), b"\x89PNG").expect("file");
+        std::os::unix::fs::symlink(root.join("other.png"), from.join("link.png")).expect("link");
+        let named = [
+            "real.png",
+            "text.png",
+            "link.png",
+            "../other.png",
+            "missing.png",
+        ];
+        let named = named.map(|name| from.join(name).to_string_lossy().into_owned());
+        let kept = keep_pictures(&from, &to, &named).expect("pictures");
+        assert_eq!(kept, [to.join("real.png").to_string_lossy()]);
+    }
+}
