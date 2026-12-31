@@ -7,3 +7,5 @@ agent_harness
 studio_core
 studio_engine
 plugin_studio
+plugin_agent_claude
+plugin_agent_codex

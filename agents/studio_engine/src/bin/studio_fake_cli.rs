@@ -407,6 +407,7 @@ struct Claude {
     instructions: String,
     server: Value,
     settings: Value,
+    built_in_tools: Vec<String>,
     tools: Option<Tools>,
     session_id: String,
     said: String,
@@ -420,6 +421,9 @@ impl Claude {
             instructions: String::new(),
             server: Value::Null,
             settings: Value::Null,
+            built_in_tools: ["Bash", "Read", "Edit", "Write"]
+                .map(str::to_owned)
+                .to_vec(),
             tools: None,
             session_id: String::new(),
             said: String::new(),
@@ -437,6 +441,13 @@ impl Claude {
                 "--add-dir" => claude.add_directories.push(value().into()),
                 "--settings" => {
                     claude.settings = serde_json::from_str(&value()).unwrap_or_default()
+                }
+                "--tools" => {
+                    claude.built_in_tools = value()
+                        .split(',')
+                        .filter(|tool| !tool.is_empty())
+                        .map(str::to_owned)
+                        .collect()
                 }
                 "--mcp-config" => {
                     let config: Value = serde_json::from_str(&value()).unwrap_or_default();
@@ -496,7 +507,7 @@ impl Claude {
         self.session_id = script.id.clone();
         send(json!({
             "type": "system", "subtype": "init", "model": "claude-fake",
-            "tools": ["Bash", "Read", "Edit", "Write"], "cwd": std::env::current_dir()?,
+            "tools": self.built_in_tools, "cwd": std::env::current_dir()?,
             "session_id": self.session_id, "permissionMode": "default",
         }))?;
         Ok(script)
@@ -594,6 +605,11 @@ impl Speaker for Claude {
                 "type": "content_block_delta",
                 "delta": { "type": "text_delta", "text": text },
             },
+        }))?;
+        // The message in full, which is how the CLI says that it is complete.
+        send(json!({
+            "type": "assistant", "parent_tool_use_id": null,
+            "message": { "content": [{ "type": "text", "text": text }] },
         }))
     }
 
@@ -658,6 +674,7 @@ struct Codex {
     script: Option<Script>,
     thread_id: String,
     turns: u64,
+    messages: u64,
     requests: u64,
 }
 
@@ -703,12 +720,16 @@ impl Codex {
         self.thread_id = script.id.clone();
         self.script = Some(script);
         let profile = params["permissions"].as_str();
-        Ok(json!({
+        let mut opened = json!({
             "thread": { "id": self.thread_id },
             "activePermissionProfile": profile.map(|profile| json!({ "id": profile })),
             "sandbox": { "type": "workspaceWrite", "networkAccess": false },
             "instructionSources": [],
-        }))
+        });
+        if params["isolatedDynamicTools"] == true {
+            opened["isolatedDynamicTools"] = true.into();
+        }
+        Ok(opened)
     }
 
     fn turn(&mut self, request: &Value) -> Result<()> {
@@ -830,10 +851,15 @@ fn file_change(id: &str, path: &Path, content: &str, is_new: bool) -> Value {
 
 impl Speaker for Codex {
     fn say(&mut self, text: &str) -> Result<()> {
-        let item = format!("message-{}", self.turns);
+        self.messages += 1;
+        let item = format!("message-{}", self.messages);
         self.notify(
             "item/agentMessage/delta",
             json!({ "turnId": self.turn_id(), "itemId": item, "delta": text }),
+        )?;
+        self.item(
+            "completed",
+            json!({ "type": "agentMessage", "id": item, "text": text }),
         )
     }
 
