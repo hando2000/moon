@@ -1,5 +1,7 @@
 //! How a session goes through its steps: the tables `T-SE-*` and `T-ST-*`.
 
+use std::path::{Component, Path, PathBuf};
+
 use super::draft::{Draft, Handled};
 use super::{Effect, Ignored, UpdateResult, slot_order};
 use crate::config::{AgentWork, MoonTask, SendBackTo, StepAction, WhenFinished};
@@ -327,17 +329,20 @@ impl Draft<'_> {
         let times = row.times_sent_back + 1;
         let thread = self.session(session)?.thread;
         let version = self.thread(thread)?.version;
-        let number = problems.iter().find_map(|problem| problem.requirement);
-        let requirement = self.requirement(thread, version, number);
+        // The person may leave out what the card names, so its sentence is about that very thing.
+        let named = problems.iter().find_map(|problem| {
+            let requirement = self.requirement(thread, version, problem.requirement)?;
+            Some((Some(requirement), problem))
+        });
+        let first = || problems.first().map(|problem| (None, problem));
+        let (requirement, problem) = named.or_else(first).unzip();
         let stronger_model = self.stronger_model(step_run)?;
         let body = CardBody::Stuck {
             step: setup.name,
-            requirement,
+            requirement: requirement.flatten(),
             times,
-            problem: problems
-                .into_iter()
-                .next()
-                .map(|problem| problem.sentence)
+            problem: problem
+                .map(|problem| problem.sentence.clone())
                 .unwrap_or_default(),
             stronger_model,
         };
@@ -519,8 +524,11 @@ impl Draft<'_> {
         if !fits {
             return Err(Ignored("the step does not wait for a command"));
         }
-        self.step_run_mut(step_run)?.command = Some(result.clone());
+        let row = self.step_run_mut(step_run)?;
+        row.command = Some(result.clone());
         if passed {
+            // Also what the person committed, which no other row knows about.
+            row.commit_after.get_or_insert(result.commit);
             return self.complete_step(step_run);
         }
         if committing.is_empty() {
@@ -608,7 +616,8 @@ impl Draft<'_> {
     fn app_did_not_start(&mut self, step_run: StepRunId, result: CommandResult) -> Handled {
         let row = self.step_run(step_run)?;
         let (session, step) = (row.session, row.step);
-        let since = self.last_stop(session);
+        let since = self.last_stop(session, |error| error == ErrorCode::E15);
+        let since = since.map_or(0, |card| card.id.0);
         let tried = self.board.step_runs.values().any(|earlier| {
             earlier.session == session
                 && earlier.step == step
@@ -627,14 +636,16 @@ impl Draft<'_> {
             sentence: format!("The app does not start.\n{log_tail}"),
             requirement: None,
         };
+        let row = self.step_run_mut(step_run)?;
+        row.command = Some(result);
+        row.problems = vec![problem.clone()];
         if tried {
+            // Going on starts a new row, so that Build gets one try after this card too.
+            row.state = StepState::Stuck;
             let thread = self.session(session)?.thread;
             let sentence = "The app does not start.".into();
             return self.stop_with_card(thread, ErrorCode::E15, sentence, log_tail);
         }
-        let row = self.step_run_mut(step_run)?;
-        row.command = Some(result);
-        row.problems = vec![problem.clone()];
         self.send_back(step_run, vec![problem])
     }
 
@@ -765,7 +776,8 @@ impl Draft<'_> {
             .board
             .threads
             .values()
-            .filter(|thread| thread.state == ThreadState::Working)
+            // Without a folder, Moon is still building it again.
+            .filter(|thread| thread.state == ThreadState::Working && thread.worktree.is_some())
             .collect();
         threads.sort_by_key(|thread| slot_order(&self.board, thread));
         let mut started = Vec::new();
@@ -904,24 +916,23 @@ impl Draft<'_> {
 
     /// `T-ST-05`. A card that was answered gives the step a new first try.
     fn died_twice(&self, session: SessionId, step_run: StepRunId) -> bool {
-        let since = self.last_stop(session);
+        let since = self.last_stop(session, |_| true);
+        let since = since.and_then(|card| card.closed_at);
         self.board
             .runs_of(step_run)
-            .filter(|run| run.state == AgentRunState::Lost && run.ended_at.is_some())
-            .filter(|run| run.id.0 > since)
+            .filter(|run| run.state == AgentRunState::Lost && run.ended_at > since)
             .count()
             >= 2
     }
 
-    /// Ids only grow, so a row with a larger id is newer than the last answered Stopped card.
-    fn last_stop(&self, session: SessionId) -> i64 {
+    /// The last answered Stopped card about one of these errors.
+    fn last_stop(&self, session: SessionId, about: impl Fn(ErrorCode) -> bool) -> Option<&Card> {
         self.board
             .cards
             .values()
             .rev()
             .filter(|card| card.session == Some(session) && card.state == CardState::Answered)
-            .find(|card| matches!(card.body, CardBody::Stopped { .. }))
-            .map_or(0, |card| card.id.0)
+            .find(|card| matches!(card.body, CardBody::Stopped { error, .. } if about(error)))
     }
 
     fn outcome_arrived(
@@ -1049,9 +1060,29 @@ impl Draft<'_> {
 
 fn share_a_file(one: &AgentRun, other: &AgentRun) -> bool {
     match (&one.task, &other.task) {
-        (Some(one), Some(other)) => one.files.iter().any(|file| other.files.contains(file)),
+        (Some(one), Some(other)) => {
+            let others: Vec<_> = other.files.iter().map(|file| plain_path(file)).collect();
+            one.files
+                .iter()
+                .any(|file| others.contains(&plain_path(file)))
+        }
         _ => false,
     }
+}
+
+/// The same file for `src/../a.ts` and `a.ts`: agents write both.
+fn plain_path(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                plain.pop();
+            }
+            component => plain.push(component),
+        }
+    }
+    plain
 }
 
 pub(super) fn studio_name(studio: StudioKind) -> &'static str {

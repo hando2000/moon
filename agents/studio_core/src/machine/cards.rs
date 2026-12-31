@@ -89,13 +89,28 @@ impl Draft<'_> {
             .and_then(|session| self.board.stopped_provider(session))
             .map(str::to_owned);
         self.wait_for_person(thread, ThreadState::NeedsYou)?;
-        if self.board.open_card(thread).is_none() {
+        let open = self.board.open_card(thread).cloned();
+        let same = open.as_ref().is_some_and(
+            |card| matches!(card.body, CardBody::Stopped { error: shown, .. } if shown == error),
+        );
+        if !same {
+            // One shared card for each CLI. A sign-out concerns every thread of the CLI, so it
+            // takes that place from a card about a limit.
+            let mut owner = None;
+            if let Some((card, session)) = open.and_then(|card| Some((card.id, card.session?))) {
+                if error == ErrorCode::E04 {
+                    let first = self.session(session)?.thread;
+                    self.card_mut(card)?.thread = Some(first);
+                } else {
+                    owner = Some(thread);
+                }
+            }
             let body = CardBody::Stopped {
                 error,
                 sentence,
                 log_tail: String::new(),
             };
-            self.add_card(thread, None, session, body)?;
+            self.add_card(thread, owner, session, body)?;
         }
         if error != ErrorCode::E04 {
             return Ok(());
@@ -462,8 +477,10 @@ impl Draft<'_> {
         error: ErrorCode,
         answer: CardAnswer,
     ) -> Handled {
+        let row = self.thread(thread)?;
+        let installs = self.project(row.project)?.setup.install.is_some();
         let command_failed = error == ErrorCode::E15
-            || (error != ErrorCode::E17 && self.thread(thread)?.worktree.is_none());
+            || (error == ErrorCode::Moon && row.worktree.is_none() && installs);
         match answer {
             CardAnswer::TryAgain { model: None } => {}
             CardAnswer::TryAgain { model: Some(to) } | CardAnswer::Switch { to } => {
