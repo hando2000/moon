@@ -399,7 +399,6 @@ mod tests {
             if marked {
                 command.env(INSTANCE_VARIABLE, "test");
             } else {
-                // No environment to read, with or without SIP.
                 command.env_clear();
             }
             command.spawn().expect("sleep starts")
@@ -412,14 +411,20 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .expect("the test binary starts");
-        let mut children = [
+        let mut children = vec![
             unmarked,
             spawn(&path, true),
-            // Counted although it has no marker: nothing can show that it lacks one.
-            spawn(&path, false),
             spawn(elsewhere.path(), true),
             spawn(elsewhere.path(), false),
         ];
+        // A cleared environment reads as empty, so this one is counted without a marker. Not on
+        // macOS: its kernel can append strings of its own, which read as variables, so what such a
+        // process shows depends on how the system is set up.
+        let mut expected = 1;
+        if !cfg!(target_os = "macos") {
+            children.push(spawn(&path, false));
+            expected += 1;
+        }
         let counted = processes_under(&path);
         let unmarked_status = children[0].try_status().expect("the unmarked process");
         for child in &mut children {
@@ -427,6 +432,6 @@ mod tests {
             block_on(child.status()).expect("the process is reaped");
         }
         assert!(unmarked_status.is_none(), "{unmarked_status:?}");
-        assert_eq!(counted, 2);
+        assert_eq!(counted, expected);
     }
 }
