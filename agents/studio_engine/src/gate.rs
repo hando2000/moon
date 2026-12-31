@@ -357,7 +357,7 @@ impl StudioGate {
 /// Tells the agent how to ask, because it has only a few refusals (`E-21`).
 const UNCLEAR: &str = "Moon only lets you ask for plain commands outside the sandbox, one at a time: \
     a program and its arguments, with no variables, wildcards, substitution, redirection to a file, \
-    `sh -c`, `env` or `sudo`, and no place outside the thread's folder. `cd` can only come first. \
+    `sh -c`, `env` or `sudo`, and no place outside the thread's folder. `cd` can only come first, and `cp` or `mv` only last. \
     Ask for `git` in the thread's folder itself, without `cd` or a variable before it.";
 
 fn is_unclear(request: &PermissionRequest, roots: &[&Path]) -> bool {
@@ -1112,6 +1112,9 @@ mod shell {
         "yarn dlx|exec",
     ];
 
+    /// These can bring a link to where a path of the same line leads, after the path was looked at.
+    const MOVERS: &str = " bsdtar cp cpio ditto install link ln mv patch pax rsync tar unzip ";
+
     /// Pushing, publishing and writing to other people.
     const OUTWARD: &[&str] = &[
         "bun|deno publish",
@@ -1212,6 +1215,13 @@ mod shell {
                 .chain(started.map(|(program, _)| program))
                 .any(|program| program_name(program) == "git");
             reading.is_unclear |= is_git && is_elsewhere;
+            let moves = command.first().is_some_and(|program| {
+                let name = program_name(program);
+                let name = name.strip_prefix('g').unwrap_or(&name);
+                MOVERS.contains(&format!(" {name} "))
+            });
+            let is_last = index + 1 == line.commands.len();
+            reading.is_unclear |= moves && (!is_last || line.overlaps);
             // `GIT_DIR=a git status` is `git --git-dir=a status`.
             reading.is_outward |= is_outward(command)
                 || is_git && words[..start].iter().any(|word| word.starts_with("GIT_"));
@@ -1263,12 +1273,15 @@ mod shell {
     struct Line {
         commands: Vec<Vec<String>>,
         is_single: bool,
+        /// With `|` or `&`, one command does not wait for the end of another.
+        overlaps: bool,
     }
 
     /// `None` as soon as a character could mean more than itself.
     fn read_line(text: &str) -> Option<Line> {
         let mut commands = vec![Vec::new()];
         let mut is_single = true;
+        let mut overlaps = false;
         let mut word: Option<String> = None;
         let mut rest = text;
         loop {
@@ -1287,6 +1300,11 @@ mod shell {
                     commands.last_mut()?.extend(word.take());
                     if !matches!(character, ' ' | '\t') {
                         is_single = false;
+                        if matches!(character, '&' | '|') {
+                            let doubled = rest.strip_prefix(character);
+                            overlaps |= doubled.is_none();
+                            rest = doubled.unwrap_or(rest);
+                        }
                         commands.push(Vec::new());
                     }
                 }
@@ -1329,6 +1347,7 @@ mod shell {
         Some(Line {
             commands,
             is_single,
+            overlaps,
         })
     }
 
