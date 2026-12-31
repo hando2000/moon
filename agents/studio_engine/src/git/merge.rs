@@ -80,9 +80,46 @@ pub(super) fn operation_in_progress(git_dir: &Path) -> bool {
     .any(|name| git_dir.join(name).exists())
 }
 
+const UNCOMMITTED: &str = "The thread has changes that are not committed";
+
+/// Git takes a submodule for unchanged whatever stands there, and deletes that for a file.
+fn replaced_submodule(place: &Place, changes: &[Change]) -> Option<PathBuf> {
+    let becomes_file = |path: &Path| {
+        let mut changes = changes.iter();
+        changes.any(|change| {
+            path.starts_with(&change.path)
+                && ![ABSENT, SUBMODULE].contains(&change.new.mode.as_str())
+        })
+    };
+    let is_lost = |change: &&Change| match look(&place.work_tree, &change.path) {
+        Entry::Missing => false,
+        Entry::Folder => {
+            let folder = std::fs::read_dir(place.work_tree.join(&change.path));
+            becomes_file(&change.path) && folder.is_ok_and(|mut entries| entries.next().is_some())
+        }
+        _ => true,
+    };
+    let mut submodules = changes.iter().filter(|change| change.old.mode == SUBMODULE);
+    let lost = submodules.find(is_lost)?;
+    Some(place.work_tree.join(&lost.path))
+}
+
+fn submodule_in_the_way(folder: &Path) -> String {
+    format!(
+        "The merge changes the repository inside {}. Move what is there away and leave an empty \
+         folder, then try again.",
+        folder.display()
+    )
+}
+
 pub(super) fn lines(paths: &[PathBuf]) -> String {
     let paths = paths.iter().map(|path| path.display().to_string());
     paths.collect::<Vec<_>>().join("\n")
+}
+
+/// Whether one of two folded paths is the other one, or a folder around it.
+fn is_near(one: &str, other: &str) -> bool {
+    Path::new(one).starts_with(other) || Path::new(other).starts_with(one)
 }
 
 fn unsaved_work(files: &[PathBuf]) -> String {
@@ -178,6 +215,7 @@ impl Git {
             self.merge_commit(&tree, &ours, &theirs, &message).await?
         };
         self.thread_place(worktree)?;
+        self.ensure_ready(&place, &commit).await?;
         self.start_move(&place, &commit)?;
         // An ignored file here is something a build made, and the base now has its own.
         let forward = self.fast_forward(&place, &commit, true).await?;
@@ -187,13 +225,7 @@ impl Git {
                 self.end_move(&place)?;
                 Ok(UpdateResult::Merged { commit })
             }
-            Forward::InTheWay(files) => {
-                self.end_move(&place)?;
-                bail!(
-                    "The thread has changes that are not committed:\n{}",
-                    lines(&files)
-                )
-            }
+            Forward::InTheWay(files) => self.stop_move(&place, &files),
             Forward::Failed(answer) => {
                 self.finish_interrupted_move(&place).await?;
                 Err(answer.error())
@@ -201,59 +233,29 @@ impl Git {
         }
     }
 
-    /// Starts the conflicted merge on purpose so that Build can solve it. `commit` ends it.
-    pub async fn open_conflict(&self, worktree: &Path, base: &str) -> Result<Vec<PathBuf>> {
-        let place = self.thread_place(worktree)?;
-        self.finish_interrupted_move(&place).await?;
-        let merge_head = place.git_dir.join("MERGE_HEAD");
-        if !merge_head.exists() {
-            let theirs = self.existing_tip(base).await?;
-            let (tree, _) = self.preview(&place, &theirs).await?;
-            self.thread_place(worktree)?;
-            self.start_move(&place, &tree)?;
-            let answer = self
-                .command_in(&place, "merge --no-commit --no-ff --no-squash --quiet")
-                .args(["--no-autostash", "--no-verify-signatures", "--no-verify"])
-                .args([&theirs])
-                .answer()
-                .await?;
-            if !merge_head.exists() {
-                self.finish_interrupted_move(&place).await?;
-                return Err(answer.error());
-            }
-            self.after_checkout(&place, false).await?;
-            self.end_move(&place)?;
-        }
-        self.unmerged(&place).await
+    /// Git found the files before it changed any.
+    fn stop_move<T>(&self, place: &Place, files: &[PathBuf]) -> Result<T> {
+        self.end_move(place)?;
+        bail!("{UNCOMMITTED}:\n{}", lines(files))
     }
 
-    async fn unmerged(&self, place: &Place) -> Result<Vec<PathBuf>> {
-        let output = self
-            .run_in(place, "diff --name-only --diff-filter=U -z")
-            .await?;
-        paths(&output)
-    }
-
-    /// Staging a file is what tells git that its conflict is solved, so this comes before.
-    pub(super) async fn files_with_conflict_markers(&self, place: &Place) -> Result<Vec<PathBuf>> {
-        if !place.git_dir.join("MERGE_HEAD").exists() {
-            return Ok(Vec::new());
+    /// Git looks out for new files, but it may drop what is staged, and after a merge that it
+    /// could not start it resets every file that it knows.
+    async fn ensure_ready(&self, place: &Place, target: &str) -> Result<()> {
+        let status =
+            "status --porcelain -z --no-renames --untracked-files=no --ignore-submodules=dirty";
+        let status = self.run_in(place, status).await?;
+        // Two letters and a space come before each path.
+        let files = items(&status).filter_map(|entry| entry.get(3..));
+        let files = files
+            .map(PathBuf::try_from_bytes)
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(files.is_empty(), "{UNCOMMITTED}:\n{}", lines(&files));
+        let changes = self.changes(place, "HEAD", target).await?;
+        if let Some(folder) = replaced_submodule(place, &changes) {
+            bail!(submodule_in_the_way(&folder));
         }
-        let mut files = self.unmerged(place).await?;
-        files.retain(|path| {
-            if look(&place.work_tree, path) != Entry::File {
-                return false;
-            }
-            std::fs::read(place.work_tree.join(path)).is_ok_and(|contents| {
-                let has = |marker: &[u8]| {
-                    contents
-                        .split(|byte| *byte == b'\n')
-                        .any(|line| line.starts_with(marker))
-                };
-                has(b"<<<<<<< ") && has(b">>>>>>> ")
-            })
-        });
-        Ok(files)
+        Ok(())
     }
 
     /// The tree that merging `theirs` into the worktree gives, and the files in conflict.
@@ -348,6 +350,17 @@ impl Git {
                 "The branch {base_branch} is gone. Choose the branch to merge into."
             ));
         };
+        // `git worktree list` knows only the branch behind it.
+        if self
+            .command("symbolic-ref --quiet")?
+            .args([&reference])
+            .check()
+            .await?
+        {
+            return refuse(format!(
+                "{base_branch} is another name for a branch. Choose that branch to merge into."
+            ));
+        }
         let merged = MergeResult::Merged {
             commit: merge_commit.clone(),
         };
@@ -409,9 +422,11 @@ impl Git {
         if let Err(error) = self.settle(&place, Some(base_branch), None).await {
             return refuse(format!("{error}. Merge again when it has finished."));
         }
-        let in_the_way = self
-            .work_in_the_way(&place, old_base, merge_commit, unsaved)
-            .await?;
+        let changes = self.changes(&place, old_base, merge_commit).await?;
+        if let Some(folder) = replaced_submodule(&place, &changes) {
+            return refuse(submodule_in_the_way(&folder));
+        }
+        let in_the_way = self.work_in_the_way(&place, changes, unsaved).await?;
         if !in_the_way.is_empty() {
             return refuse(unsaved_work(&in_the_way));
         }
@@ -446,13 +461,12 @@ impl Git {
     async fn work_in_the_way(
         &self,
         place: &Place,
-        from: &str,
-        to: &str,
+        changes: Vec<Change>,
         unsaved: &[PathBuf],
     ) -> Result<Vec<PathBuf>> {
         let list = async |words: &str| paths(&self.run_in(place, words).await?);
         let staged = "diff --cached --name-only --no-renames --no-ext-diff -z HEAD --";
-        let staged = list(staged).await?;
+        let staged: Vec<_> = list(staged).await?.iter().map(|path| fold(path)).collect();
         let deleted = list("diff-files --name-only --diff-filter=D -z").await?;
         let deleted: HashSet<_> = deleted.into_iter().collect();
         // One file can have several names: through a link, and on most Macs in other capitals.
@@ -461,16 +475,12 @@ impl Git {
             [fold(&path), fold(&real_path(&path))]
         };
         let unsaved: HashSet<_> = unsaved.iter().flat_map(|path| names(path)).collect();
-        Ok(self
-            .changes(place, from, to)
-            .await?
+        Ok(changes
             .into_iter()
             .filter(|change| {
                 // For a new file, git empties a folder that holds only staged files.
-                let is_near = |path: &PathBuf| {
-                    path.starts_with(&change.path) || change.path.starts_with(path)
-                };
-                staged.iter().any(is_near)
+                let name = fold(&change.path);
+                staged.iter().any(|path| is_near(path, &name))
                     || (deleted.contains(&change.path) && change.new.mode != ABSENT)
                     || (!unsaved.is_empty()
                         && names(&change.path)
@@ -501,13 +511,7 @@ impl Git {
         if answer.code == Some(0) {
             return Ok(Forward::Done);
         }
-        // Git checks every file before it writes the first one, and lists what it found.
-        let files: Vec<_> = answer
-            .stderr
-            .lines()
-            .filter_map(|line| line.strip_prefix('\t'))
-            .map(PathBuf::from)
-            .collect();
+        let files = answer.files_in_the_way();
         Ok(if files.is_empty() {
             Forward::Failed(answer)
         } else {
@@ -610,7 +614,14 @@ impl Git {
             .map(|change| (change.path, change.new))
             .collect();
 
-        let mut others = Vec::new();
+        // What stands above or below a change goes when the change is staged.
+        let is_a_change = |path: &PathBuf| changes.iter().any(|change| change.path == *path);
+        let is_next_to_one = |path: &&PathBuf| {
+            let name = fold(path);
+            let mut names = changes.iter().map(|change| fold(&change.path));
+            !is_a_change(path) && names.any(|change| is_near(&change, &name))
+        };
+        let mut others: Vec<_> = staged.keys().filter(is_next_to_one).cloned().collect();
         for (change, on_disk) in changes.iter().zip(&on_disk) {
             let staged_by_git = match staged.get(&change.path) {
                 None => true,

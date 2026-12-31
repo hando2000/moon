@@ -20,14 +20,12 @@ use util::{ResultExt as _, paths::PathExt as _};
 
 mod hooks;
 mod merge;
-mod names;
 mod nested;
 mod ownership;
 mod process;
 
-pub use names::{ThreadNames, thread_names};
-
-use process::{Place, items, path_list, paths};
+use crate::NOT_BUILT;
+use process::{Place, items};
 
 pub const SAFE_CONFIG: [&str; 3] = [
     "core.hooksPath=/dev/null",
@@ -214,7 +212,7 @@ impl Git {
 
     /// The folder is empty or missing, so what git still has registered there is out of date.
     async fn add_worktree(&self, path: &Path, branch: &str) -> Result<()> {
-        self.forget_worktree(path)?;
+        self.forget_worktree(path).await?;
         self.command("worktree add --quiet")?
             .args([path.as_os_str(), branch.as_ref()])
             .run()
@@ -248,17 +246,19 @@ impl Git {
     }
 
     /// Removes the directory and its registration. Not an error when it is already gone. An error,
-    /// and nothing is removed, when something else is there now or another branch is open in it.
+    /// and nothing is removed, when something else is there now, another branch is open in it, or a
+    /// submodule holds work that is nowhere else.
     pub async fn remove_worktree(&self, path: &Path) -> Result<()> {
         if std::fs::symlink_metadata(path).is_ok() {
             if !ownership::is_half_made(&self.place(path)?.git_dir) {
                 self.thread_place(path)?;
             }
+            self.ensure_submodules_are_saved(path).await?;
             // `git worktree remove` would first believe the `.git` file inside.
             let folder = path.to_path_buf();
             tokio::task::spawn_blocking(move || remove_folder(&folder)).await??;
         }
-        self.forget_worktree(path)?;
+        self.forget_worktree(path).await?;
         if let Some(parent) = path.parent()
             && parent
                 .file_name()
@@ -272,7 +272,8 @@ impl Git {
 
     /// What `git worktree prune` does, for one worktree: another one may be missing only because
     /// its disk is not connected. The person's own stay.
-    fn forget_worktree(&self, path: &Path) -> Result<()> {
+    async fn forget_worktree(&self, path: &Path) -> Result<()> {
+        self.ensure_submodules_are_saved(path).await?;
         match self.registration(path)? {
             Some(git_dir) if ownership::is_a_threads(&git_dir) => std::fs::remove_dir_all(&git_dir)
                 .with_context(|| format!("Cannot remove {}", git_dir.display())),
@@ -397,53 +398,13 @@ impl Git {
     }
 
     /// Puts paths back to `HEAD`; deletes the ones `HEAD` does not have.
-    pub async fn put_back(&self, worktree: &Path, wanted: &[PathBuf]) -> Result<()> {
-        if wanted.is_empty() {
-            return Ok(());
-        }
-        let place = self.thread_place(worktree)?;
-        self.finish_interrupted_move(&place).await?;
-        // Git refuses a path that it does not find anywhere, and a second run finds nothing left.
-        let known = self
-            .command_in(&place, "ls-files --cached --others -z --")
-            .args(wanted)
-            .run()
-            .await?;
-        let committed = self
-            .command_in(&place, "ls-tree -r -z --name-only HEAD --")
-            .args(wanted)
-            .run()
-            .await?;
-        let committed = paths(&committed)?;
-        let mut new = paths(&known)?;
-        new.retain(|path| !committed.contains(path));
-        let from_input = ["--pathspec-from-file=-", "--pathspec-file-nul"];
-        if !new.is_empty() {
-            // Once git knows a new file, restoring it from `HEAD` deletes it without following
-            // links.
-            self.command_in(&place, "add --all --force")
-                .args(from_input)
-                .input(path_list(&new))
-                .run()
-                .await?;
-        }
-        let found = path_list(new.iter().chain(&committed));
-        if found.is_empty() {
-            return Ok(());
-        }
-        self.thread_place(worktree)?;
-        self.command_in(&place, "restore --source=HEAD --staged --worktree")
-            .args(from_input)
-            .input(found)
-            .run()
-            .await?;
-        Ok(())
+    pub async fn put_back(&self, _worktree: &Path, _paths: &[PathBuf]) -> Result<()> {
+        bail!(NOT_BUILT)
     }
-
     /// Commits everything in `worktree` and ends a merge that `open_conflict` began.
     ///
-    /// Looks for nested repositories first. These, and conflict markers that are still there, are
-    /// reported like a hook's refusal: Build has to repair them.
+    /// Looks for nested repositories first. These are reported like a hook's refusal: Build has to
+    /// remove them.
     pub async fn commit(
         &self,
         worktree: &Path,
@@ -456,15 +417,6 @@ impl Git {
         }
         self.thread_place(worktree)?;
         self.finish_interrupted_move(&place).await?;
-        let unsolved = self.files_with_conflict_markers(&place).await?;
-        if !unsolved.is_empty() {
-            return Ok(Committed::HookRefused {
-                output_tail: format!(
-                    "Conflict markers are still in these files:\n{}",
-                    merge::lines(&unsolved)
-                ),
-            });
-        }
         let merging = place.git_dir.join("MERGE_HEAD").exists();
         let mut message = message.to_string();
         if !self.stage_everything(&place).await? && !merging {
@@ -563,6 +515,11 @@ impl Git {
             .args([ancestor, commit])
             .check()
             .await
+    }
+
+    /// Starts the conflicted merge on purpose so that Build can solve it. `commit` ends it.
+    pub async fn open_conflict(&self, _worktree: &Path, _base: &str) -> Result<Vec<PathBuf>> {
+        bail!(NOT_BUILT)
     }
 
     /// Moves the branch tip to `refs/moon-studio/deleted/` and deletes the branch. A branch that a

@@ -15,7 +15,7 @@ use studio_core::{
     machine::{MergeResult, UpdateResult},
     model::MergeJournal,
 };
-use studio_engine::git::{CommitHooks, Committed, Concluded, Git, thread_names};
+use studio_engine::git::{CommitHooks, Committed, Concluded, Git};
 
 const BRANCH: &str = "moon/07-total";
 
@@ -161,10 +161,7 @@ impl Fixture {
         let git = &self.git;
         assert!(git.rebuild_worktree(worktree, BRANCH).await.is_err());
         assert!(git.remove_worktree(worktree).await.is_err());
-        let put_back = git.put_back(worktree, &["Totals.tsx".into()]).await;
-        assert!(put_back.is_err());
         assert!(git.update_from_base(worktree, "feature").await.is_err());
-        assert!(git.open_conflict(worktree, "feature").await.is_err());
         let committed = git.commit(worktree, "Work", CommitHooks::Skip).await;
         assert!(committed.is_err(), "{committed:?}");
         let text = fs::read_to_string(worktree.join("Totals.tsx")).expect("file");
@@ -255,6 +252,10 @@ fn executable(path: &Path, contents: &str) {
     fs::remove_file(text).expect("remove");
 }
 
+fn text(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|error| format!("<{error}>"))
+}
+
 fn is_commit(committed: &Committed) -> bool {
     matches!(committed, Committed::Commit(_))
 }
@@ -270,81 +271,6 @@ fn sandbox_available() -> bool {
         "this machine cannot sandbox commands; set MOON_SANDBOX_TESTS=skip to skip these tests"
     );
     true
-}
-
-// Names
-
-#[test]
-fn names_follow_the_pattern() {
-    let names = thread_names(7, "Wrong January total", 1);
-    assert_eq!(names.branch, "moon/07-wrong-january-total");
-    assert_eq!(names.worktree, "studio-07-wrong-january-total");
-    let documents = Path::new("docs/studio/07-wrong-january-total");
-    assert_eq!(names.documents, documents);
-    let third = thread_names(7, "Wrong January total", 3);
-    assert_eq!(third.branch, "moon/07-wrong-january-total-3");
-    for (name, expected) in [
-        ("Sửa tổng giờ của Đặng Mỹ", "sua-tong-gio-cua-dang-my"),
-        ("Su\u{31b}\u{309}a to\u{302}\u{309}ng", "sua-tong"),
-        ("  ../--Fix: `rm -rf`!  ", "fix-rm-rf"),
-        ("修正", "thread"),
-        ("", "thread"),
-        (
-            "a very long name that goes on for much longer than it should",
-            "a-very-long-name-that-goes-on-for-much-l",
-        ),
-    ] {
-        let branch = thread_names(112, name, 1).branch;
-        assert_eq!(branch, format!("moon/112-{expected}"), "{name}");
-    }
-}
-
-/// `web` and `api` are projects of one repository, and both start their first thread.
-// Covers: FR-THR-01.AC2, FR-THR-01.AC3
-#[tokio::test]
-async fn names_two_projects_in_one_repository_both_get_a_worktree() {
-    let fixture = Fixture::new();
-    let mut threads = Vec::new();
-    for app in ["web", "api"] {
-        let mut attempt = 1;
-        let mut names = thread_names(1, "Fix login", attempt);
-        while fixture.has_branch(&names.branch).await {
-            attempt += 1;
-            names = thread_names(1, "Fix login", attempt);
-        }
-        let path = fixture.root().join(&names.worktree).join("repo");
-        let created = fixture.git.create_worktree(&path, &names.branch, "main");
-        created.await.expect("worktree");
-        write(&path.join(app), app);
-        fixture.commit(&path).await;
-        threads.push((path, names.branch));
-    }
-    let [(web, web_branch), (api, api_branch)] = threads.as_slice() else {
-        panic!("{threads:?}");
-    };
-    assert_eq!(web_branch, "moon/01-fix-login");
-    assert_eq!(api_branch, "moon/01-fix-login-2");
-    assert!(web.join("web").exists() && !web.join("api").exists());
-    assert!(api.join("api").exists() && !api.join("web").exists());
-}
-
-#[tokio::test]
-async fn names_a_branch_of_the_person_stays_as_it_is() {
-    let fixture = Fixture::new();
-    let old = fixture.tip("main").await;
-    fixture.run(&["branch", BRANCH]);
-    fixture.write("Totals.tsx", "newer\n");
-    fixture.save("Newer");
-    let path = fixture.root().join("w");
-    let result = fixture.git.create_worktree(&path, BRANCH, "main").await;
-    assert!(result.is_err());
-    assert_eq!(fixture.tip(BRANCH).await, old);
-    assert!(!path.exists());
-
-    write(&path.join("mine"), "mine");
-    let result = fixture.git.create_worktree(&path, "moon/08-x", "main");
-    assert!(result.await.is_err() && path.join("mine").exists());
-    assert!(!fixture.has_branch("moon/08-x").await);
 }
 
 // What the repository is
@@ -587,41 +513,6 @@ async fn fr_mrg_07_ac1_changed_files_with_their_lines() {
     assert!(index() == before, "looking must not stage anything");
 }
 
-#[tokio::test]
-async fn put_back_restores_and_deletes() {
-    let fixture = Fixture::new();
-    let worktree = fixture.thread().await;
-    write(&worktree.join("Totals.tsx"), "changed\n");
-    fs::remove_file(worktree.join("other.txt")).expect("remove");
-    write(&worktree.join("made/deep/*.txt"), "new\n");
-    write(&worktree.join("made/deep/kept.txt"), "new\n");
-    write(&worktree.join("a.local"), "ignored, and still not wanted\n");
-    fs::remove_dir_all(worktree.join("notes")).expect("remove");
-    let outside = fixture.root().join("outside");
-    write(&outside.join("tháng một.md"), "outside\n");
-    symlink(&outside, worktree.join("notes")).expect("link");
-    let paths = [
-        "Totals.tsx",
-        "other.txt",
-        "made/deep/*.txt",
-        "a.local",
-        "notes",
-        "notes/tháng một.md",
-        "never existed",
-    ]
-    .map(PathBuf::from);
-    for _ in 0..2 {
-        let result = fixture.git.put_back(&worktree, &paths).await;
-        result.expect("put back");
-    }
-    let changes = fixture.git.diff(&worktree, "HEAD").await.expect("diff");
-    let changes: Vec<_> = changes.iter().map(|file| file.path.as_path()).collect();
-    assert_eq!(changes, [Path::new("made/deep/kept.txt")]);
-    assert!(!worktree.join("a.local").exists());
-    let outside = fs::read_to_string(outside.join("tháng một.md"));
-    assert_eq!(outside.expect("outside"), "outside\n");
-}
-
 // Covers: SBR-01, E-18
 #[tokio::test]
 async fn sbr_01_work_stays_on_the_branch_of_the_thread() {
@@ -705,7 +596,78 @@ async fn e_23_submodules_are_filled_in_without_a_network() {
     write(&inside.join(".git"), "gitdir: /somewhere/else\n");
     let expected = Path::new(path).join(".git");
     assert_eq!(fixture.nested(&worktree).await, [expected]);
+}
+
+#[tokio::test]
+async fn work_in_a_submodule_of_a_thread_is_not_removed() {
+    let fixture = Fixture::new();
+    let (_library, path) = fixture.add_library();
+    let worktree = fixture.thread().await;
+    let inside = worktree.join(path);
+    let is_kept = async || {
+        let removed = fixture.git.remove_worktree(&worktree).await;
+        let error = removed.expect_err("removed").to_string();
+        assert!(error.contains(path), "{error}");
+    };
+    write(&inside.join("mine.txt"), "my fix\n");
+    is_kept().await;
+    fixture.save_in(&inside, "My fix");
+    fixture.commit(&worktree).await;
+    is_kept().await;
+    // Also when only the folder is gone: the commit is in the registration.
+    let elsewhere = fixture.root().join("elsewhere");
+    fs::rename(&worktree, &elsewhere).expect("move");
+    is_kept().await;
+    assert!(
+        fixture
+            .git
+            .rebuild_worktree(&worktree, BRANCH)
+            .await
+            .is_err()
+    );
+    fs::rename(&elsewhere, &worktree).expect("move");
+
+    // Nothing is lost with what is gone already.
+    fs::remove_file(inside.join("other.txt")).expect("remove");
+    let inside = inside.display().to_string();
+    let persons = fixture.repo().join(path);
+    fixture.run_in(&persons, &["fetch", "--quiet", &inside, "HEAD"]);
     fixture.remove(&worktree).await;
+}
+
+#[tokio::test]
+async fn a_submodule_does_not_make_room_for_a_file() {
+    let fixture = Fixture::new();
+    let (_library, path) = fixture.add_library();
+    let worktree = fixture.thread().await;
+    let mine = fixture.repo().join(path);
+    write(&mine.join("mine.txt"), "my new file\n");
+    // In its place, and in the place of the folder around it.
+    for file in [Path::new(path), Path::new(path).parent().expect("folder")] {
+        fixture.run_in(&worktree, &["reset", "--quiet", "--hard", "main"]);
+        fs::remove_dir_all(worktree.join(file)).expect("remove");
+        write(&worktree.join(file), "moved\n");
+        fixture.commit(&worktree).await;
+        let journal = fixture.journal().await;
+        let sentence = fixture.refusal(&journal, &[]).await;
+        assert!(sentence.contains("leave an empty folder"), "{sentence}");
+        assert_eq!(text(&mine.join("mine.txt")), "my new file\n");
+    }
+    let journal = fixture.journal().await;
+    fs::remove_dir_all(&mine).expect("remove");
+    write(&mine, "a file of mine\n");
+    fixture.refusal(&journal, &[]).await;
+    fs::remove_file(&mine).expect("remove");
+    fs::create_dir(&mine).expect("folder");
+    fixture.merge(&journal).await;
+
+    // The other way round, in the folder of a thread.
+    fixture.run_in(&worktree, &["reset", "--quiet", "--hard", "main~1"]);
+    write(&worktree.join(path).join("mine.txt"), "my new file\n");
+    let updated = fixture.git.update_from_base(&worktree, "main").await;
+    assert!(updated.is_err(), "{updated:?}");
+    let mine = worktree.join(path).join("mine.txt");
+    assert_eq!(text(&mine), "my new file\n");
 }
 
 // Covers: E-23
@@ -751,6 +713,28 @@ async fn interrupted_git_leaves_no_lock_behind() {
     let aside = fixture.git.put_branch_aside(BRANCH, 7, 1).await;
     aside.expect("put aside");
     assert!(!fixture.has_branch(BRANCH).await);
+}
+
+#[tokio::test]
+async fn a_lock_of_a_git_that_runs_in_another_folder_is_kept() {
+    let fixture = Fixture::new();
+    let second = fixture.root().join("second");
+    let add = ["worktree", "add", "--quiet", "-b", "second"];
+    fixture.run(&[&add[..], &[second.to_str().expect("path")]].concat());
+    // Has a lock and waits for the next order.
+    let mut running = Command::new(which::which("git").expect("git"))
+        .args(["update-ref", "--stdin"])
+        .current_dir(&second)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("git");
+    let lock = fixture.repo().join(".git/packed-refs.lock");
+    write(&lock, "");
+    std::thread::sleep(Duration::from_millis(1200));
+    let aside = fixture.git.put_branch_aside("other", 7, 1).await;
+    assert!(aside.is_err() && lock.exists());
+    drop(running.stdin.take());
+    running.wait().expect("git");
 }
 
 #[tokio::test]
@@ -866,46 +850,56 @@ async fn update_brings_in_the_base() {
     write(&worktree.join("other.txt"), "third");
     write(&worktree.join("fourth.txt"), "a n");
     write(&git_dir.join("index.lock"), "");
-    // Work that is not committed and that the step does not touch.
-    write(&worktree.join("Totals.tsx"), "mine again\n");
+    // A new file that the step does not touch.
+    write(&worktree.join("made.txt"), "mine\n");
     assert!(matches!(update().await, UpdateResult::Merged { .. }));
     let read = |path: &str| fs::read_to_string(worktree.join(path)).expect("file");
     assert_eq!(read("fourth.txt"), "a new file\n");
-    assert_eq!(read("Totals.tsx"), "mine again\n");
+    assert_eq!(read("made.txt"), "mine\n");
 }
 
 #[tokio::test]
-async fn e_12_a_conflict_is_shown_first_and_opened_on_request() {
+async fn update_waits_until_the_thread_is_committed() {
+    let fixture = Fixture::new();
+    let worktree = fixture.thread().await;
+    fixture.write("plan", "a file of the base\n");
+    fixture.save("Move on");
+    write(&worktree.join("plan/mine.txt"), "my words\n");
+    fixture.run_in(&worktree, &["add", "plan/mine.txt"]);
+    for _ in 0..2 {
+        let error = fixture.git.update_from_base(&worktree, "main").await;
+        let error = error.expect_err("update").to_string();
+        assert!(error.ends_with("not committed:\nplan/mine.txt"), "{error}");
+        assert_eq!(text(&worktree.join("plan/mine.txt")), "my words\n");
+    }
+    // Not staged, it stops git itself.
+    fixture.run_in(&worktree, &["reset", "--quiet"]);
+    for _ in 0..2 {
+        let error = fixture.git.update_from_base(&worktree, "main").await;
+        let error = error.expect_err("update").to_string();
+        assert!(error.contains("not committed:\nplan"), "{error}");
+    }
+    fs::remove_dir_all(worktree.join("plan")).expect("remove");
+    let updated = fixture.git.update_from_base(&worktree, "main").await;
+    assert!(matches!(
+        updated.expect("update"),
+        UpdateResult::Merged { .. }
+    ));
+}
+
+#[tokio::test]
+async fn e_12_a_conflict_is_shown_first() {
     let fixture = Fixture::new();
     let worktree = fixture.thread().await;
     write(&worktree.join("Totals.tsx"), "one\nmine\nthree\n");
-    let mine = fixture.commit(&worktree).await;
+    fixture.commit(&worktree).await;
     fixture.write("Totals.tsx", "one\ntheirs\nthree\n");
     fixture.write("other.txt", "from the base\n");
-    let base = fixture.save("Move on");
+    fixture.save("Move on");
     let files = vec![PathBuf::from("Totals.tsx")];
     let result = fixture.git.update_from_base(&worktree, "main").await;
-    let conflict = |files| UpdateResult::Conflict { files };
-    assert_eq!(result.expect("update"), conflict(files.clone()));
+    assert_eq!(result.expect("update"), UpdateResult::Conflict { files });
     assert_eq!(fixture.run_in(&worktree, &["status", "--porcelain"]), "");
-
-    for _ in 0..2 {
-        let opened = fixture.git.open_conflict(&worktree, "main").await;
-        assert_eq!(opened.expect("opened"), files);
-    }
-    let commit = async || fixture.try_commit(&worktree, CommitHooks::Skip).await;
-    for _ in 0..2 {
-        let Committed::HookRefused { output_tail } = commit().await else {
-            panic!("conflict markers were committed");
-        };
-        assert!(output_tail.contains("Totals.tsx"), "{output_tail}");
-    }
-    write(&worktree.join("Totals.tsx"), "one\nboth\nthree\n");
-    let Committed::Commit(solved) = commit().await else {
-        panic!("no commit");
-    };
-    let parents = fixture.run(&["log", "-1", "--format=%P", &solved]);
-    assert_eq!(parents, format!("{mine} {base}"));
 }
 
 // Merging
@@ -953,10 +947,13 @@ async fn fr_mrg_03_ac2_unsaved_work_in_the_same_file_stops_the_merge() {
         ("Totals.tsx", "person\n", "add"),
         ("Totals.tsx", "one\n2\nthree\n", "add"),
         ("new file.txt/mine", "person\n", "add"),
+        // The same name on most Macs.
+        ("New File.txt", "person\n", "add"),
     ] {
         fixture.write(path, text);
         fixture.run(&[command, path]);
-        check(path.trim_end_matches("/mine")).await;
+        let expected = path.trim_end_matches("/mine");
+        check(&expected.replace("New File", "new file")).await;
         assert_eq!(fixture.read(path), text);
         fixture.run(&["reset", "--quiet", "--hard"]);
     }
@@ -1058,6 +1055,11 @@ async fn e_19_a_base_that_moved_or_is_gone_is_not_merged() {
         panic!("{result:?}");
     };
     assert!(sentence.contains("The branch main is gone"), "{sentence}");
+    // Git says that `trunk` is open here, and not that `main` is the same.
+    fixture.run(&["symbolic-ref", "refs/heads/main", "refs/heads/trunk"]);
+    let sentence = fixture.refusal(&journal, &[]).await;
+    assert!(sentence.contains("another name"), "{sentence}");
+    fixture.run(&["symbolic-ref", "--delete", "refs/heads/main"]);
     let updated = fixture.git.update_from_base(&worktree, "main").await;
     assert!(updated.is_err());
 }
@@ -1147,6 +1149,14 @@ async fn interrupted_merge_keeps_what_the_person_did_next() {
     let file = "notes/tháng một.md";
     fixture.is_the_persons(&journal, &[file]).await;
     assert_eq!(fixture.read("notes"), "my new document\n");
+
+    // Only the index has this one.
+    let staged = "new file.txt/mine";
+    fixture.write(staged, "my words\n");
+    fixture.run(&["add", staged]);
+    fs::remove_dir_all(fixture.repo().join("new file.txt")).expect("remove");
+    fixture.is_the_persons(&journal, &[staged, file]).await;
+    fixture.run(&["rm", "--quiet", "--cached", staged]);
 
     fixture.save("Mine");
     fixture.write("Totals.tsx", "one\n2\nthree\n");
@@ -1537,19 +1547,6 @@ async fn hostile_pipe_is_reported() {
 }
 
 #[tokio::test]
-async fn hostile_repository_is_found_again_after_put_back() {
-    let fixture = Fixture::new();
-    let worktree = fixture.thread().await;
-    set_trap(&fixture, &worktree.join("cache"));
-    write(&worktree.join(".gitignore"), "cache/\n");
-    assert_eq!(fixture.nested(&worktree).await, Vec::<PathBuf>::new());
-    let ignore = [PathBuf::from(".gitignore")];
-    let put_back = fixture.git.put_back(&worktree, &ignore).await;
-    put_back.expect("put back");
-    is_refused(&fixture, &worktree, "cache/.git").await;
-}
-
-#[tokio::test]
 async fn hostile_submodule_is_left_alone_when_a_thread_opens_again() {
     let fixture = Fixture::new();
     let (library, path) = fixture.add_library();
@@ -1591,11 +1588,8 @@ async fn hostile_git_file_is_not_believed() {
             assert!(has_sprung(&fixture), "the trap does not work");
         }
         write(&worktree.join("b.txt"), round);
-        write(&worktree.join("c.txt"), round);
         let files = fixture.git.diff(&worktree, "HEAD").await.expect("diff");
         assert!(files.iter().any(|file| file.path == Path::new("b.txt")));
-        let put_back = fixture.git.put_back(&worktree, &["c.txt".into()]).await;
-        put_back.expect("put back");
         let tip = fixture.commit(&worktree).await;
         assert_eq!(fixture.tip(BRANCH).await, tip, "{round}");
         assert_eq!(fixture.tip("main").await, base, "{round}");

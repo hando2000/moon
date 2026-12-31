@@ -226,17 +226,26 @@ impl Git {
         if let Some(branch) = branch {
             locks.push(self.lock_of(branch)?);
         }
-        let folders = [
-            place.work_tree.clone(),
-            place.git_dir.clone(),
-            self.common_dir()?,
-        ];
+        let mut folders = self.folders().await?;
+        folders.insert(0, place.work_tree.clone());
         settle_locks(&locks, &folders, commit).await
+    }
+
+    /// Where a git that holds a lock may be running: branches are locked from every folder.
+    async fn folders(&self) -> Result<Vec<PathBuf>> {
+        let mut folders = vec![real_path(&self.repository), self.common_dir()?];
+        folders.extend(
+            self.checkouts()
+                .await?
+                .into_iter()
+                .map(|checkout| checkout.path),
+        );
+        Ok(folders)
     }
 
     /// The same for a branch that no folder has open.
     pub(super) async fn settle_branch(&self, branch: &str) -> Result<()> {
-        let folders = [real_path(&self.repository), self.common_dir()?];
+        let folders = self.folders().await?;
         let packed = self.common_dir()?.join("packed-refs.lock");
         settle_locks(&[self.lock_of(branch)?, packed], &folders, None).await
     }
@@ -415,6 +424,13 @@ impl Invocation {
 }
 
 impl Answer {
+    /// Git checks every file before it writes the first one, and lists what it found.
+    pub fn files_in_the_way(&self) -> Vec<PathBuf> {
+        let files = self.stderr.lines();
+        let files = files.filter_map(|line| line.strip_prefix('\t'));
+        files.map(PathBuf::from).collect()
+    }
+
     pub fn error(&self) -> anyhow::Error {
         let code = self
             .code

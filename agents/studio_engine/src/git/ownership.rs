@@ -1,14 +1,14 @@
 //! What proves that a folder belongs to a thread. Nothing in it is changed or removed on the word
 //! of its path alone: a person may have put something else there.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
 
 use super::{
     Git, hooks,
     nested::read_small,
-    process::{Place, real_path},
+    process::{Place, items, real_path},
 };
 
 /// In the registration of a worktree, which agents cannot write: the branch of the thread and the
@@ -27,6 +27,69 @@ impl Git {
         ensure_open(&place, branch)?;
         hooks::repair_link(&place)?;
         Ok(place)
+    }
+
+    /// Each worktree has its own copy of every submodule, commits included, and a commit of the
+    /// thread holds no more than the name of one of them.
+    pub(super) async fn ensure_submodules_are_saved(&self, worktree: &Path) -> Result<()> {
+        let Some(git_dir) = self.registration(worktree)? else {
+            return Ok(());
+        };
+        let mut folders = vec![(git_dir.join("modules"), self.common_dir()?.join("modules"))];
+        while let Some((folder, persons)) = folders.pop() {
+            if folder.join("HEAD").is_file() {
+                ensure!(
+                    self.is_saved(&folder, &persons).await?,
+                    "In {}, the repository {} has commits or changes that are nowhere else. Push \
+                     them or move them away, then try again.",
+                    worktree.display(),
+                    folder
+                        .strip_prefix(&git_dir)?
+                        .strip_prefix("modules")?
+                        .display()
+                );
+                folders.push((folder.join("modules"), persons.join("modules")));
+            } else if folder.is_dir() {
+                for entry in std::fs::read_dir(&folder)? {
+                    let entry = entry?;
+                    folders.push((entry.path(), persons.join(entry.file_name())));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `persons` is the person's own copy, which stays.
+    async fn is_saved(&self, git_dir: &Path, persons: &Path) -> Result<bool> {
+        let place = |git_dir: &Path, work_tree: PathBuf| Place {
+            git_dir: git_dir.to_path_buf(),
+            work_tree,
+        };
+        let copy = place(git_dir, git_dir.to_path_buf());
+        let work_tree = self
+            .command_in(&copy, "config --get core.worktree")
+            .name()
+            .await?;
+        // Without `.git` the thread has something else there, and commits that itself.
+        if let Some(work_tree) = work_tree.map(|path| git_dir.join(path))
+            && work_tree.join(".git").exists()
+        {
+            let status = "status --porcelain -z --no-renames --untracked-files=normal --ignore-submodules=dirty";
+            let status = self.run_in(&place(git_dir, work_tree), status).await?;
+            let is_deleted = |entry: &[u8]| entry.starts_with(b" D") || entry.starts_with(b"D ");
+            if !items(&status).all(is_deleted) {
+                return Ok(false);
+            }
+        }
+        let commits = "rev-list --exclude=refs/tags/* --all --not --remotes";
+        let commits = self.run_in(&copy, commits).await?;
+        if commits.is_empty() || !persons.join("HEAD").is_file() {
+            return Ok(commits.is_empty());
+        }
+        let persons = place(persons, persons.to_path_buf());
+        let known = "cat-file --batch-check=%(objecttype)";
+        let known = self.feed_in(&persons, known, commits).await?;
+        Ok(!String::from_utf8_lossy(&known).contains("missing"))
     }
 
     /// Notes that the worktree at `path` is the thread's.
