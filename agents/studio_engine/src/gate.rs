@@ -291,6 +291,10 @@ impl StudioGate {
         let verdict = actions
             .iter()
             .map(|action| match policy::decide(action, &self.territory) {
+                // The person typed this one in the settings of the project.
+                Verdict::Deny(..) if is_unclear(request, &roots) && self.is_typed(request) => {
+                    Verdict::Ask(PolicyLine::Pp08)
+                }
                 Verdict::Deny(line, _) if is_unclear(request, &roots) => {
                     Verdict::Deny(line, UNCLEAR.into())
                 }
@@ -310,13 +314,26 @@ impl StudioGate {
         (what, verdict)
     }
 
-    fn is_approved(&self, request: &PermissionRequest, roots: &[&Path]) -> bool {
-        let PermissionKind::Exec { command, argv } = &request.kind else {
-            return false;
-        };
+    fn is_typed(&self, request: &PermissionRequest) -> bool {
+        match &request.kind {
+            // With `argv` it can be another command that runs.
+            PermissionKind::Exec { command, argv } => {
+                argv.is_none() && self.is_listed(command, &request.cwd)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_listed(&self, command: &String, cwd: &Path) -> bool {
         self.approved_commands.contains(command)
-            && real_path(&request.cwd).as_ref() == Some(&self.territory.worktree)
-            && shell::read(command, argv.as_deref(), &request.cwd, roots).is_single
+            && real_path(cwd).as_ref() == Some(&self.territory.worktree)
+    }
+
+    fn is_approved(&self, request: &PermissionRequest, roots: &[&Path]) -> bool {
+        matches!(&request.kind, PermissionKind::Exec { command, argv } if {
+            self.is_listed(command, &request.cwd)
+                && shell::read(command, argv.as_deref(), &request.cwd, roots).is_single
+        })
     }
 
     fn record(&self, what: &str, verdict: Verdict) {
@@ -340,7 +357,7 @@ impl StudioGate {
 /// Tells the agent how to ask, because it has only a few refusals (`E-21`).
 const UNCLEAR: &str = "Moon only lets you ask for plain commands outside the sandbox, one at a time: \
     a program and its arguments, with no variables, wildcards, substitution, redirection to a file, \
-    `sh -c`, `env` or `sudo`, and no place outside the thread's folder.";
+    `sh -c`, `env` or `sudo`, and no place outside the thread's folder. `cd` can only come first.";
 
 fn is_unclear(request: &PermissionRequest, roots: &[&Path]) -> bool {
     matches!(&request.kind, PermissionKind::Exec { command, argv } if {
@@ -438,6 +455,7 @@ const LIBRARY_FILES: &[&str] = &[
 
 /// Build scripts and CI that `protected_paths` does not list (`PP-05`).
 const RUN_BY_TOOLS: &[&str] = &[
+    ".buildkite",
     ".circleci",
     ".lefthook.json",
     ".lefthook.toml",
@@ -445,24 +463,35 @@ const RUN_BY_TOOLS: &[&str] = &[
     ".lefthook.yml",
     ".npmrc",
     ".pnpmfile.cjs",
+    ".simple-git-hooks.js",
+    ".simple-git-hooks.json",
     ".travis.yml",
     ".yarnrc.yml",
     "azure-pipelines.yml",
+    "binding.gyp",
     "bitbucket-pipelines.yml",
     "build.gradle",
     "build.gradle.kts",
     "cmakelists.txt",
     "gemfile",
+    "gradlew",
+    "gradlew.bat",
     "jenkinsfile",
     "lefthook.json",
     "lefthook.toml",
+    "mvnw",
     "package.swift",
     "pnpm-workspace.yaml",
+    "podfile",
     "pom.xml",
+    "project.pbxproj",
     "rakefile",
     "settings.gradle",
     "settings.gradle.kts",
     "setup.py",
+    "simple-git-hooks.json",
+    "taskfile.yaml",
+    "taskfile.yml",
 ];
 
 const AGENT_SETTINGS: &[&str] = &[
@@ -470,6 +499,7 @@ const AGENT_SETTINGS: &[&str] = &[
     ".cursor",
     ".cursorrules",
     ".gemini",
+    ".windsurfrules",
     "agents.md",
     "agents.override.md",
     "claude.local.md",
@@ -801,6 +831,7 @@ fn names(path: &Path, links: &[(PathBuf, PathBuf)]) -> Option<Vec<PathBuf>> {
 fn scripts(root: &Path, tracked: &BTreeSet<PathBuf>) -> HashSet<PathBuf> {
     const STARTS_THE_APP: &[&str] = &["dev", "preview", "serve", "start"];
     const INTERPRETERS: &[&str] = &[
+        ".",
         "babel-node",
         "bash",
         "bun",
@@ -815,9 +846,9 @@ fn scripts(root: &Path, tracked: &BTreeSet<PathBuf>) -> HashSet<PathBuf> {
         "php",
         "pwsh",
         "python",
-        "python3",
         "ruby",
         "sh",
+        "source",
         "ts-node",
         "tsx",
         "vite-node",
@@ -851,9 +882,9 @@ fn scripts(root: &Path, tracked: &BTreeSet<PathBuf>) -> HashSet<PathBuf> {
                     .map(|word| word.trim_matches(['"', '\'', '`']))
                     .filter(|word| !shell::is_assignment(word))
                     .collect::<Vec<_>>();
-                let runs_a_file = words.iter().any(|word| {
-                    INTERPRETERS.contains(&word.rsplit('/').next().unwrap_or_default())
-                });
+                let runs_a_file = words
+                    .iter()
+                    .any(|word| INTERPRETERS.contains(&shell::program_name(word).as_str()));
                 let count = if runs_a_file { words.len() } else { 1 };
                 // `--import=./setup.js` names a file too.
                 for word in words
@@ -869,7 +900,18 @@ fn scripts(root: &Path, tracked: &BTreeSet<PathBuf>) -> HashSet<PathBuf> {
                             _ => {}
                         }
                     }
-                    for ending in ["", ".js", ".cjs", ".mjs", ".ts", "/index.js", "/index.ts"] {
+                    for ending in [
+                        "",
+                        ".js",
+                        ".cjs",
+                        ".mjs",
+                        ".ts",
+                        ".cts",
+                        ".mts",
+                        ".tsx",
+                        "/index.js",
+                        "/index.ts",
+                    ] {
                         let path = format!("{}{ending}", path.display());
                         found.insert(folded_path(path.as_ref()));
                     }
@@ -1007,93 +1049,28 @@ mod shell {
 
     use super::{folded, real_path};
 
-    /// Words that only a shell understands, and programs that run what is in their arguments.
+    /// Words that only a shell understands, what changes how it finds a program or a folder, and
+    /// programs that run what is in their arguments.
     const NOT_PLAIN: &[&str] = &[
-        "!",
-        "-",
-        ".",
-        "[[",
-        "alias",
-        "autoload",
-        "builtin",
-        "busybox",
-        "caffeinate",
-        "case",
-        "chroot",
-        "command",
-        "compgen",
-        "coproc",
-        "declare",
-        "do",
-        "doas",
-        "done",
-        "elif",
-        "else",
-        "emulate",
-        "enable",
-        "end",
-        "env",
-        "esac",
-        "eval",
-        "exec",
-        "export",
-        "fi",
-        "float",
-        "flock",
-        "for",
-        "foreach",
-        "function",
-        "getln",
-        "gtimeout",
-        "hash",
-        "if",
-        "integer",
-        "ionice",
-        "jobs",
-        "let",
-        "local",
-        "mapfile",
-        "nice",
-        "nocorrect",
-        "noglob",
-        "nohup",
-        "osascript",
-        "parallel",
-        "popd",
-        "private",
-        "read",
-        "readarray",
-        "readonly",
-        "repeat",
-        "sandbox-exec",
-        "script",
-        "select",
-        "set",
-        "setopt",
-        "setsid",
-        "shopt",
-        "source",
-        "stdbuf",
-        "strace",
-        "su",
-        "sudo",
-        "taskset",
-        "then",
-        "time",
-        "timeout",
-        "toybox",
-        "trap",
-        "typeset",
-        "unset",
-        "until",
-        "watch",
-        "while",
-        "xargs",
-        "zmodload",
+        "! - . [[ alias autoload bind bindkey builtin busybox caffeinate case chdir",
+        "chroot command compgen complete coproc declare disable do doas done elif else",
+        "emulate enable end env esac eval exec export fc fi float flock for foreach",
+        "function functions getln getopts hash if integer ionice jobs let local mapfile",
+        "nice nocorrect noglob nohup osascript parallel popd private read readarray",
+        "readonly repeat sandbox-exec sched script select set setopt setsid shopt",
+        "source stdbuf strace su sudo taskset then time timeout toybox trap typeset",
+        "unalias unfunction unhash unset unsetopt until vared watch while xargs",
+        "zcompile zformat zle zmodload zparseopts zregexparse zstyle",
     ];
 
     const SHELLS: &[&str] = &[
-        "ash", "bash", "csh", "dash", "fish", "ksh", "pwsh", "sh", "tcsh", "zsh",
+        "ash", "bash", "csh", "dash", "fish", "ksh", "mksh", "pwsh", "rbash", "sh", "tcsh", "zsh",
+    ];
+
+    /// The shell works out some arguments of these as a sum, and a sum can hold a command.
+    const COUNTING: &[&str] = &[
+        "[", "break", "bye", "continue", "exit", "kill", "limit", "logout", "print", "printf",
+        "return", "shift", "test", "ulimit", "umask", "wait",
     ];
 
     /// Programs of a project's packages. The program they start is one of their arguments.
@@ -1122,7 +1099,7 @@ mod shell {
 
     /// Pushing, publishing and writing to other people.
     const OUTWARD: &[&str] = &[
-        "bun publish",
+        "bun|deno publish",
         "cargo owner|publish|yank",
         "changeset publish",
         "docker|podman compose|image|manifest push",
@@ -1160,18 +1137,7 @@ mod shell {
 
     /// Programs that do nothing but send mail or move money.
     const ONLY_OUTWARD: &[&str] = &[
-        "git-push",
-        "git-send-email",
-        "git-send-pack",
-        "mail",
-        "mailx",
-        "msmtp",
-        "mutt",
-        "neomutt",
-        "sendmail",
-        "ssmtp",
-        "stripe",
-        "swaks",
+        "mail", "mailx", "msmtp", "mutt", "neomutt", "sendmail", "ssmtp", "stripe", "swaks",
     ];
 
     /// The git commands that change nothing. Moon does the rest itself, and the person pushes.
@@ -1215,7 +1181,8 @@ mod shell {
             ..Reading::default()
         };
         let mut folders = vec![cwd.to_path_buf()];
-        for words in &line.commands {
+        reading.is_unclear |= leads_out(".", &folders, roots);
+        for (index, words) in line.commands.iter().enumerate() {
             let start = words.iter().take_while(|word| is_assignment(word)).count();
             reading.is_single &= start == 0;
             let command = &words[start..];
@@ -1225,16 +1192,24 @@ mod shell {
                     .first()
                     .is_some_and(|word| program_name(word) == "git")
                     && words[..start].iter().any(|word| word.starts_with("GIT_"));
-            // Tools of the system lie elsewhere, and are named by their full path.
-            let is_local = |program: &String| program.contains('/') && !program.starts_with('/');
-            let first = usize::from(!command.first().is_some_and(is_local));
+            // Tools of the system lie elsewhere, and are named by their full path. A link to one,
+            // such as `.venv/bin/python`, counts for the place where it lies.
+            let is_in_reach = |program: &String| {
+                program.starts_with('/')
+                    || program
+                        .rsplit_once('/')
+                        .is_none_or(|(folder, _)| !leads_out(folder, &folders, roots))
+            };
             // In these zsh puts the path of `program` for `=program`.
-            let finds_a_program = |word: &String| word.contains("==") || word.contains(":=");
+            let is_more_than_text = |word: &String| {
+                word.contains("==") || word.contains(":=") || word.contains(['$', '`'])
+            };
             reading.is_unclear |= !is_plain(command)
-                || words[..start].iter().any(finds_a_program)
+                || !command.first().is_none_or(is_in_reach)
+                || words[..start].iter().any(is_more_than_text)
                 || command
                     .iter()
-                    .skip(first)
+                    .skip(1)
                     .chain(&words[..start])
                     .any(|word| leads_out(word, &folders, roots));
             if let [program, folder, ..] = command
@@ -1246,7 +1221,8 @@ mod shell {
                     .components()
                     .skip_while(|part| matches!(part, Component::ParentDir | Component::CurDir))
                     .any(|part| part == Component::ParentDir);
-                reading.is_unclear |= folders.len() > 1 || goes_back;
+                // Whatever comes before it, such as `CDPATH=src`, can send it somewhere else.
+                reading.is_unclear |= index > 0 || start > 0 || goes_back;
                 // A pipe or a failure may keep the shell where it was, so both count.
                 folders.extend(real_path(&cwd.join(folder)));
             }
@@ -1350,31 +1326,63 @@ mod shell {
         let Some((program, arguments)) = words.split_first() else {
             return true;
         };
-        let name = program_name(program);
+        let is_listed = |name: &str| {
+            NOT_PLAIN
+                .iter()
+                .any(|names| names.split(' ').any(|other| other == name))
+        };
+        let mut name = program_name(program);
+        // Homebrew's `genv` is `env`.
+        if let Some(rest) = name.strip_prefix('g')
+            && (is_listed(rest) || rest == "find")
+        {
+            name = rest.into();
+        }
         let starts_with = |starts: &[&str]| {
             arguments
                 .iter()
                 .any(|word| starts.iter().any(|start| word.starts_with(start)))
         };
         // Short options can share one dash, as in `npx -yc`.
-        let has_short_c = arguments.iter().any(|word| {
-            let letters = word.split('=').next().unwrap_or_default();
-            letters.strip_prefix('-').is_some_and(|letters| {
-                letters.contains('c') && letters.chars().all(|letter| letter.is_ascii_alphabetic())
+        let has_short = |words: &[String], wanted: &[char]| {
+            words.iter().any(|word| {
+                let letters = word.split('=').next().unwrap_or_default();
+                letters.strip_prefix('-').is_some_and(|letters| {
+                    letters.contains(wanted)
+                        && letters.chars().all(|letter| letter.is_ascii_alphabetic())
+                })
             })
+        };
+        // What follows the program that a runner starts belongs to that program. Only npm reads
+        // all of it.
+        let started = after_any(RUNNERS, words).filter(|_| name != "python");
+        let runs_a_line = started.is_some_and(|rest| {
+            let programs = subcommands(rest).collect::<Vec<_>>();
+            let own = match programs.last() {
+                Some((_, after)) if name != "npm" => &rest[..rest.len() - after.len()],
+                _ => rest,
+            };
+            has_short(own, &['c'])
+                || own.iter().any(|word| {
+                    ["-c", "--call", "---", "--shell-mode"]
+                        .iter()
+                        .any(|start| word.starts_with(start))
+                })
+                || programs.iter().any(|(_, after)| {
+                    let command = &rest[rest.len() - after.len() - 1..];
+                    let is_runner = after_any(RUNNERS, command).is_some();
+                    is_runner && program_name(&command[0]) != "python" || !is_plain(command)
+                })
         });
-        let runs_a_line = !name.starts_with("python")
-            && after_any(RUNNERS, words).is_some()
-            && (has_short_c || starts_with(&["-c", "--call", "---", "--shell-mode"]));
-        !NOT_PLAIN.contains(&name.as_str())
+        !is_listed(&name)
             && !runs_a_line
             // Without a file it runs what it is sent.
             && !(SHELLS.contains(&name.as_str())
                 && (arguments.is_empty() || starts_with(&["-", "+"])))
-            // These take the name of a variable, and a name can hold a command.
-            && !(["[", "printf", "test"].contains(&name.as_str()) && starts_with(&["-v"]))
+            && !(COUNTING.contains(&name.as_str())
+                && arguments.iter().any(|word| word.contains(['$', '`'])))
             && !(["fd", "fdfind"].contains(&name.as_str())
-                && starts_with(&["-x", "-X", "--exec"]))
+                && (has_short(arguments, &['x', 'X']) || starts_with(&["-x", "-X", "--exec"])))
             && !(name == "find" && starts_with(&["-delete", "-exec", "-fls", "-fprint", "-ok"]))
             && !(matches!(name.as_str(), "cd" | "pushd")
                 && !matches!(arguments, [folder] if !folder.starts_with(['-', '+'])))
@@ -1389,9 +1397,16 @@ mod shell {
         let Some((program, arguments)) = words.split_first() else {
             return false;
         };
+        let is_named = |program: &str| {
+            let name = program_name(program);
+            ONLY_OUTWARD.contains(&name.as_str()) || name.starts_with("git-")
+        };
         // A folder can have the name of one of these programs too.
         runs(words)
-            || !is_a_path(program) && ONLY_OUTWARD.contains(&program_name(program).as_str())
+            || !is_a_path(program) && is_named(program)
+            || after_any(RUNNERS, words)
+                .and_then(|rest| subcommands(rest).last())
+                .is_some_and(|(program, _)| is_named(program))
             || (after_any(RUNNERS, words).is_some() || after_any(&["pnpm|yarn"], words).is_some())
                 && (0..arguments.len()).any(|start| {
                     let is_folder =
@@ -1458,7 +1473,6 @@ mod shell {
         let letters = word
             .char_indices()
             .skip(1)
-            .take(8)
             .take_while(|(_, letter)| is_option && letter.is_ascii_alphanumeric());
         let mut values = letters
             .map(|(index, _)| &word[index + 1..])
@@ -1490,7 +1504,7 @@ mod shell {
     }
 
     /// `python` for `/usr/bin/python3.12`, and `vsce` for `@vscode/vsce@latest`.
-    fn program_name(word: &str) -> String {
+    pub fn program_name(word: &str) -> String {
         let name = folded(word.rsplit('/').next().unwrap_or_default());
         if name.starts_with("python") {
             return "python".into();
@@ -1514,41 +1528,42 @@ mod shell {
     }
 
     fn after_subcommands<'a, 'b>(
-        mut parts: impl Iterator<Item = &'b str> + Clone,
+        mut parts: impl Iterator<Item = &'b str>,
         arguments: &'a [String],
     ) -> Option<&'a [String]> {
         let Some(names) = parts.next() else {
             return Some(arguments);
         };
-        subcommands(arguments)
-            .into_iter()
-            .filter(|(found, _)| {
-                // npm takes `publi` for `publish`.
-                let is_short_for = |name: &str| found.len() > 2 && name.starts_with(found);
-                names
-                    .split('|')
-                    .any(|name| name == *found || is_short_for(name))
-            })
-            .find_map(|(_, rest)| after_subcommands(parts.clone(), rest))
+        // What can follow a later match can follow the first one too.
+        let (_, rest) = subcommands(arguments).find(|(found, _)| {
+            // npm takes `publi` for `publish`.
+            let is_short_for = |name: &str| found.len() > 2 && name.starts_with(found);
+            names
+                .split('|')
+                .any(|name| name == *found || is_short_for(name))
+        })?;
+        after_subcommands(parts, rest)
     }
 
     /// The word that can be the subcommand, with what follows it. After an option there are two:
     /// `-w` in `npm -w web publish` takes a value and `--locked` in `cargo --locked publish` does
     /// not.
-    fn subcommands(arguments: &[String]) -> Vec<(&str, &[String])> {
-        let mut found = Vec::new();
+    fn subcommands(arguments: &[String]) -> impl Iterator<Item = (&str, &[String])> {
         let mut may_be_value = false;
-        for (index, word) in arguments.iter().enumerate() {
-            // `+nightly` picks a toolchain.
-            if word.starts_with(['-', '+']) {
-                may_be_value = word.starts_with('-') && !word.contains('=');
-                continue;
-            }
-            found.push((word.as_str(), &arguments[index + 1..]));
-            if !std::mem::take(&mut may_be_value) {
-                break;
-            }
-        }
-        found
+        let mut is_over = false;
+        arguments
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, word)| {
+                // `+nightly` picks a toolchain.
+                if word.starts_with(['-', '+']) {
+                    let takes_none = ["--", "-y", "--yes"].contains(&word.as_str());
+                    may_be_value = word.starts_with('-') && !word.contains('=') && !takes_none;
+                    return None;
+                }
+                let is_next = !is_over;
+                is_over |= !std::mem::take(&mut may_be_value);
+                is_next.then(|| (word.as_str(), &arguments[index + 1..]))
+            })
     }
 }
