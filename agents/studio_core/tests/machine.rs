@@ -797,7 +797,7 @@ impl Moon {
     fn kept(&self, thread: ThreadId, text: &str) -> Option<MessageId> {
         self.changes.iter().find_map(|change| match change {
             Change::ThreadWords(words) if words.thread == thread && words.text == text => {
-                Some(words.message).filter(|_| words.version == 1)
+                (words.version == 1).then_some(words.message)
             }
             _ => None,
         })
