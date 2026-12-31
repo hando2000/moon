@@ -304,7 +304,7 @@ fn run_app_says_what_to_do_with_words_that_can_be_read_in_two_ways() {
     );
 }
 
-/// The list of `sa/03-interfaces.md` section 6. The runner has the same one.
+/// The runner refuses a script that uses one of these words, so both lists have to be the same.
 #[test]
 fn run_app_names_the_forbidden_words() {
     let text = skill("run-app");
