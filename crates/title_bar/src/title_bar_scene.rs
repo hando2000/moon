@@ -10,8 +10,11 @@ pub const TITLE_BAR_SIDE_WIDTH: Pixels = px(300.0);
 pub const MOON_BAR_PLACEHOLDER: &str = "Search files, commands, symbols…";
 pub const MOON_BAR_MODE_HINTS: &str = "> @ # : /";
 const AGENT_STATUS_HEIGHT: Pixels = px(24.0);
+/// What is left of a status pill that has given up its text: its icon or dot.
+pub const AGENT_STATUS_MIN_WIDTH: Pixels = px(30.0);
 const AGENT_STATUS_ICON_SIZE: Pixels = px(14.0);
 const AGENT_STATUS_LOADER_SIZE: Pixels = px(12.0);
+const LAYER_SWITCH_SEGMENT_HEIGHT: Pixels = px(22.0);
 /// Scenes pin the phase loader so goldens do not depend on the animation clock.
 const SCENE_PHASE: f32 = 0.25;
 
@@ -196,7 +199,7 @@ pub fn agent_status_pill(
         .text_size(px(12.0))
         .whitespace_nowrap()
         .text_color(colors.text_muted);
-    let label = status.label();
+    let label = status_text(status.label().into());
     match status {
         AgentStatus::Idle { icon, .. } => pill
             .child(
@@ -227,6 +230,67 @@ pub fn agent_status_pill(
             .child(needs_you_dot(cx))
             .child(label),
     }
+}
+
+/// Ends in an ellipsis when its pill is squeezed.
+fn status_text(text: SharedString) -> Div {
+    div().min_w_0().truncate().child(text)
+}
+
+/// The frame of the "Code | Studio" switch; [`layer_switch_segment`]s go inside.
+pub fn layer_switch(cx: &App) -> Div {
+    h_flex()
+        .flex_none()
+        .p(px(2.0))
+        .gap(px(2.0))
+        .rounded(px(8.0))
+        .bg(cx.theme().moon().surface_sunken)
+}
+
+pub fn layer_switch_segment(label: SharedString, selected: bool, cx: &App) -> Div {
+    let colors = cx.theme().colors();
+    h_flex()
+        .flex_none()
+        .h(LAYER_SWITCH_SEGMENT_HEIGHT)
+        .px(px(10.0))
+        .items_center()
+        .rounded(px(6.0))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .map(|this| {
+            if selected {
+                this.bg(colors.element_selected).text_color(colors.text)
+            } else {
+                this.text_color(colors.text_muted)
+            }
+        })
+        .child(label)
+}
+
+/// A center layer's own status in the right slot, such as "2 working · 1 needs you".
+pub fn layer_status_pill(text: SharedString, needs_person: bool, cx: &App) -> Div {
+    let colors = cx.theme().colors();
+    h_flex()
+        .min_w(AGENT_STATUS_MIN_WIDTH)
+        .overflow_hidden()
+        .h(AGENT_STATUS_HEIGHT)
+        .px(px(8.0))
+        .gap(px(6.0))
+        .items_center()
+        .rounded(px(6.0))
+        .text_size(px(12.0))
+        .whitespace_nowrap()
+        .map(|this| {
+            if needs_person {
+                this.text_color(colors.text)
+                    .bg(colors.ghost_element_hover)
+                    .child(needs_you_dot(cx))
+            } else {
+                this.text_color(colors.text_muted)
+            }
+        })
+        .child(status_text(text))
 }
 
 pub fn agent_status_aria_label(status: &AgentStatus) -> SharedString {

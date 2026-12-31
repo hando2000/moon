@@ -101,7 +101,8 @@ fn chat_dock_is_open(workspace: &Workspace, cx: &App) -> bool {
 }
 
 fn toggle_orbit(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
-    if chat_dock_is_open(workspace, cx) {
+    // A chat under a center layer is not on screen, so there is nothing to close.
+    if workspace.shown_center_layer().is_none() && chat_dock_is_open(workspace, cx) {
         workspace.close_panel::<crate::ChatPanel>(window, cx);
     } else {
         workspace.reveal_panel::<crate::ChatPanel>(window, cx);
@@ -206,4 +207,67 @@ fn cycle_session(workspace: &mut Workspace, step: isize, window: &mut Window, cx
     let next = (index as isize + step).rem_euclid(len) as usize;
     let handle = sessions[next].handle.clone();
     api.focus(agent_spi::SessionTarget::Session(handle), window, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat_panel::tests::{new_session, panel_open, setup};
+    use gpui::TestAppContext;
+    use std::rc::Rc;
+    use workspace::center_layer::{CenterLayerSpec, register_center_layer};
+
+    #[gpui::test]
+    async fn toggle_orbit_shows_a_chat_that_a_center_layer_covers(cx: &mut TestAppContext) {
+        let (setup, cx) = setup(cx).await;
+        let _registration = cx.update(|_, cx| {
+            register_center_layer(
+                cx,
+                CenterLayerSpec {
+                    id: "studio".into(),
+                    label: "Studio".into(),
+                    order: 0,
+                    build: Rc::new(|_, _, cx| cx.new(|_| gpui::Empty).into()),
+                    status: None,
+                },
+            )
+        });
+        // Orbit has nothing to open without a chat in its dock.
+        let session = new_session(&setup, cx);
+        setup.workspace.update_in(cx, |workspace, window, cx| {
+            crate::chats::open_chat(workspace, session, window, cx);
+        });
+        cx.run_until_parked();
+        setup.workspace.update_in(cx, |workspace, window, cx| {
+            let chat = workspace.items_of_type::<crate::ChatView>(cx).next();
+            let chat = chat.expect("a chat tab");
+            crate::chat_panel::move_chat_to_panel(workspace, chat, window, cx);
+        });
+        cx.run_until_parked();
+
+        // Whether the chat is open and Studio is up beforehand, and whether it is open after.
+        for (open, covered, open_after) in [
+            (false, false, true),
+            (true, false, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            setup.workspace.update_in(cx, |workspace, window, cx| {
+                if open {
+                    workspace.open_panel::<crate::ChatPanel>(window, cx);
+                } else {
+                    workspace.close_panel::<crate::ChatPanel>(window, cx);
+                }
+                let layer = covered.then(|| "studio".into());
+                workspace.show_center_layer(layer, window, cx);
+            });
+            cx.run_until_parked();
+            setup.workspace.update_in(cx, toggle_orbit);
+            cx.run_until_parked();
+            assert_eq!(panel_open(&setup, cx), open_after, "{open} {covered}");
+            setup.workspace.read_with(cx, |workspace, _| {
+                assert_eq!(workspace.shown_center_layer(), None, "{open} {covered}");
+            });
+        }
+    }
 }
