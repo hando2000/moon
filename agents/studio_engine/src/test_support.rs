@@ -7,6 +7,7 @@
 //! worktree or the scratch directory it runs in.
 
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -217,7 +218,7 @@ impl TestStudio {
         git(&self.repository, arguments)
     }
 
-    /// Processes that still carry this Studio's `MOON_STUDIO_INSTANCE`.
+    /// Processes of this Studio that still run; see `may_be_studios`.
     pub fn processes_left(&self) -> usize {
         let root = self.home.root.path();
         processes_under(&root.canonicalize().expect("the temporary root"))
@@ -292,7 +293,7 @@ fn git(directory: &Path, arguments: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// Processes with a `MOON_STUDIO_INSTANCE` that run in `root`. The engine makes the instance up, so
+/// Processes that run in `root` and may belong to its Studio. The engine makes the instance up, so
 /// the directory is what tells this Studio's processes from those of a test running beside it.
 fn processes_under(root: &Path) -> usize {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -306,19 +307,24 @@ fn processes_under(root: &Path) -> usize {
             .with_cwd(UpdateKind::Always)
             .with_environ(UpdateKind::Always),
     );
-    let marker = format!("{INSTANCE_VARIABLE}=");
     system
         .processes()
         .values()
         .filter(|process| process.thread_kind().is_none())
         .filter(|process| process.cwd().is_some_and(|cwd| cwd.starts_with(root)))
-        .filter(|process| {
-            process
-                .environ()
-                .iter()
-                .any(|variable| variable.to_string_lossy().starts_with(&marker))
-        })
+        .filter(|process| may_be_studios(process.environ()))
         .count()
+}
+
+/// macOS with SIP shows no environment for Apple's programs such as `sh` and `git`, and the sandbox
+/// marker that `reaper` then relies on is not there for every process. An environment that cannot
+/// be read therefore counts, marked or not: a check for leftovers must not miss one.
+fn may_be_studios(environment: &[OsString]) -> bool {
+    let marker = format!("{INSTANCE_VARIABLE}=");
+    environment.is_empty()
+        || environment
+            .iter()
+            .any(|variable| variable.to_string_lossy().starts_with(&marker))
 }
 
 fn run_log_tails(data: &Path) -> String {
@@ -347,6 +353,8 @@ fn run_log_tails(data: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use util::command::Stdio;
+
     use super::*;
 
     #[test]
@@ -359,6 +367,26 @@ mod tests {
         assert!(root.path().join("package.json").is_file());
     }
 
+    #[test]
+    fn an_unreadable_environment_is_not_taken_for_unmarked() {
+        assert!(may_be_studios(&[]));
+        assert!(may_be_studios(
+            &[format!("{INSTANCE_VARIABLE}=test").into()]
+        ));
+        assert!(!may_be_studios(&["HOME=/".into()]));
+    }
+
+    const SLEEPER: &str = "STUDIO_TEST_SLEEPER";
+
+    /// The program of the unmarked process below: macOS shows the environment of this binary, and
+    /// not that of `/bin/sleep`.
+    #[test]
+    fn helper_sleeper() {
+        if std::env::var_os(SLEEPER).is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn only_marked_processes_in_the_directory_are_counted() {
@@ -366,23 +394,39 @@ mod tests {
         let elsewhere = tempfile::tempdir().expect("a temporary directory");
         let path = root.path().canonicalize().expect("the root");
         let spawn = |directory: &Path, marked: bool| {
-            let mut command = new_command("sleep");
+            let mut command = new_command("/bin/sleep");
             command.arg("30").current_dir(directory);
             if marked {
                 command.env(INSTANCE_VARIABLE, "test");
+            } else {
+                // No environment to read, with or without SIP.
+                command.env_clear();
             }
             command.spawn().expect("sleep starts")
         };
+        let unmarked = new_command(std::env::current_exe().expect("the test binary"))
+            .args(["test_support::tests::helper_sleeper", "--exact", "--quiet"])
+            .env(SLEEPER, "1")
+            .env_remove(INSTANCE_VARIABLE)
+            .current_dir(&path)
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("the test binary starts");
         let mut children = [
+            unmarked,
             spawn(&path, true),
+            // Counted although it has no marker: nothing can show that it lacks one.
             spawn(&path, false),
             spawn(elsewhere.path(), true),
+            spawn(elsewhere.path(), false),
         ];
         let counted = processes_under(&path);
+        let unmarked_status = children[0].try_status().expect("the unmarked process");
         for child in &mut children {
-            child.kill().expect("sleep stops");
-            block_on(child.status()).expect("sleep is reaped");
+            child.kill().expect("the process stops");
+            block_on(child.status()).expect("the process is reaped");
         }
-        assert_eq!(counted, 1);
+        assert!(unmarked_status.is_none(), "{unmarked_status:?}");
+        assert_eq!(counted, 2);
     }
 }
