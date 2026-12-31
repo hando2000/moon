@@ -1151,3 +1151,201 @@ fn an_install_with_an_empty_home_stays_inside_the_caches() {
     std::io::Write::write_all(&mut std::io::stderr(), report.as_bytes()).expect("stderr");
     assert!(output.status.success() && left.is_empty(), "{report}");
 }
+
+#[test]
+fn fr_perm_02_ac3_what_a_new_worktree_lacks_does_not_change_the_fingerprint() {
+    let (_directory, root) = scratch();
+    let manifest = package(r#""prepare": "sh vendored/build.sh""#);
+    let hidden = "out/\n.npmrc\n.cargo\n";
+    write(&root, &[("library/package.json", &manifest)]);
+    git(&root.join("library"), &["init", "--quiet"]);
+    git(&root.join("library"), &["add", "-A"]);
+    git(&root.join("library"), &["commit", "--quiet", "-m", "1"]);
+    let project = repository(
+        &root,
+        &[(".gitignore", hidden), ("package.json", &manifest)],
+    );
+    let checkout = &project.root;
+    let file = ["-c", "protocol.file.allow=always"];
+    git(
+        checkout,
+        &[
+            &file[..],
+            &["submodule", "--quiet", "add", "../library", "vendored"],
+        ]
+        .concat(),
+    );
+    git(checkout, &["commit", "--quiet", "-m", "submodule"]);
+    let worktree = root.join("worktree");
+    git(&worktree, &["reset", "--quiet", "--hard", "main"]);
+    // Only the person's checkout has these, and only it has the submodule.
+    let ignored = [
+        ("out/package.json", manifest.as_str()),
+        (".npmrc", "x"),
+        (".cargo/config.toml", "x"),
+    ];
+    write(checkout, &ignored);
+    let of = |root: &Path, command| block_on(fingerprint(root, command)).expect("fingerprint");
+    for command in ["npm ci", "cargo fetch"] {
+        assert_eq!(of(checkout, command), of(&worktree, command), "{command}");
+    }
+
+    let before = of(&worktree, "npm ci");
+    let head = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&worktree)
+            .output()
+            .expect("git")
+            .stdout,
+    );
+    let other = format!("160000,{},vendored", head.expect("text").trim());
+    git(&worktree, &["update-index", "--cacheinfo", &other]);
+    assert_ne!(
+        of(&worktree, "npm ci"),
+        before,
+        "another commit of the submodule"
+    );
+}
+
+#[test]
+fn fr_perm_02_ac3_an_install_counts_what_packages_run_while_they_are_built() {
+    for (command, changed) in [
+        ("npm ci", "native/binding.gyp"),
+        ("uv sync", "hatch_build.py"),
+        ("poetry install", "build.py"),
+        (
+            ".venv/bin/pip install -r requirements.txt",
+            "library/setup.py",
+        ),
+    ] {
+        let (_directory, root) = scratch();
+        let of = || block_on(fingerprint(&root, command)).expect("fingerprint");
+        write(&root, &[("package.json", "{}"), (changed, "1")]);
+        let before = of();
+        write(&root, &[(changed, "2")]);
+        assert_ne!(of(), before, "{command}");
+    }
+}
+
+#[test]
+fn fr_perm_02_ac3_only_a_test_runner_says_that_a_file_is_a_test() {
+    for (command, file, counts) in [
+        ("node --test test/app.test.js", "test/app.test.js", false),
+        (".venv/bin/python -m pytest tests/a.py", "tests/a.py", false),
+        ("npx vitest run src/a.test.ts", "src/a.test.ts", false),
+        ("node test.js", "test.js", true),
+        ("python3 tests/run_all.py", "tests/run_all.py", true),
+        (
+            "node --import ./setup.mjs --test test/a.js",
+            "setup.mjs",
+            true,
+        ),
+        ("vitest --config vitest.config.ts", "vitest.config.ts", true),
+    ] {
+        let (_directory, root) = scratch();
+        let of = || block_on(fingerprint(&root, command)).expect("fingerprint");
+        write(&root, &[(file, "1")]);
+        let before = of();
+        write(&root, &[(file, "2")]);
+        assert_eq!(of() != before, counts, "{command}");
+    }
+}
+
+#[test]
+fn a_repository_cannot_keep_the_guess_from_ending() {
+    let (_directory, root) = scratch();
+    let again = vec!["npm run test"; 30].join(" && ");
+    write(
+        &root,
+        &[("package.json", &package(&format!(r#""test": "{again}""#)))],
+    );
+    let guess = || block_on(guess_commands(&root, Path::new(""))).expect("guess");
+    guess();
+    for path in ["package.json", "Makefile", "requirements.txt"] {
+        std::fs::remove_file(root.join(path)).ok();
+        symlink("/dev/zero", root.join(path)).expect("link");
+    }
+    let guess = guess();
+    assert!(guess.test.is_none() && guess.start.is_none(), "{guess:?}");
+}
+
+#[test]
+fn fr_setup_03_the_worktree_is_taken_by_its_real_path_and_as_a_whole() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_directory, root) = scratch();
+    let mut project = repository(&root, &[("apps/web/file", "")]);
+    project.app_dir = "apps/web".into();
+    // A workspace installs at its top.
+    install(&mut project, "echo x > ../../installed");
+    symlink(root.join("worktree"), root.join("link")).expect("link");
+    let result = prepared(&root.join("link"), &project).expect("prepare");
+    assert!(matches!(result, Prepared::Ready(_)), "{result:?}");
+    assert!(root.join("worktree/installed").exists());
+}
+
+#[test]
+fn sbr_23_secrets_in_other_formats_and_from_the_command_itself_are_masked() {
+    let (_directory, root) = scratch();
+    let files = [
+        (
+            ".netrc",
+            "machine example.com login me password n3trc-value\n",
+        ),
+        (".env", "A=\"abc\\\"def-escaped\"\nPLAIN=pl4in-value\n"),
+        ("secrets.yml", "key: y4ml-value\n"),
+    ];
+    write(&root, &files);
+    std::fs::hard_link(root.join(".env"), root.join("second-name")).expect("link");
+    // It takes no room on the disk, and must take none in memory.
+    let hole = std::fs::File::create(root.join("large.env")).expect("file");
+    hole.set_len(1 << 40).expect("size");
+    let masked = Secrets::in_directory(&root).mask(
+        "n3trc-value abc\"def-escaped pl4in-value y4ml-value postgres://me:p@ss/w0rd@db/app \
+         http://localhost:3000/@vite/client",
+    );
+    assert_eq!(
+        masked,
+        "[secret] [secret] [secret] [secret] postgres://me:[secret]@db/app http://localhost:3000/@vite/client"
+    );
+    if sandbox_available() {
+        let result = run(confined(
+            "echo TOKEN=m4de-by-setup > new.env; cat new.env",
+            &root,
+        ));
+        assert_eq!(result.output_tail, "TOKEN=[secret]");
+    }
+}
+
+#[test]
+#[ignore = "a process that a_write_that_fails_keeps_the_old_file starts"]
+fn helper_failing_write() {
+    let Ok(root) = std::env::var("HELPER_DIRECTORY") else {
+        return;
+    };
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: only this process is limited. Writing past the limit fails as on a full disk.
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        libc::setrlimit(libc::RLIMIT_FSIZE, &none);
+    }
+    assert!(commands::write_file(Path::new(&root), Path::new("plan.md"), b"new").is_err());
+}
+
+#[test]
+fn a_write_that_fails_keeps_the_old_file() {
+    let (_directory, root) = scratch();
+    write(&root, &[("notes/plan.md", "by the person")]);
+    let notes = root.join("notes");
+    helper("helper_failing_write")
+        .env("HELPER_DIRECTORY", &notes)
+        .output()
+        .expect("helper");
+    assert_eq!(read(notes.join("plan.md")), "by the person");
+    assert_eq!(std::fs::read_dir(&notes).expect("folder").count(), 1);
+}

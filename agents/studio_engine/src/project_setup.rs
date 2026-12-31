@@ -2,7 +2,10 @@
 //! `FR-CARD-12`).
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    io::Read as _,
     path::{Component, Path, PathBuf},
     sync::LazyLock,
 };
@@ -48,8 +51,9 @@ pub async fn guess(git: &Git, opened: &Path) -> Result<CardBody> {
         // Only what git ignores is missing from a new worktree.
         let ignored =
             list_files(git, &root, &[], &["--others", "--ignored", "--directory"]).await?;
-        let secrets = ignored.into_iter().filter(|file| looks_secret(file));
-        (Vec::new(), secrets.collect())
+        let mut secrets = files_in(&root, ignored);
+        secrets.retain(|file| looks_secret(file));
+        (Vec::new(), secrets)
     };
     Ok(CardBody::Project {
         guess: setup,
@@ -57,6 +61,23 @@ pub async fn guess(git: &Git, opened: &Path) -> Result<CardBody> {
         first_commit_files,
         secret_files,
     })
+}
+
+/// Git names a folder that it ignores as a whole, not what is in it. This finds the keys there.
+fn files_in(root: &Path, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let files = paths.into_iter().flat_map(|path| {
+        let folder = root.join(&path);
+        let heavy = path.file_name().and_then(OsStr::to_str);
+        let heavy = heavy.is_some_and(|name| HEAVY_DIRECTORIES.contains(&name));
+        match folder.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() && !heavy => {
+                let files = secret_files(&folder);
+                files.iter().map(|file| path.join(file)).collect()
+            }
+            _ => vec![path],
+        }
+    });
+    files.collect()
 }
 
 /// `git ls-files`, for a folder that no agent has written to yet.
@@ -74,6 +95,8 @@ async fn list_files(
         .args(before)
         .args(["ls-files", "-z", "--exclude-standard"])
         .args(options)
+        // A folder that is no repository must not count as part of the one around it.
+        .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap_or(root))
         .current_dir(root);
     let output = command.output().await.context("Cannot run git")?;
     ensure!(
@@ -128,8 +151,9 @@ async fn list_files_without_repository(git: &Git, root: &Path) -> Result<Vec<Pat
 pub async fn guess_commands(root: &Path, app_dir: &Path) -> Result<ProjectSetup> {
     let app = root.join(app_dir);
     let has = |name: &str| app.join(name).exists();
-    let read = |name: &str| std::fs::read_to_string(app.join(name)).unwrap_or_default();
-    let scripts = package_scripts(&app.join("package.json"));
+    let read = |name: &str| read_text(root, &app.join(name)).unwrap_or_default();
+    let scripts = package_scripts(root, &app.join("package.json"));
+    let steps = Cell::new(MOST_STEPS);
     let JavaScript { runner, lockfile } = JavaScript::of(root, app_dir);
 
     let mut install = Vec::new();
@@ -167,7 +191,7 @@ pub async fn guess_commands(root: &Path, app_dir: &Path) -> Result<ProjectSetup>
     } else if has("poetry.lock") {
         python_prefix = "poetry run ";
         let mut command = "poetry install".to_owned();
-        if !is_installable_package(&app) {
+        if !is_installable_package(&app, &read("pyproject.toml")) {
             command.push_str(" --no-root");
         }
         if let Some(version) = &python {
@@ -193,29 +217,33 @@ pub async fn guess_commands(root: &Path, app_dir: &Path) -> Result<ProjectSetup>
         install.push("go mod download".to_owned());
     }
 
-    let test = agent_evidence::suggested_checks(&app)
-        .into_iter()
-        .find_map(|check| {
-            let words: Vec<&str> = check.split(' ').collect();
-            match words.as_slice() {
-                ["cargo", "test", ..] | ["go", "test", ..] => Some(check),
-                ["npm" | "pnpm" | "yarn", "run", "test"] => {
-                    let script = scripts.get("test")?;
-                    (kind_of(script, &scripts, 0) == Kind::Other)
-                        .then(|| format!("{runner} run test"))
-                }
-                ["python3", "-m", "pytest"] => Some(match python_prefix {
-                    "" => check,
-                    ".venv/bin/" => ".venv/bin/python -m pytest".to_owned(),
-                    prefix => format!("{prefix}python -m pytest"),
-                }),
-                ["make", target] => {
-                    let recipe = make_recipe(&read("Makefile"), target);
-                    (kind_of(&recipe, &scripts, 0) == Kind::Other).then_some(check)
-                }
-                _ => None,
+    // These it reads whole, whatever they are.
+    let readable = ["package.json", "Makefile"].into_iter().all(|name| {
+        let path = app.join(name);
+        !path.exists() || read_text(root, &path).is_some()
+    });
+    let checks = readable.then(|| agent_evidence::suggested_checks(&app));
+    let test = checks.into_iter().flatten().find_map(|check| {
+        let words: Vec<&str> = check.split(' ').collect();
+        match words.as_slice() {
+            ["cargo", "test", ..] | ["go", "test", ..] => Some(check),
+            ["npm" | "pnpm" | "yarn", "run", "test"] => {
+                let script = scripts.get("test")?;
+                (kind_of(script, &scripts, &steps) == Kind::Other)
+                    .then(|| format!("{runner} run test"))
             }
-        });
+            ["python3", "-m", "pytest"] => Some(match python_prefix {
+                "" => check,
+                ".venv/bin/" => ".venv/bin/python -m pytest".to_owned(),
+                prefix => format!("{prefix}python -m pytest"),
+            }),
+            ["make", target] => {
+                let recipe = make_recipe(&read("Makefile"), target);
+                (kind_of(&recipe, &scripts, &steps) == Kind::Other).then_some(check)
+            }
+            _ => None,
+        }
+    });
 
     let start = ["dev", "start", "serve"]
         .into_iter()
@@ -231,7 +259,7 @@ pub async fn guess_commands(root: &Path, app_dir: &Path) -> Result<ProjectSetup>
             }
             command
         })
-        .or_else(|| other_start(&app, python_prefix));
+        .or_else(|| other_start(root, &app, python_prefix));
 
     let command = |command: Option<String>| {
         let app = app.clone();
@@ -290,9 +318,39 @@ impl JavaScript {
     }
 }
 
-fn package_scripts(path: &Path) -> BTreeMap<String, String> {
-    let package: serde_json::Value = std::fs::read_to_string(path)
-        .ok()
+/// More than any manifest or script that a person wrote.
+const LARGEST_TEXT: u64 = 4 << 20;
+
+/// The contents of a file of the repository. Git keeps links, so one can lead out of it, or to a
+/// device that never ends.
+fn read_contents(repository: &Path, path: &Path) -> Option<Vec<u8>> {
+    let real = path.canonicalize().ok()?;
+    if !real.starts_with(repository.canonicalize().ok()?) {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Opening a pipe would otherwise wait for someone to write to it.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(real).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut contents = Vec::new();
+    let length = file
+        .take(LARGEST_TEXT + 1)
+        .read_to_end(&mut contents)
+        .ok()?;
+    (length as u64 <= LARGEST_TEXT).then_some(contents)
+}
+
+fn read_text(repository: &Path, path: &Path) -> Option<String> {
+    String::from_utf8(read_contents(repository, path)?).ok()
+}
+
+fn package_scripts(repository: &Path, path: &Path) -> BTreeMap<String, String> {
+    let package: serde_json::Value = read_text(repository, path)
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
     package
@@ -325,8 +383,7 @@ fn python_version(read: &impl Fn(&str) -> String) -> Option<String> {
 }
 
 /// Poetry refuses to install a project that has no package of its own name.
-fn is_installable_package(app: &Path) -> bool {
-    let text = std::fs::read_to_string(app.join("pyproject.toml")).unwrap_or_default();
+fn is_installable_package(app: &Path, text: &str) -> bool {
     if text.contains("package-mode = false") {
         return false;
     }
@@ -344,8 +401,8 @@ fn is_installable_package(app: &Path) -> bool {
     })
 }
 
-fn other_start(app: &Path, python_prefix: &str) -> Option<String> {
-    let read = |name: &str| std::fs::read_to_string(app.join(name)).unwrap_or_default();
+fn other_start(root: &Path, app: &Path, python_prefix: &str) -> Option<String> {
+    let read = |name: &str| read_text(root, &app.join(name)).unwrap_or_default();
     let entries = |directory: &Path| {
         std::fs::read_dir(directory)
             .into_iter()
@@ -356,7 +413,7 @@ fn other_start(app: &Path, python_prefix: &str) -> Option<String> {
     if app.join("go.mod").exists() {
         let main_here = entries(app).any(|path| {
             path.extension().is_some_and(|extension| extension == "go")
-                && std::fs::read_to_string(path).is_ok_and(|text| text.contains("package main"))
+                && read_text(root, &path).is_some_and(|text| text.contains("package main"))
         });
         if main_here {
             return Some("go run .".to_owned());
@@ -522,11 +579,17 @@ const LINTERS: &[&str] = &[
     "lint-staged",
 ];
 
-fn kind_of(script: &str, scripts: &BTreeMap<String, String>, depth: usize) -> Kind {
-    let named = |name: &str| match scripts.get(name) {
-        Some(script) if depth < 8 => Some(kind_of(script, scripts, depth + 1)),
-        _ => None,
-    };
+/// How much shell is read to find out what one is, in bytes. Scripts can call themselves.
+const MOST_STEPS: usize = 256 * 1024;
+
+fn kind_of(script: &str, scripts: &BTreeMap<String, String>, steps: &Cell<usize>) -> Kind {
+    // Also bounds how deep this goes.
+    let cost = script.len().max(1024);
+    if steps.get() < cost {
+        return Kind::Other;
+    }
+    steps.set(steps.get() - cost);
+    let named = |name: &str| Some(kind_of(scripts.get(name)?, scripts, steps));
     let kinds = simple_commands(script).into_iter().map(|words| {
         let words: Vec<&str> = program(&words).iter().map(String::as_str).collect();
         match words.as_slice() {
@@ -537,14 +600,13 @@ fn kind_of(script: &str, scripts: &BTreeMap<String, String>, depth: usize) -> Ki
             | ["cargo", "clippy" | "fmt" | "check", ..]
             | ["go", "vet" | "fmt", ..] => Kind::Lint,
             ["npx" | "bunx", rest @ ..] | ["pnpm" | "yarn", "exec" | "dlx", rest @ ..] => {
-                kind_of(&rest.join(" "), scripts, depth + 1)
+                kind_of(&rest.join(" "), scripts, steps)
             }
             ["npm" | "pnpm" | "yarn" | "bun", "run", name, ..] | ["node", "--run", name, ..] => {
                 named(name).unwrap_or(Kind::Other)
             }
-            ["npm" | "pnpm" | "yarn", name, rest @ ..] => named(name).unwrap_or_else(|| {
-                kind_of(&format!("{name} {}", rest.join(" ")), scripts, depth + 1)
-            }),
+            ["npm" | "pnpm" | "yarn", name, rest @ ..] => named(name)
+                .unwrap_or_else(|| kind_of(&format!("{name} {}", rest.join(" ")), scripts, steps)),
             ["run-s" | "run-p" | "npm-run-all", names @ ..] => names
                 .iter()
                 .filter(|name| !name.starts_with('-'))
@@ -593,14 +655,35 @@ fn takes_port_flag(script: &str) -> bool {
 }
 
 /// SHA-256 over every script in the repository that `command` leads to (`FR-PERM-02.AC3`), when it
-/// runs in the folder `root`.
+/// runs in the folder `root`. A new worktree has neither the files that git ignores nor the
+/// submodules, so the first do not count and the second count as the commit they are at.
 pub async fn fingerprint(root: &Path, command: &str) -> Result<String> {
     let root = root
         .canonicalize()
         .with_context(|| format!("Cannot open {}", root.display()))?;
     let repository = commands::repository_root(&root);
+    let git = Git {
+        binary: "git".into(),
+        repository: repository.to_path_buf(),
+    };
+    let list = async |options: &[&str]| {
+        list_files(&git, repository, &[], options)
+            .await
+            .inspect_err(|error| log::debug!("{error:#}"))
+            .unwrap_or_default()
+    };
+    let submodules = list(&["--stage"]).await.into_iter().filter_map(|line| {
+        let line = line.to_str()?.strip_prefix("160000 ")?;
+        let (commit, path) = line.split_once('\t')?;
+        Some((PathBuf::from(path), commit.to_owned()))
+    });
     let mut scripts = Scripts {
         repository: repository.to_path_buf(),
+        submodules: submodules.collect(),
+        ignored: list(&["--others", "--ignored", "--directory"])
+            .await
+            .into_iter()
+            .collect(),
         found: BTreeMap::new(),
         followed: BTreeSet::new(),
     };
@@ -665,8 +748,41 @@ const WORKSPACE_FLAGS: &[&str] = &[
     "workspaces",
 ];
 
+/// Whether the word is a file that a test runner is given, which holds tests and nothing else. An
+/// agent may change those. What an interpreter is given could be any script.
+fn is_test_file(words: &[String], index: usize) -> bool {
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let runs_tests = match words.as_slice() {
+        ["npx" | "bunx", rest @ ..] | ["pnpm" | "yarn", "exec", rest @ ..] => rest,
+        words => words,
+    };
+    let runs_tests = match runs_tests {
+        ["node", rest @ ..] => rest.contains(&"--test"),
+        ["pytest" | "jest" | "vitest" | "mocha", ..] => true,
+        [python, "-m", "pytest" | "unittest", ..] => python.contains("python"),
+        [program, ..] => program.ends_with("/pytest"),
+        [] => false,
+    };
+    // These name code that runs before the tests.
+    let setup = [
+        "--config",
+        "-c",
+        "--import",
+        "--require",
+        "-r",
+        "--loader",
+        "-p",
+    ];
+    let before = index.checked_sub(1).and_then(|before| words.get(before));
+    runs_tests && index > 0 && !before.is_some_and(|word| setup.contains(word))
+}
+
 struct Scripts {
     repository: PathBuf,
+    /// Where each one is, and its commit.
+    submodules: BTreeMap<PathBuf, String>,
+    /// Files, and folders of which everything is ignored.
+    ignored: BTreeSet<PathBuf>,
     found: BTreeMap<String, Vec<u8>>,
     followed: BTreeSet<(PathBuf, String)>,
 }
@@ -732,18 +848,15 @@ impl Scripts {
                 }
                 "make" | "just" => self.follow_recipes(first, rest, &directory, depth),
                 "cargo" => {
-                    for file in self.files_named(&["build.rs", ".cargo/config.toml"]) {
-                        self.add_file(&file);
-                    }
+                    self.add_files_named(&["build.rs", ".cargo/config.toml"]);
                 }
                 "git" if rest.first().is_some_and(|word| word == "submodule") => {
                     self.add_file(&self.repository.join(".gitmodules"));
                 }
-                "pip" | "poetry" | "uv" => {
-                    self.add_file(&directory.join("setup.py"));
-                }
-                _ if first.ends_with("/pip") => {
-                    self.add_file(&directory.join("setup.py"));
+                _ if matches!(first.as_str(), "pip" | "poetry" | "uv")
+                    || first.ends_with("/pip") =>
+                {
+                    self.add_files_named(&["setup.py", "build.py", "hatch_build.py"]);
                 }
                 _ => {}
             }
@@ -765,6 +878,7 @@ impl Scripts {
                     matches!(component, Component::Normal(name) if name == "node_modules" || name == ".venv")
                 });
                 if installed
+                    || is_test_file(&words, index)
                     || !(is_script
                         || (index == 0 && word.contains('/'))
                         || (index > 0 && interpreted))
@@ -880,6 +994,7 @@ impl Scripts {
         let installs = matches!(first, Some("ci" | "install" | "i" | "add"))
             || (first.is_none() && manager == "yarn");
         if installs {
+            self.add_files_named(&["binding.gyp"]);
             for name in LIFECYCLE {
                 self.follow_script(name, &directory, true, depth);
             }
@@ -907,12 +1022,12 @@ impl Scripts {
             directory
                 .ancestors()
                 .map(|directory| directory.join("package.json"))
-                .find(|path| path.is_file())
+                .find(|path| path.is_file() && !self.is_left_out(path))
                 .into_iter()
                 .collect()
         };
         for package in packages {
-            let scripts = package_scripts(&package);
+            let scripts = package_scripts(&self.repository, &package);
             let folder = package.parent().unwrap_or(directory).to_path_buf();
             // `run-s test:*` and the like name several scripts at once.
             let named = |script: &&String| match name.split_once('*') {
@@ -945,34 +1060,57 @@ impl Scripts {
     /// Adds a file of the repository and returns its text. A link that leaves the repository adds
     /// only where it leads, so nothing outside is read.
     fn add_file(&mut self, path: &Path) -> Option<String> {
+        if self.is_left_out(path) {
+            return None;
+        }
         let real = path.canonicalize().ok()?;
-        let metadata = std::fs::metadata(&real).ok()?;
-        if metadata.is_dir() {
+        if real.is_dir() {
             return None;
         }
         let name = self.relative(path);
-        if !real.starts_with(&self.repository) || !metadata.is_file() || metadata.len() > 4 << 20 {
+        let Some(contents) = read_contents(&self.repository, path) else {
             self.found
                 .insert(name, real.to_string_lossy().into_owned().into_bytes());
             return None;
-        }
-        let contents = std::fs::read(&real).ok()?;
+        };
         let text = String::from_utf8_lossy(&contents).into_owned();
         self.found.insert(name, contents);
         Some(text)
     }
 
+    /// Whether git ignores the path, or it is in a submodule. Then the submodule counts instead.
+    fn is_left_out(&mut self, path: &Path) -> bool {
+        let path = util::paths::normalize_path(path);
+        let Ok(path) = path.strip_prefix(&self.repository) else {
+            return false;
+        };
+        let submodule = path
+            .ancestors()
+            .find_map(|folder| self.submodules.get_key_value(folder));
+        if let Some((folder, commit)) = submodule {
+            self.found
+                .insert(folder.to_string_lossy().into_owned(), commit.clone().into());
+            return true;
+        }
+        path.ancestors().any(|it| self.ignored.contains(it))
+    }
+
+    fn add_files_named(&mut self, names: &[&str]) {
+        for file in self.files_named(names) {
+            self.add_file(&file);
+        }
+    }
+
     /// The paths in the repository that end with one of `names`.
-    fn files_named(&self, names: &[&str]) -> Vec<PathBuf> {
+    fn files_named(&mut self, names: &[&str]) -> Vec<PathBuf> {
         let mut found = Vec::new();
         let mut pending = vec![(self.repository.clone(), 0)];
         while let Some((directory, depth)) = pending.pop() {
-            found.extend(
-                names
-                    .iter()
-                    .map(|name| directory.join(name))
-                    .filter(|path| path.is_file()),
-            );
+            for path in names.iter().map(|name| directory.join(name)) {
+                if path.is_file() && !self.is_left_out(&path) {
+                    found.push(path);
+                }
+            }
             for entry in std::fs::read_dir(&directory)
                 .into_iter()
                 .flatten()
@@ -982,7 +1120,8 @@ impl Scripts {
                     .file_name()
                     .to_str()
                     .is_some_and(|name| HEAVY_DIRECTORIES.contains(&name));
-                if !heavy && depth < 5 && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                let folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+                if !heavy && depth < 5 && folder && !self.is_left_out(&entry.path()) {
                     pending.push((entry.path(), depth + 1));
                 }
             }
@@ -1077,7 +1216,7 @@ pub async fn prepare(
     {
         return Ok(Prepared::InstallFailed(result));
     }
-    // Asked once the submodules are there, because their scripts count too.
+    // Asked right before the command that it is about.
     if !is_still_approved(&directory, install).await {
         return Ok(Prepared::InstallChanged);
     }
@@ -1239,5 +1378,29 @@ mod tests {
         files.sort();
         assert_eq!(files, [".gitignore", "app.js"].map(PathBuf::from));
         assert!(!folder.path().join(".git").exists());
+    }
+
+    #[test]
+    fn fr_setup_02_ac1_keys_are_told_by_name_and_found_in_ignored_folders() {
+        for name in [
+            "id_ed25519",
+            "service_account.json",
+            "secrets.yml",
+            "terraform.tfvars",
+            ".env-production",
+        ] {
+            assert!(looks_secret(Path::new(name)), "{name}");
+        }
+        let folder = tempfile::tempdir().expect("folder");
+        for path in ["keys/deep/prod.env", "node_modules/library/.env"] {
+            let path = folder.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+            std::fs::write(path, "").expect("file");
+        }
+        let ignored = [PathBuf::from("keys/"), PathBuf::from("node_modules/")];
+        assert_eq!(
+            files_in(folder.path(), ignored.into()),
+            ["keys/deep/prod.env", "node_modules/"].map(PathBuf::from)
+        );
     }
 }
