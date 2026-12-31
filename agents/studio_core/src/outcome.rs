@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    model::{ArtifactFile, RequirementResult, TaskAssignment},
+    model::{ArtifactFile, RequirementResult},
     store::RequirementDraft,
 };
 
@@ -165,12 +165,9 @@ pub trait ValidateFinish {
 const DOCUMENT_LIMIT: usize = 200 * 1024;
 
 impl ValidateFinish for FinishArguments {
-    fn validate(self, expect: Expect<'_>) -> Result<Outcome, Rejected> {
-        let summary = self
-            .summary
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+    fn validate(mut self, expect: Expect<'_>) -> Result<Outcome, Rejected> {
+        self.tidy();
+        let summary = one_line(&self.summary);
         if summary.is_empty() {
             return Err(missing("summary", "Say in one sentence what happened."));
         }
@@ -181,9 +178,14 @@ impl ValidateFinish for FinishArguments {
                     .iter()
                     .find(|check| check.result == RequirementResult::Failed)
                 {
+                    let instead = if expect.is_check {
+                        "`not_passed` with `problems`"
+                    } else {
+                        "`cannot` with a `reason`"
+                    };
                     return Err(Rejected(format!(
                         "`result` is `done`, but `checks` says that requirement {} failed. Send \
-                         `not_passed` with `problems`, or correct that entry.",
+                         {instead}, or correct that entry.",
                         failed.requirement
                     )));
                 }
@@ -204,7 +206,10 @@ impl ValidateFinish for FinishArguments {
                     document,
                     requirements,
                     tasks: if expect.splits_tasks {
-                        check_tasks(&self.tasks)?;
+                        let needs = "a `title` and at least one path in `files`";
+                        each_is_whole("tasks", &self.tasks, needs, |it| {
+                            !it.title.is_empty() && !it.files.is_empty()
+                        })?;
                         self.tasks
                     } else {
                         Vec::new()
@@ -220,18 +225,10 @@ impl ValidateFinish for FinishArguments {
                             .into(),
                     ));
                 }
-                if self.problems.is_empty() {
-                    return Err(missing(
-                        "problems",
-                        "List what is wrong, each with a `place` and a `sentence`.",
-                    ));
-                }
-                if self.problems.iter().any(|it| is_blank(&it.sentence)) {
-                    return Err(missing(
-                        "problems[].sentence",
-                        "Say what is wrong at each `place`.",
-                    ));
-                }
+                let needs = "a `place` and a `sentence`";
+                each_is_whole("problems", &self.problems, needs, |it| {
+                    !it.place.is_empty() && !it.sentence.is_empty()
+                })?;
                 OutcomeResult::NotPassed {
                     problems: self.problems,
                     checks: checked(self.checks, expect.checks_requirements)?,
@@ -245,9 +242,10 @@ impl ValidateFinish for FinishArguments {
                         self.options.len()
                     )));
                 }
-                if self.options.iter().any(|option| is_blank(&option.label)) {
-                    return Err(missing("options[].label", "Name every option."));
-                }
+                let needs = "a `label` and a `consequence`";
+                each_is_whole("options", &self.options, needs, |it| {
+                    !it.label.is_empty() && !it.consequence.is_empty()
+                })?;
                 if self.options.iter().filter(|it| it.recommended).count() > 1 {
                     return Err(Rejected(
                         "More than one of `options` is `recommended`. Recommend one at most."
@@ -277,8 +275,54 @@ impl ValidateFinish for FinishArguments {
     }
 }
 
+impl FinishArguments {
+    /// Everything that is one sentence or one name becomes one line, and a path that names no file
+    /// is gone. `document`, `question` and `reason` may have paragraphs, so they stay as sent.
+    fn tidy(&mut self) {
+        let problems = self.problems.iter_mut();
+        let requirements = self.requirements.iter_mut();
+        let options = self.options.iter_mut();
+        let pairs = problems
+            .map(|it| (&mut it.place, &mut it.sentence))
+            .chain(requirements.map(|it| (&mut it.sentence, &mut it.check)))
+            .chain(options.map(|it| (&mut it.label, &mut it.consequence)));
+        for (first, second) in pairs {
+            *first = one_line(first);
+            *second = one_line(second);
+        }
+        keep_named(&mut self.files);
+        for task in &mut self.tasks {
+            task.title = one_line(&task.title);
+            keep_named(&mut task.files);
+        }
+        for check in &mut self.checks {
+            check.sentence = one_line(&check.sentence);
+            let unsure = check.unsure.as_deref().map(one_line);
+            check.unsure = unsure.filter(|unsure| !unsure.is_empty());
+            keep_named(&mut check.evidence);
+        }
+    }
+}
+
+fn keep_named(paths: &mut Vec<PathBuf>) {
+    paths.retain(|path| {
+        path.file_name()
+            .is_some_and(|name| !is_blank(&name.to_string_lossy()))
+    });
+}
+
+/// Text that an agent wrote, or the name of a file, on one line. There it cannot pass for a heading
+/// or a paragraph of Moon's (`SBR-04`). Spaces inside a line stay, because a path may have them.
+pub fn one_line(text: &str) -> String {
+    text.split(|it: char| it.is_control() || matches!(it, '\u{2028}' | '\u{2029}'))
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn is_blank(text: &str) -> bool {
-    text.trim().is_empty()
+    one_line(text).is_empty()
 }
 
 fn missing(field: &str, what_to_do: &str) -> Rejected {
@@ -309,24 +353,11 @@ fn checked_document(document: Option<String>, file: ArtifactFile) -> Result<Stri
 }
 
 fn check_requirements(requirements: &[RequirementDraft], document: &str) -> Result<(), Rejected> {
-    if requirements.is_empty() {
-        return Err(missing(
-            "requirements",
-            "PRD.md needs at least one, each with a `sentence` and a `check`.",
-        ));
-    }
-    for (index, requirement) in requirements.iter().enumerate() {
-        let number = index + 1;
-        for (field, text) in [
-            ("sentence", &requirement.sentence),
-            ("check", &requirement.check),
-        ] {
-            if is_blank(text) {
-                return Err(Rejected(format!(
-                    "`{field}` of entry {number} in `requirements` is missing."
-                )));
-            }
-        }
+    let needs = "a `sentence` and a `check`";
+    each_is_whole("requirements", requirements, needs, |it| {
+        !it.sentence.is_empty() && !it.check.is_empty()
+    })?;
+    for number in 1..=requirements.len() {
         let marker = format!("{{R:{number}}}");
         if !document.contains(&marker) {
             return Err(Rejected(format!(
@@ -338,19 +369,19 @@ fn check_requirements(requirements: &[RequirementDraft], document: &str) -> Resu
     Ok(())
 }
 
-fn check_tasks(tasks: &[TaskAssignment]) -> Result<(), Rejected> {
-    if tasks.is_empty() {
-        return Err(missing(
-            "tasks",
-            "Split the work into at least one task, each with a `title` and `files`.",
-        ));
+fn each_is_whole<T>(
+    field: &str,
+    entries: &[T],
+    needs: &str,
+    is_whole: impl Fn(&T) -> bool,
+) -> Result<(), Rejected> {
+    if entries.is_empty() {
+        let what_to_do = format!("Send at least one entry, each with {needs}.");
+        return Err(missing(field, &what_to_do));
     }
-    match tasks
-        .iter()
-        .position(|task| task.files.is_empty() || is_blank(&task.title))
-    {
+    match entries.iter().position(|entry| !is_whole(entry)) {
         Some(index) => Err(Rejected(format!(
-            "Entry {} of `tasks` needs a `title` and at least one path in `files`.",
+            "Entry {} of `{field}` needs {needs}.",
             index + 1
         ))),
         None => Ok(()),
@@ -358,11 +389,19 @@ fn check_tasks(tasks: &[TaskAssignment]) -> Result<(), Rejected> {
 }
 
 /// `expected` is empty in a step that checks no requirements. `checks` does not belong there, so it
-/// is dropped like any other field out of place.
+/// is dropped like any other field out of place, unless it tries to leave a requirement out.
 fn checked(
-    mut checks: Vec<CheckedRequirement>,
+    checks: Vec<CheckedRequirement>,
     expected: &[i64],
 ) -> Result<Vec<CheckedRequirement>, Rejected> {
+    let not_theirs = [RequirementResult::NotRun, RequirementResult::LeftOut];
+    if let Some(check) = checks.iter().find(|it| not_theirs.contains(&it.result)) {
+        return Err(Rejected(format!(
+            "The `result` of requirement {} must be `passed`, `failed` or `could_not_check`. Only \
+             the person can leave a requirement out.",
+            check.requirement
+        )));
+    }
     if expected.is_empty() {
         return Ok(Vec::new());
     }
@@ -376,7 +415,7 @@ fn checked(
             )));
         }
     }
-    for check in &mut checks {
+    for check in &checks {
         let number = check.requirement;
         if !expected.contains(&number) {
             return Err(Rejected(format!(
@@ -385,29 +424,17 @@ fn checked(
                 listed(expected)
             )));
         }
-        match check.result {
-            RequirementResult::Passed if check.evidence.is_empty() => {
-                return Err(Rejected(format!(
-                    "Requirement {number} is `passed` without `evidence`. Name the files that show \
-                     it, or send `could_not_check`."
-                )));
-            }
-            RequirementResult::Passed
-            | RequirementResult::Failed
-            | RequirementResult::CouldNotCheck => {}
-            RequirementResult::NotRun | RequirementResult::LeftOut => {
-                return Err(Rejected(format!(
-                    "The `result` of requirement {number} must be `passed`, `failed` or \
-                     `could_not_check`. Only the person can leave a requirement out."
-                )));
-            }
+        if check.result == RequirementResult::Passed && check.evidence.is_empty() {
+            return Err(Rejected(format!(
+                "Requirement {number} is `passed` without `evidence`. Name the files that show it, \
+                 or send `could_not_check`."
+            )));
         }
-        if is_blank(&check.sentence) {
+        if check.sentence.is_empty() {
             return Err(Rejected(format!(
                 "`sentence` of requirement {number} in `checks` is missing. Say what you saw."
             )));
         }
-        check.unsure = check.unsure.take().filter(|unsure| !is_blank(unsure));
     }
     Ok(checks)
 }
@@ -447,7 +474,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::model::{ReadyWarning, StudioKind};
+    use crate::model::ReadyWarning;
 
     const PLAIN: Expect<'static> = Expect {
         is_check: false,
@@ -475,21 +502,20 @@ mod tests {
     fn accepted(expect: Expect<'_>, result: &str, more: Value) -> OutcomeResult {
         let outcome = finish(result, more).validate(expect).expect("valid");
         let saved = serde_json::to_string(&outcome).expect("json");
-        assert_eq!(
-            serde_json::from_str::<Outcome>(&saved).expect("saved"),
-            outcome
-        );
+        let read: Outcome = serde_json::from_str(&saved).expect("saved");
+        assert_eq!(read, outcome);
         outcome.result
     }
 
     /// The agent reads this sentence and nothing else, so it has to contain every one of `says`.
-    fn rejected(expect: Expect<'_>, result: &str, more: Value, says: &[&str]) {
+    fn rejected(expect: Expect<'_>, result: &str, more: Value, says: &[&str]) -> String {
         let Rejected(sentence) = finish(result, more.clone())
             .validate(expect)
             .expect_err(&more.to_string());
         for part in says {
             assert!(sentence.contains(part), "{part:?} is not in {sentence:?}");
         }
+        sentence
     }
 
     fn check(requirement: i64, result: &str) -> Value {
@@ -497,7 +523,7 @@ mod tests {
     }
 
     fn option(label: &str, recommended: bool) -> Value {
-        json!({ "label": label, "consequence": "", "recommended": recommended })
+        json!({ "label": label, "consequence": "Moves the total.", "recommended": recommended })
     }
 
     // Covers: FR-SES-07.AC4
@@ -514,8 +540,10 @@ mod tests {
         ));
         rejected(PLAIN, "not_passed", problems, &["not_passed", "cannot"]);
         rejected(review, "not_passed", json!({}), &["`problems`"]);
-        let blank = json!({ "problems": [{ "place": "a.ts:4", "sentence": " " }] });
-        rejected(review, "not_passed", blank, &["sentence"]);
+        for (place, sentence) in [("a.ts:4", " "), ("\0", "Off by one.")] {
+            let blank = json!({ "problems": [{ "place": place, "sentence": sentence }] });
+            rejected(review, "not_passed", blank, &["`place`", "`sentence`"]);
+        }
     }
 
     #[test]
@@ -530,7 +558,11 @@ mod tests {
             OutcomeResult::Done { tasks, .. } if tasks.len() == 1
         ));
         rejected(split, "done", json!({}), &["`tasks`"]);
-        rejected(split, "done", task(json!([])), &["Entry 1", "`files`"]);
+        for files in [json!([]), json!([""]), json!([" \n"]), json!(["."])] {
+            rejected(split, "done", task(files), &["Entry 1", "`files`"]);
+        }
+        let untitled = json!({ "tasks": [{ "title": " ", "files": ["a.ts"] }] });
+        rejected(split, "done", untitled, &["Entry 1", "`title`"]);
     }
 
     // Covers: FR-HAND-01.AC2
@@ -561,12 +593,8 @@ mod tests {
         rejected(PRD, "done", prd("Text", json!([])), &["`requirements`"]);
         rejected(PRD, "done", prd("{R:1} {R:20}", two), &["{R:2}"]);
         let unchecked = json!([{ "sentence": "Counts January.", "check": "" }]);
-        rejected(
-            PRD,
-            "done",
-            prd("{R:1}", unchecked),
-            &["`check`", "entry 1"],
-        );
+        let unchecked = prd("{R:1}", unchecked);
+        rejected(PRD, "done", unchecked, &["`check`", "Entry 1"]);
     }
 
     #[test]
@@ -579,22 +607,24 @@ mod tests {
         ));
         let one = [check(14, "passed")];
         rejected(QA, "done", checks(&one), &["0 entries", "requirement 15"]);
-        let twice = [
-            check(14, "passed"),
-            check(14, "passed"),
-            check(15, "passed"),
-        ];
+        let twice = [14, 14, 15].map(|number| check(number, "passed"));
         rejected(QA, "done", checks(&twice), &["2 entries", "requirement 14"]);
-        let extra = [check(14, "passed"), check(15, "passed"), check(3, "passed")];
+        let extra = [14, 15, 3].map(|number| check(number, "passed"));
         rejected(QA, "done", checks(&extra), &["requirement 3", "14, 15"]);
         let mut sent_back = checks(&one);
         sent_back["problems"] = json!([{ "place": "Reports", "sentence": "Wrong." }]);
         rejected(QA, "not_passed", sent_back, &["requirement 15"]);
 
-        let mut no_picture = check(14, "passed");
-        no_picture["evidence"] = json!([]);
-        let entries = [no_picture, check(15, "passed")];
-        rejected(QA, "done", checks(&entries), &["14", "`evidence`"]);
+        for (field, value) in [
+            ("evidence", json!([])),
+            ("evidence", json!(["", " "])),
+            ("sentence", json!(" ")),
+        ] {
+            let mut incomplete = check(14, "passed");
+            incomplete[field] = value;
+            let entries = [incomplete, check(15, "passed")];
+            rejected(QA, "done", checks(&entries), &["14", field]);
+        }
         let own_words = Expect {
             checks_requirements: &[0],
             ..QA
@@ -605,13 +635,11 @@ mod tests {
     #[test]
     fn done_with_a_failed_requirement_contradicts_itself() {
         let checks = json!({ "checks": [check(14, "passed"), check(15, "failed")] });
-        rejected(
-            QA,
-            "done",
-            checks.clone(),
-            &["requirement 15", "not_passed"],
-        );
-        rejected(PLAIN, "done", checks, &["requirement 15"]);
+        let says = ["requirement 15", "not_passed"];
+        rejected(QA, "done", checks.clone(), &says);
+        // Such a step may not send `not_passed`, so it must not be told to.
+        let sentence = rejected(PLAIN, "done", checks, &["requirement 15", "`cannot`"]);
+        assert!(!sentence.contains("not_passed"), "{sentence}");
     }
 
     #[test]
@@ -624,36 +652,30 @@ mod tests {
         for count in [0, 1, 5] {
             rejected(PLAIN, "question", some(count), &["`options`", "2 to 4"]);
         }
-        accepted(
-            PLAIN,
-            "question",
-            ask(vec![option("Monday", true), option("Sunday", false)]),
-        );
+        let one = ask(vec![option("Monday", true), option("Sunday", false)]);
+        accepted(PLAIN, "question", one);
         let both = ask(vec![option("Monday", true), option("Sunday", true)]);
         rejected(PLAIN, "question", both, &["recommended"]);
         let unnamed = ask(vec![option("", true), option("Sunday", false)]);
         rejected(PLAIN, "question", unnamed, &["label"]);
+        let mut silent = some(2);
+        silent["options"][1]["consequence"] = json!(" ");
+        rejected(PLAIN, "question", silent, &["consequence"]);
     }
 
     // Covers: FR-SES-07.AC3, FR-SES-07.AC5
     #[test]
     fn e_20_a_missing_field_is_named_and_a_field_out_of_place_is_ignored() {
         let options = json!({ "options": [option("A", false), option("B", false)] });
-        rejected(PLAIN, "question", options, &["`question`"]);
-        rejected(
-            PLAIN,
-            "needs_studio",
-            json!({ "reason": "x" }),
-            &["`studio`"],
-        );
-        rejected(
-            PLAIN,
-            "needs_studio",
-            json!({ "studio": "plan" }),
-            &["`reason`"],
-        );
-        rejected(PLAIN, "cannot", json!({ "reason": " " }), &["`reason`"]);
-        rejected(PLAIN, "done", json!({ "summary": " " }), &["`summary`"]);
+        for (result, more, field) in [
+            ("question", options, "`question`"),
+            ("needs_studio", json!({ "reason": "x" }), "`studio`"),
+            ("needs_studio", json!({ "studio": "plan" }), "`reason`"),
+            ("cannot", json!({ "reason": " " }), "`reason`"),
+            ("done", json!({ "summary": " " }), "`summary`"),
+        ] {
+            rejected(PLAIN, result, more, &[field]);
+        }
 
         let everything = json!({
             "document": "text", "requirements": [{ "sentence": "a", "check": "b" }],
@@ -661,33 +683,27 @@ mod tests {
             "problems": [{ "place": "a", "sentence": "b" }], "question": "q", "options": [option("A", true)],
             "studio": "plan", "reason": "r",
         });
-        assert_eq!(
-            accepted(PLAIN, "done", everything.clone()),
-            OutcomeResult::Done {
-                document: None,
-                requirements: vec![],
-                tasks: vec![],
-                checks: vec![],
-            }
-        );
-        assert_eq!(
-            accepted(PLAIN, "needs_studio", everything.clone()),
-            OutcomeResult::NeedsStudio {
-                studio: StudioKind::Plan,
-                reason: "r".into(),
-            }
-        );
-        assert_eq!(
-            accepted(PLAIN, "cannot", everything),
-            OutcomeResult::Cannot { reason: "r".into() }
-        );
+        for (result, kept) in [
+            ("done", json!({ "kind": "done" })),
+            (
+                "needs_studio",
+                json!({ "kind": "needs_studio", "studio": "plan", "reason": "r" }),
+            ),
+            ("cannot", json!({ "kind": "cannot", "reason": "r" })),
+        ] {
+            let result = accepted(PLAIN, result, everything.clone());
+            assert_eq!(serde_json::to_value(&result).expect("json"), kept);
+        }
     }
 
     #[test]
     fn an_agent_cannot_leave_a_requirement_out() {
         for result in ["not_run", "left_out"] {
             let checks = json!({ "checks": [check(14, result), check(15, "passed")] });
-            rejected(QA, "done", checks, &["requirement 14", "Only the person"]);
+            for expect in [QA, PLAIN] {
+                let says = ["requirement 14", "Only the person"];
+                rejected(expect, "done", checks.clone(), &says);
+            }
         }
     }
 
@@ -699,6 +715,34 @@ mod tests {
         assert_eq!(outcome.summary.chars().count(), SUMMARY_LIMIT);
         assert!(outcome.summary.starts_with("Fixed the tổng tổng"));
         assert_eq!(outcome.files, [PathBuf::from("src/total.ts")]);
+    }
+
+    #[test]
+    fn a_sentence_is_one_line_and_a_blank_name_is_no_file() {
+        let forged = "One\n\n## Two\u{2028}three\0";
+        let everything = json!({
+            "requirements": [{ "sentence": forged, "check": forged }], "files": ["", "a  b.ts"],
+            "tasks": [{ "title": forged, "files": ["", "a  b.ts"] }], "document": "{R:1}\n\n## Two",
+            "checks": [{ "requirement": 14, "result": "passed", "sentence": forged, "evidence": ["", "a.png"], "unsure": forged }],
+            "problems": [{ "place": forged, "sentence": forged }], "question": "Which?\n\nSay.",
+            "options": [{ "label": forged, "consequence": forged, "recommended": true }, option("B", false)],
+        });
+        let step = Expect {
+            is_check: true,
+            splits_tasks: true,
+            checks_requirements: &[14],
+            ..PRD
+        };
+        for (kind, sentences) in [("done", 5), ("not_passed", 4), ("question", 2)] {
+            let outcome = finish(kind, everything.clone()).validate(step);
+            let outcome = outcome.expect("valid");
+            assert_eq!(outcome.files, [PathBuf::from("a  b.ts")]);
+            let saved = serde_json::to_string(&outcome).expect("json");
+            assert_eq!(saved.matches("\"One ## Two three\"").count(), sentences);
+            assert!(!saved.contains("\"\""), "{saved}");
+            let verbatim = usize::from(kind != "not_passed");
+            assert_eq!(saved.matches("\\n\\n").count(), verbatim, "{saved}");
+        }
     }
 
     #[test]
