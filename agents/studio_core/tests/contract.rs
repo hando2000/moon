@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use sqlez::connection::Connection;
-use studio_core::{model::*, outcome::*, policy::*, store::*, tools::*};
+use studio_core::{model::*, outcome::*, policy::*, recording::*, store::*, tools::*};
 
 #[test]
 fn schema_runs_on_sqlite_and_allows_one_open_card() {
@@ -253,4 +253,24 @@ fn data_directories_with_the_same_last_name_do_not_share_scratch() {
         scratch("/one/data"),
         Path::new("/tmp/moon-studio-67fc5f565365b563/1")
     );
+}
+
+#[test]
+fn a_runner_result_parses_with_and_without_what_went_wrong() {
+    let mut result = json!({ "app_started": true, "parts": [{
+        "name": { "kind": "requirement", "number": 14 }, "sentence": "The total is right",
+        "start_ms": 0, "ok": true, "error": null }],
+        "screenshots": ["R14.png"], "page_errors": [], "app_log_tail": "", "recording": null });
+    let short: RunnerResult = serde_json::from_value(result.clone()).unwrap();
+    assert_eq!(short.parts[0].name, PartName::Requirement { number: 14 });
+    assert_eq!(short.script_error, None);
+    assert_eq!(short.recording_dropped, None);
+    assert_eq!(short.port_taken, None);
+
+    result["recording_dropped"] = json!("a part failed");
+    result["script_error"] = json!("the script exports no parts");
+    result["port_taken"] = json!(3000);
+    let full: RunnerResult = serde_json::from_value(result.clone()).unwrap();
+    assert_eq!(full.port_taken, Some(3000));
+    assert_eq!(serde_json::to_value(full).unwrap(), result);
 }

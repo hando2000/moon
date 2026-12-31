@@ -34,6 +34,7 @@ pub struct RecordingFile {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Part {
+    /// Unique within a recording. Without one, several parts may share a name.
     pub name: PartName,
     pub sentence: String,
     pub start_ms: i64,
@@ -76,4 +77,16 @@ pub struct RunnerResult {
     pub app_log_tail: String,
     /// Path of the recording directory when `record` was set.
     pub recording: Option<String>,
+    /// There was a recording and it could not be kept: one sentence, which goes straight into
+    /// "No recording: {reason}" (`FR-REC-04`).
+    #[serde(default)]
+    pub recording_dropped: Option<String>,
+    /// The agent's script is broken: it does not load, exports no `parts`, gives two parts one name
+    /// in a recording, or has a part without an `expect`. Not the app's fault or the runner's.
+    #[serde(default)]
+    pub script_error: Option<String>,
+    /// The port that the app wants while another process on this computer has it. `app_started` is
+    /// `false`.
+    #[serde(default)]
+    pub port_taken: Option<u16>,
 }
