@@ -309,6 +309,13 @@ async fn pp_06_only_the_exact_approved_command_runs_without_a_question() {
     let mut outside = fixture.request(exec("make"));
     outside.cwd = fixture.path("other");
     assert!(is_denied(&fixture.judge(outside).await, PolicyLine::Pp10));
+    // git reads other settings there.
+    for folder in ["work/src", "scratch"] {
+        let mut request = fixture.request(exec("git status"));
+        request.cwd = fixture.path(folder);
+        let verdict = fixture.judge(request).await;
+        assert!(is_denied(&verdict, PolicyLine::Pp10), "{folder}");
+    }
 
     let moon = |server: &str| PermissionKind::Mcp {
         server: server.into(),
@@ -351,6 +358,8 @@ async fn pp_06_what_the_person_approved_is_not_refused() {
         let verdict = fixture.run(command).await;
         assert_eq!(verdict, Verdict::Allow(PolicyLine::Pp06), "{command}");
     }
+    let command = ".venv/bin/python -m pip install left-pad";
+    assert_eq!(fixture.run(command).await, asks);
     // Typed in the settings, so the person knows it, but Moon cannot read it.
     let command = "npm test -- src/*.ts";
     fixture.gate.approved_commands.push(command.into());
@@ -464,6 +473,7 @@ async fn pp_10_what_only_the_person_does_is_denied() {
         "xcrun git push",
         "/usr/lib/git-core/git-commit -m x",
         "npx stripe charges create",
+        "npx vsce publish",
         "deno publish",
         "yarn vsce publish",
         "docker image push a",
@@ -564,6 +574,7 @@ async fn pp_10_what_nobody_can_judge_is_denied() {
         "npx sh -c 'git push'",
         "npx -p a -c 'git push'",
         "npm exec a -c 'git push'",
+        "exit 'a[$(git push)]'",
         "test -v 'a[$(git push)]'",
         "echo 'git push' | sh",
         "fd -x git push",
@@ -598,11 +609,24 @@ async fn pp_10_what_nobody_can_judge_is_denied() {
         "cd src && rm ../../other/note",
         "cd && rm -rf other",
         "cd src && cd src && rm -rf build",
+        "bash -c 'cd src'; rm ../other/note",
         "chdir src && rm link/note",
         "CDPATH=src cd lib && rm link/note",
         "CDPATH=src; cd lib && rm link/note",
         "printf -v CDPATH src; cd lib && rm link/note",
         "npm ci && cd lib && rm link/note",
+        "PATH=src npm test",
+        "path=src; npm test",
+        "NULLCMD=./src/a.sh; 2>&1",
+        "STTY='sane; git push' npm test",
+        "printf -v a 'b[\\x24(git push)]'; RANDOM=a",
+        "print -rva_1 'b[\\x24(git push)]'; RANDOM=a_1",
+        "/bin/zsh -lc 'npm test' &",
+        // Another folder can have its own git settings.
+        "cd src && git status",
+        "cd src && xcrun git status",
+        "HOME=src git diff",
+        "XDG_CONFIG_HOME=src; git log",
         "cd - ; rm note",
         "cd src/../.. && npm install",
         "cd src/../src && npm install",
@@ -642,6 +666,7 @@ async fn pp_08_a_plain_command_goes_to_the_person() {
         "npm run publish-docs",
         "npm install left-pad@^1.2 2>&1 | tail -5",
         "npm install >/dev/null 2>&1; npm test",
+        "cd src && npm install",
         "cd src && CI=1 npm install",
         "uv run python -c 'print(1)'",
         "rm -rf build 'my notes'",
@@ -674,6 +699,7 @@ fn a_short_command_is_read_in_a_short_time() {
         "env eval ".repeat(20),
         "env -a ".repeat(5_000),
         format!("npx {}", "-a docker -a compose ".repeat(500)),
+        format!("npx {}", "-a docker -a compose ".repeat(5_000)),
         format!("npx {}", "npx ".repeat(2_000)),
     ] {
         let started = std::time::Instant::now();

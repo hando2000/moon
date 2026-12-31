@@ -72,7 +72,7 @@ fn unknown(title: impl Into<String>) -> Action {
     }
 }
 
-/// Never empty. `roots` are the folders where the agent may delete files.
+/// Never empty. `roots` are the folders where the agent may delete files, the worktree first.
 fn read_actions(request: &PermissionRequest, roots: &[&Path]) -> Vec<Action> {
     let cwd = request.cwd.as_path();
     let action = match &request.kind {
@@ -357,7 +357,8 @@ impl StudioGate {
 /// Tells the agent how to ask, because it has only a few refusals (`E-21`).
 const UNCLEAR: &str = "Moon only lets you ask for plain commands outside the sandbox, one at a time: \
     a program and its arguments, with no variables, wildcards, substitution, redirection to a file, \
-    `sh -c`, `env` or `sudo`, and no place outside the thread's folder. `cd` can only come first.";
+    `sh -c`, `env` or `sudo`, and no place outside the thread's folder. `cd` can only come first. \
+    Ask for `git` in the thread's folder itself, without `cd` or a variable before it.";
 
 fn is_unclear(request: &PermissionRequest, roots: &[&Path]) -> bool {
     matches!(&request.kind, PermissionKind::Exec { command, argv } if {
@@ -1063,6 +1064,20 @@ mod shell {
         "zcompile zformat zle zmodload zparseopts zregexparse zstyle",
     ];
 
+    /// Setting one of these changes which program a name stands for, or is itself a command.
+    const SHELL_SETTINGS: &[&str] = &[
+        "argv0",
+        "cdpath",
+        "fpath",
+        "module_path",
+        "nullcmd",
+        "path",
+        "stty",
+    ];
+
+    /// More words than anybody reads.
+    const WORD_LIMIT: usize = 5_000;
+
     const SHELLS: &[&str] = &[
         "ash", "bash", "csh", "dash", "fish", "ksh", "mksh", "pwsh", "rbash", "sh", "tcsh", "zsh",
     ];
@@ -1164,7 +1179,7 @@ mod shell {
             // What runs is `argv`, and the person is shown `command`.
             .filter(|line| argv.is_none_or(|argv| line.commands == [argv]))
             .and_then(|line| match line.commands.as_slice() {
-                [words] => match script_of(words) {
+                [words] if line.is_single => match script_of(words) {
                     Some(script) => read_line(script),
                     None => Some(line),
                 },
@@ -1182,16 +1197,24 @@ mod shell {
         };
         let mut folders = vec![cwd.to_path_buf()];
         reading.is_unclear |= leads_out(".", &folders, roots);
+        // In another folder, or with another home, git reads settings that name programs.
+        let mut is_elsewhere = real_path(cwd).as_deref() != roots.first().copied();
         for (index, words) in line.commands.iter().enumerate() {
             let start = words.iter().take_while(|word| is_assignment(word)).count();
             reading.is_single &= start == 0;
             let command = &words[start..];
+            is_elsewhere |= start > 0;
+            let started = after_any(RUNNERS, command).and_then(|rest| subcommands(rest).last());
+            let is_git = command
+                .first()
+                .map(String::as_str)
+                .into_iter()
+                .chain(started.map(|(program, _)| program))
+                .any(|program| program_name(program) == "git");
+            reading.is_unclear |= is_git && is_elsewhere;
             // `GIT_DIR=a git status` is `git --git-dir=a status`.
             reading.is_outward |= is_outward(command)
-                || command
-                    .first()
-                    .is_some_and(|word| program_name(word) == "git")
-                    && words[..start].iter().any(|word| word.starts_with("GIT_"));
+                || is_git && words[..start].iter().any(|word| word.starts_with("GIT_"));
             // Tools of the system lie elsewhere, and are named by their full path. A link to one,
             // such as `.venv/bin/python`, counts for the place where it lies.
             let is_in_reach = |program: &String| {
@@ -1202,7 +1225,11 @@ mod shell {
             };
             // In these zsh puts the path of `program` for `=program`.
             let is_more_than_text = |word: &String| {
-                word.contains("==") || word.contains(":=") || word.contains(['$', '`'])
+                let name = folded(word.split(['=', '+']).next().unwrap_or_default());
+                SHELL_SETTINGS.contains(&name.as_str())
+                    || word.contains("==")
+                    || word.contains(":=")
+                    || word.contains(['$', '`'])
             };
             reading.is_unclear |= !is_plain(command)
                 || !command.first().is_none_or(is_in_reach)
@@ -1223,6 +1250,7 @@ mod shell {
                     .any(|part| part == Component::ParentDir);
                 // Whatever comes before it, such as `CDPATH=src`, can send it somewhere else.
                 reading.is_unclear |= index > 0 || start > 0 || goes_back;
+                is_elsewhere = true;
                 // A pipe or a failure may keep the shell where it was, so both count.
                 folders.extend(real_path(&cwd.join(folder)));
             }
@@ -1295,6 +1323,9 @@ mod shell {
         }
         commands.last_mut()?.extend(word);
         commands.retain(|words| !words.is_empty());
+        if commands.iter().map(Vec::len).sum::<usize>() > WORD_LIMIT {
+            return None;
+        }
         Some(Line {
             commands,
             is_single,
@@ -1381,6 +1412,11 @@ mod shell {
                 && (arguments.is_empty() || starts_with(&["-", "+"])))
             && !(COUNTING.contains(&name.as_str())
                 && arguments.iter().any(|word| word.contains(['$', '`'])))
+            // They can write to a variable, and an escape in the text can stand for a `$`.
+            && !(["print", "printf"].contains(&name.as_str())
+                && arguments
+                    .iter()
+                    .any(|word| word.starts_with('-') && word.contains('v')))
             && !(["fd", "fdfind"].contains(&name.as_str())
                 && (has_short(arguments, &['x', 'X']) || starts_with(&["-x", "-X", "--exec"])))
             && !(name == "find" && starts_with(&["-delete", "-exec", "-fls", "-fprint", "-ok"]))
