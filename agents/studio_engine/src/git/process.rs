@@ -3,7 +3,6 @@
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
-    process::Output,
     time::Duration,
 };
 
@@ -15,7 +14,7 @@ use util::{
     paths::PathExt as _,
 };
 
-use super::{Git, SAFE_CONFIG};
+use super::{Git, SAFE_CONFIG, ownership::is_registered_folder};
 
 /// Keeps a command to itself: nothing goes on in the background after it returns, nothing asks the
 /// person for a passphrase, and what it wrote survives a power cut.
@@ -187,6 +186,11 @@ impl Git {
             .canonicalize()
             .with_context(|| format!("Cannot open {}", work_tree.display()))?;
         let git_dir = if let Some(git_dir) = self.registration(&work_tree)? {
+            ensure!(
+                is_registered_folder(&git_dir, &work_tree),
+                "Something else is at {} now. Move it away, then try again.",
+                work_tree.display()
+            );
             git_dir
         } else if work_tree == real_path(&self.repository) {
             self.own_git_dir()?
@@ -255,23 +259,17 @@ async fn settle_locks(locks: &[PathBuf], folders: &[PathBuf], commit: Option<&st
         if !busy && held.iter().all(|lock| is_old(lock)) {
             for lock in held {
                 log::info!("Removing {}, left by an interrupted git", lock.display());
-                match std::fs::remove_file(lock) {
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(error.into());
-                    }
-                    _ => {}
+                let removed = std::fs::remove_file(lock);
+                if lock.exists() {
+                    removed?;
                 }
             }
             return Ok(());
         }
         if waited >= LOCK_LIMIT {
-            bail!(
-                "Another git command is still running in {}",
-                folders
-                    .first()
-                    .map(|folder| folder.display().to_string())
-                    .unwrap_or_default()
-            );
+            let folder = folders.first().map(|folder| folder.display().to_string());
+            let folder = folder.unwrap_or_default();
+            bail!("Another git command is still running in {folder}");
         }
         let pause = Duration::from_millis(100);
         tokio::time::sleep(pause).await;
@@ -371,16 +369,12 @@ impl Invocation {
             Ok(())
         };
         let (written, output) = futures::join!(write, child.output());
-        let Output {
-            status,
-            stdout,
-            stderr,
-        } = output.with_context(context)?;
+        let output = output.with_context(context)?;
         written.with_context(context)?;
         Ok(Answer {
-            code: status.code(),
-            stdout,
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            code: output.status.code(),
+            stdout: output.stdout,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             description: self.description,
         })
     }
@@ -397,6 +391,16 @@ impl Invocation {
     pub async fn text(self) -> Result<String> {
         let output = String::from_utf8(self.run().await?)?;
         Ok(output.trim_end_matches('\n').to_string())
+    }
+
+    /// For commands that print a name, or fail with exit code 1 when there is none.
+    pub async fn name(self) -> Result<Option<String>> {
+        let answer = self.answer().await?;
+        match answer.code {
+            Some(0) => Ok(Some(String::from_utf8(answer.stdout)?.trim_end().into())),
+            Some(1) => Ok(None),
+            _ => Err(answer.error()),
+        }
     }
 
     /// For commands that answer no with exit code 1.
@@ -431,10 +435,6 @@ pub(super) fn paths(output: &[u8]) -> Result<Vec<PathBuf>> {
 }
 
 pub(super) fn path_list<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Vec<u8> {
-    let mut list = Vec::new();
-    for path in paths {
-        list.extend_from_slice(path.as_os_str().as_encoded_bytes());
-        list.push(0);
-    }
-    list
+    let bytes = |path: &'a PathBuf| [path.as_os_str().as_encoded_bytes(), b"\0"].concat();
+    paths.into_iter().flat_map(bytes).collect()
 }

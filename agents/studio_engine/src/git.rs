@@ -22,6 +22,7 @@ mod hooks;
 mod merge;
 mod names;
 mod nested;
+mod ownership;
 mod process;
 
 pub use names::{ThreadNames, thread_names};
@@ -85,9 +86,6 @@ pub enum Concluded {
     PersonChanged { files: Vec<PathBuf> },
 }
 
-/// Git writes this into the lock of a worktree that it has not finished creating.
-const HALF_MADE: &str = "initializing";
-
 const UPDATE_SUBMODULE: &str = "submodule --quiet update --init --checkout --";
 
 const PUT_ASIDE: &str = "refs/moon-studio/deleted/";
@@ -121,11 +119,8 @@ impl Git {
         let (mut has_submodules, mut uses_lfs) = (false, false);
         if has_commit {
             let list = git(&["ls-tree", "--name-only", "HEAD", ":/.gitmodules"]);
-            has_submodules = !list
-                .env("GIT_LITERAL_PATHSPECS", "0")
-                .run()
-                .await?
-                .is_empty();
+            let list = list.env("GIT_LITERAL_PATHSPECS", "0");
+            has_submodules = !list.run().await?.is_empty();
             let attributes = [":(top,glob)**/.gitattributes"];
             uses_lfs = git(&["grep", "--quiet", "-e", "filter=lfs", "HEAD", "--"])
                 .args(attributes)
@@ -134,18 +129,7 @@ impl Git {
                 .await?;
         }
 
-        let name_of = async |reference: &str| -> Result<Option<String>> {
-            let answer = git(&["symbolic-ref", "--quiet", "--short", reference])
-                .answer()
-                .await?;
-            match answer.code {
-                Some(0) => Ok(Some(
-                    String::from_utf8(answer.stdout)?.trim_end().to_string(),
-                )),
-                Some(1) => Ok(None),
-                _ => Err(answer.error()),
-            }
-        };
+        let name_of = |reference| git(&["symbolic-ref", "--quiet", "--short", reference]).name();
         let current_branch = name_of("HEAD").await?;
         let remote_default = name_of("refs/remotes/origin/HEAD").await?;
         let mut base_guess = None;
@@ -199,16 +183,14 @@ impl Git {
             .tip(base)
             .await?
             .with_context(|| format!("{base} has no commit to start from"))?;
-        self.forget_worktree(path)?;
         self.settle_branch(branch).await?;
-        let created = self
-            .command("worktree add --quiet --no-track -b")?
-            .args([branch.as_ref(), path.as_os_str(), commit.as_ref()])
+        // Each fails when somebody was first, so what is removed after a failure is our own.
+        let reference = format!("refs/heads/{branch}");
+        self.command("update-ref -m")?
+            .args(["moon: new thread", &reference, &commit, ""])
             .run()
-            .await;
-        if let Err(error) = created {
-            self.remove_worktree(path).await.log_err();
-            let reference = format!("refs/heads/{branch}");
+            .await?;
+        if let Err(error) = self.fill_new_folder(path, branch).await {
             self.command("update-ref -d")?
                 .args([&reference, &commit])
                 .run()
@@ -216,7 +198,28 @@ impl Git {
                 .log_err();
             return Err(error);
         }
-        self.after_checkout(&self.place(path)?).await
+        self.after_checkout(&self.claim(path, branch)?, false).await
+    }
+
+    async fn fill_new_folder(&self, path: &Path, branch: &str) -> Result<()> {
+        std::fs::create_dir_all(path.parent().context("A worktree needs a parent folder")?)?;
+        std::fs::create_dir(path).with_context(|| format!("Cannot make {}", path.display()))?;
+        let added = self.add_worktree(path, branch).await;
+        if added.is_err() && std::fs::remove_dir(path).is_err() && path.exists() {
+            // Git was stopped before it could clean up.
+            self.remove_worktree(path).await.log_err();
+        }
+        added
+    }
+
+    /// The folder is empty or missing, so what git still has registered there is out of date.
+    async fn add_worktree(&self, path: &Path, branch: &str) -> Result<()> {
+        self.forget_worktree(path)?;
+        self.command("worktree add --quiet")?
+            .args([path.as_os_str(), branch.as_ref()])
+            .run()
+            .await?;
+        Ok(())
     }
 
     /// The branch exists and the directory is gone (`E-17`), or Moon stopped while git was still
@@ -226,39 +229,31 @@ impl Git {
             self.branch_exists(branch).await?,
             "The branch {branch} is gone"
         );
-        if std::fs::symlink_metadata(path).is_ok() {
-            let git_dir = self
-                .registration(path)?
-                .with_context(|| format!("{} exists and is not a worktree", path.display()))?;
-            let half_made = std::fs::read_to_string(git_dir.join("locked"))
-                .is_ok_and(|reason| reason.trim() == HALF_MADE);
-            if !half_made {
-                let place = self.place(path)?;
-                hooks::repair_link(&place)?;
+        let is_free = match std::fs::read_dir(path) {
+            Ok(mut folder) => folder.next().is_none(),
+            Err(_) => std::fs::symlink_metadata(path).is_err(),
+        };
+        if !is_free {
+            if !ownership::is_half_made(&self.place(path)?.git_dir) {
+                let place = self.claim(path, branch)?;
                 if self.find_nested(&place).await?.is_empty() {
-                    self.after_checkout(&place).await?;
+                    self.after_checkout(&place, true).await?;
                 }
                 return Ok(());
             }
             self.remove_worktree(path).await?;
         }
-        self.forget_worktree(path)?;
-        self.command("worktree add --quiet")?
-            .args([path.as_os_str(), branch.as_ref()])
-            .run()
-            .await?;
-        self.after_checkout(&self.place(path)?).await
+        self.add_worktree(path, branch).await?;
+        self.after_checkout(&self.claim(path, branch)?, false).await
     }
 
-    /// Removes the directory and its registration. Not an error when it is already gone.
+    /// Removes the directory and its registration. Not an error when it is already gone. An error,
+    /// and nothing is removed, when something else is there now or another branch is open in it.
     pub async fn remove_worktree(&self, path: &Path) -> Result<()> {
         if std::fs::symlink_metadata(path).is_ok() {
-            ensure!(
-                self.registration(path)?.is_some(),
-                "{} is not a linked worktree of {}",
-                path.display(),
-                self.repository.display()
-            );
+            if !ownership::is_half_made(&self.place(path)?.git_dir) {
+                self.thread_place(path)?;
+            }
             // `git worktree remove` would first believe the `.git` file inside.
             let folder = path.to_path_buf();
             tokio::task::spawn_blocking(move || remove_folder(&folder)).await??;
@@ -276,17 +271,17 @@ impl Git {
     }
 
     /// What `git worktree prune` does, for one worktree: another one may be missing only because
-    /// its disk is not connected.
+    /// its disk is not connected. The person's own stay.
     fn forget_worktree(&self, path: &Path) -> Result<()> {
         match self.registration(path)? {
-            Some(git_dir) => std::fs::remove_dir_all(&git_dir)
+            Some(git_dir) if ownership::is_a_threads(&git_dir) => std::fs::remove_dir_all(&git_dir)
                 .with_context(|| format!("Cannot remove {}", git_dir.display())),
-            None => Ok(()),
+            _ => Ok(()),
         }
     }
 
-    /// Fills in submodules.
-    async fn after_checkout(&self, place: &Place) -> Result<()> {
+    /// Fills in submodules. With `only_empty`, one that has files stays at the commit it is on.
+    async fn after_checkout(&self, place: &Place, only_empty: bool) -> Result<()> {
         let mut levels = vec![(place.clone(), self.common_dir()?.join("modules"))];
         while let Some((place, modules)) = levels.pop() {
             if !modules.is_dir() || !place.work_tree.join(".gitmodules").is_file() {
@@ -311,13 +306,18 @@ impl Git {
                     continue;
                 }
                 let url = format!("submodule.{name}.url={}", source.display());
-                let filled = self
-                    .command_in(&place, "-c protocol.file.allow=always -c")
-                    .args([&url])
-                    .args(UPDATE_SUBMODULE.split(' '))
-                    .args([path])
-                    .run()
-                    .await;
+                let has_files = std::fs::read_dir(place.work_tree.join(path))
+                    .is_ok_and(|mut folder| folder.next().is_some());
+                let filled = if only_empty && has_files {
+                    Ok(Vec::new())
+                } else {
+                    self.command_in(&place, "-c protocol.file.allow=always -c")
+                        .args([&url])
+                        .args(UPDATE_SUBMODULE.split(' '))
+                        .args([path])
+                        .run()
+                        .await
+                };
                 match filled {
                     Ok(_) => levels.push((
                         Place {
@@ -401,7 +401,7 @@ impl Git {
         if wanted.is_empty() {
             return Ok(());
         }
-        let place = self.place(worktree)?;
+        let place = self.thread_place(worktree)?;
         self.finish_interrupted_move(&place).await?;
         // Git refuses a path that it does not find anywhere, and a second run finds nothing left.
         let known = self
@@ -431,6 +431,7 @@ impl Git {
         if found.is_empty() {
             return Ok(());
         }
+        self.thread_place(worktree)?;
         self.command_in(&place, "restore --source=HEAD --staged --worktree")
             .args(from_input)
             .input(found)
@@ -453,8 +454,8 @@ impl Git {
         if let Some(refused) = self.refuse_nested(&place).await? {
             return Ok(refused);
         }
+        self.thread_place(worktree)?;
         self.finish_interrupted_move(&place).await?;
-        hooks::repair_link(&place)?;
         let unsolved = self.files_with_conflict_markers(&place).await?;
         if !unsolved.is_empty() {
             return Ok(Committed::HookRefused {
@@ -466,8 +467,7 @@ impl Git {
         }
         let merging = place.git_dir.join("MERGE_HEAD").exists();
         let mut message = message.to_string();
-        self.stage_everything(&place).await?;
-        if !merging && self.nothing_is_staged(&place).await? {
+        if !self.stage_everything(&place).await? && !merging {
             return Ok(Committed::NothingToCommit);
         }
         if hooks == CommitHooks::Run {
@@ -481,14 +481,16 @@ impl Git {
                     if let Some(refused) = self.refuse_nested(&place).await? {
                         return Ok(refused);
                     }
-                    self.stage_everything(&place).await?;
-                    if !merging && self.nothing_is_staged(&place).await? {
+                    if !self.stage_everything(&place).await? && !merging {
                         return Ok(Committed::NothingToCommit);
                     }
                 }
             }
         }
-        self.command_in(&place, self.missing_identity().await?)
+        let identity = self.missing_identity().await?;
+        // Hooks may have run for minutes. The commit goes to whatever branch is open now.
+        self.thread_place(worktree)?;
+        self.command_in(&place, identity)
             .args(["commit", "--quiet", "--no-verify", "--cleanup=whitespace"])
             .args(["--file=-"])
             .input(message)
@@ -508,15 +510,11 @@ impl Git {
         }))
     }
 
-    async fn stage_everything(&self, place: &Place) -> Result<()> {
+    /// Whether there is something to commit.
+    async fn stage_everything(&self, place: &Place) -> Result<bool> {
         self.run_in(place, "add --all").await?;
-        Ok(())
-    }
-
-    async fn nothing_is_staged(&self, place: &Place) -> Result<bool> {
-        self.command_in(place, "diff --cached --quiet --no-ext-diff HEAD")
-            .check()
-            .await
+        let same = self.command_in(place, "diff --cached --quiet --no-ext-diff HEAD");
+        Ok(!same.check().await?)
     }
 
     /// Settings for a person who never told git their name. Theirs win.
@@ -535,19 +533,13 @@ impl Git {
     /// a tag may have the same name.
     pub async fn tip(&self, reference: &str) -> Result<Option<String>> {
         for name in [format!("refs/heads/{reference}"), reference.to_string()] {
-            let answer = self
+            let commit = self
                 .command("rev-parse --verify --quiet --end-of-options")?
                 .args([format!("{name}^{{commit}}")])
-                .answer()
+                .name()
                 .await?;
-            match answer.code {
-                Some(0) => {
-                    return Ok(Some(
-                        String::from_utf8(answer.stdout)?.trim_end().to_string(),
-                    ));
-                }
-                Some(1) => {}
-                _ => return Err(answer.error()),
+            if commit.is_some() {
+                return Ok(commit);
             }
         }
         Ok(None)
@@ -561,14 +553,9 @@ impl Git {
 
     /// The branch a folder is on, without `refs/heads/`. `None` for a detached `HEAD`.
     async fn open_branch(&self, place: &Place) -> Result<Option<String>> {
-        let answer = self
-            .command_in(place, "symbolic-ref --quiet HEAD")
-            .answer()
-            .await?;
-        Ok(String::from_utf8(answer.stdout)?
-            .trim_end()
-            .strip_prefix("refs/heads/")
-            .map(str::to_string))
+        let head = self.command_in(place, "symbolic-ref --quiet HEAD").name();
+        let head = head.await?.unwrap_or_default();
+        Ok(head.strip_prefix("refs/heads/").map(str::to_string))
     }
 
     pub async fn contains(&self, commit: &str, ancestor: &str) -> Result<bool> {
@@ -582,23 +569,14 @@ impl Git {
     /// folder still has open keeps its name too.
     pub async fn put_branch_aside(&self, branch: &str, number: i64, at: Millis) -> Result<()> {
         let reference = format!("refs/heads/{branch}");
-        if !self.branch_exists(branch).await? {
+        self.settle_branch(branch).await?;
+        let Some(tip) = self.tip(&reference).await? else {
             return Ok(());
-        }
-        let tip = self
-            .tip(&reference)
-            .await?
-            .with_context(|| format!("{branch} has no commit"))?;
+        };
         let mut orders = format!("create {PUT_ASIDE}{number}-{at} {tip}\n");
-        let is_open = self
-            .checkouts()
-            .await?
-            .iter()
-            .any(|checkout| checkout.branch.as_deref() == Some(branch));
-        if !is_open {
+        if self.checkouts_of(branch).await?.is_empty() {
             orders.push_str(&format!("delete {reference} {tip}\n"));
         }
-        self.settle_branch(branch).await?;
         self.command("update-ref --stdin")?
             .input(orders)
             .run()

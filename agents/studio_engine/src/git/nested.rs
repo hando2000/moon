@@ -119,7 +119,7 @@ fn parse_index(list: &[u8]) -> Result<HashMap<String, bool>> {
 
 /// Two names that a disk may take for the same are equal. Both ways, as some letters have a capital
 /// that belongs to another letter.
-fn fold(path: &Path) -> String {
+pub(super) fn fold(path: &Path) -> String {
     path.to_string_lossy().to_uppercase().to_lowercase()
 }
 
@@ -135,6 +135,10 @@ fn scan(place: &Place, folders: &[Folder]) -> Result<Scan> {
             let path = folder.path.join(entry.file_name());
             let name = plain_name(&entry.file_name().to_string_lossy());
             if path == Path::new(".git") {
+                // In a linked worktree this is a file.
+                if kind.is_dir() && place.git_dir.join("commondir").exists() {
+                    scan.found.push(path);
+                }
                 continue;
             }
             let is_pipe = !kind.is_file() && !kind.is_dir() && !kind.is_symlink();

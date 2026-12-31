@@ -18,7 +18,7 @@ use util::paths::PathExt as _;
 use super::{
     Concluded, Git,
     hooks::is_executable,
-    nested::read_small,
+    nested::{fold, read_small},
     process::{Answer, Place, items, path_list, paths, real_path},
 };
 
@@ -81,11 +81,8 @@ pub(super) fn operation_in_progress(git_dir: &Path) -> bool {
 }
 
 pub(super) fn lines(paths: &[PathBuf]) -> String {
-    let paths: Vec<_> = paths
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect();
-    paths.join("\n")
+    let paths = paths.iter().map(|path| path.display().to_string());
+    paths.collect::<Vec<_>>().join("\n")
 }
 
 fn unsaved_work(files: &[PathBuf]) -> String {
@@ -151,7 +148,7 @@ impl Git {
         Ok(checkouts)
     }
 
-    async fn checkouts_of(&self, branch: &str) -> Result<Vec<PathBuf>> {
+    pub(super) async fn checkouts_of(&self, branch: &str) -> Result<Vec<PathBuf>> {
         Ok(self
             .checkouts()
             .await?
@@ -163,7 +160,7 @@ impl Git {
 
     /// On `Conflict` the worktree is untouched.
     pub async fn update_from_base(&self, worktree: &Path, base: &str) -> Result<UpdateResult> {
-        let place = self.place(worktree)?;
+        let place = self.thread_place(worktree)?;
         self.finish_interrupted_move(&place).await?;
         let theirs = self.existing_tip(base).await?;
         let ours = self.head(&place).await?;
@@ -180,12 +177,13 @@ impl Git {
             let message = format!("Merge {base} into the thread");
             self.merge_commit(&tree, &ours, &theirs, &message).await?
         };
+        self.thread_place(worktree)?;
         self.start_move(&place, &commit)?;
         // An ignored file here is something a build made, and the base now has its own.
         let forward = self.fast_forward(&place, &commit, true).await?;
         match forward {
             Forward::Done => {
-                self.after_checkout(&place).await?;
+                self.after_checkout(&place, false).await?;
                 self.end_move(&place)?;
                 Ok(UpdateResult::Merged { commit })
             }
@@ -205,12 +203,13 @@ impl Git {
 
     /// Starts the conflicted merge on purpose so that Build can solve it. `commit` ends it.
     pub async fn open_conflict(&self, worktree: &Path, base: &str) -> Result<Vec<PathBuf>> {
-        let place = self.place(worktree)?;
+        let place = self.thread_place(worktree)?;
         self.finish_interrupted_move(&place).await?;
         let merge_head = place.git_dir.join("MERGE_HEAD");
         if !merge_head.exists() {
             let theirs = self.existing_tip(base).await?;
             let (tree, _) = self.preview(&place, &theirs).await?;
+            self.thread_place(worktree)?;
             self.start_move(&place, &tree)?;
             let answer = self
                 .command_in(&place, "merge --no-commit --no-ff --no-squash --quiet")
@@ -222,7 +221,7 @@ impl Git {
                 self.finish_interrupted_move(&place).await?;
                 return Err(answer.error());
             }
-            self.after_checkout(&place).await?;
+            self.after_checkout(&place, false).await?;
             self.end_move(&place)?;
         }
         self.unmerged(&place).await
@@ -383,15 +382,17 @@ impl Git {
                 ));
             }
         };
+        // The journal names the folder that has to be looked at after a crash.
+        let moved = format!("Another folder has {base_branch} open now. Merge again.");
         if checkout != journal.checkout.as_ref() {
-            // The journal names the folder that has to be looked at after a crash.
-            return refuse(format!(
-                "Another folder has {base_branch} open now. Merge again."
-            ));
+            return refuse(moved);
         }
 
         let Some(checkout) = checkout else {
             self.settle_branch(base_branch).await?;
+            if !self.checkouts_of(base_branch).await?.is_empty() {
+                return refuse(moved);
+            }
             let answer = self
                 .command("update-ref -m")?
                 .args(["moon: merge", &reference, merge_commit, old_base])
@@ -414,17 +415,21 @@ impl Git {
         if !in_the_way.is_empty() {
             return refuse(unsaved_work(&in_the_way));
         }
-        let answer = match self.fast_forward(&place, merge_commit, false).await? {
-            Forward::Done => return Ok(merged),
+        // Waiting may have taken a while, and git moves whatever branch is open.
+        if self.open_branch(&place).await?.as_ref() != Some(base_branch) {
+            return refuse(moved);
+        }
+        let forward = self.fast_forward(&place, merge_commit, false).await?;
+        match self.tip(&reference).await? {
+            Some(tip) if tip == *merge_commit => return Ok(merged),
+            Some(to) if to != *old_base => return Ok(MergeResult::BaseMoved { to }),
+            _ => {}
+        }
+        let answer = match forward {
+            Forward::Done => bail!("Git moved another branch than {base_branch}"),
             Forward::InTheWay(files) => return refuse(unsaved_work(&files)),
             Forward::Failed(answer) => answer,
         };
-        match self.tip(&reference).await? {
-            Some(tip) if tip != *old_base && tip != *merge_commit => {
-                return Ok(MergeResult::BaseMoved { to: tip });
-            }
-            _ => {}
-        }
         match self.conclude_merge(journal).await? {
             Concluded::Merged => Ok(merged),
             Concluded::PutBack => refuse(format!(
@@ -436,7 +441,8 @@ impl Git {
         }
     }
 
-    /// Changes that git would not mind losing or does not know of.
+    /// Changes that git would not mind losing or does not know of: what is staged, even if the merge
+    /// brings the same, what is deleted, and `unsaved`.
     async fn work_in_the_way(
         &self,
         place: &Place,
@@ -444,30 +450,32 @@ impl Git {
         to: &str,
         unsaved: &[PathBuf],
     ) -> Result<Vec<PathBuf>> {
-        let deleted = self
-            .run_in(place, "diff-files --name-only --diff-filter=D -z")
-            .await?;
-        let deleted: HashSet<_> = paths(&deleted)?.into_iter().collect();
-        let unsaved: HashSet<_> = unsaved
-            .iter()
-            .map(|path| {
-                let path = place.work_tree.join(path);
-                match (path.strip_prefix(&place.work_tree), real_path(&path)) {
-                    (Ok(path), _) => path.to_path_buf(),
-                    (Err(_), real) => real
-                        .strip_prefix(&place.work_tree)
-                        .map(Path::to_path_buf)
-                        .unwrap_or(real),
-                }
-            })
-            .collect();
+        let list = async |words: &str| paths(&self.run_in(place, words).await?);
+        let staged = "diff --cached --name-only --no-renames --no-ext-diff -z HEAD --";
+        let staged = list(staged).await?;
+        let deleted = list("diff-files --name-only --diff-filter=D -z").await?;
+        let deleted: HashSet<_> = deleted.into_iter().collect();
+        // One file can have several names: through a link, and on most Macs in other capitals.
+        let names = |path: &Path| {
+            let path = place.work_tree.join(path);
+            [fold(&path), fold(&real_path(&path))]
+        };
+        let unsaved: HashSet<_> = unsaved.iter().flat_map(|path| names(path)).collect();
         Ok(self
             .changes(place, from, to)
             .await?
             .into_iter()
             .filter(|change| {
-                unsaved.contains(&change.path)
+                // For a new file, git empties a folder that holds only staged files.
+                let is_near = |path: &PathBuf| {
+                    path.starts_with(&change.path) || change.path.starts_with(path)
+                };
+                staged.iter().any(is_near)
                     || (deleted.contains(&change.path) && change.new.mode != ABSENT)
+                    || (!unsaved.is_empty()
+                        && names(&change.path)
+                            .iter()
+                            .any(|name| unsaved.contains(name)))
             })
             .map(|change| change.path)
             .collect())
@@ -522,12 +530,14 @@ impl Git {
             None => self.settle_branch(branch).await?,
         }
         let base = self.tip(&reference).await?;
-        if let Some(base) = base
-            && self.contains(&base, commit).await?
+        if let Some(base) = &base
+            && self.contains(base, commit).await?
         {
             return Ok(Concluded::Merged);
         }
+        // With commits of their own on it, what differs is for the person to judge.
         if let Some(place) = place
+            && base.as_ref() == Some(&journal.old_base)
             && self.open_branch(&place).await?.as_ref() == Some(branch)
         {
             let files = self.remove_traces(&place, commit).await?;
@@ -568,7 +578,7 @@ impl Git {
                 lines(&files)
             );
         }
-        self.after_checkout(place).await?;
+        self.after_checkout(place, false).await?;
         self.end_move(place)
     }
 
@@ -636,7 +646,10 @@ impl Git {
                 if !wanted && change.new.mode != SUBMODULE && *on_disk != Some(OnDisk::Missing) {
                     remove_file(&place.work_tree, &change.path)?;
                 }
-                if wanted && *on_disk != Some(OnDisk::Old) && change.old.mode != SUBMODULE {
+                // Removing the new one also removed the old one if only capitals differ.
+                let is_there = *on_disk == Some(OnDisk::Old)
+                    && look(&place.work_tree, &change.path) != Entry::Missing;
+                if wanted && !is_there && change.old.mode != SUBMODULE {
                     restored.push(change.path.clone());
                 }
             }
@@ -678,12 +691,17 @@ impl Git {
         let hashes = String::from_utf8(self.feed_in(place, hash, names).await?)?;
         let mut hashes = hashes.lines();
 
+        let changed: HashSet<_> = changes.iter().map(|change| &change.path).collect();
         let mut found = Vec::new();
         for (change, entry) in changes.iter().zip(entries) {
             let path = place.work_tree.join(&change.path);
             let hash = match entry {
                 Entry::Missing => {
-                    found.push(Some(OnDisk::Missing));
+                    // A file where git had a folder is judged as a change of its own, or it is
+                    // the person's.
+                    let is_gits = blocked_by(&place.work_tree, &change.path)
+                        .is_none_or(|file| changed.contains(&file));
+                    found.push(is_gits.then_some(OnDisk::Missing));
                     continue;
                 }
                 Entry::Folder if change.old.mode == SUBMODULE => {
@@ -778,6 +796,13 @@ fn look(root: &Path, path: &Path) -> Entry {
         };
     }
     entry
+}
+
+/// What stands where `path` needs a folder.
+fn blocked_by(root: &Path, path: &Path) -> Option<PathBuf> {
+    let mut folders = path.ancestors().skip(1);
+    let is_blocked = |folder: &&Path| !matches!(look(root, folder), Entry::Missing | Entry::Folder);
+    folders.find(is_blocked).map(Path::to_path_buf)
 }
 
 fn holds_only(root: &Path, folder: &Path, changes: &[Change]) -> Result<bool> {

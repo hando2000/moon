@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use agent_sandbox::{SandboxLimits, SandboxPolicy, Surroundings};
 use agent_spi::{CancellationToken, SandboxCommand};
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use util::paths::PathExt as _;
 
 use super::{
@@ -212,7 +212,10 @@ fn write_link(place: &Place, target: &Path) -> Result<()> {
         return Ok(());
     }
     match std::fs::symlink_metadata(&link) {
-        Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(&link)?,
+        // It may hold commits that are nowhere else.
+        Ok(metadata) if metadata.is_dir() => {
+            bail!("{} is a repository of its own", place.work_tree.display())
+        }
         Ok(_) => std::fs::remove_file(&link)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
